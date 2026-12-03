@@ -124,19 +124,26 @@ func TestMasterHubAgentEndToEndRegistrationTelemetryAndCommands(t *testing.T) {
 		t.Fatalf("expected one-time install token cleared and secret persisted, got hash=%q", updatedNode.InstallTokenHash)
 	}
 
-	// Wait for at least one telemetry frame so hardware metrics populate.
-	time.Sleep(1300 * time.Millisecond)
-
-	// 1. Verify Public Probe Snapshot hides real IP and respects probe_show_billing=false by default.
-	resp, err := http.Get(srv.URL + "/api/probe/snapshot")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Wait up to 6s for the first hardware telemetry frame (default probe WS interval is 2s).
 	var snap protocol.ProbeSnapshot
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-		t.Fatal(err)
+	telDeadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(telDeadline) {
+		resp, err := http.Get(srv.URL + "/api/probe/snapshot")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cur protocol.ProbeSnapshot
+		decErr := json.NewDecoder(resp.Body).Decode(&cur)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			t.Fatal(decErr)
+		}
+		snap = cur
+		if snap.OnlineCount == 1 && len(snap.Nodes) == 1 && snap.Nodes[0].CPUCores > 0 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
 	}
-	_ = resp.Body.Close()
 
 	rawSnap, _ := json.Marshal(snap)
 	if strings.Contains(string(rawSnap), "203.0.113.42") {
