@@ -48,5 +48,5 @@ jobs:
       - name: Verify Linux amd64 & arm64 cross-compilation
         run: |
           VERSION="ci-${GITHUB_SHA::7}" SKIP_WEB=true bash scripts/build-release.sh
-          sha256sum -c dist/SHA256SUMS
+          (cd dist && sha256sum -c SHA256SUMS)
         shell: bash
