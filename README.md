@@ -107,7 +107,9 @@ curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/insta
   | sudo sh -s -- --purge-probe --non-interactive
 ```
 
-安装完成后查看首次生成的随机管理入口地址：
+安装完成后，脚本会**自动在终端打印**生成的随机管理面板地址与用户中心地址；本程序不设默认弱密码，**首次打开该管理面板地址即可在网页直接设置管理员账号与密码**。
+
+若日后忘记随机管理入口路径，可随时在服务器上执行以下命令找回：
 
 ```bash
 journalctl -u w-ui-master -n 30 --no-pager

@@ -299,6 +299,61 @@ if [ "$ENABLE_TLS" = "true" ]; then
   open_firewall_port "$(extract_port "$HTTP_ADDR")"
 fi
 
+print_startup_summary() {
+  init_sys="$1"
+  start_epoch="$2"
+  admin_url=""
+  user_url=""
+  probe_line=""
+  i=0
+  while [ "$i" -lt 16 ]; do
+    if [ "$init_sys" = "systemd" ]; then
+      log_buf="$(journalctl -u w-ui-master --since "@${start_epoch}" --no-pager 2>/dev/null || journalctl -u w-ui-master -n 40 --no-pager 2>/dev/null || true)"
+    else
+      log_buf="$(tail -n 40 /var/log/w-ui-master.log 2>/dev/null || true)"
+    fi
+    admin_url="$(printf '%s\n' "$log_buf" | sed -n 's/.*Admin Console:[[:space:]]*\(https\{0,1\}:\/\/[^[:space:]]*\).*/\1/p' | tail -n 1)"
+    user_url="$(printf '%s\n' "$log_buf" | sed -n 's/.*Friend Portal:[[:space:]]*\(https\{0,1\}:\/\/[^[:space:]]*\).*/\1/p' | tail -n 1)"
+    probe_line="$(printf '%s\n' "$log_buf" | sed -n 's/.*Public Probe[[:space:]]*:[[:space:]]*\(.*\)/\1/p' | tail -n 1)"
+    if [ -n "$admin_url" ]; then
+      break
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+
+  echo ""
+  echo "================================================================"
+  echo "  W-UI Master 安装完成并已启动！(${ARCH_TAG} / ${init_sys})"
+  echo "================================================================"
+  if [ -n "$admin_url" ]; then
+    echo "  管理面板地址 : ${admin_url}"
+    [ -n "$user_url" ] && echo "  用户中心地址 : ${user_url}"
+    if printf '%s' "$probe_line" | grep -qi "DISABLED"; then
+      echo "  公开探针状态 : 已关闭（纯代理模式，可在面板设置或 --with-probe 随时开启）"
+    elif [ -n "$probe_line" ]; then
+      echo "  公开探针地址 : ${probe_line}"
+    fi
+    echo "  初始账号密码 : 无默认弱密码 — 首次打开上方「管理面板地址」直接网页创建"
+  else
+    echo "  服务正在后台初始化中，请稍等 2 秒后执行下方命令查看随机入口地址："
+    if [ "$init_sys" = "systemd" ]; then
+      echo "    journalctl -u w-ui-master -n 30 --no-pager"
+    else
+      echo "    tail -n 30 /var/log/w-ui-master.log"
+    fi
+  fi
+  echo "----------------------------------------------------------------"
+  if [ "$init_sys" = "systemd" ]; then
+    echo "  查看日志 : journalctl -u w-ui-master -n 30 --no-pager"
+    echo "  重启服务 : systemctl restart w-ui-master"
+  else
+    echo "  查看日志 : tail -n 30 /var/log/w-ui-master.log"
+    echo "  重启服务 : rc-service w-ui-master restart"
+  fi
+  echo "================================================================"
+}
+
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   cat >/etc/systemd/system/w-ui-master.service <<EOF
 [Unit]
@@ -319,14 +374,11 @@ NoNewPrivileges=false
 WantedBy=multi-user.target
 EOF
 
+  START_EPOCH="$(date +%s)"
   systemctl daemon-reload
   systemctl enable w-ui-master.service
   systemctl restart w-ui-master.service
-
-  echo ""
-  echo "W-UI Master started successfully via systemd! (${ARCH_TAG})"
-  echo "Check bootstrap AdminPath / UserPath URLs with:"
-  echo "  journalctl -u w-ui-master -n 30 --no-pager"
+  print_startup_summary "systemd" "$START_EPOCH"
 elif command -v rc-service >/dev/null 2>&1 && [ -d /etc/init.d ]; then
   mkdir -p /var/log
   if command -v supervise-daemon >/dev/null 2>&1; then
@@ -354,13 +406,10 @@ depend() {
 }
 EOF
   chmod +x /etc/init.d/w-ui-master
+  START_EPOCH="$(date +%s)"
   rc-update add w-ui-master default >/dev/null 2>&1 || true
   rc-service w-ui-master restart
-
-  echo ""
-  echo "W-UI Master started successfully via OpenRC! (${ARCH_TAG})"
-  echo "Check bootstrap AdminPath / UserPath URLs with:"
-  echo "  tail -n 30 /var/log/w-ui-master.log"
+  print_startup_summary "openrc" "$START_EPOCH"
 else
   echo "WARNING: Neither systemd nor OpenRC detected; binary installed to ${INSTALL_BIN}." >&2
   echo "Start manually with: ${INSTALL_BIN} --data-dir ${DATA_DIR} --listen ${LISTEN_ADDR}${EXTRA_FLAGS}" >&2
