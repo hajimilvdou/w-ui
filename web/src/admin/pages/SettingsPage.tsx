@@ -103,6 +103,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [manualUrl, setManualUrl] = useState('')
   const [manualSha, setManualSha] = useState('')
   const [agentUrl, setAgentUrl] = useState('')
+  const [agentSha, setAgentSha] = useState('')
   const [updatingMaster, setUpdatingMaster] = useState(false)
   const [updatingAgents, setUpdatingAgents] = useState(false)
   const [restartingMsg, setRestartingMsg] = useState('')
@@ -1378,14 +1379,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
             {/* Remote Update Source Config & Check */}
             <div className="p-4 rounded-2xl m-subtle space-y-3">
-              <div className="font-semibold">方式一：远程检查更新（GitHub Release 或自定义镜像清单）</div>
+              <div className="font-semibold">方式一：远程检查更新（GitHub Release 自动校验 SHA-256 或自定义镜像清单）</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block m-muted mb-1">GitHub 仓库（默认 hajimilvdou/w-ui）</label>
+                  <label className="block m-muted mb-1">GitHub 仓库（默认官方源 hajimilvdou/w-ui）</label>
                   <input
                     className="m-input w-full font-mono"
                     style={{ background: 'var(--m-card)' }}
-                    value={settings.system_update_repo || ''}
+                    value={settings.system_update_repo ?? sysVer?.update_repo ?? 'hajimilvdou/w-ui'}
                     onChange={(e) => setVal('system_update_repo', e.target.value)}
                     placeholder="hajimilvdou/w-ui"
                   />
@@ -1409,11 +1410,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   data-check-update-btn="true"
                   onClick={async () => {
                     setCheckingUpdate(true)
+                    const repoToCheck = (settings.system_update_repo || sysVer?.update_repo || 'hajimilvdou/w-ui').trim()
                     try {
                       const res = await apiFetch('./api/system/update/check', {
                         method: 'POST',
                         body: JSON.stringify({
-                          repo: settings.system_update_repo || '',
+                          repo: repoToCheck,
                           manifest_url: settings.system_update_manifest_url || '',
                         }),
                       })
@@ -1421,7 +1423,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       if (res?.download_url) setManualUrl(res.download_url)
                       if (res?.sha256) setManualSha(res.sha256)
                       if (res?.agent_download_url) setAgentUrl(res.agent_download_url)
-                      notify(res.has_update ? `发现新版本 ${res.latest_version}` : '当前已是最新版本')
+                      if (res?.agent_sha256) setAgentSha(res.agent_sha256)
+                      notify(res.has_update ? `发现新版本 ${res.latest_version}` : `当前已是最新版本 (${res.latest_version || 'ok'})`)
                     } catch (err: any) {
                       notify(err.message, 'err')
                     } finally {
@@ -1435,7 +1438,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => saveSettings(['system_update_repo', 'system_update_manifest_url'])}
+                  onClick={() => {
+                    if (!settingsRef.current.system_update_repo) {
+                      setVal('system_update_repo', sysVer?.update_repo || 'hajimilvdou/w-ui')
+                    }
+                    saveSettings(['system_update_repo', 'system_update_manifest_url'])
+                  }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl m-card border m-border font-medium cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" />
@@ -1444,46 +1452,99 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
 
               {remoteRelease && (
-                <div className="p-3.5 rounded-xl m-card border m-border space-y-2">
+                <div className="p-3.5 rounded-xl m-card border m-border space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-semibold">
-                      远端版本：<span className="font-mono">{remoteRelease.latest_version || '未知'}</span>
-                      <span className={`ml-2 px-2 py-0.5 rounded-full text-[10px] ${remoteRelease.has_update ? 'm-rose-pill' : 'm-teal-pill'}`}>
+                    <div className="flex flex-wrap items-center gap-2 font-semibold">
+                      <span>远端版本：<span className="font-mono">{remoteRelease.latest_version || '未知'}</span></span>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] ${remoteRelease.has_update ? 'm-rose-pill' : 'm-teal-pill'}`}>
                         {remoteRelease.has_update ? '有新版本可更新' : '已是最新'}
                       </span>
+                      {remoteRelease.sha256 && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-mono" title={`SHA-256: ${remoteRelease.sha256}`}>
+                          SHA-256 已自动匹配
+                        </span>
+                      )}
+                      {remoteRelease.release_url && (
+                        <a
+                          href={remoteRelease.release_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[11px] underline m-muted hover:opacity-80"
+                        >
+                          查看 GitHub Release
+                        </a>
+                      )}
                     </div>
-                    {remoteRelease.download_url && (
-                      <button
-                        type="button"
-                        disabled={updatingMaster}
-                        onClick={async () => {
-                          if (!(await confirm({ title: '在线热更新主控', message: `确认拉取 ${remoteRelease.latest_version} 并原子热更新主控？`, confirmLabel: '立即热更新' }))) return
-                          setUpdatingMaster(true)
-                          try {
-                            const res = await apiFetch('./api/system/update/apply', {
-                              method: 'POST',
-                              body: JSON.stringify({
-                                download_url: remoteRelease.download_url,
-                                sha256: remoteRelease.sha256 || '',
-                              }),
-                            })
-                            if (res?.restarting !== false) {
-                              setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在原地热重启，恢复后自动刷新...`)
-                              startRestartPoll()
-                            } else {
-                              notify(`新版本 ${res.new_version} 已替换就绪`)
+                    <div className="flex flex-wrap items-center gap-2">
+                      {remoteRelease.download_url && (
+                        <button
+                          type="button"
+                          disabled={updatingMaster}
+                          onClick={async () => {
+                            if (!(await confirm({ title: '在线热更新主控', message: `确认从 GitHub Release 拉取 ${remoteRelease.latest_version}（${remoteRelease.sha256 ? '含 SHA-256 强校验' : 'ELF 校验'}）并原地原子热更新主控？`, confirmLabel: '立即热更新' }))) return
+                            setUpdatingMaster(true)
+                            try {
+                              const res = await apiFetch('./api/system/update/apply', {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  download_url: remoteRelease.download_url,
+                                  sha256: remoteRelease.sha256 || '',
+                                }),
+                              })
+                              if (res?.restarting !== false) {
+                                setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在原地热重启，恢复后自动刷新...`)
+                                startRestartPoll()
+                              } else {
+                                notify(`新版本 ${res.new_version} 已替换就绪`)
+                              }
+                            } catch (err: any) {
+                              notify(err.message, 'err')
+                            } finally {
+                              setUpdatingMaster(false)
                             }
-                          } catch (err: any) {
-                            notify(err.message, 'err')
-                          } finally {
-                            setUpdatingMaster(false)
-                          }
-                        }}
-                        className="skin-btn-rose px-4 py-1.5 rounded-xl font-semibold cursor-pointer"
-                      >
-                        一键在线拉取并热更新
-                      </button>
-                    )}
+                          }}
+                          className="skin-btn-rose px-4 py-1.5 rounded-xl font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {updatingMaster ? '拉取并校验中...' : '一键在线拉取并热更新主控'}
+                        </button>
+                      )}
+                      {(remoteRelease.agent_download_url || remoteRelease.agent_assets) && (sysVer?.agents || []).some((ag: any) => !ag.is_standalone && ag.online) && (
+                        <button
+                          type="button"
+                          disabled={updatingAgents}
+                          onClick={async () => {
+                            if (!(await confirm({ title: '批量热更新在线远端 Agent', message: `将按各节点 CPU 架构（amd64 / arm64）自动匹配 ${remoteRelease.latest_version} 对应二进制与 SHA-256 并热重启全部在线远端 Agent，确认继续？`, confirmLabel: '立即推送更新' }))) return
+                            setUpdatingAgents(true)
+                            try {
+                              const res = await apiFetch('./api/system/update/agents', {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  download_url: remoteRelease.agent_download_url || '',
+                                  sha256: remoteRelease.agent_sha256 || '',
+                                  agent_assets: remoteRelease.agent_assets || undefined,
+                                }),
+                              })
+                              const list = (res?.results || []) as any[]
+                              const okCnt = list.filter((r) => r.ok).length
+                              const failed = list.filter((r) => !r.ok)
+                              if (failed.length > 0) {
+                                notify(`远端 Agent 更新部分失败（成功 ${okCnt}/${list.length}）：${failed.map((r) => `${r.name}: ${r.error || '未知错误'}`).join('；')}`, 'err')
+                              } else {
+                                notify(`已向 ${list.length} 台远端 Agent 推送 ${remoteRelease.latest_version} 热更新并校验通过`)
+                              }
+                              setTimeout(loadVersion, 3500)
+                            } catch (err: any) {
+                              notify(err.message, 'err')
+                            } finally {
+                              setUpdatingAgents(false)
+                            }
+                          }}
+                          className="px-3.5 py-1.5 rounded-xl m-cocoa font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          {updatingAgents ? '推送中...' : '一键热更新在线 Agent'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {remoteRelease.changelog && (
                     <pre className="text-[11px] m-muted whitespace-pre-wrap font-sans max-h-32 overflow-y-auto">
@@ -1630,7 +1691,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   try {
                     const res = await apiFetch('./api/system/update/agents', {
                       method: 'POST',
-                      body: JSON.stringify({ download_url: agentUrl.trim() }),
+                      body: JSON.stringify({ download_url: agentUrl.trim(), sha256: agentSha.trim() }),
                     })
                     const list = (res?.results || []) as any[]
                     const okCnt = list.filter((r) => r.ok).length

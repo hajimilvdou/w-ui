@@ -84,10 +84,11 @@ func TestUpdaterPlanCatalogAndHy2ACMEContract(t *testing.T) {
 		return res, buf.Bytes()
 	}
 
-	// 1. Check /api/system/version
+	// 1. Check /api/system/version (and verify default hajimilvdou/w-ui repo fallback even when stored empty)
+	_ = st.SetSetting(ctx, store.SettingUpdateRepo, "")
 	res, raw := doReq("GET", "/api/system/version", "", "")
-	if res.StatusCode != 200 || !strings.Contains(string(raw), `"master"`) {
-		t.Fatalf("/api/system/version failed: %d %s", res.StatusCode, string(raw))
+	if res.StatusCode != 200 || !strings.Contains(string(raw), `"master"`) || !strings.Contains(string(raw), `"update_repo":"hajimilvdou/w-ui"`) {
+		t.Fatalf("/api/system/version failed or missing default repo: %d %s", res.StatusCode, string(raw))
 	}
 
 	// 2. Check /api/system/update/check against local mock manifest server

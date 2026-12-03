@@ -152,6 +152,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		_, bakErr := os.Stat(execPath + ".bak")
 
 		var nodes []store.Node
+		const defaultUpdateRepo = "hajimilvdou/w-ui"
 		_ = st.DB().WithContext(ctx).Order("id asc").Find(&nodes).Error
 		liveMap, _ := h.LiveSnapshot()
 		agents := make([]map[string]any, 0, len(nodes))
@@ -159,8 +160,12 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			stLive := liveMap[n.ID]
 			online := stLive != nil && stLive.Online
 			ver := ""
+			arch := strings.TrimSpace(n.Arch)
 			if stLive != nil {
 				ver = stLive.LastTelemetry.AgentVersion
+				if strings.TrimSpace(stLive.LastTelemetry.Arch) != "" {
+					arch = strings.TrimSpace(stLive.LastTelemetry.Arch)
+				}
 			}
 			agents = append(agents, map[string]any{
 				"id":            n.ID,
@@ -168,7 +173,13 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				"online":        online,
 				"is_standalone": n.IsStandalone,
 				"agent_version": ver,
+				"arch":          arch,
 			})
+		}
+
+		updateRepo := strings.TrimSpace(st.GetSetting(ctx, store.SettingUpdateRepo, defaultUpdateRepo))
+		if updateRepo == "" {
+			updateRepo = defaultUpdateRepo
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -176,13 +187,14 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			"exec_path":           execPath,
 			"has_rollback_backup": bakErr == nil,
 			"can_hot_restart":     deps.RequestHotRestart != nil,
-			"update_repo":         st.GetSetting(ctx, store.SettingUpdateRepo, "hajimilvdou/w-ui"),
+			"update_repo":         updateRepo,
 			"update_manifest_url": st.GetSetting(ctx, store.SettingUpdateManifestURL, ""),
 			"agents":              agents,
 		})
 	})
 
 	pr.Post("/api/system/update/check", func(w http.ResponseWriter, r *http.Request) {
+		const defaultUpdateRepo = "hajimilvdou/w-ui"
 		ctx := r.Context()
 		var req struct {
 			Repo        string `json:"repo"`
@@ -191,22 +203,21 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		_ = readJSON(r, &req)
 		repo := strings.TrimSpace(req.Repo)
 		if repo == "" {
-			repo = strings.TrimSpace(st.GetSetting(ctx, store.SettingUpdateRepo, "hajimilvdou/w-ui"))
+			repo = strings.TrimSpace(st.GetSetting(ctx, store.SettingUpdateRepo, defaultUpdateRepo))
 		}
 		manifestURL := strings.TrimSpace(req.ManifestURL)
 		if manifestURL == "" {
 			manifestURL = strings.TrimSpace(st.GetSetting(ctx, store.SettingUpdateManifestURL, ""))
 		}
 		if repo == "" && manifestURL == "" {
-			writeErr(w, http.StatusBadRequest, "请先填写 GitHub 仓库（如 owner/w-ui）或自定义更新清单 JSON 地址")
-			return
+			repo = defaultUpdateRepo
 		}
 		if manifestURL == "" && !validGitHubRepoRe.MatchString(strings.Trim(repo, "/")) {
 			writeErr(w, http.StatusBadRequest, "GitHub 仓库格式无效，应为 owner/repo")
 			return
 		}
 
-		checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		out, err := checkRemoteRelease(checkCtx, repo, manifestURL)
 		if err != nil {
@@ -425,14 +436,72 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				DownloadURL string `json:"download_url"`
 				SHA256      string `json:"sha256"`
 				NodeIDs     []uint `json:"node_ids"`
+				AgentAssets map[string]struct {
+					URL    string `json:"url"`
+					SHA256 string `json:"sha256"`
+				} `json:"agent_assets"`
 			}
-			if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.DownloadURL) == "" {
+			if err := readJSON(r, &req); err != nil || (strings.TrimSpace(req.DownloadURL) == "" && len(req.AgentAssets) == 0) {
 				writeErr(w, http.StatusBadRequest, "请提供 Agent 下载地址或直接上传 w-ui-agent 二进制")
 				return
 			}
 			downloadURL = strings.TrimSpace(req.DownloadURL)
 			shaHex = strings.TrimSpace(req.SHA256)
 			targetIDs = req.NodeIDs
+
+			var nodes []store.Node
+			_ = st.DB().WithContext(ctx).Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error
+			liveMap, _ := h.LiveSnapshot()
+			idFilter := make(map[uint]bool, len(targetIDs))
+			for _, id := range targetIDs {
+				idFilter[id] = true
+			}
+
+			results := make([]map[string]any, 0)
+			for _, n := range nodes {
+				if len(idFilter) > 0 && !idFilter[n.ID] {
+					continue
+				}
+				if !h.IsNodeOnline(n.ID) {
+					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": "节点离线"})
+					continue
+				}
+				nodeURL := downloadURL
+				nodeSHA := shaHex
+				if len(req.AgentAssets) > 0 {
+					nodeArch := strings.ToLower(strings.TrimSpace(n.Arch))
+					if stLive := liveMap[n.ID]; stLive != nil && strings.TrimSpace(stLive.LastTelemetry.Arch) != "" {
+						nodeArch = strings.ToLower(strings.TrimSpace(stLive.LastTelemetry.Arch))
+					}
+					if nodeArch == "x86_64" {
+						nodeArch = "amd64"
+					} else if nodeArch == "aarch64" {
+						nodeArch = "arm64"
+					}
+					if matched, ok := req.AgentAssets[nodeArch]; ok && strings.TrimSpace(matched.URL) != "" {
+						nodeURL = strings.TrimSpace(matched.URL)
+						nodeSHA = strings.TrimSpace(matched.SHA256)
+					}
+				}
+				if nodeURL == "" {
+					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": "未匹配到该节点架构的更新包"})
+					continue
+				}
+				res, err := h.SendCommand(ctx, n.ID, "self_update", map[string]any{
+					"download_url": nodeURL,
+					"sha256":       nodeSHA,
+				})
+				if err != nil {
+					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": err.Error()})
+				} else {
+					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": res.OK, "error": res.Error, "output": json.RawMessage(res.Output)})
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"results": results,
+			})
+			return
 		}
 
 		var nodes []store.Node
@@ -695,15 +764,56 @@ func checkRemoteRelease(ctx context.Context, repo, manifestURL string) (map[stri
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&gh); err != nil {
 		return nil, fmt.Errorf("解析 GitHub Release 失败: %w", err)
 	}
-	var masterURL, agentURL string
+	var masterURL, masterName, agentURL, agentName, sumsURL string
+	agentArchURL := make(map[string]string)
+	agentArchName := make(map[string]string)
 	for _, a := range gh.Assets {
+		low := strings.ToLower(strings.TrimSpace(a.Name))
+		if low == "sha256sums" || low == "sha256sums.txt" {
+			sumsURL = a.BrowserDownloadURL
+		}
 		if matchesReleaseBinaryAsset(a.Name, "w-ui-master") {
 			masterURL = a.BrowserDownloadURL
+			masterName = a.Name
 		}
 		if matchesReleaseBinaryAsset(a.Name, "w-ui-agent") {
 			agentURL = a.BrowserDownloadURL
+			agentName = a.Name
+		}
+		if strings.HasPrefix(low, "w-ui-agent-linux-") && !strings.Contains(low, ".") {
+			archPart := strings.TrimPrefix(low, "w-ui-agent-linux-")
+			if archPart == "amd64" || archPart == "arm64" {
+				agentArchURL[archPart] = a.BrowserDownloadURL
+				agentArchName[archPart] = a.Name
+			}
 		}
 	}
+
+	sumsMap := map[string]string{}
+	if sumsURL != "" {
+		sumCtx, cancelSum := context.WithTimeout(ctx, 6*time.Second)
+		if sReq, sErr := http.NewRequestWithContext(sumCtx, http.MethodGet, sumsURL, nil); sErr == nil {
+			sReq.Header.Set("User-Agent", "w-ui-updater/"+version.Version)
+			if sResp, dErr := client.Do(sReq); dErr == nil {
+				if sResp.StatusCode == http.StatusOK {
+					if body, rErr := io.ReadAll(io.LimitReader(sResp.Body, 64<<10)); rErr == nil {
+						sumsMap = parseSHA256Sums(string(body))
+					}
+				}
+				_ = sResp.Body.Close()
+			}
+		}
+		cancelSum()
+	}
+
+	agentAssets := make(map[string]map[string]string, len(agentArchURL))
+	for archPart, u := range agentArchURL {
+		agentAssets[archPart] = map[string]string{
+			"url":    u,
+			"sha256": sumsMap[agentArchName[archPart]],
+		}
+	}
+
 	return map[string]any{
 		"current_version":    version.Version,
 		"latest_version":     gh.TagName,
@@ -711,9 +821,33 @@ func checkRemoteRelease(ctx context.Context, repo, manifestURL string) (map[stri
 		"changelog":          gh.Body,
 		"published_at":       gh.PublishedAt,
 		"release_url":        gh.HTMLURL,
+		"repo":               cleanRepo,
 		"arch":               archKey,
 		"download_url":       masterURL,
+		"sha256":             sumsMap[masterName],
 		"agent_download_url": agentURL,
+		"agent_sha256":       sumsMap[agentName],
+		"agent_assets":       agentAssets,
 		"source":             "github",
 	}, nil
+}
+
+func parseSHA256Sums(text string) map[string]string {
+	out := make(map[string]string)
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		hexSum := strings.ToLower(strings.TrimSpace(fields[0]))
+		if len(hexSum) != 64 {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimSpace(fields[len(fields)-1]), "*")
+		name = filepath.Base(name)
+		if name != "" {
+			out[name] = hexSum
+		}
+	}
+	return out
 }
