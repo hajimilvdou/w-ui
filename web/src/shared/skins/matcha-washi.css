@@ -1,0 +1,154 @@
+/* ==========================================================================
+   2. MATCHA WASHI (森系和纸 · 宣纸微纤维肌理与水墨阻尼感)
+   ========================================================================== */
+[data-panel-theme="matcha-washi"] {
+  --bg-canvas: #f2f3ec;
+  --bg-surface: #fafaf6;
+  --bg-subtle: #e6e9df;
+  --ink-primary: #1b271f;
+  --ink-secondary: #56655a;
+  --accent-primary: #35684c;
+  --accent-primary-ink: #fafaf6;
+  --accent-secondary: #3f8a63;
+  --accent-warm: #c86d44;
+  --border-color: rgba(27, 39, 31, 0.12);
+  --skin-border-w: 1px;
+  --skin-radius-card: 14px;
+  --skin-radius-md: 10px;
+  --skin-radius-pill: 999px;
+  --skin-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --skin-duration: 280ms;
+  --shadow-card: 0 1px 2px rgba(27, 39, 31, 0.04), 0 12px 28px -12px rgba(27, 39, 31, 0.07);
+
+  --m-bg: var(--bg-canvas);
+  --m-card: var(--bg-surface);
+  --m-subtle: var(--bg-subtle);
+  --m-subtle-2: #dce1d3;
+  --m-border: var(--border-color);
+  --m-text: var(--ink-primary);
+  --m-muted: var(--ink-secondary);
+  --m-cocoa: var(--accent-primary);
+  --m-cocoa-fg: var(--accent-primary-ink);
+  --m-rose: #b85d35;
+  --m-rose-fg: #fafaf6;
+  --m-rose-soft: rgba(200, 109, 68, 0.14);
+  --m-teal: var(--accent-secondary);
+  --m-teal-soft: rgba(63, 138, 99, 0.14);
+  --m-blue: #366f85;
+  --m-violet: #6a648f;
+  --m-violet-soft: rgba(106, 100, 143, 0.14);
+  --m-amber: #a87222;
+  --m-amber-soft: rgba(184, 126, 38, 0.15);
+  --m-danger: #b5453c;
+  --m-shadow: var(--shadow-card);
+
+  --p-bg: var(--bg-canvas);
+  --p-card: var(--bg-surface);
+  --p-subtle: var(--bg-subtle);
+  --p-border: var(--border-color);
+  --p-text: var(--ink-primary);
+  --p-muted: var(--ink-secondary);
+  --p-empty: rgba(27, 39, 31, 0.14);
+  --p-accent: var(--accent-primary);
+  --p-accent-ink: var(--accent-primary-ink);
+  --p-ok: #357d57;
+  --p-warn: #b27824;
+  --p-info: #366f85;
+  --p-violet: #6a648f;
+  --p-hot: #c86d44;
+  --p-danger: #b5453c;
+}
+
+[data-panel-theme="matcha-washi"][data-night="true"] {
+  --bg-canvas: #141d17;
+  --bg-surface: #1c2720;
+  --bg-subtle: #243229;
+  --ink-primary: #e7ede8;
+  --ink-secondary: #9fb0a4;
+  --accent-primary: #63a882;
+  --accent-primary-ink: #101813;
+  --accent-secondary: #65ba8e;
+  --accent-warm: #dc865d;
+  --border-color: rgba(231, 237, 232, 0.1);
+  --shadow-card: 0 16px 32px -12px rgba(0, 0, 0, 0.42);
+
+  --m-subtle-2: #2d3e33;
+  --m-rose: #dc865d;
+  --m-rose-fg: #121a15;
+  --m-rose-soft: rgba(220, 134, 93, 0.16);
+  --m-teal: #65ba8e;
+  --m-teal-soft: rgba(101, 186, 142, 0.16);
+  --m-blue: #6faac0;
+  --m-violet: #a29cc7;
+  --m-violet-soft: rgba(162, 156, 199, 0.16);
+  --m-amber: #dca954;
+  --m-amber-soft: rgba(220, 169, 84, 0.16);
+  --m-danger: #e26d62;
+
+  --p-empty: rgba(231, 237, 232, 0.13);
+  --p-ok: #65ba8e;
+  --p-warn: #dca954;
+  --p-info: #6faac0;
+  --p-violet: #a29cc7;
+  --p-hot: #dc865d;
+  --p-danger: #e26d62;
+}
+
+[data-panel-theme="matcha-washi"] body,
+[data-panel-theme="matcha-washi"] .m-app,
+[data-panel-theme="matcha-washi"] .p-app {
+  font-family: "Optima", "Inter", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", sans-serif;
+}
+
+[data-panel-theme="matcha-washi"] .m-app,
+[data-panel-theme="matcha-washi"] .p-app {
+  position: relative;
+  isolation: isolate;
+  background-color: var(--bg-canvas);
+}
+
+/* Signature Japanese Washi Paper Fiber Noise Overlay */
+[data-panel-theme="matcha-washi"] .m-app::before,
+[data-panel-theme="matcha-washi"] .p-app::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  opacity: 0.04;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.8'/%3E%3C/svg%3E");
+}
+
+[data-panel-theme="matcha-washi"] .m-card,
+[data-panel-theme="matcha-washi"] .p-card {
+  border-radius: 14px;
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-card);
+  transition: border-color var(--skin-duration) var(--skin-ease), box-shadow var(--skin-duration) var(--skin-ease);
+}
+
+[data-panel-theme="matcha-washi"] .skin-header-card {
+  background: rgba(250, 250, 246, 0.84);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+[data-panel-theme="matcha-washi"][data-night="true"] .skin-header-card {
+  background: rgba(28, 39, 32, 0.84);
+}
+
+/* Signature Ink Underline Nav Tabs for Matcha Washi */
+[data-panel-theme="matcha-washi"] .skin-nav-active {
+  background: rgba(53, 104, 76, 0.1) !important;
+  color: var(--accent-primary) !important;
+  border-radius: 8px !important;
+  box-shadow: inset 0 -2px 0 var(--accent-primary) !important;
+  font-weight: 600;
+}
+
+[data-panel-theme="matcha-washi"][data-night="true"] .skin-nav-active {
+  background: rgba(99, 168, 130, 0.14) !important;
+  color: var(--accent-primary) !important;
+  box-shadow: inset 0 -2px 0 var(--accent-primary) !important;
+}
+

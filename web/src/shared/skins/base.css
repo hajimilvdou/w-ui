@@ -1,0 +1,15 @@
+/* ==========================================================================
+   Unified Deep 8-Skin Architecture (Classic + 7 Master Craft Themes, Day + Night)
+   Applies across both Management Console (.m-app / .m-*) and Public Monitor (.p-app / .p-*).
+   ========================================================================== */
+
+:root {
+  --skin-radius-card: 16px;
+  --skin-radius-md: 12px;
+  --skin-radius-pill: 999px;
+  --skin-border-w: 1px;
+  --skin-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --skin-duration: 240ms;
+  --m-rose-fg: #ffffff;
+}
+

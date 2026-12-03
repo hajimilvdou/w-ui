@@ -1,0 +1,441 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"w-ui/internal/master/alert"
+	"w-ui/internal/master/gateway"
+	"w-ui/internal/master/skin"
+	"w-ui/internal/master/store"
+)
+
+func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
+	st := deps.Store
+	h := deps.Hub
+	auth := deps.Auth
+
+	// ---- Multi-Channel Alert Engine Config, Test & Event Logs ----
+	pr.Get("/api/alerts/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, alert.LoadConfig(r.Context(), st))
+	})
+	pr.Put("/api/alerts/config", func(w http.ResponseWriter, r *http.Request) {
+		var cfg alert.AlertConfig
+		if err := readJSON(r, &cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid alert config json")
+			return
+		}
+		if err := alert.SaveConfig(r.Context(), st, cfg); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": alert.LoadConfig(r.Context(), st)})
+	})
+	pr.Post("/api/alerts/test", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Channel string             `json:"channel"`
+			Config  *alert.AlertConfig `json:"config"`
+		}
+		_ = readJSON(r, &req)
+		cfg := alert.LoadConfig(r.Context(), st)
+		if req.Config != nil {
+			cfg = *req.Config
+		}
+		eng := deps.AlertEngine
+		if eng == nil {
+			eng = alert.NewEngine(st, h)
+		}
+		results := eng.SendTest(r.Context(), req.Channel, cfg)
+		if len(results) == 0 {
+			writeErr(w, http.StatusBadRequest, "未启用任何通知渠道，请先填写并开启至少一个渠道")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	})
+	pr.Get("/api/alerts/events", func(w http.ResponseWriter, r *http.Request) {
+		limit := 100
+		if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 && v <= 500 {
+			limit = v
+		}
+		var events []store.AlertEvent
+		_ = st.DB().WithContext(r.Context()).Order("created_at desc, id desc").Limit(limit).Find(&events).Error
+		writeJSON(w, http.StatusOK, events)
+	})
+	pr.Delete("/api/alerts/events", func(w http.ResponseWriter, r *http.Request) {
+		_ = st.DB().WithContext(r.Context()).Where("1=1").Delete(&store.AlertEvent{}).Error
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	pr.Get("/api/probe-skins", func(w http.ResponseWriter, r *http.Request) {
+		var list []store.ProbeSkin
+		_ = st.DB().WithContext(r.Context()).Order("created_at desc").Find(&list).Error
+		activeID := st.GetSetting(r.Context(), store.SettingActiveProbeSkin, "")
+		writeJSON(w, http.StatusOK, map[string]any{"active_skin_id": activeID, "skins": list})
+	})
+	pr.Post("/api/probe-skins/upload", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, skin.MaxSkinUploadBytes+1024*64)
+		if err := r.ParseMultipartForm(skin.MaxSkinUploadBytes); err != nil {
+			writeErr(w, http.StatusBadRequest, "上传文件超过 10MB 限制或格式错误")
+			return
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "缺少上传文件字段 file")
+			return
+		}
+		defer func() { _ = file.Close() }()
+		data, err := io.ReadAll(file)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		name := strings.TrimSpace(r.FormValue("name"))
+		if name == "" {
+			name = header.Filename
+		}
+
+		ext := strings.ToLower(filepath.Ext(header.Filename))
+		var installed *skin.ActiveSkin
+		switch ext {
+		case ".zip":
+			installed, err = deps.Skins.InstallZip(name, data)
+		case ".css":
+			installed, err = deps.Skins.InstallCSS(data)
+		default:
+			writeErr(w, http.StatusBadRequest, "仅支持上传 .zip 静态皮肤包或 .css 样式覆盖文件")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		rec := store.ProbeSkin{
+			ID:        installed.ID,
+			Name:      name,
+			Kind:      installed.Kind,
+			DirPath:   installed.DirPath,
+			SizeBytes: int64(len(data)),
+			Active:    false,
+		}
+		if err := st.DB().WithContext(r.Context()).Create(&rec).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, rec)
+	})
+	pr.Post("/api/probe-skins/{id}/activate", func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		var rec store.ProbeSkin
+		if err := st.DB().WithContext(r.Context()).First(&rec, "id = ?", id).Error; err != nil {
+			writeErr(w, http.StatusNotFound, "skin not found")
+			return
+		}
+		act := &skin.ActiveSkin{ID: rec.ID, Kind: rec.Kind, DirPath: rec.DirPath}
+		if rec.Kind == "css" {
+			b, _ := os.ReadFile(filepath.Join(rec.DirPath, "custom.css"))
+			act.CSSBody = b
+		}
+		deps.Skins.Activate(act)
+		_ = st.DB().Model(&store.ProbeSkin{}).Where("1=1").Update("active", false).Error
+		_ = st.DB().Model(&store.ProbeSkin{}).Where("id = ?", id).Update("active", true).Error
+		_ = st.SetSetting(r.Context(), store.SettingActiveProbeSkin, id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active_skin_id": id})
+	})
+	pr.Post("/api/probe-skins/reset-default", func(w http.ResponseWriter, r *http.Request) {
+		deps.Skins.Activate(nil)
+		_ = st.DB().Model(&store.ProbeSkin{}).Where("1=1").Update("active", false).Error
+		_ = st.SetSetting(r.Context(), store.SettingActiveProbeSkin, "")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active_skin_id": ""})
+	})
+	pr.Delete("/api/probe-skins/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		var rec store.ProbeSkin
+		if err := st.DB().WithContext(r.Context()).First(&rec, "id = ?", id).Error; err == nil {
+			if rec.Active {
+				deps.Skins.Activate(nil)
+				_ = st.SetSetting(r.Context(), store.SettingActiveProbeSkin, "")
+			}
+			_ = os.RemoveAll(rec.DirPath)
+			_ = st.DB().Delete(&store.ProbeSkin{}, "id = ?", id).Error
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// ---- System Settings & SQLite Hot Backup ----
+	pr.Get("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		var rows []store.SystemSetting
+		_ = st.DB().WithContext(r.Context()).Find(&rows).Error
+		m := make(map[string]string, len(rows))
+		for _, row := range rows {
+			if row.Key == jwtSettingKey || row.Key == store.SettingSubIPKeyPEM || row.Key == store.SettingSubIPCertPEM {
+				continue // Never leak signing secret or TLS private key material
+			}
+			m[row.Key] = row.Value
+		}
+		writeJSON(w, http.StatusOK, m)
+	})
+
+	pr.Put("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		oldAdminPath := st.GetSetting(ctx, store.SettingAdminPath, "")
+		oldUserPath := st.GetSetting(ctx, store.SettingUserPath, "")
+		oldProbeDom := st.GetSetting(ctx, store.SettingProbeDomain, "")
+		oldPanelDom := st.GetSetting(ctx, store.SettingPanelDomain, "")
+		oldCFToken := st.GetSetting(ctx, store.SettingCFToken, "")
+		oldProbePwd := st.GetSetting(ctx, store.SettingProbeAccessPassword, "")
+		oldProbeEnabled := st.IsProbeEnabled(ctx)
+
+		var req map[string]string
+		if err := readJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		delete(req, jwtSettingKey)
+		delete(req, store.SettingSubIPKeyPEM)
+		delete(req, store.SettingSubIPCertPEM)
+
+		nextAdminPath := oldAdminPath
+		nextUserPath := oldUserPath
+		if rawAP, ok := req[store.SettingAdminPath]; ok {
+			norm, err := validatePortalPath(rawAP)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "管理面板"+err.Error())
+				return
+			}
+			req[store.SettingAdminPath] = norm
+			nextAdminPath = norm
+		}
+		if rawUP, ok := req[store.SettingUserPath]; ok {
+			norm, err := validatePortalPath(rawUP)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "用户中心"+err.Error())
+				return
+			}
+			req[store.SettingUserPath] = norm
+			nextUserPath = norm
+		}
+		if nextAdminPath != "" && nextUserPath != "" && strings.EqualFold(nextAdminPath, nextUserPath) {
+			writeErr(w, http.StatusBadRequest, "管理面板入口路径与用户中心入口路径不能相同")
+			return
+		}
+
+		for k, v := range req {
+			if err := st.SetSetting(ctx, k, v); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+
+		// Hot-reload Gateway domains/paths, probe module state, and CertMagic TLS without restarting Master!
+		probeEnabled := st.IsProbeEnabled(ctx)
+		probeDom := st.GetSetting(ctx, store.SettingProbeDomain, "")
+		panelDom := st.GetSetting(ctx, store.SettingPanelDomain, "")
+		adminPath := st.GetSetting(ctx, store.SettingAdminPath, "")
+		userPath := st.GetSetting(ctx, store.SettingUserPath, "")
+		cfToken := st.GetSetting(ctx, store.SettingCFToken, "")
+		probePwd := st.GetSetting(ctx, store.SettingProbeAccessPassword, "")
+
+		if deps.Gateway != nil {
+			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
+				ProbeDomain:   probeDom,
+				PanelDomain:   panelDom,
+				AdminPath:     adminPath,
+				UserPath:      userPath,
+				ProbeDisabled: !probeEnabled,
+			})
+		}
+		tlsChanged := probeDom != oldProbeDom || panelDom != oldPanelDom || cfToken != oldCFToken
+		extHTTPS := st.GetSetting(ctx, store.SettingExternalHTTPS, "false") == "true" ||
+			st.GetSetting(ctx, store.SettingIngressMode, "mode_a") == "mode_b_external_nginx"
+		if deps.TLS != nil && tlsChanged && !extHTTPS && (probeDom != "" || panelDom != "") {
+			go func(pd, pnd, cf string) {
+				_ = deps.TLS.ApplyDomains(context.Background(), pd, pnd, cf)
+			}(probeDom, panelDom, cfToken)
+		}
+		if deps.SubIPCert != nil {
+			_, subIPToggle := req[store.SettingSubIPCertEnabled]
+			_, extToggle := req[store.SettingExternalHTTPS]
+			_, modeToggle := req[store.SettingIngressMode]
+			if tlsChanged || subIPToggle || extToggle || modeToggle {
+				deps.SubIPCert.Reevaluate(ctx)
+			}
+		}
+		// If AdminPath changed, re-issue the HttpOnly JWT cookie scoped to the new path so redirect stays seamless!
+		if adminPath != "" && adminPath != oldAdminPath {
+			if claims, ok := ctx.Value(adminCtxKey{}).(*AuthClaims); ok && claims != nil {
+				if tok, err := auth.IssueToken(claims.SubjectID, claims.Username, "admin", 7*24*time.Hour); err == nil {
+					auth.ClearSessionCookie(w, r, AdminCookieName, oldAdminPath)
+					auth.SetSessionCookie(w, r, AdminCookieName, tok, adminPath, 7*86400)
+				}
+			}
+		}
+		if h != nil {
+			probeToggled := probeEnabled != oldProbeEnabled
+			if probePwd != oldProbePwd || (probeToggled && !probeEnabled) {
+				h.DisconnectProbeViewers()
+			}
+			if _, ok := req[store.SettingProbeWSIntervalSec]; ok || probeToggled {
+				go h.BroadcastConfigSync(context.Background())
+			}
+			if probeEnabled {
+				go h.BroadcastProbeRefresh(context.Background())
+			}
+		}
+		keysChanged := make([]string, 0, len(req))
+		for k := range req {
+			keysChanged = append(keysChanged, k)
+		}
+		auditAdmin(r, st, "settings.update", fmt.Sprintf("%d keys", len(keysChanged)), strings.Join(keysChanged, ", "))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"admin_path":    adminPath,
+			"user_path":     userPath,
+			"probe_enabled": probeEnabled,
+		})
+	})
+
+	// One-click uninstall/purge of optional probe module data (disables probe + wipes latency/metrics history & custom skins).
+	pr.Post("/api/probe/purge", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		var skins []store.ProbeSkin
+		_ = st.DB().WithContext(ctx).Find(&skins).Error
+		for _, sk := range skins {
+			if strings.TrimSpace(sk.DirPath) != "" {
+				_ = os.RemoveAll(sk.DirPath)
+			}
+		}
+		if deps.Skins != nil {
+			deps.Skins.Activate(nil)
+		}
+		_ = st.DB().WithContext(ctx).Where("1=1").Delete(&store.ProbeSkin{}).Error
+		latRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeLatencyLog{})
+		metRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeMetricsHistory{})
+		_ = st.SetSetting(ctx, store.SettingActiveProbeSkin, "")
+		_ = st.SetSetting(ctx, store.SettingProbeEnabled, "false")
+
+		if deps.Gateway != nil {
+			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
+				ProbeDomain:   st.GetSetting(ctx, store.SettingProbeDomain, ""),
+				PanelDomain:   st.GetSetting(ctx, store.SettingPanelDomain, ""),
+				AdminPath:     st.GetSetting(ctx, store.SettingAdminPath, "/w-admin"),
+				UserPath:      st.GetSetting(ctx, store.SettingUserPath, "/u-box"),
+				ProbeDisabled: true,
+			})
+		}
+		if h != nil {
+			h.DisconnectProbeViewers()
+			h.ClearProbeCaches()
+			go h.BroadcastConfigSync(context.Background())
+		}
+
+		auditAdmin(r, st, "probe.purge", "probe_module", fmt.Sprintf("已关闭探针并清理延迟记录 %d 条、趋势记录 %d 条、自定义皮肤 %d 套", latRes.RowsAffected, metRes.RowsAffected, len(skins)))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":               true,
+			"probe_enabled":    false,
+			"deleted_latency":  latRes.RowsAffected,
+			"deleted_metrics":  metRes.RowsAffected,
+			"deleted_skins":    len(skins),
+		})
+	})
+
+	pr.Get("/api/backup/download", func(w http.ResponseWriter, r *http.Request) {
+		tmpDir := os.TempDir()
+		if strings.TrimSpace(deps.DataDir) != "" {
+			tmpDir = filepath.Join(deps.DataDir, "tmp")
+			_ = os.MkdirAll(tmpDir, 0o700)
+		}
+		auditAdmin(r, st, "backup.download", "w-ui.db", "导出 SQLite 热备份")
+		tmpPath := filepath.Join(tmpDir, fmt.Sprintf("w-ui-backup-%d.db", time.Now().UnixNano()))
+		if err := st.BackupTo(r.Context(), tmpPath); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = os.Chmod(tmpPath, 0o600)
+		defer func() { _ = os.Remove(tmpPath) }()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="w-ui-backup-%s.db"`, time.Now().Format("20060102-1504")))
+		http.ServeFile(w, r, tmpPath)
+	})
+
+	// U2: One-click SQLite Backup Upload & Live Restore (with integrity validation + automatic pre-restore snapshot).
+	pr.Post("/api/backup/restore", func(w http.ResponseWriter, r *http.Request) {
+		const maxBackupUpload = 200 << 20 // 200 MiB ceiling
+		r.Body = http.MaxBytesReader(w, r.Body, maxBackupUpload+1024*64)
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			writeErr(w, http.StatusBadRequest, "上传备份文件过大（最大 200MB）或请求格式错误")
+			return
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "请选择要恢复的 .db 备份文件")
+			return
+		}
+		defer func() { _ = file.Close() }()
+
+		tmpDir := os.TempDir()
+		backupDir := ""
+		if strings.TrimSpace(deps.DataDir) != "" {
+			tmpDir = filepath.Join(deps.DataDir, "tmp")
+			backupDir = filepath.Join(deps.DataDir, "backups")
+			_ = os.MkdirAll(tmpDir, 0o700)
+		}
+		uploadPath := filepath.Join(tmpDir, fmt.Sprintf("w-ui-restore-upload-%d.db", time.Now().UnixNano()))
+		dst, err := os.OpenFile(uploadPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "无法创建临时恢复文件")
+			return
+		}
+		if _, err := io.Copy(dst, io.LimitReader(file, maxBackupUpload+1)); err != nil {
+			_ = dst.Close()
+			_ = os.Remove(uploadPath)
+			writeErr(w, http.StatusBadRequest, "保存上传文件失败")
+			return
+		}
+		_ = dst.Close()
+		defer func() { _ = os.Remove(uploadPath) }()
+
+		actor := currentAdminName(r)
+		clientIP := ClientIP(r)
+		preBackupPath, err := st.RestoreFromFile(r.Context(), uploadPath, backupDir)
+		if err != nil {
+			st.RecordAudit(r.Context(), actor, "admin", "backup.restore", header.Filename, err.Error(), clientIP, "fail")
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		// Reload JWT signing secret & refresh Gateway / Probe caches so restored state is live immediately.
+		if auth != nil {
+			auth.ReloadSecret(r.Context())
+		}
+		if deps.Gateway != nil {
+			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
+				ProbeDomain:   st.GetSetting(r.Context(), store.SettingProbeDomain, ""),
+				PanelDomain:   st.GetSetting(r.Context(), store.SettingPanelDomain, ""),
+				AdminPath:     st.GetSetting(r.Context(), store.SettingAdminPath, "/w-admin"),
+				UserPath:      st.GetSetting(r.Context(), store.SettingUserPath, "/u-box"),
+				ProbeDisabled: !st.IsProbeEnabled(r.Context()),
+			})
+		}
+		if h != nil {
+			go h.BroadcastProbeRefresh(context.Background())
+			go h.BroadcastConfigSync(context.Background())
+		}
+
+		st.RecordAudit(r.Context(), actor, "admin", "backup.restore", header.Filename, "已热恢复数据库并生成恢复前快照 "+filepath.Base(preBackupPath), clientIP, "ok")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                 true,
+			"pre_restore_backup": filepath.Base(preBackupPath),
+			"admin_path":         st.GetSetting(r.Context(), store.SettingAdminPath, "/w-admin"),
+		})
+	})
+}

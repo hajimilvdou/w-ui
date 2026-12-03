@@ -1,0 +1,612 @@
+/* ==========================================================================
+   DEEP 8-SKIN STATUS MICRO-BLOCKS, LATENCY TIMELINES, METER BARS & TOOLTIPS
+   Pure GPU-composited 120fps hover/glide + Click-to-Pin persistence.
+   ========================================================================== */
+
+/* Keep server cards rock-steady & GPU paint-isolated while aiming at micro-blocks or receiving 2s WS updates */
+[data-panel-theme] .p-card[data-node-card] {
+  contain: layout style paint;
+  transition: none !important;
+}
+[data-panel-theme] .p-card[data-node-card]:hover {
+  transform: none !important;
+}
+
+.status-seg-track,
+.status-lat-track {
+  display: grid;
+  align-items: center;
+  width: 100%;
+  box-sizing: border-box;
+  position: relative;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--p-subtle, var(--m-subtle)) 55%, transparent);
+  contain: layout style;
+}
+
+.status-seg-track[data-size="lg"],
+.status-lat-track[data-size="lg"] {
+  gap: 3.5px;
+  padding: 4px 5px;
+  border-radius: 9px;
+}
+
+.status-lat-track {
+  align-items: end;
+}
+
+.status-cell {
+  position: relative;
+  display: block;
+  min-width: 0;
+  width: 100%;
+  height: 7px;
+  border-radius: 2.5px;
+  background-color: var(--cell-color, var(--p-empty, var(--m-subtle-2)));
+  cursor: pointer;
+  transform-origin: center center;
+  transition: transform 80ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Seamless zero-gap hit area so gliding across 28 dots never flickers between 2px gaps */
+.status-cell::after {
+  content: "";
+  position: absolute;
+  inset: -5px -1px;
+  pointer-events: auto;
+}
+
+.status-seg-track[data-size="lg"] .status-cell {
+  height: 12px;
+  border-radius: 4px;
+}
+
+.status-lat-track .status-cell {
+  height: 10px;
+  transform-origin: center bottom;
+}
+
+.status-lat-track[data-size="lg"] .status-cell {
+  height: var(--cell-h, 24px);
+  border-radius: 4px;
+}
+
+.status-cell[data-filled="true"] {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.status-cell[data-filled="false"] {
+  opacity: 0.72;
+}
+
+/* Pure GPU transform + crisp static outline (zero animated box-shadow/filter repaints, zero cursor-escape shift) */
+.status-cell:hover {
+  z-index: 3;
+  transform: scale(1.09, 1.2);
+  opacity: 1;
+  outline: 1.5px solid color-mix(in srgb, var(--p-text, var(--m-text)) 58%, transparent);
+  outline-offset: 1px;
+}
+
+.status-cell[data-pinned="true"] {
+  z-index: 4;
+  transform: scale(1.14, 1.28);
+  opacity: 1;
+  outline: 2px solid var(--p-accent, var(--m-cocoa));
+  outline-offset: 1px;
+}
+
+.status-lat-track[data-size="lg"] .status-cell:hover {
+  transform: scale(1.06, 1.1);
+}
+
+.status-lat-track[data-size="lg"] .status-cell[data-pinned="true"] {
+  transform: scale(1.08, 1.12);
+}
+
+/* Continuous Skin-Adapted Progress / Quota Meter Bar */
+.skin-meter-track {
+  position: relative;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--p-empty, var(--m-subtle));
+  box-sizing: border-box;
+}
+
+.skin-meter-track[data-pinned="true"] {
+  outline: 2px solid var(--p-accent, var(--m-cocoa));
+  outline-offset: 1px;
+}
+
+.skin-meter-track[data-size="lg"] {
+  height: 12px;
+}
+
+.skin-meter-fill {
+  height: 100%;
+  border-radius: inherit;
+  transition: width 320ms var(--skin-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+/* --- 1. MOCHI CLAY: Plump Soft-Clay Gel Beads inside Recessed Pill Groove --- */
+[data-panel-theme="mochi-clay"] .status-seg-track,
+[data-panel-theme="mochi-clay"] .status-lat-track {
+  border-radius: 999px;
+  padding: 3px 4px;
+  gap: 2.5px;
+  background: color-mix(in srgb, var(--p-subtle, var(--m-subtle)) 82%, transparent);
+  box-shadow: inset 0 1.5px 3px rgba(88, 64, 48, 0.13);
+}
+[data-panel-theme="mochi-clay"][data-night="true"] .status-seg-track,
+[data-panel-theme="mochi-clay"][data-night="true"] .status-lat-track {
+  box-shadow: inset 0 1.5px 4px rgba(0, 0, 0, 0.38);
+}
+[data-panel-theme="mochi-clay"] .status-seg-track[data-size="lg"],
+[data-panel-theme="mochi-clay"] .status-lat-track[data-size="lg"] {
+  padding: 5px 7px;
+  gap: 4px;
+  border-radius: 16px;
+}
+[data-panel-theme="mochi-clay"] .status-cell {
+  border-radius: 999px;
+  height: 7px;
+}
+[data-panel-theme="mochi-clay"] .status-lat-track .status-cell {
+  height: 11px;
+}
+[data-panel-theme="mochi-clay"] .status-seg-track[data-size="lg"] .status-cell {
+  height: 12px;
+}
+[data-panel-theme="mochi-clay"] .status-lat-track[data-size="lg"] .status-cell {
+  height: var(--cell-h, 24px);
+}
+[data-panel-theme="mochi-clay"] .status-cell[data-filled="true"] {
+  box-shadow:
+    inset 0 1.5px 1.5px rgba(255, 255, 255, 0.56),
+    inset 0 -1.5px 2px rgba(60, 34, 20, 0.2),
+    0 1px 2px rgba(88, 64, 48, 0.14);
+}
+[data-panel-theme="mochi-clay"] .status-cell[data-filled="false"] {
+  box-shadow: inset 0 1px 2px rgba(88, 64, 48, 0.16);
+}
+[data-panel-theme="mochi-clay"] .skin-meter-track {
+  border-radius: 999px;
+  padding: 2px;
+  height: 11px;
+  box-shadow: inset 0 1.5px 3px rgba(88, 64, 48, 0.16);
+}
+[data-panel-theme="mochi-clay"] .skin-meter-fill {
+  box-shadow: inset 0 1.5px 2px rgba(255, 255, 255, 0.52), inset 0 -1.5px 2px rgba(60, 34, 20, 0.18);
+}
+
+/* --- 2. MATCHA WASHI: Serene Japanese Ink-Brush Bamboo Ticks --- */
+[data-panel-theme="matcha-washi"] .status-seg-track,
+[data-panel-theme="matcha-washi"] .status-lat-track {
+  background: transparent;
+  padding: 2px 0 3px;
+  gap: 2px;
+  border-radius: 0;
+  border-bottom: 1px dashed var(--border-color);
+}
+[data-panel-theme="matcha-washi"] .status-seg-track[data-size="lg"],
+[data-panel-theme="matcha-washi"] .status-lat-track[data-size="lg"] {
+  padding: 4px 2px 6px;
+  gap: 3.5px;
+}
+[data-panel-theme="matcha-washi"] .status-cell {
+  border-radius: 1.5px;
+  height: 6px;
+}
+[data-panel-theme="matcha-washi"] .status-lat-track .status-cell {
+  height: 10px;
+}
+[data-panel-theme="matcha-washi"] .status-seg-track[data-size="lg"] .status-cell {
+  height: 10px;
+}
+[data-panel-theme="matcha-washi"] .status-lat-track[data-size="lg"] .status-cell {
+  height: var(--cell-h, 24px);
+}
+[data-panel-theme="matcha-washi"] .status-cell[data-filled="true"] {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+[data-panel-theme="matcha-washi"] .skin-meter-track {
+  border-radius: 3px;
+  height: 6px;
+  border: 1px solid var(--border-color);
+}
+
+/* --- 3. TACTILE KEYCAP: Recessed Mechanical LED Keycap Switch Plate --- */
+[data-panel-theme="tactile-keycap"] .status-seg-track,
+[data-panel-theme="tactile-keycap"] .status-lat-track {
+  background: var(--p-subtle, var(--m-subtle));
+  border: 1.5px solid var(--border-color);
+  border-radius: 6px;
+  padding: 2.5px;
+  gap: 2px;
+  box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.12);
+}
+[data-panel-theme="tactile-keycap"][data-night="true"] .status-seg-track,
+[data-panel-theme="tactile-keycap"][data-night="true"] .status-lat-track {
+  border-color: #4a4f3f;
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.45);
+}
+[data-panel-theme="tactile-keycap"] .status-seg-track[data-size="lg"],
+[data-panel-theme="tactile-keycap"] .status-lat-track[data-size="lg"] {
+  padding: 4px;
+  gap: 3px;
+  border-radius: 8px;
+}
+[data-panel-theme="tactile-keycap"] .status-cell {
+  border-radius: 2px;
+  height: 7px;
+  border: 1px solid rgba(35, 37, 29, 0.25);
+}
+[data-panel-theme="tactile-keycap"] .status-lat-track .status-cell {
+  height: 11px;
+}
+[data-panel-theme="tactile-keycap"] .status-seg-track[data-size="lg"] .status-cell {
+  height: 12px;
+}
+[data-panel-theme="tactile-keycap"] .status-lat-track[data-size="lg"] .status-cell {
+  height: var(--cell-h, 24px);
+}
+[data-panel-theme="tactile-keycap"] .status-cell[data-filled="true"] {
+  border-color: rgba(35, 37, 29, 0.65);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.46),
+    0 1.5px 0 rgba(35, 37, 29, 0.52);
+}
+[data-panel-theme="tactile-keycap"][data-night="true"] .status-cell[data-filled="true"] {
+  border-color: #0b0c09;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    0 1.5px 0 #090a07;
+}
+[data-panel-theme="tactile-keycap"] .skin-meter-track {
+  border-radius: 5px;
+  height: 10px;
+  border: 1.5px solid var(--border-color);
+  padding: 1.5px;
+  box-shadow: inset 0 1.5px 2px rgba(0, 0, 0, 0.14);
+}
+[data-panel-theme="tactile-keycap"][data-night="true"] .skin-meter-track {
+  border-color: #4a4f3f;
+}
+[data-panel-theme="tactile-keycap"] .skin-meter-fill {
+  border-radius: 2px;
+}
+
+/* --- 4. POLAR GLASS: Frosted Translucent Nordic Aurora Slivers --- */
+[data-panel-theme="polar-glass"] .status-seg-track,
+[data-panel-theme="polar-glass"] .status-lat-track {
+  border-radius: 999px;
+  padding: 3px 4px;
+  gap: 2.5px;
+  background: rgba(255, 255, 255, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow: inset 0 1px 2px rgba(36, 48, 68, 0.08);
+}
+[data-panel-theme="polar-glass"][data-night="true"] .status-seg-track,
+[data-panel-theme="polar-glass"][data-night="true"] .status-lat-track {
+  background: rgba(15, 21, 29, 0.48);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.36);
+}
+[data-panel-theme="polar-glass"] .status-seg-track[data-size="lg"],
+[data-panel-theme="polar-glass"] .status-lat-track[data-size="lg"] {
+  border-radius: 14px;
+  padding: 5px 6px;
+  gap: 4px;
+}
+[data-panel-theme="polar-glass"] .status-cell {
+  border-radius: 999px;
+  height: 7px;
+}
+[data-panel-theme="polar-glass"] .status-lat-track .status-cell {
+  height: 10px;
+}
+[data-panel-theme="polar-glass"] .status-seg-track[data-size="lg"] .status-cell {
+  height: 11px;
+}
+[data-panel-theme="polar-glass"] .status-lat-track[data-size="lg"] .status-cell {
+  height: var(--cell-h, 24px);
+}
+[data-panel-theme="polar-glass"] .status-cell[data-filled="true"] {
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.62),
+    0 0 6px color-mix(in srgb, var(--cell-color) 42%, transparent);
+}
+[data-panel-theme="polar-glass"] .skin-meter-track {
+  border-radius: 999px;
+  height: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  background: rgba(255, 255, 255, 0.28);
+}
+[data-panel-theme="polar-glass"][data-night="true"] .skin-meter-track {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(15, 21, 29, 0.5);
+}
+
+/* --- 5. COZY PIXEL: Authentic Handheld LCD Retro Pixel Gauge --- */
+[data-panel-theme="cozy-pixel"] .status-seg-track,
+[data-panel-theme="cozy-pixel"] .status-lat-track {
+  border-radius: 0px !important;
+  border: 2px solid var(--border-color);
+  background: var(--p-subtle, var(--m-subtle));
+  padding: 2px;
+  gap: 2px;
+  box-shadow: 2px 2px 0px rgba(34, 49, 39, 0.2);
+}
+[data-panel-theme="cozy-pixel"][data-night="true"] .status-seg-track,
+[data-panel-theme="cozy-pixel"][data-night="true"] .status-lat-track {
+  border-color: #4b6959;
+  box-shadow: 2px 2px 0px rgba(0, 0, 0, 0.45);
+}
+[data-panel-theme="cozy-pixel"] .status-seg-track[data-size="lg"],
+[data-panel-theme="cozy-pixel"] .status-lat-track[data-size="lg"] {
+  padding: 3px;
+  gap: 3px;
+}
+[data-panel-theme="cozy-pixel"] .status-cell {
+  border-radius: 0px !important;
+  height: 7px;
+  transition: transform 60ms steps(2);
+}
+[data-panel-theme="cozy-pixel"] .status-lat-track .status-cell {
+  height: 10px;
+}
+[data-panel-theme="cozy-pixel"] .status-seg-track[data-size="lg"] .status-cell {
+  height: 12px;
+}
+[data-panel-theme="cozy-pixel"] .status-lat-track[data-size="lg"] .status-cell {
+  height: var(--cell-h, 24px);
+}
+[data-panel-theme="cozy-pixel"] .status-cell[data-filled="true"] {
+  box-shadow:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.34),
+    inset -1px -1px 0 rgba(0, 0, 0, 0.2);
+}
+[data-panel-theme="cozy-pixel"] .status-cell:hover {
+  transform: scale(1.12, 1.2);
+  outline: 2px solid var(--p-text, var(--m-text));
+  outline-offset: 0px;
+}
+[data-panel-theme="cozy-pixel"] .status-cell[data-pinned="true"] {
+  transform: scale(1.16, 1.26);
+  outline: 2px solid var(--p-accent, var(--m-cocoa));
+  outline-offset: 0px;
+}
+[data-panel-theme="cozy-pixel"] .skin-meter-track {
+  border-radius: 0px !important;
+  height: 11px;
+  border: 2px solid var(--border-color);
+  padding: 1.5px;
+  background: var(--p-subtle, var(--m-subtle));
+}
+[data-panel-theme="cozy-pixel"][data-night="true"] .skin-meter-track {
+  border-color: #4b6959;
+}
+[data-panel-theme="cozy-pixel"] .skin-meter-fill {
+  border-radius: 0px !important;
+}
+
+/* --- 6. ROSE BENTO: Warm Editorial Velvet Pill Trays --- */
+[data-panel-theme="rose-bento"] .status-seg-track,
+[data-panel-theme="rose-bento"] .status-lat-track {
+  border-radius: 10px;
+  padding: 3px;
+  gap: 2.5px;
+  background: color-mix(in srgb, var(--p-subtle, var(--m-subtle)) 88%, transparent);
+}
+[data-panel-theme="rose-bento"] .status-seg-track[data-size="lg"],
+[data-panel-theme="rose-bento"] .status-lat-track[data-size="lg"] {
+  border-radius: 14px;
+  padding: 5px 6px;
+  gap: 4px;
+}
+[data-panel-theme="rose-bento"] .status-cell {
+  border-radius: 4px;
+  height: 7px;
+}
+[data-panel-theme="rose-bento"] .status-lat-track .status-cell {
+  height: 10px;
+}
+[data-panel-theme="rose-bento"] .status-seg-track[data-size="lg"] .status-cell {
+  height: 11px;
+  border-radius: 5px;
+}
+[data-panel-theme="rose-bento"] .status-lat-track[data-size="lg"] .status-cell {
+  height: var(--cell-h, 24px);
+  border-radius: 5px;
+}
+[data-panel-theme="rose-bento"] .status-cell[data-filled="true"] {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34);
+}
+[data-panel-theme="rose-bento"] .skin-meter-track {
+  border-radius: 999px;
+  height: 8px;
+}
+
+/* --- 7. LIQUID LATTE: Glossy Caramel Droplet Capsules --- */
+[data-panel-theme="liquid-latte"] .status-seg-track,
+[data-panel-theme="liquid-latte"] .status-lat-track {
+  border-radius: 999px;
+  padding: 3px 4px;
+  gap: 2.5px;
+  background: color-mix(in srgb, var(--p-subtle, var(--m-subtle)) 76%, transparent);
+  border: 1px solid var(--border-color);
+  box-shadow: inset 0 1.5px 4px rgba(84, 52, 30, 0.11);
+}
+[data-panel-theme="liquid-latte"][data-night="true"] .status-seg-track,
+[data-panel-theme="liquid-latte"][data-night="true"] .status-lat-track {
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.42);
+}
+[data-panel-theme="liquid-latte"] .status-seg-track[data-size="lg"],
+[data-panel-theme="liquid-latte"] .status-lat-track[data-size="lg"] {
+  border-radius: 18px;
+  padding: 5px 7px;
+  gap: 4px;
+}
+[data-panel-theme="liquid-latte"] .status-cell {
+  border-radius: 999px;
+  height: 7px;
+}
+[data-panel-theme="liquid-latte"] .status-lat-track .status-cell {
+  height: 11px;
+}
+[data-panel-theme="liquid-latte"] .status-seg-track[data-size="lg"] .status-cell {
+  height: 12px;
+}
+[data-panel-theme="liquid-latte"] .status-lat-track[data-size="lg"] .status-cell {
+  height: var(--cell-h, 24px);
+}
+[data-panel-theme="liquid-latte"] .status-cell[data-filled="true"] {
+  background-image: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.36) 0%,
+    rgba(255, 255, 255, 0) 58%,
+    rgba(60, 28, 10, 0.14) 100%
+  );
+  box-shadow: none;
+}
+[data-panel-theme="liquid-latte"] .skin-meter-track {
+  border-radius: 999px;
+  height: 10px;
+  padding: 1.5px;
+  border: 1px solid var(--border-color);
+  box-shadow: inset 0 1.5px 3px rgba(84, 52, 30, 0.12);
+}
+[data-panel-theme="liquid-latte"] .skin-meter-fill {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.34), rgba(255, 255, 255, 0));
+}
+
+/* ==========================================================================
+   SINGLETON GPU-COMPOSITED TOOLTIP (.status-tooltip) — ZERO BACKDROP-BLUR JANK
+   ========================================================================== */
+.status-tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 9999;
+  pointer-events: none;
+  will-change: transform, opacity;
+  min-width: 192px;
+  max-width: 280px;
+  padding: 9px 11px;
+  border-radius: var(--skin-radius-md, 12px);
+  background: var(--p-card, var(--m-card, #161b24));
+  color: var(--p-text, var(--m-text, #e6edf5));
+  border: var(--skin-border-w, 1px) solid var(--p-border, var(--m-border, #252e3d));
+  box-shadow: 0 12px 26px -8px rgba(0, 0, 0, 0.24), 0 3px 8px -2px rgba(0, 0, 0, 0.1);
+  font-size: 11px;
+  line-height: 1.45;
+  transition: opacity 85ms ease-out;
+}
+
+.status-tooltip[data-gliding="true"] {
+  transition: transform 70ms cubic-bezier(0.22, 1, 0.36, 1), opacity 85ms ease-out;
+}
+
+.status-tooltip[data-pinned="true"] {
+  pointer-events: auto;
+  border-color: var(--p-accent, var(--m-cocoa, var(--p-border)));
+}
+
+[data-panel-theme="mochi-clay"] .status-tooltip {
+  background: #fffdfb;
+  border-radius: 18px;
+  box-shadow:
+    inset 0 2px 3px rgba(255, 255, 255, 0.88),
+    0 12px 26px -8px rgba(88, 64, 48, 0.22);
+}
+[data-panel-theme="mochi-clay"][data-night="true"] .status-tooltip {
+  background: #2d2522;
+  box-shadow:
+    inset 0 1.5px 2px rgba(255, 245, 238, 0.1),
+    0 14px 28px -8px rgba(0, 0, 0, 0.5);
+}
+
+[data-panel-theme="matcha-washi"] .status-tooltip {
+  background: #fafaf6;
+  border-radius: 10px;
+}
+[data-panel-theme="matcha-washi"][data-night="true"] .status-tooltip {
+  background: #1c2720;
+}
+
+[data-panel-theme="tactile-keycap"] .status-tooltip {
+  background: #fcfcfa;
+  border-radius: 8px !important;
+  border: 1.5px solid var(--border-color) !important;
+  box-shadow: 3px 3px 0px var(--border-color) !important;
+}
+[data-panel-theme="tactile-keycap"][data-night="true"] .status-tooltip {
+  background: #24271f;
+  border-color: #4a4f3f !important;
+  box-shadow: 3px 3px 0px #090a07 !important;
+}
+
+[data-panel-theme="polar-glass"] .status-tooltip {
+  background: #f6faff;
+  border-color: rgba(43, 125, 147, 0.28);
+  border-radius: 16px;
+}
+[data-panel-theme="polar-glass"][data-night="true"] .status-tooltip {
+  background: #222b36;
+  border-color: rgba(136, 192, 208, 0.28);
+}
+
+[data-panel-theme="cozy-pixel"] .status-tooltip {
+  background: #fafbf6;
+  border-radius: 0px !important;
+  border: 2px solid var(--border-color) !important;
+  box-shadow: 4px 4px 0px var(--border-color) !important;
+}
+[data-panel-theme="cozy-pixel"][data-night="true"] .status-tooltip {
+  background: #202d26;
+  border-color: #4b6959 !important;
+  box-shadow: 4px 4px 0px rgba(0, 0, 0, 0.62) !important;
+}
+
+[data-panel-theme="rose-bento"] .status-tooltip {
+  background: #fffaf3;
+  border-radius: 16px;
+}
+[data-panel-theme="rose-bento"][data-night="true"] .status-tooltip {
+  background: #272423;
+}
+
+[data-panel-theme="liquid-latte"] .status-tooltip {
+  background: #fffcf7;
+  border-radius: 20px;
+}
+[data-panel-theme="liquid-latte"][data-night="true"] .status-tooltip {
+  background: #281f1a;
+}
+
+@keyframes mapPulse {
+  0%, 100% {
+    transform: scale(0.85);
+    opacity: 0.26;
+  }
+  50% {
+    transform: scale(1.42);
+    opacity: 0.06;
+  }
+}
+
+.map-pulse-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: mapPulse 2.6s ease-in-out infinite;
+}
+
+
+
+
+
+

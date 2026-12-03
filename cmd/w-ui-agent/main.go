@@ -1,0 +1,57 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os/signal"
+	"syscall"
+
+	"w-ui/internal/agent/client"
+	"w-ui/pkg/memlimit"
+	"w-ui/pkg/sysenv"
+	"w-ui/pkg/version"
+)
+
+func main() {
+	sysenv.EnsureSystemPath()
+	// Apply adaptive memory limit: 40 MiB on 256MB micro VPS, 64 MiB on 512MB VPS, scaling smoothly on larger hosts.
+	memlimit.ApplyAuto()
+
+	dataDir := flag.String("data-dir", "./data-agent", "directory for local offline config snapshot, auth credentials, and sysctl backups")
+	masterURL := flag.String("master", "", "Master WSS endpoint (e.g. wss://panel.example.com/ws/agent)")
+	installToken := flag.String("token", "", "one-time install token from Master for initial registration")
+	telemetrySec := flag.Int("telemetry-sec", 2, "hardware telemetry reporting interval in seconds")
+	billingSec := flag.Int("billing-sec", 30, "traffic billing reporting interval in seconds")
+	monitorOnly := flag.Bool("monitor-only", false, "pure lightweight monitoring mode (skips embedded proxy core)")
+	showVersion := flag.Bool("version", false, "print version and exit")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("w-ui-agent %s (%s, embedded Xray-core)\n", version.Version, version.BuildTime)
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	runner, err := client.NewRunner(client.RunnerConfig{
+		DataDir:      *dataDir,
+		MasterWSURL:  *masterURL,
+		InstallToken: *installToken,
+		AgentVersion: version.Version,
+		TelemetrySec: *telemetrySec,
+		BillingSec:   *billingSec,
+		MonitorOnly:  *monitorOnly,
+	})
+	if err != nil {
+		log.Fatalf("failed to initialize w-ui-agent: %v", err)
+	}
+
+	log.Printf("w-ui-agent %s starting (data_dir=%s, master=%q, monitor_only=%v)", version.Version, *dataDir, *masterURL, *monitorOnly)
+	if err := runner.Run(ctx); err != nil && ctx.Err() == nil {
+		log.Fatalf("w-ui-agent exited with error: %v", err)
+	}
+	log.Println("w-ui-agent shutting down cleanly")
+}

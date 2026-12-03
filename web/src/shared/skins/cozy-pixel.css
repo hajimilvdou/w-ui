@@ -1,0 +1,215 @@
+/* ==========================================================================
+   5. COZY PIXEL OS (像素电子宠 · 开心果绿掌机、0px 直角与复古条纹窗口)
+   ========================================================================== */
+[data-panel-theme="cozy-pixel"] {
+  --bg-canvas: #ecf1e4;
+  --bg-surface: #fafbf6;
+  --bg-subtle: #dae3ce;
+  --ink-primary: #223127;
+  --ink-secondary: #536659;
+  --accent-primary: #c8592e;
+  --accent-primary-ink: #ffffff;
+  --accent-secondary: #3f8f67;
+  --accent-warm: #dfaa35;
+  --border-color: #223127;
+  --skin-border-w: 2px;
+  --skin-radius-card: 0px;
+  --skin-radius-md: 0px;
+  --skin-radius-pill: 0px;
+  --skin-ease: steps(4, end);
+  --skin-duration: 140ms;
+  --shadow-card: 4px 4px 0px rgba(34, 49, 39, 0.28);
+
+  --m-bg: var(--bg-canvas);
+  --m-card: var(--bg-surface);
+  --m-subtle: var(--bg-subtle);
+  --m-subtle-2: #c9d6b8;
+  --m-border: var(--border-color);
+  --m-text: var(--ink-primary);
+  --m-muted: var(--ink-secondary);
+  --m-cocoa: var(--accent-primary);
+  --m-cocoa-fg: var(--accent-primary-ink);
+  --m-rose: #c8523d;
+  --m-rose-fg: #ffffff;
+  --m-rose-soft: rgba(200, 89, 46, 0.16);
+  --m-teal: var(--accent-secondary);
+  --m-teal-soft: rgba(70, 154, 112, 0.16);
+  --m-blue: #3678a3;
+  --m-violet: #7664a3;
+  --m-violet-soft: rgba(118, 100, 163, 0.16);
+  --m-amber: #b38014;
+  --m-amber-soft: rgba(223, 170, 53, 0.22);
+  --m-danger: #c84242;
+  --m-shadow: var(--shadow-card);
+
+  --p-bg: var(--bg-canvas);
+  --p-card: var(--bg-surface);
+  --p-subtle: var(--bg-subtle);
+  --p-border: var(--border-color);
+  --p-text: var(--ink-primary);
+  --p-muted: var(--ink-secondary);
+  --p-empty: rgba(34, 49, 39, 0.18);
+  --p-accent: var(--accent-primary);
+  --p-accent-ink: var(--accent-primary-ink);
+  --p-ok: #3a8b63;
+  --p-warn: #b38014;
+  --p-info: #3678a3;
+  --p-violet: #7664a3;
+  --p-hot: #d95d47;
+  --p-danger: #c84242;
+}
+
+[data-panel-theme="cozy-pixel"][data-night="true"] {
+  --bg-canvas: #17211c;
+  --bg-surface: #202d26;
+  --bg-subtle: #2b3c33;
+  --ink-primary: #e6efe9;
+  --ink-secondary: #9cb2a4;
+  --accent-primary: #ee8b64;
+  --accent-primary-ink: #17211c;
+  --accent-secondary: #63c493;
+  --accent-warm: #f0bf52;
+  --border-color: #0d1410;
+  --shadow-card: 4px 4px 0px rgba(0, 0, 0, 0.58);
+
+  --m-bg: var(--bg-canvas);
+  --m-card: var(--bg-surface);
+  --m-subtle: var(--bg-subtle);
+  --m-subtle-2: #364b40;
+  --m-border: #3d5749;
+  --m-text: var(--ink-primary);
+  --m-muted: var(--ink-secondary);
+  --m-cocoa: var(--accent-primary);
+  --m-cocoa-fg: var(--accent-primary-ink);
+  --m-rose: #ee8b64;
+  --m-rose-fg: #17211c;
+  --m-rose-soft: rgba(238, 139, 100, 0.2);
+  --m-teal: #63c493;
+  --m-teal-soft: rgba(99, 196, 147, 0.18);
+  --m-blue: #6db5de;
+  --m-violet: #ada0de;
+  --m-violet-soft: rgba(173, 160, 222, 0.18);
+  --m-amber: #f0bf52;
+  --m-amber-soft: rgba(240, 191, 82, 0.2);
+  --m-danger: #ef6e6e;
+
+  --p-border: #3d5749;
+  --p-empty: rgba(230, 239, 233, 0.16);
+  --p-ok: #63c493;
+  --p-warn: #f0bf52;
+  --p-info: #6db5de;
+  --p-violet: #ada0de;
+  --p-hot: #ee8b64;
+  --p-danger: #ef6e6e;
+}
+
+/* Signature Pistachio LCD Pixel Dot Matrix */
+[data-panel-theme="cozy-pixel"] .m-app,
+[data-panel-theme="cozy-pixel"] .p-app {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(rgba(34, 49, 39, 0.12) 1px, transparent 0);
+  background-size: 12px 12px;
+}
+
+[data-panel-theme="cozy-pixel"][data-night="true"] .m-app,
+[data-panel-theme="cozy-pixel"][data-night="true"] .p-app {
+  background-image: radial-gradient(rgba(230, 239, 233, 0.08) 1px, transparent 0);
+}
+
+/* Strict 0px Square Retro Pixel Geometry Everywhere */
+[data-panel-theme="cozy-pixel"] .m-card,
+[data-panel-theme="cozy-pixel"] .p-card,
+[data-panel-theme="cozy-pixel"] .m-subtle,
+[data-panel-theme="cozy-pixel"] .p-subtle,
+[data-panel-theme="cozy-pixel"] .m-input,
+[data-panel-theme="cozy-pixel"] .m-cocoa,
+[data-panel-theme="cozy-pixel"] .m-rose-pill,
+[data-panel-theme="cozy-pixel"] .m-teal-pill,
+[data-panel-theme="cozy-pixel"] .m-amber-pill,
+[data-panel-theme="cozy-pixel"] .m-violet-pill,
+[data-panel-theme="cozy-pixel"] .p-btn,
+[data-panel-theme="cozy-pixel"] .p-pill,
+[data-panel-theme="cozy-pixel"] .rounded,
+[data-panel-theme="cozy-pixel"] .rounded-md,
+[data-panel-theme="cozy-pixel"] .rounded-lg,
+[data-panel-theme="cozy-pixel"] .rounded-xl,
+[data-panel-theme="cozy-pixel"] .rounded-2xl,
+[data-panel-theme="cozy-pixel"] .rounded-full,
+[data-panel-theme="cozy-pixel"] button,
+[data-panel-theme="cozy-pixel"] input,
+[data-panel-theme="cozy-pixel"] select,
+[data-panel-theme="cozy-pixel"] textarea,
+[data-panel-theme="cozy-pixel"] .seg-bar span,
+[data-panel-theme="cozy-pixel"] .seg-bar-wide span,
+[data-panel-theme="cozy-pixel"] .lat-bars span {
+  border-radius: 0px !important;
+}
+
+/* Retro OS 2px Ink Window Frame + Subtle Pinstripe Top Trim */
+[data-panel-theme="cozy-pixel"] .m-card,
+[data-panel-theme="cozy-pixel"] .p-card {
+  border: 2px solid var(--border-color) !important;
+  box-shadow: var(--shadow-card) !important;
+  background-image: repeating-linear-gradient(
+    0deg,
+    rgba(34, 49, 39, 0.14) 0px,
+    rgba(34, 49, 39, 0.14) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  background-size: 100% 7px;
+  background-repeat: no-repeat;
+  background-position: top left;
+}
+
+[data-panel-theme="cozy-pixel"][data-night="true"] .m-card,
+[data-panel-theme="cozy-pixel"][data-night="true"] .p-card {
+  border-color: #4b6959 !important;
+  background-image: repeating-linear-gradient(
+    0deg,
+    rgba(230, 239, 233, 0.14) 0px,
+    rgba(230, 239, 233, 0.14) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+}
+
+[data-panel-theme="cozy-pixel"] .m-input {
+  border: 2px solid var(--border-color);
+}
+
+[data-panel-theme="cozy-pixel"][data-night="true"] .m-input {
+  border-color: #4b6959;
+}
+
+/* 3px Pixel-Snap Physical Press */
+[data-panel-theme="cozy-pixel"] .m-cocoa,
+[data-panel-theme="cozy-pixel"] .skin-btn-rose,
+[data-panel-theme="cozy-pixel"] .p-btn,
+[data-panel-theme="cozy-pixel"] .p-pill-active {
+  border: 2px solid var(--border-color) !important;
+  box-shadow: 3px 3px 0px var(--border-color);
+  transition: transform 60ms steps(2), box-shadow 60ms steps(2);
+}
+
+[data-panel-theme="cozy-pixel"][data-night="true"] .m-cocoa,
+[data-panel-theme="cozy-pixel"][data-night="true"] .skin-btn-rose,
+[data-panel-theme="cozy-pixel"][data-night="true"] .p-btn,
+[data-panel-theme="cozy-pixel"][data-night="true"] .p-pill-active {
+  border-color: #0d1410 !important;
+  box-shadow: 3px 3px 0px #090e0b;
+}
+
+[data-panel-theme="cozy-pixel"] .m-cocoa:active,
+[data-panel-theme="cozy-pixel"] .skin-btn-rose:active,
+[data-panel-theme="cozy-pixel"] .p-btn:active,
+[data-panel-theme="cozy-pixel"] .p-pill-active:active {
+  transform: translate(3px, 3px) !important;
+  box-shadow: none !important;
+}
+
+[data-panel-theme="cozy-pixel"] .skin-kpi-num,
+[data-panel-theme="cozy-pixel"] .p-kpi-num {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", "Courier New", monospace;
+}
+

@@ -1,0 +1,10 @@
+.git
+.gitignore
+dist/
+web/node_modules/
+*.db
+*.db-wal
+*.db-shm
+*.log
+tmp/
+.DS_Store

@@ -1,0 +1,177 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+html[data-panel-theme="classic"],
+.theme-meow-light {
+  --m-bg: #faf6f0;
+  --m-card: #ffffff;
+  --m-subtle: #f3ede4;
+  --m-subtle-2: #e9e0d4;
+  --m-border: #ece4da;
+  --m-text: #2d231e;
+  --m-muted: #84756c;
+  --m-cocoa: #785443;
+  --m-cocoa-fg: #ffffff;
+  --m-rose: #c83e73;
+  --m-rose-fg: #ffffff;
+  --m-rose-soft: #fce7ef;
+  --m-teal: #109680;
+  --m-teal-soft: #e3f6f2;
+  --m-blue: #2e7cf6;
+  --m-violet: #8a6bc1;
+  --m-violet-soft: #f2edfa;
+  --m-amber: #d9822b;
+  --m-amber-soft: #fdf2e4;
+  --m-danger: #c6362c;
+  --m-shadow: 0 2px 10px rgba(109, 76, 65, 0.05);
+  --sb-track: #f3ede4;
+  --sb-thumb: #cbbba9;
+  --sb-thumb-hover: #785443;
+}
+
+html[data-panel-theme="classic"][data-night="true"],
+.theme-meow-dark {
+  --m-bg: #171412;
+  --m-card: #221d1a;
+  --m-subtle: #2c2622;
+  --m-subtle-2: #38302b;
+  --m-border: #332c27;
+  --m-text: #f5eee6;
+  --m-muted: #a6988e;
+  --m-cocoa: #a67c68;
+  --m-cocoa-fg: #171412;
+  --m-rose: #e35d90;
+  --m-rose-fg: #171412;
+  --m-rose-soft: rgba(227, 93, 144, 0.16);
+  --m-teal: #24b89f;
+  --m-teal-soft: rgba(36, 184, 159, 0.14);
+  --m-blue: #5a9bff;
+  --m-violet: #a78be0;
+  --m-violet-soft: rgba(167, 139, 224, 0.16);
+  --m-amber: #f0a44b;
+  --m-amber-soft: rgba(240, 164, 75, 0.16);
+  --m-danger: #e2574c;
+  --m-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
+  --sb-track: #171412;
+  --sb-thumb: #4b3f38;
+  --sb-thumb-hover: #a67c68;
+}
+
+html {
+  background-color: var(--m-bg, #faf6f0);
+  overflow-y: scroll;
+  scrollbar-gutter: stable;
+}
+
+body {
+  margin: 0;
+  background-color: var(--m-bg, #faf6f0);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+
+@layer components {
+  .m-app {
+    background: var(--m-bg);
+    color: var(--m-text);
+    min-height: 100vh;
+  }
+
+  .m-card {
+    background: var(--m-card);
+    border: var(--skin-border-w, 1px) solid var(--m-border);
+    border-radius: var(--skin-radius-card, 16px);
+    box-shadow: var(--m-shadow);
+  }
+
+  .m-subtle {
+    background: var(--m-subtle);
+  }
+
+  .m-border {
+    border-color: var(--m-border);
+  }
+
+  .m-muted {
+    color: var(--m-muted);
+  }
+
+  .m-cocoa {
+    background: var(--m-cocoa);
+    color: var(--m-cocoa-fg);
+  }
+
+  .m-rose-pill {
+    background: var(--m-rose-soft);
+    color: var(--m-rose);
+  }
+
+  .m-teal-pill {
+    background: var(--m-teal-soft);
+    color: var(--m-teal);
+  }
+
+  .m-violet-pill {
+    background: var(--m-violet-soft);
+    color: var(--m-violet);
+  }
+
+  .m-amber-pill {
+    background: var(--m-amber-soft);
+    color: var(--m-amber);
+  }
+
+  .m-input {
+    background: var(--m-subtle);
+    border: 1px solid var(--m-border);
+    color: var(--m-text);
+    border-radius: 12px;
+    padding: 0.5625rem 0.875rem;
+    font-size: 0.8125rem;
+    line-height: 1.4;
+    outline: none;
+  }
+
+  .m-input:focus {
+    border-color: var(--m-rose);
+  }
+
+  .hatched-danger {
+    background-image: repeating-linear-gradient(
+      -55deg,
+      var(--m-danger),
+      var(--m-danger) 4px,
+      transparent 4px,
+      transparent 8px
+    );
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+.no-scrollbar {
+  -ms-overflow-style: none !important;
+  scrollbar-width: none !important;
+}
+
+/* Pure Vector SVG Kitty Mascot Frame & Speech Tail (Admin / Portal only) */
+.catgirl-frame {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.catgirl-frame:hover {
+  transform: translateY(-2px);
+}
+
+[data-panel-theme="cozy-pixel"] .catgirl-speech-tail,
+[data-panel-theme="polar-glass"] .catgirl-speech-tail,
+[data-panel-theme="liquid-latte"] .catgirl-speech-tail {
+  display: none !important;
+}
+
+
+

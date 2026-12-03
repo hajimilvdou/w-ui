@@ -1,0 +1,172 @@
+/* ==========================================================================
+   4. POLAR LIQUID GLASS (极地流光玻璃 · 北欧极光与光学鼠标追光毛玻璃)
+   ========================================================================== */
+[data-panel-theme="polar-glass"] {
+  --bg-canvas: #e7eef5;
+  --bg-surface: rgba(255, 255, 255, 0.86);
+  --bg-subtle: rgba(216, 226, 238, 0.62);
+  --ink-primary: #242b35;
+  --ink-secondary: #526071;
+  --accent-primary: #2b7d93;
+  --accent-primary-ink: #ffffff;
+  --accent-secondary: #3f8d62;
+  --accent-warm: #c6923a;
+  --border-color: rgba(255, 255, 255, 0.88);
+  --skin-border-w: 1px;
+  --skin-radius-card: 22px;
+  --skin-radius-md: 15px;
+  --skin-radius-pill: 999px;
+  --skin-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --skin-duration: 250ms;
+  --shadow-card:
+    inset 0 1px 1px rgba(255, 255, 255, 0.94),
+    0 14px 34px -10px rgba(36, 48, 68, 0.11);
+
+  --m-bg: var(--bg-canvas);
+  --m-card: var(--bg-surface);
+  --m-subtle: var(--bg-subtle);
+  --m-subtle-2: rgba(196, 211, 228, 0.65);
+  --m-border: var(--border-color);
+  --m-text: var(--ink-primary);
+  --m-muted: var(--ink-secondary);
+  --m-cocoa: var(--accent-primary);
+  --m-cocoa-fg: var(--accent-primary-ink);
+  --m-rose: #bf5a76;
+  --m-rose-fg: #ffffff;
+  --m-rose-soft: rgba(191, 90, 118, 0.14);
+  --m-teal: var(--accent-secondary);
+  --m-teal-soft: rgba(78, 154, 111, 0.15);
+  --m-blue: #327ec2;
+  --m-violet: #7866b5;
+  --m-violet-soft: rgba(120, 102, 181, 0.15);
+  --m-amber: #b37e26;
+  --m-amber-soft: rgba(198, 146, 58, 0.18);
+  --m-danger: #c94e5a;
+  --m-shadow: var(--shadow-card);
+
+  --p-bg: var(--bg-canvas);
+  --p-card: var(--bg-surface);
+  --p-subtle: var(--bg-subtle);
+  --p-border: var(--border-color);
+  --p-text: var(--ink-primary);
+  --p-muted: var(--ink-secondary);
+  --p-empty: rgba(82, 96, 113, 0.22);
+  --p-accent: var(--accent-primary);
+  --p-accent-ink: var(--accent-primary-ink);
+  --p-ok: #3f8d62;
+  --p-warn: #b37e26;
+  --p-info: #2d80a8;
+  --p-violet: #7866b5;
+  --p-hot: #cf7252;
+  --p-danger: #c94e5a;
+}
+
+[data-panel-theme="polar-glass"][data-night="true"] {
+  --bg-canvas: #1b2129;
+  --bg-surface: rgba(34, 42, 54, 0.88);
+  --bg-subtle: rgba(23, 28, 36, 0.72);
+  --ink-primary: #eceff4;
+  --ink-secondary: #b0bccb;
+  --accent-primary: #88c0d0;
+  --accent-primary-ink: #131920;
+  --accent-secondary: #a3be8c;
+  --accent-warm: #ebcb8b;
+  --border-color: rgba(255, 255, 255, 0.14);
+  --shadow-card:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 18px 38px -12px rgba(0, 0, 0, 0.5);
+
+  --m-subtle-2: rgba(54, 65, 82, 0.72);
+  --m-rose: #d98ca3;
+  --m-rose-fg: #131920;
+  --m-rose-soft: rgba(217, 140, 163, 0.18);
+  --m-teal: #a3be8c;
+  --m-teal-soft: rgba(163, 190, 140, 0.17);
+  --m-blue: #81a1c1;
+  --m-violet: #b48ead;
+  --m-violet-soft: rgba(180, 142, 173, 0.18);
+  --m-amber: #ebcb8b;
+  --m-amber-soft: rgba(235, 203, 139, 0.18);
+  --m-danger: #d96b75;
+
+  --p-empty: rgba(236, 239, 244, 0.14);
+  --p-ok: #a3be8c;
+  --p-warn: #ebcb8b;
+  --p-info: #88c0d0;
+  --p-violet: #b48ead;
+  --p-hot: #d08770;
+  --p-danger: #d96b75;
+}
+
+/* Signature Nordic Glacier & Aurora Ambient Mesh (GPU scroll-friendly, no background-attachment: fixed) */
+[data-panel-theme="polar-glass"] .m-app,
+[data-panel-theme="polar-glass"] .p-app {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(ellipse 64% 48% at 15% 6%, rgba(58, 150, 173, 0.22), transparent 62%),
+    radial-gradient(ellipse 56% 42% at 86% 12%, rgba(78, 154, 111, 0.18), transparent 60%),
+    radial-gradient(ellipse 52% 46% at 50% 96%, rgba(129, 161, 193, 0.22), transparent 64%);
+}
+
+[data-panel-theme="polar-glass"][data-night="true"] .m-app,
+[data-panel-theme="polar-glass"][data-night="true"] .p-app {
+  background-image:
+    radial-gradient(ellipse 62% 48% at 14% 8%, rgba(136, 192, 208, 0.18), transparent 60%),
+    radial-gradient(ellipse 54% 44% at 86% 14%, rgba(163, 190, 140, 0.14), transparent 58%),
+    radial-gradient(ellipse 58% 48% at 50% 96%, rgba(94, 129, 172, 0.2), transparent 64%);
+}
+
+[data-panel-theme="polar-glass"] .m-card,
+[data-panel-theme="polar-glass"] .p-card {
+  border-radius: 22px;
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-card);
+}
+
+[data-panel-theme="polar-glass"] .skin-header-card {
+  backdrop-filter: blur(10px) saturate(130%);
+  -webkit-backdrop-filter: blur(10px) saturate(130%);
+}
+
+/* Mouse-Tracking Optical Glass Specular Spotlight (only on non-node lightweight cards for 120fps) */
+[data-panel-theme="polar-glass"] .m-card:not(.skin-header-card),
+[data-panel-theme="polar-glass"] .p-card:not(.skin-header-card):not([data-node-card]) {
+  position: relative;
+  overflow: hidden;
+  transition: transform var(--skin-duration) var(--skin-ease);
+}
+
+[data-panel-theme="polar-glass"] .m-card:not(.skin-header-card)::after,
+[data-panel-theme="polar-glass"] .p-card:not(.skin-header-card):not([data-node-card])::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 15%),
+    rgba(255, 255, 255, 0.42),
+    transparent 65%
+  );
+}
+
+[data-panel-theme="polar-glass"][data-night="true"] .m-card:not(.skin-header-card)::after,
+[data-panel-theme="polar-glass"][data-night="true"] .p-card:not(.skin-header-card):not([data-node-card])::after {
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 15%),
+    rgba(136, 192, 208, 0.18),
+    transparent 65%
+  );
+}
+
+[data-panel-theme="polar-glass"] .m-card:not(.skin-header-card):hover::after,
+[data-panel-theme="polar-glass"] .p-card:not(.skin-header-card):not([data-node-card]):hover::after {
+  opacity: 1;
+}
+
+[data-panel-theme="polar-glass"] .m-card:not(.skin-header-card):hover,
+[data-panel-theme="polar-glass"] .p-card:not(.skin-header-card):not([data-node-card]):hover {
+  transform: translateY(-2px);
+}
+

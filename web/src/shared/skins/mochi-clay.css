@@ -1,0 +1,163 @@
+/* ==========================================================================
+   1. MOCHI CLAY (软陶云团 · 暖杏奶油与 Q 弹果冻双层内阴影)
+   ========================================================================== */
+[data-panel-theme="mochi-clay"] {
+  --bg-canvas: #f8f3ec;
+  --bg-surface: #fffdfb;
+  --bg-subtle: #efe8de;
+  --ink-primary: #2d2421;
+  --ink-secondary: #766962;
+  --accent-primary: #d1563d;
+  --accent-primary-ink: #ffffff;
+  --accent-secondary: #389e76;
+  --accent-warm: #eca83b;
+  --border-color: rgba(165, 140, 120, 0.24);
+  --skin-border-w: 1px;
+  --skin-radius-card: 26px;
+  --skin-radius-md: 18px;
+  --skin-radius-pill: 999px;
+  --skin-ease: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --skin-duration: 360ms;
+  --shadow-card:
+    inset 0 2px 3px rgba(255, 255, 255, 0.92),
+    inset 0 -3px 7px rgba(182, 156, 134, 0.15),
+    0 12px 28px -8px rgba(88, 64, 48, 0.09);
+
+  /* Panel Semantic Map */
+  --m-bg: var(--bg-canvas);
+  --m-card: var(--bg-surface);
+  --m-subtle: var(--bg-subtle);
+  --m-subtle-2: #e5dcd0;
+  --m-border: var(--border-color);
+  --m-text: var(--ink-primary);
+  --m-muted: var(--ink-secondary);
+  --m-cocoa: var(--accent-primary);
+  --m-cocoa-fg: var(--accent-primary-ink);
+  --m-rose: #d95d46;
+  --m-rose-fg: #ffffff;
+  --m-rose-soft: rgba(238, 120, 95, 0.15);
+  --m-teal: var(--accent-secondary);
+  --m-teal-soft: rgba(67, 176, 134, 0.15);
+  --m-blue: #4a89d6;
+  --m-violet: #8e6cc8;
+  --m-violet-soft: rgba(142, 108, 200, 0.15);
+  --m-amber: #cc861f;
+  --m-amber-soft: rgba(236, 168, 59, 0.18);
+  --m-danger: #d44d42;
+  --m-shadow: var(--shadow-card);
+
+  /* Monitor Semantic Map */
+  --p-bg: var(--bg-canvas);
+  --p-card: var(--bg-surface);
+  --p-subtle: var(--bg-subtle);
+  --p-border: var(--border-color);
+  --p-text: var(--ink-primary);
+  --p-muted: var(--ink-secondary);
+  --p-empty: rgba(165, 140, 120, 0.24);
+  --p-accent: var(--accent-primary);
+  --p-accent-ink: var(--accent-primary-ink);
+  --p-ok: #369d75;
+  --p-warn: #cf8a1d;
+  --p-info: #4a89d6;
+  --p-violet: #8e6cc8;
+  --p-hot: #e3724b;
+  --p-danger: #d44d42;
+}
+
+[data-panel-theme="mochi-clay"][data-night="true"] {
+  --bg-canvas: #221c19;
+  --bg-surface: #2d2522;
+  --bg-subtle: #1b1614;
+  --ink-primary: #f6efe8;
+  --ink-secondary: #bbafa6;
+  --accent-primary: #f0856e;
+  --accent-primary-ink: #1e1614;
+  --accent-secondary: #52c297;
+  --accent-warm: #f2b755;
+  --border-color: rgba(255, 238, 224, 0.1);
+  --shadow-card:
+    inset 0 1.5px 2px rgba(255, 245, 238, 0.09),
+    inset 0 -3px 7px rgba(0, 0, 0, 0.36),
+    0 14px 30px -10px rgba(0, 0, 0, 0.45);
+
+  --m-subtle-2: #3a302c;
+  --m-rose: #f0856e;
+  --m-rose-fg: #1e1614;
+  --m-rose-soft: rgba(240, 133, 110, 0.18);
+  --m-teal: #52c297;
+  --m-teal-soft: rgba(82, 194, 151, 0.16);
+  --m-blue: #7ab0f2;
+  --m-violet: #b697eb;
+  --m-violet-soft: rgba(182, 151, 235, 0.17);
+  --m-amber: #f2b755;
+  --m-amber-soft: rgba(242, 183, 85, 0.18);
+  --m-danger: #f06c62;
+
+  --p-empty: rgba(255, 238, 224, 0.12);
+  --p-ok: #52c297;
+  --p-warn: #f2b755;
+  --p-info: #7ab0f2;
+  --p-violet: #b697eb;
+  --p-hot: #f2946d;
+  --p-danger: #f06c62;
+}
+
+[data-panel-theme="mochi-clay"] body,
+[data-panel-theme="mochi-clay"] .m-app,
+[data-panel-theme="mochi-clay"] .p-app {
+  font-family: "Nunito", "Quicksand", ui-rounded, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+
+[data-panel-theme="mochi-clay"] .m-app,
+[data-panel-theme="mochi-clay"] .p-app {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(circle at 12% 8%, rgba(238, 120, 95, 0.11), transparent 36%),
+    radial-gradient(circle at 88% 12%, rgba(67, 176, 134, 0.09), transparent 34%),
+    radial-gradient(circle at 50% 94%, rgba(236, 168, 59, 0.08), transparent 40%);
+}
+
+[data-panel-theme="mochi-clay"][data-night="true"] .m-app,
+[data-panel-theme="mochi-clay"][data-night="true"] .p-app {
+  background-image:
+    radial-gradient(circle at 14% 8%, rgba(240, 133, 110, 0.12), transparent 38%),
+    radial-gradient(circle at 86% 14%, rgba(82, 194, 151, 0.09), transparent 36%);
+}
+
+[data-panel-theme="mochi-clay"] .m-card,
+[data-panel-theme="mochi-clay"] .p-card {
+  border-radius: 26px;
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-card);
+  transition: transform var(--skin-duration) var(--skin-ease), box-shadow 0.25s ease;
+}
+
+[data-panel-theme="mochi-clay"] .m-card:not(.skin-header-card):hover,
+[data-panel-theme="mochi-clay"] .p-card:not(.skin-header-card):hover {
+  transform: translateY(-2px);
+}
+
+[data-panel-theme="mochi-clay"] .m-subtle,
+[data-panel-theme="mochi-clay"] .p-subtle {
+  box-shadow: inset 0 2px 5px rgba(88, 64, 48, 0.07);
+}
+
+[data-panel-theme="mochi-clay"][data-night="true"] .m-subtle,
+[data-panel-theme="mochi-clay"][data-night="true"] .p-subtle {
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.32);
+}
+
+[data-panel-theme="mochi-clay"] .m-cocoa,
+[data-panel-theme="mochi-clay"] .skin-btn-rose,
+[data-panel-theme="mochi-clay"] .p-pill-active {
+  box-shadow:
+    inset 0 2px 3px rgba(255, 255, 255, 0.36),
+    inset 0 -2px 4px rgba(130, 44, 24, 0.22),
+    0 6px 14px -4px rgba(238, 120, 95, 0.38);
+  transition: transform var(--skin-duration) var(--skin-ease), box-shadow 0.22s ease;
+}
+
+[data-panel-theme="mochi-clay"] button:active {
+  transform: scale(0.95);
+}
+

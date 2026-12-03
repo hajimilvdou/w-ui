@@ -1,0 +1,365 @@
+package api
+
+import (
+	"context"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"w-ui/internal/master/gateway"
+	"w-ui/internal/master/hub"
+	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
+)
+
+type userCtxKey struct{}
+
+// NewUserRouter builds the isolated friend self-service API mounted exclusively under /{UserPath}/api/*.
+func NewUserRouter(st *store.Store, h *hub.Hub, auth *AuthService) http.Handler {
+	return NewUserRouterWithSubIP(st, h, auth, nil, nil)
+}
+
+// NewUserRouterWithSubIP constructs the Friend Self-Service API wired with HTTPS / IP-cert origin resolution.
+func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, httpsRT *gateway.HTTPSRuntime, subIPMgr *SubIPCertManager) http.Handler {
+	r := chi.NewRouter()
+
+	r.Get("/api/auth/status", func(w http.ResponseWriter, r *http.Request) {
+		authed := false
+		if ck, err := r.Cookie(UserCookieName); err == nil && ck.Value != "" {
+			if claims, err := auth.ParseToken(ck.Value, "user"); err == nil {
+				var u store.User
+				if err := st.DB().WithContext(r.Context()).Select("id, enabled").First(&u, claims.SubjectID).Error; err == nil && u.Enabled {
+					authed = true
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authed":      authed,
+			"panel_theme": st.GetSetting(r.Context(), store.SettingPanelTheme, "classic"),
+			"panel_night": strings.EqualFold(st.GetSetting(r.Context(), store.SettingPanelNight, "false"), "true"),
+		})
+	})
+
+	r.Post("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		if err := auth.CheckLoginAllowed(ctx, r); err != nil {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		var req struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := readJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		var user store.User
+		if err := st.DB().WithContext(ctx).First(&user, "username = ?", strings.TrimSpace(req.Username)).Error; err != nil || !CheckPassword(user.PasswordHash, req.Password) {
+			auth.RecordLoginFailure(ctx, r)
+			writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
+			return
+		}
+		if !user.Enabled {
+			writeErr(w, http.StatusForbidden, "账号已被停用，请联系管理员")
+			return
+		}
+		auth.ClearLoginFailures(r)
+		tok, err := auth.IssueToken(user.ID, user.Username, "user", 7*24*time.Hour)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "token error")
+			return
+		}
+		userPath := st.GetSetting(ctx, store.SettingUserPath, "/")
+		auth.SetSessionCookie(w, r, UserCookieName, tok, userPath, 7*86400)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": user.Username})
+	})
+
+	r.Post("/api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		userPath := st.GetSetting(r.Context(), store.SettingUserPath, "/")
+		auth.ClearSessionCookie(w, r, UserCookieName, userPath)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// Protected Friend Self-Service routes.
+	r.Group(func(pr chi.Router) {
+		pr.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ck, err := r.Cookie(UserCookieName)
+				if err != nil || ck.Value == "" {
+					writeErr(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				claims, err := auth.ParseToken(ck.Value, "user")
+				if err != nil {
+					writeErr(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				var u store.User
+				if err := st.DB().WithContext(r.Context()).Select("id, enabled").First(&u, claims.SubjectID).Error; err != nil || !u.Enabled {
+					writeErr(w, http.StatusUnauthorized, "账号已停用或不存在")
+					return
+				}
+				ctx := context.WithValue(r.Context(), userCtxKey{}, claims.SubjectID)
+				next.ServeHTTP(w, r.WithContext(ctx))
+			})
+		})
+
+		pr.Get("/api/me", func(w http.ResponseWriter, r *http.Request) {
+			ctx := r.Context()
+			uid := ctx.Value(userCtxKey{}).(uint)
+			var user store.User
+			if err := st.DB().WithContext(ctx).Preload("Plan").First(&user, uid).Error; err != nil {
+				writeErr(w, http.StatusNotFound, "user not found")
+				return
+			}
+
+			// Aggregate live speed, active conns, and online IPs for this user across all online nodes.
+			liveMap, _ := h.LiveSnapshot()
+			var upBps, downBps int64
+			var activeConns, onlineIPs int
+			for _, ns := range liveMap {
+				if !ns.Online {
+					continue
+				}
+				if us, ok := ns.UserSpeeds[user.ID]; ok {
+					upBps += us.UpBps
+					downBps += us.DownBps
+					activeConns += us.ActiveConns
+					onlineIPs += us.OnlineIPs
+				}
+			}
+
+			var templates []store.SubTemplate
+			_ = st.DB().WithContext(ctx).Where("user_visible = ?", true).Order("id asc").Find(&templates).Error
+			tplItems := make([]map[string]any, 0, len(templates))
+			for _, t := range templates {
+				tplItems = append(tplItems, map[string]any{
+					"id":            t.ID,
+					"name":          t.Name,
+					"client_family": t.ClientFamily,
+				})
+			}
+
+			subURL := ResolveSubscriptionOrigin(ctx, st, httpsRT, subIPMgr, r) + "/s/" + user.SubToken
+			nodes := BuildUserNodesIR(ctx, st, &user)
+			resetDay := user.Plan.ResetDay
+			if user.CustomResetDay > 0 {
+				resetDay = user.CustomResetDay
+			}
+			if resetDay < 1 {
+				resetDay = 1
+			}
+			if resetDay > 28 {
+				resetDay = 28
+			}
+
+			now := time.Now().UTC()
+			daysUntilReset := computeDaysUntilResetDay(now, resetDay)
+			limitBytes := user.EffectiveTrafficLimit()
+			alerts := buildUserPortalAlerts(&user, limitBytes, now)
+
+			writeJSON(w, http.StatusOK, map[string]any{
+				"username":              user.Username,
+				"nickname":              user.Nickname,
+				"plan_name":             user.Plan.Name,
+				"traffic_used_bytes":    user.TrafficUsedBytes,
+				"traffic_limit_bytes":   limitBytes,
+				"speed_limit_kbps":      user.EffectiveSpeedLimitKbps(),
+				"max_connections":       user.Plan.MaxConnections,
+				"max_online_ips":        user.Plan.MaxOnlineIPs,
+				"monthly_reset_enabled": user.Plan.MonthlyResetEnabled,
+				"reset_day":             resetDay,
+				"days_until_reset":      daysUntilReset,
+				"expire_at":             user.ExpireAt,
+				"enabled":               user.Enabled,
+				"sub_enabled":           user.SubEnabled,
+				"sub_url":               subURL,
+				"node_count":            len(nodes),
+				"live_up_bps":           upBps,
+				"live_down_bps":         downBps,
+				"active_conns":          activeConns,
+				"online_ips":            onlineIPs,
+				"preferred_template_id": user.PreferredTemplateID,
+				"available_templates":   tplItems,
+				"alerts":                alerts,
+			})
+		})
+
+		pr.Put("/api/me/template", func(w http.ResponseWriter, r *http.Request) {
+			ctx := r.Context()
+			uid := ctx.Value(userCtxKey{}).(uint)
+			var req struct {
+				TemplateID uint `json:"template_id"`
+			}
+			if err := readJSON(r, &req); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid payload")
+				return
+			}
+			if req.TemplateID > 0 {
+				var tpl store.SubTemplate
+				if err := st.DB().WithContext(ctx).First(&tpl, "id = ? AND user_visible = ?", req.TemplateID, true).Error; err != nil {
+					writeErr(w, http.StatusForbidden, "template not available")
+					return
+				}
+			}
+			if err := st.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", uid).Update("preferred_template_id", req.TemplateID).Error; err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "preferred_template_id": req.TemplateID})
+		})
+
+		pr.Post("/api/me/password", func(w http.ResponseWriter, r *http.Request) {
+			ctx := r.Context()
+			uid := ctx.Value(userCtxKey{}).(uint)
+			var req struct {
+				CurrentPassword string `json:"current_password"`
+				NewPassword     string `json:"new_password"`
+			}
+			if err := readJSON(r, &req); err != nil {
+				writeErr(w, http.StatusBadRequest, "无效的请求体")
+				return
+			}
+			if len(req.NewPassword) < 4 {
+				writeErr(w, http.StatusBadRequest, "新密码长度至少需要 4 位")
+				return
+			}
+			if len(req.NewPassword) > 72 {
+				writeErr(w, http.StatusBadRequest, "新密码长度不能超过 72 字节")
+				return
+			}
+			var user store.User
+			if err := st.DB().WithContext(ctx).First(&user, uid).Error; err != nil {
+				writeErr(w, http.StatusNotFound, "用户不存在")
+				return
+			}
+			if !CheckPassword(user.PasswordHash, req.CurrentPassword) {
+				st.RecordAudit(ctx, user.Username, "user", "user.change_password", user.Username, "旧密码验证失败", ClientIP(r), "fail")
+				writeErr(w, http.StatusBadRequest, "当前密码不正确")
+				return
+			}
+			hash, err := HashPassword(req.NewPassword)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "密码加密失败")
+				return
+			}
+			if err := st.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", uid).Update("password_hash", hash).Error; err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			tok, err := auth.IssueToken(user.ID, user.Username, "user", 7*24*time.Hour)
+			if err == nil {
+				userPath := st.GetSetting(ctx, store.SettingUserPath, "/")
+				auth.SetSessionCookie(w, r, UserCookieName, tok, userPath, 7*86400)
+			}
+			st.RecordAudit(ctx, user.Username, "user", "user.change_password", user.Username, "用户自助修改密码", ClientIP(r), "ok")
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		})
+
+		pr.Post("/api/me/reset-token", func(w http.ResponseWriter, r *http.Request) {
+			ctx := r.Context()
+			uid := ctx.Value(userCtxKey{}).(uint)
+			var user store.User
+			_ = st.ReadDB().WithContext(ctx).Select("id, username").First(&user, uid).Error
+			nextTok, err := protocol.GenerateSecureToken(16)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "token generation failed")
+				return
+			}
+			if err := st.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", uid).Update("sub_token", nextTok).Error; err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			st.RecordAudit(ctx, user.Username, "user", "user.reset_sub_token", user.Username, "用户自助重置订阅链接", ClientIP(r), "ok")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"sub_url": ResolveSubscriptionOrigin(ctx, st, httpsRT, subIPMgr, r) + "/s/" + nextTok,
+			})
+		})
+	})
+
+	return r
+}
+
+func computeDaysUntilResetDay(now time.Time, resetDay int) int {
+	if resetDay < 1 {
+		resetDay = 1
+	}
+	if resetDay > 28 {
+		resetDay = 28
+	}
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	target := time.Date(now.Year(), now.Month(), resetDay, 0, 0, 0, 0, time.UTC)
+	if !target.After(today) {
+		target = target.AddDate(0, 1, 0)
+	}
+	return int(target.Sub(today).Hours() / 24)
+}
+
+func buildUserPortalAlerts(u *store.User, limitBytes int64, now time.Time) []map[string]any {
+	out := make([]map[string]any, 0, 3)
+	if !u.SubEnabled {
+		out = append(out, map[string]any{
+			"level":   "critical",
+			"code":    "sub_disabled",
+			"title":   "订阅拉取通道已暂停",
+			"message": "管理员暂时关闭了您的订阅通道，现有节点可能无法更新，请联系管理员恢复。",
+		})
+	}
+	if u.ExpireAt != nil {
+		rem := u.ExpireAt.UTC().Sub(now)
+		if rem <= 0 {
+			out = append(out, map[string]any{
+				"level":   "critical",
+				"code":    "expired",
+				"title":   "订阅已到期",
+				"message": "您的订阅有效期已过，请联系管理员续期以继续使用。",
+			})
+		} else {
+			daysLeft := int(math.Ceil(rem.Hours() / 24.0))
+			if daysLeft <= 7 {
+				lvl := "warning"
+				if daysLeft <= 1 {
+					lvl = "critical"
+				}
+				out = append(out, map[string]any{
+					"level":     lvl,
+					"code":      "expiring_soon",
+					"days_left": daysLeft,
+					"title":     "订阅即将到期",
+					"message":   "距离到期还剩 " + strconv.Itoa(daysLeft) + " 天（到期日 " + u.ExpireAt.UTC().Format("2006-01-02") + "），请提前联系管理员续期。",
+				})
+			}
+		}
+	}
+	if limitBytes > 0 {
+		pct := float64(u.TrafficUsedBytes) / float64(limitBytes) * 100.0
+		if pct >= 100 {
+			out = append(out, map[string]any{
+				"level":   "critical",
+				"code":    "quota_exceeded",
+				"pct":     100,
+				"title":   "本周期流量配额已耗尽",
+				"message": "当前周期流量已达上限，请等待下次重置或联系管理员扩容。",
+			})
+		} else if pct >= 80 {
+			lvl := "warning"
+			if pct >= 95 {
+				lvl = "critical"
+			}
+			out = append(out, map[string]any{
+				"level":   lvl,
+				"code":    "quota_warning",
+				"pct":     int(pct),
+				"title":   "流量配额使用提醒",
+				"message": "本周期流量已使用 " + strconv.Itoa(int(pct)) + "%，请注意合理分配用量。",
+			})
+		}
+	}
+	return out
+}

@@ -1,0 +1,338 @@
+package sub
+
+import (
+	"encoding/base64"
+	"strings"
+	"testing"
+
+	"w-ui/pkg/protocol"
+)
+
+func TestDualStackEntryFallbackAndMihomoCompat(t *testing.T) {
+	nodes := []ProxyNodeIR{
+		{
+			Name:          "日本大阪-优化",
+			Protocol:      "vless",
+			ServerIPv4:    "203.0.113.196",
+			ServerIPv6:    "2001:db8:6::2b8",
+			EntryIPMode:   protocol.IPModeDualPreferV4, // Raw dual-stack IP => auto hidden fallback group [IPv4, IPv6]
+			Port:          443,
+			UUID:          "11111111-2222-3333-4444-555555555555",
+			Flow:          "xtls-rprx-vision",
+			Network:       "tcp",
+			TLS:           true,
+			SNI:           "www.apple.com",
+			Fingerprint:   "chrome",
+			RealityPubKey: "pubKey123",
+			Multiplier:    1.5,
+		},
+		{
+			Name:          "美国-域名节点",
+			Protocol:      "hysteria2",
+			Server:        "us.example.com",
+			ServerIPv4:    "1.2.3.4",
+			ServerIPv6:    "2001:db8::1",
+			EntryIPMode:   protocol.IPModeDualPreferV6, // Domain dual-stack => native ip-version: ipv6-prefer
+			Port:          443,
+			PortHopRange:  "20000-29999",
+			Password:      "secret-hy2",
+			TLS:           true,
+			SNI:           "us.example.com",
+			IsValidCACert: true,
+			PinSHA256:     "should-be-skipped-on-ca",
+		},
+	}
+
+	ct, body, err := Render(nodes, RenderOptions{
+		Format:          FormatClash,
+		SkipValidCAPin:  true,
+		AppendMultLabel: true,
+		Groups: []GroupSpec{
+			{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"日本组", "DIRECT"}},
+			{Name: "日本组", Type: "url-test", IncludeAll: true, Filter: "日本|大阪"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Render Clash failed: %v", err)
+	}
+	if !strings.Contains(ct, "yaml") {
+		t.Fatalf("unexpected content-type: %s", ct)
+	}
+	yaml := string(body)
+
+	// 1. Raw-IP dual-stack node expanded with IPv4 primary & IPv6 fallback inside hidden fallback group.
+	for _, want := range []string{
+		`name: "日本大阪-优化 [×1.5] [IPv4]"`,
+		`name: "日本大阪-优化 [×1.5] [IPv6]"`,
+		`type: fallback`,
+		`hidden: true`,
+		`support-x25519mlkem768: true`,
+		`ip-version: ipv6-prefer`,
+		`ports: "20000-29999"`,
+	} {
+		if !strings.Contains(yaml, want) {
+			t.Fatalf("expected Clash YAML to contain %q, got:\n%s", want, yaml)
+		}
+	}
+
+	// 2. Valid CA certificate pin MUST be omitted when SkipValidCAPin=true.
+	if strings.Contains(yaml, "should-be-skipped-on-ca") {
+		t.Fatal("expected valid CA pinSHA256 to be omitted")
+	}
+
+	// 3. Deterministic rendering: rendering twice must produce byte-identical output.
+	_, body2, err := Render(nodes, RenderOptions{
+		Format:          FormatClash,
+		SkipValidCAPin:  true,
+		AppendMultLabel: true,
+		Groups: []GroupSpec{
+			{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"日本组", "DIRECT"}},
+			{Name: "日本组", Type: "url-test", IncludeAll: true, Filter: "日本|大阪"},
+		},
+	})
+	if err != nil || string(body2) != yaml {
+		t.Fatal("expected byte-identical deterministic YAML output across renders")
+	}
+}
+
+func TestParseURILinesAndFilterNoise(t *testing.T) {
+	raw := strings.Join([]string{
+		"vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?security=reality&pbk=abc&sni=apple.com#香港IEPL-01",
+		"vless://11111111-2222-3333-4444-555555555555@1.1.1.1:443?security=tls#剩余流量：88GB",
+		"hysteria2://pass@2.2.2.2:443?mport=20000-25000&sni=hy2.example.com#美国Hy2",
+	}, "\n")
+	encoded := base64.StdEncoding.EncodeToString([]byte(raw))
+
+	parsed := ParseURILines(encoded, []string{"备用机场"}, "剩余|流量|到期|订阅")
+	if len(parsed) != 2 {
+		t.Fatalf("expected 2 valid nodes after filtering noise node, got %d: %+v", len(parsed), parsed)
+	}
+	if parsed[0].Name != "香港IEPL-01" || parsed[1].PortHopRange != "20000-25000" {
+		t.Fatalf("unexpected parsed nodes: %+v", parsed)
+	}
+}
+
+func TestSniffClientFormatAndBrowserBlock(t *testing.T) {
+	if got := SniffClientFormat("", "clash-verge/v2.0 mihomo"); got != FormatClash {
+		t.Fatalf("expected clash, got %s", got)
+	}
+	if got := SniffClientFormat("", "SFA/1.10 sing-box"); got != FormatSingBox {
+		t.Fatalf("expected singbox, got %s", got)
+	}
+	if !IsBrowserUA("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0") {
+		t.Fatal("expected Chrome UA to be detected as browser")
+	}
+	if IsBrowserUA("ClashMeta/1.18") {
+		t.Fatal("expected ClashMeta UA not to be blocked as browser")
+	}
+}
+
+func TestUpstreamGitHubRuleSetsAndChainedProxies(t *testing.T) {
+	nodes := []ProxyNodeIR{
+		{
+			Name:           "Relay-Entry",
+			Protocol:       "vless",
+			Server:         "203.0.113.42",
+			Port:           39443,
+			UUID:           "11111111-2222-3333-4444-555555555555",
+			Flow:           "xtls-rprx-vision",
+			TLS:            true,
+			SNI:            "aws.amazon.com",
+			RealityPubKey:  "pubKey123",
+			RealityShortID: "abcd1234",
+		},
+		{
+			Name:        "Relay+Residential-SOCKS5",
+			Protocol:    "socks5",
+			Server:      "198.51.100.21",
+			Port:        39605,
+			Username:    "resuser",
+			Password:    "respass",
+			DialerProxy: "Relay-Entry",
+		},
+	}
+
+	// 1. MetaCubeX .mrs + custom provider + Mihomo dialer-proxy
+	_, mcxBody, err := Render(nodes, RenderOptions{
+		Format:     FormatClash,
+		RuleSource: RuleSourceMetaCubeX,
+		CDNMirror:  MirrorFastlyJSDelivr,
+		Groups: []GroupSpec{
+			{Name: "节点选择", Type: "select", IncludeAll: true},
+			{Name: "AI 服务", Type: "select", IncludeAll: true},
+		},
+		CustomRules: []CustomRuleProvider{
+			{Name: "my_custom", URL: "https://example.com/custom.yaml", Behavior: "domain", Format: "yaml", TargetGroup: "AI 服务"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MetaCubeX Clash render failed: %v", err)
+	}
+	mcxStr := string(mcxBody)
+	for _, want := range []string{
+		"rule-providers:",
+		"MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs",
+		"format: mrs",
+		"RULE-SET,mcx_ai,AI 服务",
+		"RULE-SET,my_custom,AI 服务",
+		`type: socks5`,
+		`dialer-proxy: "Relay-Entry"`,
+		`username: "resuser"`,
+	} {
+		if !strings.Contains(mcxStr, want) {
+			t.Fatalf("MetaCubeX YAML missing %q:\n%s", want, mcxStr)
+		}
+	}
+
+	// 2. Blackmatrix7 & Loyalsoldier presets with raw GitHub mirror
+	_, bm7Body, err := Render(nodes, RenderOptions{
+		Format:     FormatClash,
+		RuleSource: RuleSourceBlackmatrix7,
+		CDNMirror:  MirrorGitHubRaw,
+	})
+	if err != nil || !strings.Contains(string(bm7Body), "raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/OpenAI/OpenAI.yaml") {
+		t.Fatalf("Blackmatrix7 YAML unexpected: err=%v\n%s", err, string(bm7Body))
+	}
+
+	_, lsBody, err := Render(nodes, RenderOptions{
+		Format:     FormatClash,
+		RuleSource: RuleSourceLoyalsoldier,
+		CDNMirror:  MirrorFastlyJSDelivr,
+	})
+	if err != nil || !strings.Contains(string(lsBody), "Loyalsoldier/clash-rules@release/cncidr.txt") {
+		t.Fatalf("Loyalsoldier YAML unexpected: err=%v\n%s", err, string(lsBody))
+	}
+
+	// 3. Sing-box modern .srs remote rule_set + detour
+	_, sbBody, err := Render(nodes, RenderOptions{
+		Format:     FormatSingBox,
+		RuleSource: RuleSourceMetaCubeX,
+		CDNMirror:  MirrorFastlyJSDelivr,
+		Groups: []GroupSpec{
+			{Name: "节点选择", Type: "select", IncludeAll: true},
+			{Name: "AI 服务", Type: "select", IncludeAll: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Sing-box render failed: %v", err)
+	}
+	sbStr := string(sbBody)
+	for _, want := range []string{
+		`"rule_set"`,
+		"MetaCubeX/meta-rules-dat@sing/geo/geosite/category-ai-!cn.srs",
+		`"detour": "Relay-Entry"`,
+		`"type": "socks"`,
+	} {
+		if !strings.Contains(sbStr, want) {
+			t.Fatalf("Sing-box JSON missing %q:\n%s", want, sbStr)
+		}
+	}
+}
+
+func TestHardenedAntiLeakSubscriptionsAndOptOut(t *testing.T) {
+	nodes := []ProxyNodeIR{
+		{
+			Name:     "HK-Trojan",
+			Protocol: "trojan",
+			Server:   "hk.example.com",
+			Port:     443,
+			Password: "secret-password",
+			TLS:      true,
+			SNI:      "hk.example.com",
+		},
+	}
+
+	// 1. Clash/Mihomo default hardened output: zero DNS leak, sniffer, TUN defaults, proxy-tunneled rulesets, QUIC block.
+	_, clashBytes, err := Render(nodes, RenderOptions{Format: FormatClash})
+	if err != nil {
+		t.Fatalf("render hardened clash failed: %v", err)
+	}
+	clashStr := string(clashBytes)
+	for _, want := range []string{
+		"allow-lan: false",
+		"bind-address: 127.0.0.1",
+		"global-client-fingerprint: chrome",
+		"sniffer:",
+		"parse-pure-ip: true",
+		"strict-route: true",
+		"respect-rules: true",
+		"proxy-server-nameserver:",
+		"direct-nameserver:",
+		`"+.edu.cn"`,
+		`proxy: "节点选择"`,
+		"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+		"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+	} {
+		if !strings.Contains(clashStr, want) {
+			t.Fatalf("hardened Clash YAML missing %q\n%s", want, clashStr)
+		}
+	}
+	// Ensure nameserver block does NOT mix Alibaba 223.5.5.5 alongside Cloudflare 1.1.1.1.
+	nsIdx := strings.Index(clashStr, "  nameserver:\n")
+	polIdx := strings.Index(clashStr, "  nameserver-policy:\n")
+	if nsIdx < 0 || polIdx <= nsIdx {
+		t.Fatalf("missing nameserver / nameserver-policy sections in hardened Clash YAML")
+	}
+	nsBlock := clashStr[nsIdx:polIdx]
+	if strings.Contains(nsBlock, "223.5.5.5") || strings.Contains(nsBlock, "1.12.12.12") {
+		t.Fatalf("DNS LEAK: domestic DNS found inside primary proxy nameserver block:\n%s", nsBlock)
+	}
+
+	// 2. sing-box default hardened output: split encrypted DoH, sniff, QUIC reject, default chrome uTLS.
+	_, sbBytes, err := Render(nodes, RenderOptions{Format: FormatSingBox})
+	if err != nil {
+		t.Fatalf("render hardened sing-box failed: %v", err)
+	}
+	sbStr := string(sbBytes)
+	for _, want := range []string{
+		`"dns"`,
+		`"tag": "dns-remote"`,
+		`"detour": "节点选择"`,
+		`"tag": "dns-direct"`,
+		`"final": "dns-remote"`,
+		`"action": "sniff"`,
+		`"protocol": "quic"`,
+		`"ip_is_private": true`,
+		`"fingerprint": "chrome"`,
+	} {
+		if !strings.Contains(sbStr, want) {
+			t.Fatalf("hardened sing-box JSON missing %q\n%s", want, sbStr)
+		}
+	}
+
+	// 3. Surge default hardened output: no system DHCP DNS, encrypted DNS follows outbound, UDP REJECT, QUIC REJECT.
+	_, surgeBytes, err := Render(nodes, RenderOptions{Format: FormatSurge})
+	if err != nil {
+		t.Fatalf("render hardened surge failed: %v", err)
+	}
+	surgeStr := string(surgeBytes)
+	for _, want := range []string{
+		"dns-server = 223.5.5.5, 119.29.29.29\n",
+		"encrypted-dns-follow-outbound-mode = true",
+		"hijack-dns = *:53",
+		"udp-policy-not-supported-behaviour = REJECT",
+		"AND,((PROTOCOL,UDP), (DEST-PORT,443)),REJECT-NO-DROP",
+	} {
+		if !strings.Contains(surgeStr, want) {
+			t.Fatalf("hardened Surge conf missing %q\n%s", want, surgeStr)
+		}
+	}
+	if strings.Contains(surgeStr, "dns-server = 223.5.5.5, 119.29.29.29, system") {
+		t.Fatal("hardened Surge conf must not fall back to campus/system DHCP DNS")
+	}
+
+	// 4. Opt-out toggles must cleanly disable hardened extras and QUIC blocking.
+	_, optOutClash, err := Render(nodes, RenderOptions{
+		Format:                  FormatClash,
+		DisableHardenedSecurity: true,
+		DisableBlockQUIC:        true,
+	})
+	if err != nil {
+		t.Fatalf("render opt-out clash failed: %v", err)
+	}
+	optStr := string(optOutClash)
+	if strings.Contains(optStr, "sniffer:") || strings.Contains(optStr, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT") {
+		t.Fatalf("expected opt-out Clash YAML to omit sniffer and QUIC reject:\n%s", optStr)
+	}
+}
+

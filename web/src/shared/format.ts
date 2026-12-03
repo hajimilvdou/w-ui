@@ -1,0 +1,121 @@
+export function formatBytes(bytes: number | undefined | null): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  const fixed = val >= 100 || idx === 0 ? 0 : val >= 10 ? 1 : 2
+  return `${val.toFixed(fixed)} ${units[idx]}`
+}
+
+export function formatSpeed(bps: number | undefined | null): string {
+  if (bps == null || !Number.isFinite(bps) || bps <= 0) return '0 B/s'
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s']
+  let val = bps
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  const fixed = val >= 100 || idx === 0 ? 0 : val >= 10 ? 1 : 2
+  return `${val.toFixed(fixed)} ${units[idx]}`
+}
+
+export function formatShortDate(iso: string | null | undefined): string {
+  if (!iso) return '长期'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '—'
+  const diffMs = d.getTime() - Date.now()
+  if (diffMs <= 0) return '已过期'
+  const days = Math.ceil(diffMs / 86400000)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} (剩 ${days} 天)`
+}
+
+export function formatEntryExitLabel(mode: string | undefined): string {
+  switch (mode) {
+    case 'ipv4_only':
+      return '仅 IPv4'
+    case 'ipv6_only':
+      return '仅 IPv6'
+    case 'dual_prefer_v6':
+      return '双栈·优先 V6'
+    default:
+      return '双栈·优先 V4'
+  }
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall through to legacy execCommand fallback (required on plain HTTP IP origins).
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-9999px'
+    ta.style.left = '-9999px'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.focus()
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+export function downloadBlob(content: string | Blob, filename: string, mime = 'text/plain;charset=utf-8'): void {
+  const blob = content instanceof Blob ? content : new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500)
+}
+
+export async function apiFetch<T = any>(path: string, init?: RequestInit): Promise<T> {
+  // Always resolve relative to the current mount prefix (e.g. ./api/...) so hot admin/user path rotation works seamlessly!
+  const url = path.startsWith('./') || path.startsWith('/') ? path : `./${path}`
+  const resp = await fetch(url, {
+    credentials: 'same-origin',
+    ...init,
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...(init?.headers || {}),
+    },
+  })
+  if (!resp.ok) {
+    if (resp.status === 401 && !url.includes('/api/auth/') && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('wui:unauthorized'))
+    }
+    let msg = `HTTP ${resp.status}`
+    try {
+      const errBody = await resp.json()
+      if (errBody?.error) msg = errBody.error
+    } catch {
+      // ignore
+    }
+    throw new Error(msg)
+  }
+  const ct = resp.headers.get('content-type') || ''
+  if (ct.includes('application/json')) {
+    return resp.json()
+  }
+  return (await resp.text()) as unknown as T
+}

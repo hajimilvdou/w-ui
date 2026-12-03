@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1.7
+
+# Stage 1: Build stripped static w-ui-agent binary for target architecture
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=docker
+ARG COMMIT=none
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY pkg/ ./pkg/
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath \
+    -ldflags="-s -w -X w-ui/pkg/version.Version=${VERSION} -X w-ui/pkg/version.Commit=${COMMIT}" \
+    -o /out/w-ui-agent ./cmd/w-ui-agent
+
+# Stage 2: Minimal runtime with CA certs & iproute2/iptables tooling for optional firewall helpers
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+COPY --from=go-builder /out/w-ui-agent /usr/local/bin/w-ui-agent
+VOLUME ["/var/lib/w-ui-agent"]
+ENTRYPOINT ["/usr/local/bin/w-ui-agent"]
+CMD ["--data-dir", "/var/lib/w-ui-agent"]

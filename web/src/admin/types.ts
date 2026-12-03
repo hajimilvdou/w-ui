@@ -1,0 +1,359 @@
+export interface AdminAuthStatus {
+  initialized: boolean
+  authed: boolean
+  username: string
+  panel_theme?: string
+  panel_night?: boolean
+}
+
+export interface NodeSummary {
+  id: number
+  name: string
+  group_name: string
+  region_code: string
+  sort_order?: number
+  public_host: string
+  public_ipv4: string
+  public_ipv6: string
+  has_ipv4: boolean
+  has_ipv6: boolean
+  nic_interface?: string
+  traffic_multiplier: number
+  monthly_quota_bytes: number
+  traffic_calc_mode?: string
+  traffic_offset_rx?: number
+  traffic_offset_tx?: number
+  quota_reset_day: number
+  cycle_start_date?: string
+  monthly_used_bytes?: number
+  monthly_rx_bytes?: number
+  monthly_tx_bytes?: number
+  raw_monthly_rx_bytes?: number
+  raw_monthly_tx_bytes?: number
+  billing_currency: string
+  billing_amount: number
+  billing_cycle: string
+  billing_expire_at: string | null
+  billing_auto_renew?: boolean
+  monthly_cny?: number
+  yearly_cny?: number
+  remaining_cny?: number
+  effective_expire_date?: string
+  expire_days?: number | null
+  tags_json?: string
+  remark?: string
+  monitor_only?: boolean
+  telemetry_sec?: number
+  report_sec?: number
+  ping_mode?: string
+  custom_targets_json?: string
+  brutal_config_json?: string
+  os_info?: string
+  cpu_model?: string
+  arch?: string
+  kernel_version?: string
+  virtualization?: string
+  public_visible: boolean
+  is_standalone: boolean
+  online: boolean
+  inbound_count: number
+  live_up_bps: number
+  live_down_bps: number
+  agent_version: string
+  last_config_error?: string
+  last_seen_at: string | null
+}
+
+export interface InboundModel {
+  ID: number
+  NodeID: number
+  Tag: string
+  Name: string
+  Protocol: string
+  ListenPort: number
+  PortHopRange: string
+  TLSMode: string
+  SNIOrDomain: string
+  EntryIPMode: string
+  ExitIPMode: string
+  TagsJSON: string
+  SettingsJSON: string
+  SortOrder: number
+  Enabled: boolean
+}
+
+export interface ChainRouteModel {
+  ID: number
+  Name: string
+  ChainType: 'node_to_node' | 'node_to_socks5' | 'node_to_http' | string
+  DeliveryMode: 'server_xray' | 'client_dialer' | string
+  TransitNodeID: number
+  TransitInboundID: number
+  LandingNodeID: number
+  LandingInboundID: number
+  ExitHost: string
+  ExitPort: number
+  ExitUsername: string
+  ExitPassword: string
+  HideLandingNode: boolean
+  Enabled: boolean
+}
+
+export interface ExternalSubModel {
+  ID: number
+  Name: string
+  SourceType: string
+  URLOrURI: string
+  UserAgent: string
+  TagsJSON: string
+  ParsedNodesJSON: string
+  LastSyncAt: string | null
+  Enabled: boolean
+}
+
+export interface PlanModel {
+  ID: number
+  Name: string
+  Description: string
+  TrafficLimitBytes: number
+  TrafficCalcMode?: string
+  MonthlyResetEnabled?: boolean
+  ResetMode: string
+  ResetDay: number
+  ExpireAction?: string
+  SpeedLimitKbps: number
+  MaxConnections: number
+  MaxOnlineIPs: number
+  OverLimitAction?: string
+  AutoThrottleRulesJSON?: string
+  ForwardQuotaJSON?: string
+  UsePlanNodeNames?: boolean
+  DefaultExpireDays: number
+  DefaultTemplateID: number
+  ClientTemplatesJSON: string
+  NodeTagsJSON: string
+  NodeOverridesJSON: string
+}
+
+export interface UserSummary {
+  id: number
+  username: string
+  nickname: string
+  remark: string
+  uuid: string
+  sub_token: string
+  sub_url: string
+  user_portal_url: string
+  plan_id: number
+  plan_name: string
+  traffic_used_bytes: number
+  traffic_limit_bytes: number
+  speed_limit_kbps: number
+  max_connections: number
+  max_online_ips: number
+  expire_at: string | null
+  enabled: boolean
+  sub_enabled: boolean
+  preferred_template_id: number
+  live_up_bps: number
+  live_down_bps: number
+  active_conns: number
+  online_ips: number
+}
+
+export interface GroupSpec {
+  name: string
+  type: 'select' | 'url-test' | 'fallback' | 'load-balance'
+  include_all: boolean
+  only_self_host?: boolean
+  only_external?: boolean
+  filter?: string
+  exclude_filter?: string
+  include_type?: string
+  proxies?: string[]
+  url?: string
+  interval?: number
+  tolerance?: number
+}
+
+export interface CustomRuleProvider {
+  name: string
+  url: string
+  behavior: 'domain' | 'ipcidr' | 'classical' | string
+  format: 'mrs' | 'yaml' | 'text' | string
+  target_group: string
+  interval?: number
+}
+
+export interface RuleSourceInfo {
+  id: string
+  name: string
+  repo: string
+  repo_url: string
+  singbox_repo: string
+  format_label: string
+  update_freq: string
+  description: string
+  rule_count: number
+}
+
+export interface SubTemplateModel {
+  ID: number
+  Name: string
+  ClientFamily: string
+  RuleSource: string
+  CDNMirror: string
+  IsBuiltin: boolean
+  UserVisible: boolean
+  GroupsSpecJSON: string
+  CustomRulesJSON: string
+  RawOverrideBody: string
+}
+
+export interface ProbeTargetModel {
+  ID: number
+  Name: string
+  HostPort: string
+  ProbeType: string
+  IntervalSec: number
+  SortOrder: number
+  Enabled: boolean
+}
+
+export interface ProbeSkinModel {
+  ID: string
+  Name: string
+  Kind: string
+  DirPath: string
+  SizeBytes: number
+  Active: boolean
+  CreatedAt: string
+}
+
+export interface CustomBrutalPort {
+  id: string
+  name: string
+  enabled: boolean
+  listen_port: number
+  target_addr: string
+  engine?: '' | 'brutal' | 'skyline'
+  strategy?: '' | 'smart_auto' | 'global_pool' | 'active_fair' | 'extreme_auto'
+  rate_mbps?: number
+  cwnd_gain?: number
+  proxy_protocol?: boolean
+}
+
+export interface NodeBrutalConfig {
+  enabled: boolean
+  default_engine?: 'brutal' | 'skyline' | 'auto'
+  strategy?: 'smart_auto' | 'global_pool' | 'active_fair' | 'extreme_auto'
+  auto_protect?: boolean
+  total_rate_mbps: number
+  per_client_max_mbps?: number
+  cwnd_gain: number
+  overbook_pct?: number
+  kernel_profile?: 'standard' | 'extreme'
+  skyline_preset?: 'default' | 'aggressive' | 'high_loss'
+  skyline_redundancy?: boolean
+  custom_ports?: CustomBrutalPort[]
+}
+
+export interface InboundBrutalSpec {
+  enabled: boolean
+  engine?: '' | 'brutal' | 'skyline'
+  strategy?: '' | 'smart_auto' | 'global_pool' | 'active_fair' | 'extreme_auto'
+  rate_mbps?: number
+  cwnd_gain?: number
+}
+
+export interface BrutalInstallTask {
+  task_id?: string
+  engine?: 'brutal' | 'skyline' | string
+  op?: 'install' | 'uninstall' | 'configure' | string
+  profile?: string
+  status: 'idle' | 'running' | 'done' | 'error'
+  stage?: string
+  progress_pct?: number
+  logs?: string[]
+  error?: string
+  started_at?: string
+  finished_at?: string
+}
+
+export interface BrutalPortMetric {
+  key: string
+  kind: 'inbound' | 'custom' | string
+  name: string
+  listen_port: number
+  target_addr?: string
+  engine_requested: string
+  engine_active: 'brutal' | 'skyline' | 'fallback' | string
+  strategy: string
+  active_conns: number
+  active_groups: number
+  target_rate_mbps: number
+  delivery_rate_mbps: number
+  avg_rtt_ms: number
+  min_rtt_ms: number
+  retrans_pct: number
+  fallback_conns: number
+  last_error?: string
+}
+
+export interface BrutalRuntimeSnapshot {
+  strategy: string
+  auto_protect: boolean
+  configured_total_mbps: number
+  effective_pool_mbps: number
+  effective_cwnd_gain: number
+  current_tick_ms?: number
+  total_conns: number
+  active_conns: number
+  active_groups: number
+  demanding_groups?: number
+  app_limited_groups?: number
+  aggregate_delivery_mbps: number
+  avg_rtt_ms: number
+  avg_min_rtt_ms: number
+  avg_retrans_pct: number
+  anti_collapse_count: number
+  guard_state: 'idle' | 'aggressive' | 'protecting' | 'recovering' | string
+  ports: BrutalPortMetric[]
+}
+
+export interface BrutalHostStatus {
+  os: string
+  kernel_version: string
+  kernel_major: number
+  kernel_minor: number
+  virt_type: string
+  is_container: boolean
+  is_root: boolean
+  has_headers: boolean
+  has_btf: boolean
+  default_cc: string
+  available_cc: string[]
+  active_qdisc: string
+  qdisc_is_fq: boolean
+  brutal_supported: boolean
+  brutal_unsupported_reason?: string
+  brutal_loaded: boolean
+  brutal_v2: boolean
+  brutal_version?: string
+  brutal_profile?: 'standard' | 'extreme' | string
+  brutal_min_ack_pct?: number
+  skyline_supported: boolean
+  skyline_unsupported_reason?: string
+  skyline_installed: boolean
+  skyline_active: boolean
+  skyline_preset?: string
+  skyline_redundancy: boolean
+  suggested_rate_mbps?: number
+  suggested_rate_source?: string
+  config?: NodeBrutalConfig
+  active_task?: BrutalInstallTask
+  runtime: BrutalRuntimeSnapshot
+}
+
+export type { ToastAction, ToastFn } from '@shared/apiTypes'
+

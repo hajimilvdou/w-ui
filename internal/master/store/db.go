@@ -1,0 +1,696 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+
+	"w-ui/pkg/memlimit"
+	"w-ui/pkg/protocol"
+)
+
+// Well-known SystemSetting keys.
+const (
+	SettingProbeEnabled          = "probe_enabled" // "false" by default (Pure Proxy Panel mode)
+	SettingProbeDomain           = "probe_domain"
+	SettingPanelDomain           = "panel_domain"
+	SettingAdminPath             = "admin_path"
+	SettingUserPath              = "user_path"
+	SettingIngressMode           = "ingress_mode" // mode_a | mode_c
+	SettingCFToken               = "cf_api_token"
+	SettingProbeSiteTitle        = "probe_site_title"
+	SettingProbeShowBilling      = "probe_show_billing"
+	SettingActiveProbeSkin       = "active_probe_skin" // "" = built-in default
+	SettingProbeTheme            = "probe_builtin_theme"
+	SettingProbeNight            = "probe_builtin_night"
+	SettingPanelTheme            = "panel_builtin_theme"
+	SettingPanelNight            = "panel_builtin_night"
+	SettingFXRatesJSON           = "fx_rates_json"
+	SettingSubGlobalEnabled      = "sub_global_enabled"
+	SettingSubBlockBrowser       = "sub_block_browser"
+	SettingSubSkipValidCAPin     = "sub_skip_valid_ca_pin"
+	SettingSubHardenedSecurity   = "sub_hardened_security"
+	SettingSubBlockQUIC          = "sub_block_quic"
+	SettingSubForceHTTPS         = "sub_force_https"
+	SettingSubIPCertEnabled      = "sub_ip_cert_enabled"
+	SettingSubIPCertIP           = "sub_ip_cert_ip"
+	SettingSubIPCertPEM          = "sub_ip_cert_pem"
+	SettingSubIPKeyPEM           = "sub_ip_key_pem"
+	SettingSubIPCertIssuer       = "sub_ip_cert_issuer"
+	SettingSubIPCertNotAfter     = "sub_ip_cert_not_after"
+	SettingExternalNodeFilter    = "external_node_filter_regex"
+	SettingNeverBanLocalIP       = "security_never_ban_local_ip"
+	SettingLoginMaxAttempts      = "security_login_max_attempts"
+	SettingLoginLockMinutes      = "security_login_lock_minutes"
+	SettingSubRateLimitPerMin    = "security_sub_rate_limit_per_min"
+	SettingLatencyRetentionDays  = "probe_latency_retention_days"
+	SettingTrafficRetentionDays  = "probe_traffic_retention_days"
+	SettingUpdateRepo            = "system_update_repo"
+	SettingUpdateManifestURL     = "system_update_manifest_url"
+	SettingExternalHTTPS         = "cert_external_https_proxy"
+	SettingCertAPIToken          = "cert_api_upload_token"
+	SettingHTTPSAutoStart        = "https_auto_start"
+	SettingHTTPSListenAddr       = "https_listen_addr"
+	SettingProbeDefaultView      = "probe_default_view"
+	SettingProbeDefaultLang      = "probe_default_lang"
+	SettingProbeDefaultSort      = "probe_default_sort"
+	SettingProbeSubtitle         = "probe_subtitle"
+	SettingProbeFaviconURL       = "probe_favicon_url"
+	SettingProbeFooterText       = "probe_footer_text"
+	SettingProbeWSIntervalSec    = "probe_ws_interval_sec"
+	SettingProbeShowSpecs        = "probe_show_specs"
+	SettingProbeShowIPFlags      = "probe_show_ip_flags"
+	SettingProbeShowTraffic      = "probe_show_traffic"
+	SettingProbeShowExpire       = "probe_show_expire"
+	SettingProbeShowCarriers     = "probe_show_carriers"
+	SettingProbeAssetCurrency    = "probe_asset_currency"       // CNY | USD | EUR | HKD
+	SettingProbeAssetPeriod      = "probe_asset_period"         // monthly | yearly | remaining
+	SettingProbeShowRemaining    = "probe_show_remaining_value" // true | false
+	SettingProbeAnnouncement     = "probe_announcement"
+	SettingProbeAccessPassword   = "probe_access_password"
+	SettingMetricsRetentionDays  = "probe_metrics_retention_days"
+	SettingAlertConfigJSON       = "alert_config_json"
+	SettingAdminSessionEpoch     = "security_admin_session_epoch"
+)
+
+// Store wraps the pure-Go SQLite WAL database with separated writer (1 conn) and concurrent read-only pools.
+type Store struct {
+	dbMu   sync.RWMutex
+	db     *gorm.DB
+	readDB *gorm.DB
+	dbPath string
+
+	settingsMu    sync.RWMutex
+	settingsCache map[string]string
+}
+
+func openSQLiteHandles(dbPath string) (writeDB, readDB *gorm.DB, err error) {
+	if dbPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
+			return nil, nil, fmt.Errorf("create db directory: %w", err)
+		}
+	}
+
+	lowRAM := false
+	if totalMem := memlimit.ReadSystemMemTotal(); totalMem > 0 && totalMem <= memlimit.SmallVPSMax {
+		lowRAM = true
+	}
+	writerCacheKB := -4000
+	readerCacheKB := -2000
+	readMaxConns := 4
+	readIdleConns := 2
+	if lowRAM {
+		writerCacheKB = -2000
+		readerCacheKB = -1000
+		readMaxConns = 2
+		readIdleConns = 1
+	}
+
+	dsn := dbPath
+	if dbPath != ":memory:" {
+		dsn = fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(%d)", dbPath, writerCacheKB)
+	}
+
+	wdb, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger:                 logger.Default.LogMode(logger.Silent),
+		SkipDefaultTransaction: true,
+		PrepareStmt:            true,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("open sqlite: %w", err)
+	}
+
+	sqlDB, err := wdb.DB()
+	if err != nil {
+		return nil, nil, fmt.Errorf("get underlying sql.DB: %w", err)
+	}
+
+	// Single writer connection prevents SQLITE_BUSY contention and bounds memory below 10MB.
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	sqlDB.SetConnMaxLifetime(0)
+
+	pragmas := []string{
+		"PRAGMA foreign_keys = ON;",
+		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA synchronous = NORMAL;",
+	}
+	if dbPath != ":memory:" {
+		pragmas = append([]string{"PRAGMA journal_mode = WAL;"}, pragmas...)
+	}
+	for _, p := range pragmas {
+		if err := wdb.Exec(p).Error; err != nil {
+			_ = sqlDB.Close()
+			return nil, nil, fmt.Errorf("apply pragma %q: %w", p, err)
+		}
+	}
+
+	// In file-backed WAL mode, open a dedicated concurrent read-only pool so
+	// probe history/SLA/analytics reads never queue behind periodic telemetry writes.
+	rdb := wdb
+	if dbPath != ":memory:" {
+		readDSN := fmt.Sprintf("%s?_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(%d)", dbPath, readerCacheKB)
+		if openedRead, rerr := gorm.Open(sqlite.Open(readDSN), &gorm.Config{
+			Logger:                 logger.Default.LogMode(logger.Silent),
+			SkipDefaultTransaction: true,
+			PrepareStmt:            true,
+		}); rerr == nil {
+			if rSQL, serr := openedRead.DB(); serr == nil {
+				rSQL.SetMaxOpenConns(readMaxConns)
+				rSQL.SetMaxIdleConns(readIdleConns)
+				rSQL.SetConnMaxLifetime(0)
+				rdb = openedRead
+			}
+		}
+	}
+	return wdb, rdb, nil
+}
+
+// Open initializes a pure-Go SQLite database in WAL mode with separated write and read pools.
+func Open(dbPath string) (*Store, error) {
+	wdb, rdb, err := openSQLiteHandles(dbPath)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Store{
+		db:            wdb,
+		readDB:        rdb,
+		dbPath:        dbPath,
+		settingsCache: make(map[string]string),
+	}
+	if err := s.migrateAndSeed(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	s.reloadSettingsCache()
+	return s, nil
+}
+
+func (s *Store) reloadSettingsCache() {
+	var rows []SystemSetting
+	if err := s.DB().Find(&rows).Error; err != nil {
+		return
+	}
+	fresh := make(map[string]string, len(rows))
+	for _, r := range rows {
+		fresh[r.Key] = r.Value
+	}
+	s.settingsMu.Lock()
+	s.settingsCache = fresh
+	s.settingsMu.Unlock()
+}
+
+// DB exposes the writer *gorm.DB handle.
+func (s *Store) DB() *gorm.DB {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	return s.db
+}
+
+// ReadDB exposes the concurrent read-only *gorm.DB pool (falls back to writer DB for :memory:).
+func (s *Store) ReadDB() *gorm.DB {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
+// DBPath returns the filesystem path of the SQLite database file (or ":memory:").
+func (s *Store) DBPath() string {
+	return s.dbPath
+}
+
+// Close flushes WAL and closes both SQLite pools cleanly.
+func (s *Store) Close() error {
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+	return s.closeLocked()
+}
+
+func (s *Store) closeLocked() error {
+	var firstErr error
+	if s.readDB != nil && s.readDB != s.db {
+		if rSQL, err := s.readDB.DB(); err == nil {
+			if cerr := rSQL.Close(); cerr != nil && firstErr == nil {
+				firstErr = cerr
+			}
+		}
+	}
+	if s.db != nil {
+		if s.dbPath != ":memory:" {
+			_ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE);").Error
+		}
+		if wSQL, err := s.db.DB(); err == nil {
+			if cerr := wSQL.Close(); cerr != nil && firstErr == nil {
+				firstErr = cerr
+			}
+		}
+	}
+	s.readDB = nil
+	s.db = nil
+	return firstErr
+}
+
+// BackupTo writes a consistent hot snapshot of the SQLite database using VACUUM INTO.
+func (s *Store) BackupTo(ctx context.Context, destPath string) error {
+	if s.dbPath == ":memory:" {
+		return errors.New("cannot backup in-memory database with VACUUM INTO")
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o750); err != nil {
+		return fmt.Errorf("create backup directory: %w", err)
+	}
+	_ = os.Remove(destPath)
+	escaped := strings.ReplaceAll(destPath, "'", "''")
+	return s.DB().WithContext(ctx).Exec(fmt.Sprintf("VACUUM INTO '%s';", escaped)).Error
+}
+
+// ValidateBackupFile verifies SQLite file magic, PRAGMA integrity_check, and core W-UI tables.
+func ValidateBackupFile(ctx context.Context, candidatePath string) error {
+	f, err := os.Open(candidatePath)
+	if err != nil {
+		return fmt.Errorf("无法读取备份文件: %w", err)
+	}
+	header := make([]byte, 16)
+	n, rerr := f.Read(header)
+	_ = f.Close()
+	if rerr != nil || n < 16 || string(header) != "SQLite format 3\x00" {
+		return errors.New("无效的 SQLite 数据库文件（文件头不匹配）")
+	}
+
+	dsn := fmt.Sprintf("%s?_pragma=query_only(ON)&_pragma=busy_timeout(3000)", candidatePath)
+	tmpDB, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		return fmt.Errorf("无法打开上传的数据库文件: %w", err)
+	}
+	defer func() {
+		if sqlDB, serr := tmpDB.DB(); serr == nil {
+			_ = sqlDB.Close()
+		}
+	}()
+
+	var integrity string
+	if err := tmpDB.WithContext(ctx).Raw("PRAGMA integrity_check;").Scan(&integrity).Error; err != nil {
+		return fmt.Errorf("数据库完整性校验失败: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(integrity), "ok") {
+		return fmt.Errorf("数据库损坏: %s", integrity)
+	}
+
+	requiredTables := []string{"admin_users", "system_settings", "nodes"}
+	var found []string
+	if err := tmpDB.WithContext(ctx).Raw(
+		"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ?",
+		requiredTables,
+	).Scan(&found).Error; err != nil {
+		return fmt.Errorf("表结构校验失败: %w", err)
+	}
+	if len(found) < len(requiredTables) {
+		return errors.New("上传的 SQLite 文件不是有效的 W-UI 面板备份（缺少核心数据表）")
+	}
+	return nil
+}
+
+// RestoreFromFile validates uploadedPath, creates an automatic pre-restore backup snapshot,
+// atomically replaces the active SQLite database file, reopens pools, migrates schema, and refreshes caches.
+func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir string) (string, error) {
+	if s.dbPath == ":memory:" {
+		return "", errors.New("in-memory database cannot be restored from file")
+	}
+	if err := ValidateBackupFile(ctx, uploadedPath); err != nil {
+		return "", err
+	}
+	if backupDir == "" {
+		backupDir = filepath.Join(filepath.Dir(s.dbPath), "backups")
+	}
+	preBackup := filepath.Join(backupDir, fmt.Sprintf("pre-restore-%s.db", time.Now().UTC().Format("20060102-150405")))
+	if err := s.BackupTo(ctx, preBackup); err != nil {
+		return "", fmt.Errorf("恢复前自动快照失败: %w", err)
+	}
+
+	// Copy uploaded file into a sibling staging path on the same filesystem for atomic rename.
+	stagedPath := s.dbPath + ".restoring"
+	rawBytes, err := os.ReadFile(uploadedPath)
+	if err != nil {
+		return preBackup, fmt.Errorf("读取上传文件失败: %w", err)
+	}
+	if err := os.WriteFile(stagedPath, rawBytes, 0o600); err != nil {
+		return preBackup, fmt.Errorf("写入暂存数据库失败: %w", err)
+	}
+
+	s.dbMu.Lock()
+	defer s.dbMu.Unlock()
+
+	_ = s.closeLocked()
+	_ = os.Remove(s.dbPath + "-wal")
+	_ = os.Remove(s.dbPath + "-shm")
+
+	if err := os.Rename(stagedPath, s.dbPath); err != nil {
+		_ = os.Remove(stagedPath)
+		// Roll back by reopening original file
+		if wdb, rdb, oerr := openSQLiteHandles(s.dbPath); oerr == nil {
+			s.db = wdb
+			s.readDB = rdb
+		}
+		return preBackup, fmt.Errorf("替换数据库文件失败: %w", err)
+	}
+
+	wdb, rdb, err := openSQLiteHandles(s.dbPath)
+	if err != nil {
+		// Roll back to pre-restore snapshot!
+		if rbBytes, rerr := os.ReadFile(preBackup); rerr == nil {
+			_ = os.WriteFile(s.dbPath, rbBytes, 0o600)
+			if rwdb, rrdb, oerr := openSQLiteHandles(s.dbPath); oerr == nil {
+				s.db = rwdb
+				s.readDB = rrdb
+			}
+		}
+		return preBackup, fmt.Errorf("重新加载备份数据库失败（已自动回滚到恢复前快照）: %w", err)
+	}
+	s.db = wdb
+	s.readDB = rdb
+
+	if err := s.migrateAndSeedLocked(); err != nil {
+		return preBackup, fmt.Errorf("数据库架构迁移失败: %w", err)
+	}
+	var rows []SystemSetting
+	if err := s.db.Find(&rows).Error; err == nil {
+		fresh := make(map[string]string, len(rows))
+		for _, r := range rows {
+			fresh[r.Key] = r.Value
+		}
+		s.settingsMu.Lock()
+		s.settingsCache = fresh
+		s.settingsMu.Unlock()
+	}
+	return preBackup, nil
+}
+
+// GetSetting reads a SystemSetting key with a fallback default using the in-memory cache.
+func (s *Store) GetSetting(ctx context.Context, key, fallback string) string {
+	s.settingsMu.RLock()
+	if v, ok := s.settingsCache[key]; ok {
+		s.settingsMu.RUnlock()
+		return v
+	}
+	s.settingsMu.RUnlock()
+
+	var row SystemSetting
+	if err := s.ReadDB().WithContext(ctx).First(&row, "key = ?", key).Error; err != nil {
+		return fallback
+	}
+	s.settingsMu.Lock()
+	s.settingsCache[key] = row.Value
+	s.settingsMu.Unlock()
+	return row.Value
+}
+
+// SetSetting upserts a SystemSetting key-value pair and updates the in-memory cache atomically.
+func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	row := SystemSetting{Key: key, Value: value, UpdatedAt: time.Now().UTC()}
+	if err := s.DB().WithContext(ctx).Save(&row).Error; err != nil {
+		return err
+	}
+	s.settingsMu.Lock()
+	s.settingsCache[key] = value
+	s.settingsMu.Unlock()
+	return nil
+}
+
+// IsProbeEnabled reports whether the optional public probe & carrier latency module is enabled.
+// Defaults to false (Pure Proxy Panel mode) until explicitly turned on in Settings or installer.
+func (s *Store) IsProbeEnabled(ctx context.Context) bool {
+	return strings.EqualFold(strings.TrimSpace(s.GetSetting(ctx, SettingProbeEnabled, "false")), "true")
+}
+
+// PruneOldLatencyLogs deletes latency samples older than retention to keep SQLite compact.
+func (s *Store) PruneOldLatencyLogs(ctx context.Context, retention time.Duration) (int64, error) {
+	cutoff := time.Now().UTC().Add(-retention)
+	res := s.DB().WithContext(ctx).Where("sampled_at < ?", cutoff).Delete(&NodeLatencyLog{})
+	return res.RowsAffected, res.Error
+}
+
+// PruneOldMetricsHistory deletes 1-minute hardware history points older than retention.
+func (s *Store) PruneOldMetricsHistory(ctx context.Context, retention time.Duration) (int64, error) {
+	cutoff := time.Now().UTC().Add(-retention)
+	res := s.DB().WithContext(ctx).Where("sampled_at < ?", cutoff).Delete(&NodeMetricsHistory{})
+	return res.RowsAffected, res.Error
+}
+
+// PruneOldAlertEvents deletes alert notification logs older than retention.
+func (s *Store) PruneOldAlertEvents(ctx context.Context, retention time.Duration) (int64, error) {
+	cutoff := time.Now().UTC().Add(-retention)
+	res := s.DB().WithContext(ctx).Where("created_at < ?", cutoff).Delete(&AlertEvent{})
+	return res.RowsAffected, res.Error
+}
+
+// PruneOldAuditLogs deletes audit log entries older than retention and caps total row count.
+func (s *Store) PruneOldAuditLogs(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
+	cutoff := time.Now().UTC().Add(-retention)
+	res := s.DB().WithContext(ctx).Where("created_at < ?", cutoff).Delete(&AuditLog{})
+	deleted := res.RowsAffected
+	if res.Error != nil {
+		return deleted, res.Error
+	}
+	if maxRows > 0 {
+		var total int64
+		_ = s.DB().WithContext(ctx).Model(&AuditLog{}).Count(&total).Error
+		if total > int64(maxRows) {
+			excess := total - int64(maxRows)
+			sub := s.DB().WithContext(ctx).Model(&AuditLog{}).Select("id").Order("id asc").Limit(int(excess))
+			r2 := s.DB().WithContext(ctx).Where("id IN (?)", sub).Delete(&AuditLog{})
+			deleted += r2.RowsAffected
+		}
+	}
+	return deleted, nil
+}
+
+func (s *Store) migrateAndSeed() error {
+	return s.migrateAndSeedLocked()
+}
+
+func (s *Store) migrateAndSeedLocked() error {
+	models := []any{
+		&AdminUser{},
+		&SystemSetting{},
+		&ProbeSkin{},
+		&SubTemplate{},
+		&Plan{},
+		&User{},
+		&Node{},
+		&Inbound{},
+		&ChainRoute{},
+		&ExternalSub{},
+		&TrafficDaily{},
+		&NodeTrafficDaily{},
+		&AgentReportState{},
+		&ProbeTarget{},
+		&NodeLatencyLog{},
+		&NodeMetricsHistory{},
+		&AlertEvent{},
+		&AuditLog{},
+		&DNSProvider{},
+		&ManagedCertificate{},
+	}
+	if err := s.db.AutoMigrate(models...); err != nil {
+		return fmt.Errorf("auto-migrate schema: %w", err)
+	}
+
+	// Seed default settings once without overwriting existing values.
+	adminRand, err := protocol.GenerateSecureToken(6)
+	if err != nil {
+		return err
+	}
+	userRand, err := protocol.GenerateSecureToken(6)
+	if err != nil {
+		return err
+	}
+	certAPITok, err := protocol.GenerateSecureToken(18)
+	if err != nil {
+		return err
+	}
+
+	defaults := map[string]string{
+		SettingProbeEnabled:         "false", // Default off: Pure Proxy Panel mode; toggle on anytime in Settings or installer
+		SettingProbeDomain:          "",
+		SettingPanelDomain:          "",
+		SettingUpdateRepo:           "hajimilvdou/w-ui",
+		SettingAdminPath:            "/w-" + adminRand,
+		SettingUserPath:             "/u-" + userRand,
+		SettingIngressMode:          "mode_a",
+		SettingExternalHTTPS:        "false",
+		SettingCertAPIToken:         "wui_cert_" + certAPITok,
+		SettingHTTPSAutoStart:       "false",
+		SettingHTTPSListenAddr:      ":443",
+		SettingProbeSiteTitle:       "Server Monitor", // Zero proxy/W-UI keywords
+		SettingProbeShowBilling:     "false",          // Safe default; admin can toggle on
+		SettingActiveProbeSkin:      "",
+		SettingProbeTheme:           "classic",
+		SettingProbeNight:           "true",
+		SettingProbeDefaultView:     "grid",
+		SettingProbeDefaultLang:     "zh",
+		SettingProbeDefaultSort:     "default",
+		SettingProbeSubtitle:        "",
+		SettingProbeFaviconURL:      "",
+		SettingProbeFooterText:      "",
+		SettingProbeWSIntervalSec:   "2",
+		SettingProbeShowSpecs:       "true",
+		SettingProbeShowIPFlags:     "true",
+		SettingProbeShowTraffic:     "true",
+		SettingProbeShowExpire:      "true",
+		SettingProbeShowCarriers:    "true",
+		SettingProbeAssetCurrency:   "CNY",
+		SettingProbeAssetPeriod:     "monthly",
+		SettingProbeShowRemaining:   "true",
+		SettingProbeAnnouncement:    "",
+		SettingProbeAccessPassword:  "",
+		SettingMetricsRetentionDays: "7",
+		SettingAlertConfigJSON:      "{}",
+		SettingPanelTheme:           "classic",
+		SettingPanelNight:           "false",
+		SettingSubGlobalEnabled:     "true",
+		SettingSubBlockBrowser:      "false",
+		SettingSubSkipValidCAPin:    "true", // Prevent Let's Encrypt 90-day renewal breakage
+		SettingSubHardenedSecurity:  "true", // Zero-DNS-leak encrypted DoH + sniffer + proxy-tunneled rulesets
+		SettingSubBlockQUIC:         "true", // Block UDP/443 QUIC to prevent plaintext SNI leak & force TCP proxy tunnel
+		SettingSubForceHTTPS:        "false", // Opt-in strict HTTPS-only subscription delivery once panel TLS is enabled
+		SettingExternalNodeFilter:   "剩余|流量|到期|订阅|时间|重置",
+		SettingNeverBanLocalIP:      "true", // Prevent proxy/docker lockout
+		SettingLoginMaxAttempts:     "5",
+		SettingLoginLockMinutes:     "15",
+		SettingSubRateLimitPerMin:   "60",
+		SettingLatencyRetentionDays: "7",
+		SettingTrafficRetentionDays: "90",
+		SettingFXRatesJSON:          `{"CNY":1.0,"USD":7.25,"EUR":7.85,"GBP":9.20,"HKD":0.93,"JPY":0.048,"TWD":0.225,"SGD":5.40,"AUD":4.75,"CAD":5.20}`,
+	}
+	for k, v := range defaults {
+		var count int64
+		s.db.Model(&SystemSetting{}).Where("key = ?", k).Count(&count)
+		if count == 0 {
+			if err := s.db.Create(&SystemSetting{Key: k, Value: v}).Error; err != nil {
+				return fmt.Errorf("seed setting %s: %w", k, err)
+			}
+		}
+	}
+
+	// Seed 3 built-in visual subscription templates (zero generic emoji).
+	if err := s.seedBuiltinTemplates(); err != nil {
+		return err
+	}
+
+	// Seed default 6-carrier probe targets matching the reference probe layout.
+	if err := s.seedDefaultProbeTargets(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+type builtinGroupSpec struct {
+	Name          string   `json:"name"`
+	Type          string   `json:"type"` // select | url-test | fallback | load-balance
+	IncludeAll    bool     `json:"include_all"`
+	Filter        string   `json:"filter,omitempty"`
+	ExcludeFilter string   `json:"exclude_filter,omitempty"`
+	IncludeType   string   `json:"include_type,omitempty"`
+	Proxies       []string `json:"proxies,omitempty"`
+	URL           string   `json:"url,omitempty"`
+	Interval      int      `json:"interval,omitempty"`
+	Tolerance     int      `json:"tolerance,omitempty"`
+}
+
+func (s *Store) seedBuiltinTemplates() error {
+	var count int64
+	s.db.Model(&SubTemplate{}).Count(&count)
+	if count > 0 {
+		return nil
+	}
+
+	toJSON := func(groups []builtinGroupSpec) string {
+		b, _ := json.Marshal(groups)
+		return string(b)
+	}
+
+	builtins := []SubTemplate{
+		{
+			Name:         "MetaCubeX 官方二进制分流",
+			ClientFamily: "clash",
+			RuleSource:   "metacubex_official",
+			CDNMirror:    "fastly_jsdelivr",
+			IsBuiltin:    true,
+			UserVisible:  true,
+			GroupsSpecJSON: toJSON([]builtinGroupSpec{
+				{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"自动选择", "DIRECT"}},
+				{Name: "自动选择", Type: "url-test", IncludeAll: true, ExcludeFilter: "测试|过期|到期", URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
+				{Name: "AI 服务", Type: "select", IncludeAll: true, Proxies: []string{"节点选择", "自动选择"}},
+				{Name: "流媒体", Type: "select", IncludeAll: true, Proxies: []string{"节点选择", "自动选择"}},
+				{Name: "Telegram", Type: "select", IncludeAll: true, Proxies: []string{"节点选择", "自动选择"}},
+			}),
+		},
+		{
+			Name:         "Blackmatrix7 AI 与流媒体精细",
+			ClientFamily: "clash",
+			RuleSource:   "blackmatrix7",
+			CDNMirror:    "fastly_jsdelivr",
+			IsBuiltin:    true,
+			UserVisible:  true,
+			GroupsSpecJSON: toJSON([]builtinGroupSpec{
+				{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"自动选择", "香港节点", "日本节点", "美国节点", "新加坡节点"}},
+				{Name: "自动选择", Type: "url-test", IncludeAll: true, ExcludeFilter: "测试|过期|到期", URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
+				{Name: "AI 服务专用", Type: "select", Proxies: []string{"美国节点", "日本节点", "新加坡节点", "节点选择"}},
+				{Name: "流媒体平台", Type: "select", Proxies: []string{"香港节点", "日本节点", "美国节点", "节点选择"}},
+				{Name: "Telegram", Type: "select", Proxies: []string{"新加坡节点", "香港节点", "节点选择"}},
+				{Name: "香港节点", Type: "url-test", IncludeAll: true, Filter: "香港|HK|Hong Kong", URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
+				{Name: "日本节点", Type: "url-test", IncludeAll: true, Filter: "日本|JP|大阪|东京|Japan", URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
+				{Name: "美国节点", Type: "url-test", IncludeAll: true, Filter: "美国|US|LA|洛杉矶|VMISS|America", URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
+				{Name: "新加坡节点", Type: "url-test", IncludeAll: true, Filter: "新加坡|SG|Singapore", URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
+			}),
+		},
+		{
+			Name:         "Loyalsoldier 经典自动优选",
+			ClientFamily: "clash",
+			RuleSource:   "loyalsoldier",
+			CDNMirror:    "fastly_jsdelivr",
+			IsBuiltin:    true,
+			UserVisible:  true,
+			GroupsSpecJSON: toJSON([]builtinGroupSpec{
+				{Name: "全自动优选", Type: "url-test", IncludeAll: true, ExcludeFilter: "测试|过期|到期", URL: "https://cp.cloudflare.com/generate_204", Interval: 180, Tolerance: 30},
+				{Name: "故障备用", Type: "fallback", IncludeAll: true, ExcludeFilter: "测试|过期|到期", URL: "https://cp.cloudflare.com/generate_204", Interval: 300},
+				{Name: "Telegram", Type: "select", IncludeAll: true, Proxies: []string{"全自动优选", "故障备用"}},
+			}),
+		},
+	}
+
+	return s.db.Create(&builtins).Error
+}
+
+func (s *Store) seedDefaultProbeTargets() error {
+	var count int64
+	s.db.Model(&ProbeTarget{}).Count(&count)
+	if count > 0 {
+		return nil
+	}
+	targets := []ProbeTarget{
+		{Name: "广东电信", HostPort: "gd-ct-dualstack.ip.zstaticcdn.com:443", ProbeType: "tcping", IntervalSec: 30, SortOrder: 1, Enabled: true},
+		{Name: "广东联通", HostPort: "gd-cu-dualstack.ip.zstaticcdn.com:443", ProbeType: "tcping", IntervalSec: 30, SortOrder: 2, Enabled: true},
+		{Name: "广东移动", HostPort: "gd-cm-dualstack.ip.zstaticcdn.com:443", ProbeType: "tcping", IntervalSec: 30, SortOrder: 3, Enabled: true},
+		{Name: "阿里华东", HostPort: "223.5.5.5:443", ProbeType: "tcping", IntervalSec: 30, SortOrder: 4, Enabled: true},
+		{Name: "腾讯华南", HostPort: "119.29.29.29:443", ProbeType: "tcping", IntervalSec: 30, SortOrder: 5, Enabled: true},
+		{Name: "BGP 综合", HostPort: "ip.zstaticcdn.com:443", ProbeType: "tcping", IntervalSec: 30, SortOrder: 6, Enabled: true},
+	}
+	return s.db.Create(&targets).Error
+}

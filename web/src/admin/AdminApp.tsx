@@ -1,0 +1,742 @@
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Activity,
+  ArrowRight,
+  FileCode2,
+  GitFork,
+  Layers,
+  LogOut,
+  Moon,
+  Package,
+  Radio,
+  Search,
+  Server,
+  Settings,
+  ShieldCheck,
+  Sun,
+  Users,
+  X,
+} from 'lucide-react'
+import { apiFetch } from '@shared/format'
+import { DroolCatIcon, SmilingCatLogo } from '@shared/CatArt'
+import { CatgirlAvatar } from '@shared/CatgirlGuide'
+import { ConfirmProvider } from '@shared/ConfirmDialog'
+import { DashboardSkeleton } from '@shared/PageSkeleton'
+import { SkinPicker, SkinSvgFilters } from '@shared/SkinPicker'
+import { StatusTooltipHost } from '@shared/StatusBlocks'
+import { clearSwrCache, fetchSwr, prefetchSwr } from '@shared/swrCache'
+import { ToastStack, useToastStack } from '@shared/ToastStack'
+import {
+  applyDocumentSkin,
+  loadStoredSkin,
+  normalizeSkinID,
+  saveStoredSkin,
+  SkinID,
+  usePolarSpotlight,
+} from '@shared/themes'
+import { AdminAuthStatus, InboundModel } from './types'
+import { CommandPalette, CommandPaletteTarget } from './components/CommandPalette'
+import type { SettingsSubTab } from './pages/SettingsPage'
+
+type NavID = 'traffic' | 'detail' | 'nodes' | 'users' | 'servers' | 'plans' | 'certs' | 'chains' | 'templates' | 'settings'
+
+// A1 + Plan A: Shared chunk loaders power both React.lazy(), hover preloading, and post-login idle warmup.
+const CHUNK_LOADERS = {
+  traffic: () => import('./pages/TrafficInfoPage').then((m) => ({ default: m.TrafficInfoPage })),
+  detail: () => import('./pages/TrafficDetailPage').then((m) => ({ default: m.TrafficDetailPage })),
+  nodes: () => import('./pages/NodesPage').then((m) => ({ default: m.NodesPage })),
+  users: () => import('./pages/UsersPage').then((m) => ({ default: m.UsersPage })),
+  servers: () => import('./pages/ServersPage').then((m) => ({ default: m.ServersPage })),
+  chains: () => import('./pages/ChainsPage').then((m) => ({ default: m.ChainsPage })),
+  plans: () => import('./pages/PlansPage').then((m) => ({ default: m.PlansPage })),
+  certs: () => import('./pages/CertificatesPage').then((m) => ({ default: m.CertificatesPage })),
+  templates: () => import('./pages/TemplatesPage').then((m) => ({ default: m.TemplatesPage })),
+  settings: () => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+  drool: () => import('./pages/DroolModePage').then((m) => ({ default: m.DroolModePage })),
+} as const
+
+const TrafficInfoPage = lazy(CHUNK_LOADERS.traffic)
+const TrafficDetailPage = lazy(CHUNK_LOADERS.detail)
+const NodesPage = lazy(CHUNK_LOADERS.nodes)
+const UsersPage = lazy(CHUNK_LOADERS.users)
+const ServersPage = lazy(CHUNK_LOADERS.servers)
+const ChainsPage = lazy(CHUNK_LOADERS.chains)
+const PlansPage = lazy(CHUNK_LOADERS.plans)
+const CertificatesPage = lazy(CHUNK_LOADERS.certs)
+const TemplatesPage = lazy(CHUNK_LOADERS.templates)
+const SettingsPage = lazy(CHUNK_LOADERS.settings)
+const DroolModePage = lazy(CHUNK_LOADERS.drool)
+
+const NAV_PREFETCH_APIS: Record<NavID | 'drool', string[]> = {
+  traffic: ['./api/analytics/dashboard?range=month'],
+  detail: [],
+  nodes: ['./api/nodes', './api/inbounds', './api/external-subs'],
+  servers: ['./api/nodes'],
+  users: ['./api/users', './api/plans'],
+  plans: ['./api/plans', './api/templates', './api/plans/catalog'],
+  certs: ['./api/certs', './api/dns-providers', './api/settings'],
+  chains: ['./api/chains', './api/nodes', './api/inbounds'],
+  templates: ['./api/templates', './api/templates/rule-sources'],
+  settings: ['./api/settings', './api/probe-skins', './api/probe-targets', './api/system/version'],
+  drool: ['./api/nodes', './api/inbounds', './api/templates', './api/plans', './api/chains', './api/external-subs'],
+}
+
+const preloadedChunks = new Set<string>()
+function preloadChunkOnly(target: NavID | 'drool') {
+  if (preloadedChunks.has(target)) return
+  preloadedChunks.add(target)
+  CHUNK_LOADERS[target]().catch(() => {
+    preloadedChunks.delete(target)
+  })
+}
+
+function preloadRoute(target: NavID | 'drool') {
+  preloadChunkOnly(target)
+  const apis = NAV_PREFETCH_APIS[target]
+  if (apis && apis.length > 0) {
+    prefetchSwr(apis)
+  }
+}
+
+const ALL_ROUTE_KEYS: (NavID | 'drool')[] = [
+  'users',
+  'nodes',
+  'servers',
+  'plans',
+  'settings',
+  'traffic',
+  'detail',
+  'certs',
+  'chains',
+  'templates',
+  'drool',
+]
+
+const VALID_NAVS = new Set<NavID>([
+  'traffic',
+  'detail',
+  'nodes',
+  'users',
+  'servers',
+  'plans',
+  'certs',
+  'chains',
+  'templates',
+  'settings',
+])
+
+const VALID_SETTINGS_TABS = new Set<SettingsSubTab>([
+  'probe',
+  'skins',
+  'alerts',
+  'security',
+  'sub',
+  'backup',
+  'update',
+])
+
+function parseAdminHash(): { nav: NavID; settingsTab: SettingsSubTab; drool: boolean } {
+  const raw = window.location.hash.replace(/^#\/?/, '').trim()
+  if (!raw) return { nav: 'traffic', settingsTab: 'probe', drool: false }
+  if (raw === 'drool') return { nav: 'traffic', settingsTab: 'probe', drool: true }
+  const [head, sub] = raw.split('/')
+  if (head === 'settings') {
+    const st: SettingsSubTab = VALID_SETTINGS_TABS.has(sub as SettingsSubTab) ? (sub as SettingsSubTab) : 'probe'
+    return { nav: 'settings', settingsTab: st, drool: false }
+  }
+  if (VALID_NAVS.has(head as NavID)) {
+    return { nav: head as NavID, settingsTab: 'probe', drool: false }
+  }
+  return { nav: 'traffic', settingsTab: 'probe', drool: false }
+}
+
+function buildAdminHash(nav: NavID, settingsTab: SettingsSubTab, drool: boolean): string {
+  if (drool) return '#drool'
+  if (nav === 'settings' && settingsTab !== 'probe') return `#settings/${settingsTab}`
+  return `#${nav}`
+}
+
+const NAV_ITEMS: { id: NavID; label: string; icon: React.ReactNode }[] = [
+  { id: 'traffic', label: '流量信息', icon: <Activity className="w-3.5 h-3.5" /> },
+  { id: 'detail', label: '流量明细', icon: <Layers className="w-3.5 h-3.5" /> },
+  { id: 'nodes', label: '节点管理', icon: <Radio className="w-3.5 h-3.5" /> },
+  { id: 'servers', label: '服务管理', icon: <Server className="w-3.5 h-3.5" /> },
+  { id: 'users', label: '用户管理', icon: <Users className="w-3.5 h-3.5" /> },
+  { id: 'plans', label: '套餐管理', icon: <Package className="w-3.5 h-3.5" /> },
+  { id: 'certs', label: '证书管理', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
+  { id: 'chains', label: '转发管理', icon: <GitFork className="w-3.5 h-3.5" /> },
+  { id: 'templates', label: '模板管理', icon: <FileCode2 className="w-3.5 h-3.5" /> },
+  { id: 'settings', label: '系统设置', icon: <Settings className="w-3.5 h-3.5" /> },
+]
+
+const PageFallback: React.FC = () => <DashboardSkeleton />
+
+export const AdminApp: React.FC = () => {
+  const initialPref = useMemo(() => {
+    let legacyDark = false
+    try {
+      legacyDark = localStorage.getItem('wui_meow_theme') === 'dark'
+    } catch {
+      // ignore storage errors in private browsing
+    }
+    return loadStoredSkin('panel', 'classic', legacyDark)
+  }, [])
+  const initialRoute = useMemo(() => parseAdminHash(), [])
+
+  const [skin, setSkin] = useState<SkinID>(initialPref.theme)
+  const [dark, setDark] = useState<boolean>(initialPref.night)
+  const [skinCustomized, setSkinCustomized] = useState<boolean>(initialPref.customized)
+  const [auth, setAuth] = useState<AdminAuthStatus | null>(null)
+  const [nav, setNav] = useState<NavID>(initialRoute.nav)
+  const [settingsTab, setSettingsTab] = useState<SettingsSubTab>(initialRoute.settingsTab)
+  const [droolMode, setDroolMode] = useState(initialRoute.drool)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [inboundCount, setInboundCount] = useState<number | null>(null)
+  const [bannerDismissed, setBannerDismissed] = useState(false)
+  const { items: toastItems, notify, dismiss: dismissToast } = useToastStack()
+
+  const navRef = useRef<HTMLElement | null>(null)
+  const [gooeyRect, setGooeyRect] = useState<{ left: number; width: number }>({ left: 0, width: 0 })
+
+  // Auth / First-run setup form
+  const [username, setUsername] = useState('admin')
+  const [password, setPassword] = useState('')
+  const [authErr, setAuthErr] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  usePolarSpotlight(skin === 'polar-glass')
+
+  // Bidirectional URL Hash synchronization (A4)
+  useEffect(() => {
+    const syncFromHash = () => {
+      const parsed = parseAdminHash()
+      setNav(parsed.nav)
+      setSettingsTab(parsed.settingsTab)
+      setDroolMode(parsed.drool)
+    }
+    window.addEventListener('hashchange', syncFromHash)
+    return () => window.removeEventListener('hashchange', syncFromHash)
+  }, [])
+
+  useEffect(() => {
+    if (!auth?.authed) return
+    const targetHash = buildAdminHash(nav, settingsTab, droolMode)
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, '', targetHash)
+    }
+  }, [nav, settingsTab, droolMode, auth?.authed])
+
+  // U4: Global Ctrl+K / Cmd+K shortcut for Command Palette
+  useEffect(() => {
+    if (!auth?.authed) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPaletteOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [auth?.authed])
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setDroolMode(false)
+      setPaletteOpen(false)
+      setAuth((prev) => (prev && prev.authed ? { ...prev, authed: false, username: '' } : prev))
+      setAuthErr('登录会话已失效，请重新登录')
+    }
+    window.addEventListener('wui:unauthorized', onUnauthorized)
+    return () => window.removeEventListener('wui:unauthorized', onUnauthorized)
+  }, [])
+
+  useEffect(() => {
+    applyDocumentSkin(skin, dark)
+    try {
+      localStorage.setItem('wui_meow_theme', dark ? 'dark' : 'light')
+    } catch {
+      // ignore storage errors
+    }
+  }, [skin, dark])
+
+  // Sync liquid-latte gooey metaball pill indicator behind active nav tab.
+  useEffect(() => {
+    if (skin !== 'liquid-latte' || droolMode) {
+      setGooeyRect({ left: 0, width: 0 })
+      return
+    }
+    const updatePill = () => {
+      const el = navRef.current
+      if (!el) return
+      const activeBtn = el.querySelector('[data-nav-active="true"]') as HTMLElement | null
+      if (!activeBtn) {
+        setGooeyRect({ left: 0, width: 0 })
+        return
+      }
+      setGooeyRect({ left: activeBtn.offsetLeft, width: activeBtn.offsetWidth })
+    }
+    updatePill()
+    const raf = window.requestAnimationFrame(updatePill)
+    window.addEventListener('resize', updatePill)
+    return () => {
+      window.cancelAnimationFrame(raf)
+      window.removeEventListener('resize', updatePill)
+    }
+  }, [skin, nav, droolMode, auth?.authed])
+
+  const handleSelectSkin = useCallback(
+    (nextSkin: SkinID, nextNight?: boolean) => {
+      const targetNight = typeof nextNight === 'boolean' ? nextNight : dark
+      setSkin(nextSkin)
+      setDark(targetNight)
+      setSkinCustomized(true)
+      saveStoredSkin('panel', nextSkin, targetNight, true)
+    },
+    [dark]
+  )
+
+  const handleToggleNight = useCallback(() => {
+    setDark((prev) => {
+      const next = !prev
+      setSkinCustomized(true)
+      saveStoredSkin('panel', skin, next, true)
+      return next
+    })
+  }, [skin])
+
+  const handleCommandNavigate = useCallback((target: CommandPaletteTarget) => {
+    if (target.drool) {
+      preloadRoute('drool')
+      setDroolMode(true)
+      return
+    }
+    const nextNav = VALID_NAVS.has(target.nav as NavID) ? (target.nav as NavID) : null
+    if (nextNav) preloadRoute(nextNav)
+    setDroolMode(false)
+    if (nextNav) setNav(nextNav)
+    if (target.settingsTab && VALID_SETTINGS_TABS.has(target.settingsTab as SettingsSubTab)) {
+      setSettingsTab(target.settingsTab as SettingsSubTab)
+    }
+  }, [])
+
+  const checkAuth = async () => {
+    try {
+      const st = await apiFetch<AdminAuthStatus>('./api/auth/status')
+      setAuth(st)
+      if (!skinCustomized) {
+        if (st?.panel_theme) setSkin(normalizeSkinID(st.panel_theme))
+        if (typeof st?.panel_night === 'boolean') setDark(st.panel_night)
+      }
+    } catch {
+      setAuth({ initialized: true, authed: false, username: '' })
+    }
+  }
+
+  const refreshInboundCount = useCallback(async () => {
+    try {
+      const list = await fetchSwr<InboundModel[]>('./api/inbounds')
+      setInboundCount(Array.isArray(list) ? list.length : 0)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  useEffect(() => {
+    checkAuth()
+  }, [])
+
+  useEffect(() => {
+    if (!auth?.authed) return
+    refreshInboundCount()
+    // Silently warm all remaining lazy JS page chunks after initial screen mounts
+    // so the very first click on any nav tab transitions immediately with zero chunk-fetch stall.
+    let cancelled = false
+    const startWarmup = () => {
+      if (cancelled) return
+      ALL_ROUTE_KEYS.forEach((key, idx) => {
+        window.setTimeout(() => {
+          if (!cancelled) preloadChunkOnly(key)
+        }, idx * 40)
+      })
+    }
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(startWarmup, { timeout: 350 })
+      return () => {
+        cancelled = true
+        win.cancelIdleCallback?.(id)
+      }
+    }
+    const tid = window.setTimeout(startWarmup, 180)
+    return () => {
+      cancelled = true
+      window.clearTimeout(tid)
+    }
+  }, [auth?.authed, refreshInboundCount])
+
+  const submitAuth = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!auth) return
+    setAuthErr('')
+    setSubmitting(true)
+    try {
+      const ep = auth.initialized ? './api/auth/login' : './api/auth/setup'
+      const res = await apiFetch(ep, {
+        method: 'POST',
+        body: JSON.stringify({ username: username.trim(), password }),
+      })
+      clearSwrCache()
+      setAuth({ initialized: true, authed: true, username: res.username || username })
+      setPassword('')
+    } catch (err: any) {
+      setAuthErr(err.message || '认证失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const logout = async () => {
+    await apiFetch('./api/auth/logout', { method: 'POST' }).catch(() => {})
+    clearSwrCache()
+    setDroolMode(false)
+    setPaletteOpen(false)
+    setAuth((prev) => (prev ? { ...prev, authed: false, username: '' } : prev))
+  }
+
+  const themeClass = skin === 'classic' ? (dark ? 'theme-meow-dark' : 'theme-meow-light') : ''
+
+  if (!auth) {
+    return (
+      <div
+        className={`${themeClass} m-app flex items-center justify-center`}
+        data-panel-theme={skin}
+        data-night={dark ? 'true' : 'false'}
+      >
+        <div className="text-xs m-muted">正在加载 W-UI 控制台...</div>
+      </div>
+    )
+  }
+
+  if (!auth.authed) {
+    return (
+      <div
+        className={`${themeClass} m-app flex items-center justify-center p-4`}
+        data-panel-theme={skin}
+        data-night={dark ? 'true' : 'false'}
+      >
+        <SkinSvgFilters />
+        <div className="m-card skin-header-card w-full max-w-sm p-7 space-y-5 relative">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <SmilingCatLogo size={32} />
+              <div>
+                <div className="text-base font-bold tracking-tight">W-UI</div>
+                <div className="text-[11px] m-muted">
+                  {auth.initialized ? '管理员安全登录' : '首次启动初始化管理员账号'}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <SkinPicker
+                theme={skin}
+                night={dark}
+                onSelectTheme={(id) => handleSelectSkin(id)}
+                onToggleNight={handleToggleNight}
+                variant="panel"
+              />
+              <button
+                type="button"
+                onClick={handleToggleNight}
+                data-night-toggle="true"
+                className="p-2 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer"
+                title="切换浅色/深色模式"
+              >
+                {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          <form onSubmit={submitAuth} className="space-y-3.5 text-xs">
+            <div>
+              <label className="block m-muted mb-1">管理员用户名</label>
+              <input
+                className="m-input w-full"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                required
+                autoFocus
+              />
+            </div>
+            <div>
+              <label className="block m-muted mb-1">
+                {auth.initialized ? '密码' : '设置登录密码 (至少 6 位)'}
+              </label>
+              <input
+                type="password"
+                className="m-input w-full"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                minLength={auth.initialized ? 1 : 6}
+              />
+            </div>
+            {authErr && <div className="text-red-500 text-xs">{authErr}</div>}
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full py-2.5 rounded-xl m-cocoa font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {submitting ? '请稍候...' : auth.initialized ? '登录控制台' : '完成初始化并进入 W-UI'}
+            </button>
+          </form>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <ConfirmProvider>
+      <div
+        className={`${themeClass} m-app pb-10`}
+        data-panel-theme={skin}
+        data-night={dark ? 'true' : 'false'}
+      >
+        <SkinSvgFilters />
+        <StatusTooltipHost />
+        {/* Top Floating Pill Navigation Bar */}
+        <header className="sticky top-0 z-40 pt-3 px-4 sm:px-6">
+          <div className="max-w-[1680px] mx-auto m-card skin-header-card px-3.5 2xl:px-4 py-2.5 flex items-center justify-between gap-2 2xl:gap-3">
+            {/* Left Brand + Prominent Drool Mode Entry Pill */}
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onMouseEnter={() => preloadRoute('traffic')}
+                onFocus={() => preloadRoute('traffic')}
+                onClick={() => {
+                  setDroolMode(false)
+                  setNav('traffic')
+                }}
+                className="flex items-center gap-1.5 cursor-pointer"
+              >
+                <SmilingCatLogo size={26} />
+                <span className="text-[15px] font-bold tracking-tight">W-UI</span>
+              </button>
+
+              <button
+                type="button"
+                onMouseEnter={() => preloadRoute('drool')}
+                onFocus={() => preloadRoute('drool')}
+                onClick={() => setDroolMode((v) => !v)}
+                data-drool-mode-toggle="true"
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap transition-opacity shadow-sm border cursor-pointer ${
+                  droolMode
+                    ? 'skin-btn-rose border-transparent'
+                    : 'm-rose-pill border-transparent hover:opacity-90'
+                }`}
+                title="一键进入新手流口水傻瓜引导模式"
+              >
+                <DroolCatIcon size={17} />
+                <span>流口水模式</span>
+              </button>
+            </div>
+
+            {/* Center Nav Pills */}
+            <nav
+              ref={navRef}
+              className={`relative flex items-center gap-0.5 2xl:gap-1 overflow-x-auto no-scrollbar py-0.5 ${
+                skin === 'liquid-latte' && !droolMode && gooeyRect.width > 0 ? 'skin-nav-has-gooey' : ''
+              }`}
+            >
+              {skin === 'liquid-latte' && !droolMode && gooeyRect.width > 0 && (
+                <div className="skin-gooey-layer" aria-hidden="true">
+                  <div
+                    className="skin-gooey-trail"
+                    style={{ transform: `translateX(${gooeyRect.left}px)`, width: `${gooeyRect.width}px` }}
+                  />
+                  <div
+                    className="skin-gooey-pill"
+                    style={{ transform: `translateX(${gooeyRect.left}px)`, width: `${gooeyRect.width}px` }}
+                  />
+                </div>
+              )}
+              {NAV_ITEMS.map((item) => {
+                const active = !droolMode && nav === item.id
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-nav-id={item.id}
+                    data-nav-active={active ? 'true' : undefined}
+                    onMouseEnter={() => preloadRoute(item.id)}
+                    onFocus={() => preloadRoute(item.id)}
+                    onClick={() => {
+                      setDroolMode(false)
+                      setNav(item.id)
+                    }}
+                    className={`relative z-10 inline-flex items-center gap-1 2xl:gap-1.5 px-2.5 2xl:px-3 py-1.5 rounded-full text-[12.5px] 2xl:text-[13px] font-medium whitespace-nowrap transition cursor-pointer ${
+                      active ? 'm-cocoa shadow-sm skin-nav-active' : 'm-muted hover:opacity-80'
+                    }`}
+                  >
+                    {item.icon}
+                    {item.label}
+                  </button>
+                )
+              })}
+            </nav>
+
+            {/* Right Quick Search (Ctrl+K) + Skin Picker + Night Toggle + Admin Pill + Logout */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-command-palette-trigger="true"
+                onClick={() => setPaletteOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full m-subtle m-muted hover:opacity-85 cursor-pointer text-[11px] font-mono"
+                title="全局快捷搜索跳转 (Ctrl+K / ⌘K)"
+              >
+                <Search className="w-3.5 h-3.5" />
+                <span className="hidden xl:inline">⌘K</span>
+              </button>
+              <SkinPicker
+                theme={skin}
+                night={dark}
+                onSelectTheme={(id) => handleSelectSkin(id)}
+                onToggleNight={handleToggleNight}
+                variant="panel"
+              />
+              <button
+                type="button"
+                onClick={handleToggleNight}
+                data-night-toggle="true"
+                className="p-2 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer"
+                title="切换日间 / 夜间模式"
+              >
+                {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              </button>
+              <div className="hidden 2xl:flex items-center gap-1.5 px-3 py-1 rounded-full m-rose-pill text-xs font-medium">
+                <span>{auth.username}</span>
+              </div>
+              <button
+                type="button"
+                onClick={logout}
+                className="p-2 rounded-full m-subtle m-muted hover:text-red-500 cursor-pointer"
+                title="退出登录"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Main Content Container */}
+        <main className="max-w-[1560px] mx-auto px-4 sm:px-6 lg:px-8 pt-6 space-y-5">
+          {!droolMode && inboundCount === 0 && !bannerDismissed && (
+            <div
+              data-drool-welcome-banner="true"
+              className="m-card p-4 flex flex-col sm:flex-row items-center justify-between gap-4 border"
+              style={{ borderColor: 'var(--m-rose)' }}
+            >
+              <div className="flex items-center gap-3.5">
+                <CatgirlAvatar mood="drool" size={56} />
+                <div>
+                  <div className="text-sm font-bold flex items-center gap-2">
+                    <span>第一次用 W-UI？点击开启「流口水模式」，小喵带你 1 分钟直出订阅！</span>
+                  </div>
+                  <div className="text-xs m-muted mt-0.5">
+                    不用懂 VLESS / AnyTLS / Hysteria2 参数，支持一键出单人订阅、多人限流发车、两机中转与套 CF 救活，自带本地离线二维码及 Clash / Surge 链接。
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onMouseEnter={() => preloadRoute('drool')}
+                  onClick={() => setDroolMode(true)}
+                  className="skin-btn-rose px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 shadow-sm hover:opacity-90 cursor-pointer"
+                >
+                  立即开启流口水模式
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBannerDismissed(true)}
+                  className="p-1.5 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer"
+                  title="暂时收起"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <Suspense fallback={<PageFallback />}>
+            {droolMode ? (
+              <DroolModePage
+                notify={notify}
+                onExit={() => {
+                  setDroolMode(false)
+                  refreshInboundCount()
+                }}
+                onNavigate={(tab) => {
+                  const nextNav = tab as NavID
+                  if (VALID_NAVS.has(nextNav)) preloadRoute(nextNav)
+                  setDroolMode(false)
+                  setNav(nextNav)
+                  refreshInboundCount()
+                }}
+              />
+            ) : (
+              <>
+                {nav === 'traffic' && (
+                  <TrafficInfoPage
+                    notify={notify}
+                    onOpenCerts={() => {
+                      preloadRoute('certs')
+                      setNav('certs')
+                    }}
+                  />
+                )}
+                {nav === 'detail' && <TrafficDetailPage notify={notify} />}
+                {nav === 'nodes' && <NodesPage notify={notify} />}
+                {nav === 'users' && <UsersPage notify={notify} />}
+                {nav === 'servers' && <ServersPage notify={notify} />}
+                {nav === 'chains' && <ChainsPage notify={notify} />}
+                {nav === 'plans' && <PlansPage notify={notify} />}
+                {nav === 'certs' && <CertificatesPage notify={notify} />}
+                {nav === 'templates' && <TemplatesPage notify={notify} />}
+                {nav === 'settings' && (
+                  <SettingsPage
+                    notify={notify}
+                    activePanelSkin={skin}
+                    activePanelNight={dark}
+                    onApplyPanelSkin={handleSelectSkin}
+                    onOpenCerts={() => {
+                      preloadRoute('certs')
+                      setNav('certs')
+                    }}
+                    initialTab={settingsTab}
+                    onTabChange={setSettingsTab}
+                  />
+                )}
+              </>
+            )}
+          </Suspense>
+        </main>
+
+        {/* U4: Global Command Palette (Ctrl+K / Cmd+K) */}
+        <CommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          onNavigate={handleCommandNavigate}
+          dark={dark}
+          onToggleNight={handleToggleNight}
+        />
+
+        {/* U5: Stacked Toast Notifications with Undo Support */}
+        <ToastStack items={toastItems} onDismiss={dismissToast} />
+      </div>
+    </ConfirmProvider>
+  )
+}

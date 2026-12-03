@@ -1,0 +1,832 @@
+package hub
+
+import (
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
+)
+
+// RealityKeyPair holds X25519 keys encoded in Xray-core's raw URL-safe base64 format plus a random ShortID.
+type RealityKeyPair struct {
+	PrivateKey string `json:"private_key"`
+	PublicKey  string `json:"public_key"`
+	ShortID    string `json:"short_id"`
+}
+
+// GenerateRealityKeyPair generates a valid X25519 key pair and 8-char hex shortId compatible with Xray-core REALITY.
+func GenerateRealityKeyPair() (*RealityKeyPair, error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	sid := make([]byte, 4)
+	_, _ = rand.Read(sid)
+	return &RealityKeyPair{
+		PrivateKey: base64.RawURLEncoding.EncodeToString(priv.Bytes()),
+		PublicKey:  base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()),
+		ShortID:    hex.EncodeToString(sid),
+	}, nil
+}
+
+// GenerateSS2022Key generates a base64-encoded 16-byte (aes-128) or 32-byte (aes-256) SS2022 PSK.
+func GenerateSS2022Key(bits int) (string, error) {
+	size := 16
+	if bits == 256 {
+		size = 32
+	}
+	b := make([]byte, size)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(b), nil
+}
+
+// BuildNodeConfig compiles the complete authoritative ConfigSyncPayload for nodeID from SQLite.
+func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protocol.ConfigSyncPayload, error) {
+	now := time.Now().UTC()
+
+	var node store.Node
+	if err := st.DB().WithContext(ctx).First(&node, nodeID).Error; err != nil {
+		return nil, fmt.Errorf("load node %d: %w", nodeID, err)
+	}
+
+	var inbounds []store.Inbound
+	if err := st.DB().WithContext(ctx).Where("node_id = ? AND enabled = ?", nodeID, true).Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
+		return nil, err
+	}
+
+	var users []store.User
+	if err := st.DB().WithContext(ctx).Preload("Plan").Find(&users).Error; err != nil {
+		return nil, err
+	}
+
+	var chains []store.ChainRoute
+	if err := st.DB().WithContext(ctx).Where("transit_node_id = ? AND enabled = ?", nodeID, true).Find(&chains).Error; err != nil {
+		return nil, err
+	}
+
+	// Check whether any enabled server-side node_to_node chain targets an inbound on THIS node as its landing hop.
+	var incomingChains []store.ChainRoute
+	_ = st.DB().WithContext(ctx).Where("landing_node_id = ? AND enabled = ?", nodeID, true).Find(&incomingChains).Error
+	landingBridgeInbs := make(map[uint]bool)
+	for _, ch := range incomingChains {
+		ct := strings.ToLower(strings.TrimSpace(ch.ChainType))
+		if (ct == "" || ct == "node_to_node") && !strings.EqualFold(ch.DeliveryMode, "client_dialer") {
+			landingBridgeInbs[ch.LandingInboundID] = true
+		}
+	}
+
+	var targets []store.ProbeTarget
+	if err := st.DB().WithContext(ctx).Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&targets).Error; err != nil {
+		return nil, err
+	}
+
+	// Build user policies and authoritative blocked list.
+	userPolicies := make([]protocol.UserPolicy, 0, len(users)+1)
+	blocked := make([]string, 0)
+	for i := range users {
+		u := &users[i]
+		isBlocked := u.IsBlockedAt(now)
+		if isBlocked {
+			blocked = append(blocked, u.UUID)
+		}
+		userPolicies = append(userPolicies, protocol.UserPolicy{
+			UserID:              u.ID,
+			Username:            u.Username,
+			UUID:                u.UUID,
+			Password:            deriveSS2022UserKey(u.UUID),
+			SpeedLimitKbps:      u.EffectiveSpeedLimitKbps(),
+			MaxConnections:      u.Plan.MaxConnections,
+			MaxOnlineIPs:        u.Plan.MaxOnlineIPs,
+			OverLimitAction:     u.Plan.OverLimitAction,
+			QuotaRemainingBytes: store.ComputeQuotaRemainingBytes(u, node.TrafficMultiplier, now),
+			Enabled:             !isBlocked,
+		})
+	}
+	if len(landingBridgeInbs) > 0 {
+		bridgeUUID := deriveChainBridgeUUID(node.Secret, node.ID)
+		userPolicies = append(userPolicies, protocol.UserPolicy{
+			UserID:   0,
+			Username: "__wui_chain_bridge__",
+			UUID:     bridgeUUID,
+			Password: deriveSS2022UserKey(bridgeUUID),
+			Enabled:  true,
+		})
+	}
+
+	// Map each inbound to its authorized users based on Plan explicit node selection or NodeTagsJSON.
+	inbSpecs := make([]protocol.InboundRuntimeSpec, 0, len(inbounds))
+	inbByID := make(map[uint]store.Inbound, len(inbounds))
+	for i := range inbounds {
+		if EnsureInboundAutoTLS(&inbounds[i], false) {
+			_ = st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("id = ?", inbounds[i].ID).Update("settings_json", inbounds[i].SettingsJSON).Error
+		}
+		inb := inbounds[i]
+		inbByID[inb.ID] = inb
+
+		// Non-nil empty slice guarantees JSON `"user_ids":[]` so Agent enforces zero authorized users when empty.
+		allowedUIDs := make([]uint, 0, len(users)+1)
+		for j := range users {
+			u := &users[j]
+			if u.IsBlockedAt(now) {
+				continue
+			}
+			if PlanAllowsInbound(u.Plan, inb, node.Name) {
+				allowedUIDs = append(allowedUIDs, u.ID)
+			}
+		}
+		if landingBridgeInbs[inb.ID] {
+			allowedUIDs = append(allowedUIDs, 0)
+		}
+
+		entryMode := protocol.IPStackMode(inb.EntryIPMode)
+		if entryMode == "" {
+			entryMode = protocol.IPModeDualPreferV4
+		}
+		exitMode := protocol.IPStackMode(inb.ExitIPMode)
+		if exitMode == "" {
+			exitMode = protocol.IPModeDualPreferV4
+		}
+
+		inbSpecs = append(inbSpecs, protocol.InboundRuntimeSpec{
+			InboundID:    inb.ID,
+			Tag:          inb.Tag,
+			Protocol:     inb.Protocol,
+			ListenPort:   inb.ListenPort,
+			PortHopRange: inb.PortHopRange,
+			TLSMode:      inb.TLSMode,
+			SNIOrDomain:  inb.SNIOrDomain,
+			EntryIPMode:  entryMode,
+			ExitIPMode:   exitMode,
+			SettingsJSON: json.RawMessage(inb.SettingsJSON),
+			UserIDs:      allowedUIDs,
+		})
+	}
+
+	// Build server-side Xray chain outbounds (node_to_node / node_to_socks5 / node_to_http).
+	// Chains configured as client_dialer are rendered purely in subscriptions via dialer-proxy/detour.
+	chainSpecs := make([]protocol.ChainOutboundSpec, 0, len(chains))
+	for _, ch := range chains {
+		if strings.EqualFold(ch.DeliveryMode, "client_dialer") {
+			continue
+		}
+		transitInb, ok := inbByID[ch.TransitInboundID]
+		if !ok {
+			continue
+		}
+		chainType := strings.ToLower(strings.TrimSpace(ch.ChainType))
+		if chainType == "" {
+			chainType = "node_to_node"
+		}
+
+		switch chainType {
+		case "node_to_socks5", "node_to_http":
+			if strings.TrimSpace(ch.ExitHost) == "" || ch.ExitPort <= 0 {
+				continue
+			}
+			outProto := "socks"
+			if chainType == "node_to_http" {
+				outProto = "http"
+			}
+			outSettings := buildExternalProxyOutboundSettings(ch.ExitHost, ch.ExitPort, ch.ExitUsername, ch.ExitPassword)
+			chainSpecs = append(chainSpecs, protocol.ChainOutboundSpec{
+				RouteID:           ch.ID,
+				TransitInboundTag: transitInb.Tag,
+				OutboundTag:       fmt.Sprintf("chain-route-%d", ch.ID),
+				Protocol:          outProto,
+				TargetHost:        ch.ExitHost,
+				TargetPort:        ch.ExitPort,
+				SettingsJSON:      outSettings,
+			})
+
+		default: // node_to_node
+			var landingNode store.Node
+			var landingInb store.Inbound
+			if err := st.DB().WithContext(ctx).First(&landingNode, ch.LandingNodeID).Error; err != nil {
+				continue
+			}
+			if err := st.DB().WithContext(ctx).First(&landingInb, ch.LandingInboundID).Error; err != nil {
+				continue
+			}
+			if EnsureInboundAutoTLS(&landingInb, false) {
+				_ = st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("id = ?", landingInb.ID).Update("settings_json", landingInb.SettingsJSON).Error
+			}
+			targetHost := landingNode.PublicHost
+			if targetHost == "" {
+				targetHost = landingNode.PublicIPv4
+			}
+			if targetHost == "" {
+				targetHost = landingNode.PublicIPv6
+			}
+			bridgeUUID := deriveChainBridgeUUID(landingNode.Secret, landingNode.ID)
+			outSettings := buildLandingOutboundSettings(landingInb, targetHost, bridgeUUID)
+			chainSpecs = append(chainSpecs, protocol.ChainOutboundSpec{
+				RouteID:           ch.ID,
+				TransitInboundTag: transitInb.Tag,
+				OutboundTag:       fmt.Sprintf("chain-route-%d", ch.ID),
+				Protocol:          landingInb.Protocol,
+				TargetHost:        targetHost,
+				TargetPort:        landingInb.ListenPort,
+				SettingsJSON:      outSettings,
+			})
+		}
+	}
+
+	probeEnabled := st.IsProbeEnabled(ctx)
+	var probeSpecs []protocol.ProbeTargetSpec
+	if probeEnabled {
+		probeSpecs = ResolveNodeProbeTargets(node, targets)
+	}
+
+	telSec := node.TelemetrySec
+	if telSec <= 0 {
+		if !probeEnabled {
+			// Pure proxy mode: lightweight 10s heartbeat for admin status without probe overhead.
+			telSec = 10
+		} else {
+			if raw := strings.TrimSpace(st.GetSetting(ctx, store.SettingProbeWSIntervalSec, "2")); raw != "" {
+				var parsed int
+				if _, serr := fmt.Sscanf(raw, "%d", &parsed); serr == nil && parsed > 0 {
+					telSec = parsed
+				}
+			}
+			if telSec <= 0 {
+				telSec = 2
+			}
+		}
+	}
+	if telSec > 60 {
+		telSec = 60
+	}
+	repSec := node.ReportSec
+	if repSec <= 0 {
+		repSec = 30
+	}
+	if repSec < 10 {
+		repSec = 10
+	}
+
+	brutalCfg := protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON)
+
+	if node.MonitorOnly {
+		return &protocol.ConfigSyncPayload{
+			Version:      node.ConfigVersion,
+			NodeID:       node.ID,
+			NICInterface: node.NICInterface,
+			MonitorOnly:  true,
+			TelemetrySec: telSec,
+			ReportSec:    repSec,
+			ProbeTargets: probeSpecs,
+			BrutalConfig: brutalCfg,
+		}, nil
+	}
+
+	return &protocol.ConfigSyncPayload{
+		Version:        node.ConfigVersion,
+		NodeID:         node.ID,
+		NICInterface:   node.NICInterface,
+		MonitorOnly:    false,
+		TelemetrySec:   telSec,
+		ReportSec:      repSec,
+		Inbounds:       inbSpecs,
+		ChainOutbounds: chainSpecs,
+		Users:          userPolicies,
+		BlockedUsers:   blocked,
+		ProbeTargets:   probeSpecs,
+		BrutalConfig:   brutalCfg,
+	}, nil
+}
+
+// NodeCustomTarget defines an optional per-node latency target override stored in Node.CustomTargetsJSON.
+type NodeCustomTarget struct {
+	Name        string `json:"name"`
+	HostPort    string `json:"host_port"`
+	ProbeType   string `json:"probe_type,omitempty"` // "" | tcping | icmp
+	IntervalSec int    `json:"interval_sec,omitempty"`
+}
+
+// ResolveNodeProbeTargets returns the single authoritative ordered list of latency targets
+// for one node (applying per-node CustomTargetsJSON override and PingMode override).
+func ResolveNodeProbeTargets(node store.Node, globalEnabled []store.ProbeTarget) []protocol.ProbeTargetSpec {
+	overrideMode := strings.ToLower(strings.TrimSpace(node.PingMode))
+	if overrideMode != "tcping" && overrideMode != "icmp" {
+		overrideMode = ""
+	}
+
+	rawCustom := strings.TrimSpace(node.CustomTargetsJSON)
+	if rawCustom != "" && rawCustom != "[]" {
+		var custom []NodeCustomTarget
+		if err := json.Unmarshal([]byte(rawCustom), &custom); err == nil && len(custom) > 0 {
+			out := make([]protocol.ProbeTargetSpec, 0, len(custom))
+			for idx, c := range custom {
+				name := strings.TrimSpace(c.Name)
+				hp := strings.TrimSpace(c.HostPort)
+				if name == "" || hp == "" {
+					continue
+				}
+				pt := strings.ToLower(strings.TrimSpace(c.ProbeType))
+				if overrideMode != "" {
+					pt = overrideMode
+				}
+				if pt != "icmp" {
+					pt = "tcping"
+				}
+				iv := c.IntervalSec
+				if iv <= 0 {
+					iv = 30
+				}
+				out = append(out, protocol.ProbeTargetSpec{
+					TargetID:    uint(100000 + idx + 1),
+					Name:        name,
+					HostPort:    hp,
+					ProbeType:   pt,
+					IntervalSec: iv,
+				})
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+
+	probeSpecs := make([]protocol.ProbeTargetSpec, 0, len(globalEnabled))
+	for _, t := range globalEnabled {
+		pt := strings.ToLower(strings.TrimSpace(t.ProbeType))
+		if overrideMode != "" {
+			pt = overrideMode
+		}
+		if pt != "icmp" {
+			pt = "tcping"
+		}
+		iv := t.IntervalSec
+		if iv <= 0 {
+			iv = 30
+		}
+		probeSpecs = append(probeSpecs, protocol.ProbeTargetSpec{
+			TargetID:    t.ID,
+			Name:        t.Name,
+			HostPort:    t.HostPort,
+			ProbeType:   pt,
+			IntervalSec: iv,
+		})
+	}
+	return probeSpecs
+}
+
+type planOverridesACL struct {
+	ExplicitSelection *bool    `json:"explicit_selection"`
+	SelectedKeys      []string `json:"selected_keys"`
+}
+
+// PlanAllowsInbound is the single authoritative check for whether a Plan grants access
+// to a specific self-hosted Inbound, honoring explicit_selection/selected_keys first and
+// falling back to legacy NodeTagsJSON when explicit selection is not active.
+func PlanAllowsInbound(plan store.Plan, inb store.Inbound, nodeName string) bool {
+	var ov planOverridesACL
+	if strings.TrimSpace(plan.NodeOverridesJSON) != "" {
+		_ = json.Unmarshal([]byte(plan.NodeOverridesJSON), &ov)
+	}
+	explicit := false
+	if ov.ExplicitSelection != nil {
+		explicit = *ov.ExplicitSelection
+	} else if len(ov.SelectedKeys) > 0 {
+		explicit = true
+	}
+	if explicit {
+		want := fmt.Sprintf("inb:%d", inb.ID)
+		for _, k := range ov.SelectedKeys {
+			if strings.TrimSpace(k) == want {
+				return true
+			}
+		}
+		return false
+	}
+	var inbTags []string
+	_ = json.Unmarshal([]byte(inb.TagsJSON), &inbTags)
+	return planAllowsInbound(plan.NodeTagsJSON, inbTags, nodeName)
+}
+
+func planAllowsInbound(planTagsJSON string, inboundTags []string, nodeName string) bool {
+	var allowed []string
+	_ = json.Unmarshal([]byte(planTagsJSON), &allowed)
+	if len(allowed) == 0 {
+		return true
+	}
+	set := make(map[string]struct{}, len(allowed))
+	for _, t := range allowed {
+		set[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
+	}
+	if _, ok := set[strings.ToLower(nodeName)]; ok {
+		return true
+	}
+	for _, t := range inboundTags {
+		if _, ok := set[strings.ToLower(strings.TrimSpace(t))]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func deriveSS2022UserKey(userUUID string) string {
+	return protocol.DeriveSS2022UserKey(userUUID, "128")
+}
+
+// deriveChainBridgeUUID creates a deterministic valid RFC-4122 UUID for server-to-server chain auth
+// so node_to_node chains operate independently of individual end-user states and never double-bill.
+func deriveChainBridgeUUID(nodeSecret string, nodeID uint) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("wui-chain-bridge:%d:%s", nodeID, nodeSecret)))
+	sum[6] = (sum[6] & 0x0f) | 0x40
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+func buildExternalProxyOutboundSettings(host string, port int, username, password string) json.RawMessage {
+	srv := map[string]any{
+		"address": strings.TrimSpace(host),
+		"port":    port,
+	}
+	if strings.TrimSpace(username) != "" || strings.TrimSpace(password) != "" {
+		srv["users"] = []map[string]any{
+			{
+				"user": strings.TrimSpace(username),
+				"pass": strings.TrimSpace(password),
+			},
+		}
+	}
+	out := map[string]any{
+		"settings": map[string]any{
+			"servers": []map[string]any{srv},
+		},
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+// EnsureInboundAutoTLS generates and persists a 5-year ECDSA P-256 self-signed certificate
+// (for TLS inbounds) or an X25519 keypair + shortId (for REALITY inbounds) inside SettingsJSON
+// when credentials are missing, preventing invalid Xray configs.
+// Returns true if inb.SettingsJSON was updated.
+func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
+	protoLower := strings.ToLower(strings.TrimSpace(inb.Protocol))
+	tlsLower := strings.ToLower(strings.TrimSpace(inb.TLSMode))
+
+	if tlsLower == "reality" {
+		extra := map[string]any{}
+		if strings.TrimSpace(inb.SettingsJSON) != "" {
+			_ = json.Unmarshal([]byte(inb.SettingsJSON), &extra)
+		}
+		hasPriv := strings.TrimSpace(stringVal(extra["privateKey"])) != "" ||
+			strings.TrimSpace(stringVal(extra["private_key"])) != ""
+		if !hasPriv {
+			if ss, ok := extra["streamSettings"].(map[string]any); ok {
+				if rs, ok := ss["realitySettings"].(map[string]any); ok {
+					if strings.TrimSpace(stringVal(rs["privateKey"])) != "" {
+						hasPriv = true
+					}
+				}
+			}
+		}
+		if hasPriv && !forceRegen {
+			return false
+		}
+		kp, err := GenerateRealityKeyPair()
+		if err != nil {
+			return false
+		}
+		extra["privateKey"] = kp.PrivateKey
+		extra["publicKey"] = kp.PublicKey
+		if strings.TrimSpace(stringVal(extra["shortId"])) == "" {
+			extra["shortId"] = kp.ShortID
+		}
+		if b, err := json.Marshal(extra); err == nil {
+			inb.SettingsJSON = string(b)
+			return true
+		}
+		return false
+	}
+
+	needsTLS := tlsLower == "tls" || protoLower == "anytls" || strings.HasPrefix(protoLower, "hysteria")
+	if !needsTLS {
+		return false
+	}
+
+	extra := map[string]any{}
+	if strings.TrimSpace(inb.SettingsJSON) != "" {
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &extra)
+	}
+
+	// Never overwrite user-supplied custom certificate files or valid ACME/custom PEM certs.
+	certSource := strings.ToLower(strings.TrimSpace(stringVal(extra["tlsCertSource"])))
+	if ss, ok := extra["streamSettings"].(map[string]any); ok {
+		if ts, ok := ss["tlsSettings"].(map[string]any); ok {
+			if certs, ok := ts["certificates"].([]any); ok && len(certs) > 0 {
+				if c0, ok := certs[0].(map[string]any); ok {
+					if cf, _ := c0["certificateFile"].(string); strings.TrimSpace(cf) != "" {
+						return false
+					}
+				}
+			}
+		}
+	}
+	if certSource == "acme" || certSource == "custom" {
+		if strings.TrimSpace(stringVal(extra["tlsCertPem"])) != "" && strings.TrimSpace(stringVal(extra["tlsKeyPem"])) != "" {
+			extra["autoTlsCert"] = false
+			if b, err := json.Marshal(extra); err == nil {
+				inb.SettingsJSON = string(b)
+				return true
+			}
+			return false
+		}
+		if strings.TrimSpace(stringVal(extra["certFile"])) != "" && strings.TrimSpace(stringVal(extra["keyFile"])) != "" {
+			extra["autoTlsCert"] = false
+			if b, err := json.Marshal(extra); err == nil {
+				inb.SettingsJSON = string(b)
+				return true
+			}
+			return false
+		}
+	}
+
+	hasCert := strings.TrimSpace(stringVal(extra["tlsCertPem"])) != "" &&
+		strings.TrimSpace(stringVal(extra["tlsKeyPem"])) != "" &&
+		strings.TrimSpace(stringVal(extra["certSha256"])) != ""
+	if hasCert && !forceRegen {
+		return false
+	}
+
+	sni := strings.TrimSpace(inb.SNIOrDomain)
+	if sni == "" {
+		sni = "www.bing.com"
+	}
+	certPEM, keyPEM, shaHex, err := protocol.GenerateSelfSignedCertPEM(sni)
+	if err != nil {
+		return false
+	}
+	extra["tlsCertPem"] = certPEM
+	extra["tlsKeyPem"] = keyPEM
+	extra["certSha256"] = shaHex
+	extra["autoTlsCert"] = true
+	if certSource == "" {
+		extra["tlsCertSource"] = "self_signed"
+	}
+	if b, err := json.Marshal(extra); err == nil {
+		inb.SettingsJSON = string(b)
+		return true
+	}
+	return false
+}
+
+func stringVal(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func buildLandingOutboundSettings(landing store.Inbound, targetHost string, clientUUID string) json.RawMessage {
+	if strings.TrimSpace(clientUUID) == "" {
+		clientUUID = "00000000-0000-0000-0000-000000000001"
+	}
+	extra := map[string]any{}
+	_ = json.Unmarshal([]byte(landing.SettingsJSON), &extra)
+
+	protoLower := strings.ToLower(strings.TrimSpace(landing.Protocol))
+	certPin := strings.TrimSpace(stringVal(extra["certSha256"]))
+	sni := strings.TrimSpace(landing.SNIOrDomain)
+	if sni == "" {
+		sni = "www.bing.com"
+	}
+
+	// AnyTLS landing outbound (handled via local loopback sing-anytls bridge on transit Agent)
+	if protoLower == "anytls" {
+		out := map[string]any{
+			"password":   clientUUID,
+			"sni":        sni,
+			"certSha256": certPin,
+		}
+		b, _ := json.Marshal(out)
+		return b
+	}
+
+	// Direct SOCKS5 / HTTP landing outbound
+	if protoLower == "socks5" || protoLower == "socks" || protoLower == "http" {
+		return buildExternalProxyOutboundSettings(targetHost, landing.ListenPort, clientUUID, protocol.DeriveProxyPassword(clientUUID))
+	}
+
+	// SS2022 / Classic Shadowsocks landing outbound
+	if strings.HasPrefix(protoLower, "ss") || protoLower == "shadowsocks" {
+		method := stringVal(extra["method"])
+		if method == "" {
+			method = "2022-blake3-aes-128-gcm"
+		}
+		var pwd string
+		if strings.HasPrefix(strings.ToLower(method), "2022-") {
+			srvPwd := stringVal(extra["password"])
+			if srvPwd == "" {
+				srvPwd = stringVal(extra["serverKey"])
+			}
+			pwd = srvPwd
+			if srvPwd != "" {
+				pwd = srvPwd + ":" + protocol.DeriveSS2022UserKey(clientUUID, method)
+			}
+		} else {
+			pwd = protocol.DeriveProxyPassword(clientUUID)
+		}
+		out := map[string]any{
+			"settings": map[string]any{
+				"servers": []map[string]any{
+					{
+						"address":  targetHost,
+						"port":     landing.ListenPort,
+						"method":   method,
+						"password": pwd,
+					},
+				},
+			},
+		}
+		b, _ := json.Marshal(out)
+		return b
+	}
+
+	// Hysteria2 landing outbound (with pinnedPeerCertSha256 for Xray 26+ & optional Salamander obfs)
+	if strings.HasPrefix(protoLower, "hysteria") {
+		tlsSettings := map[string]any{
+			"serverName": sni,
+			"alpn":       []string{"h3"},
+		}
+		if certPin != "" {
+			tlsSettings["pinnedPeerCertSha256"] = certPin
+		}
+		ss := map[string]any{
+			"network":  "hysteria",
+			"security": "tls",
+			"hysteriaSettings": map[string]any{
+				"version": 2,
+				"auth":    clientUUID,
+			},
+			"tlsSettings": tlsSettings,
+		}
+		obfsPwd := stringVal(extra["obfsPassword"])
+		if obfsPwd == "" {
+			obfsPwd = stringVal(extra["obfs_password"])
+		}
+		if obfsPwd != "" {
+			ss["finalmask"] = map[string]any{
+				"udp": []map[string]any{
+					{
+						"type":     "salamander",
+						"settings": map[string]any{"password": obfsPwd},
+					},
+				},
+			}
+		}
+		out := map[string]any{
+			"settings": map[string]any{
+				"version": 2,
+				"address": targetHost,
+				"port":    landing.ListenPort,
+			},
+			"streamSettings": ss,
+		}
+		b, _ := json.Marshal(out)
+		return b
+	}
+
+	// Build shared client streamSettings for VLESS / Trojan / VMess
+	clientSS := buildClientStreamSettings(landing, extra, certPin)
+
+	// Trojan landing outbound
+	if protoLower == "trojan" {
+		out := map[string]any{
+			"settings": map[string]any{
+				"servers": []map[string]any{
+					{
+						"address":  targetHost,
+						"port":     landing.ListenPort,
+						"password": clientUUID,
+					},
+				},
+			},
+			"streamSettings": clientSS,
+		}
+		b, _ := json.Marshal(out)
+		return b
+	}
+
+	// VMess (AEAD) landing outbound
+	if protoLower == "vmess" {
+		out := map[string]any{
+			"settings": map[string]any{
+				"vnext": []map[string]any{
+					{
+						"address": targetHost,
+						"port":    landing.ListenPort,
+						"users": []map[string]any{
+							{
+								"id":       clientUUID,
+								"security": "auto",
+							},
+						},
+					},
+				},
+			},
+			"streamSettings": clientSS,
+		}
+		b, _ := json.Marshal(out)
+		return b
+	}
+
+	// Default: VLESS landing outbound (TCP/Vision/XHTTP/WS/gRPC/HTTPUpgrade + REALITY/TLS)
+	userObj := map[string]any{"id": clientUUID, "encryption": "none"}
+	if flow, ok := extra["flow"].(string); ok && flow != "" {
+		userObj["flow"] = flow
+	}
+	out := map[string]any{
+		"settings": map[string]any{
+			"vnext": []map[string]any{
+				{
+					"address": targetHost,
+					"port":    landing.ListenPort,
+					"users":   []map[string]any{userObj},
+				},
+			},
+		},
+		"streamSettings": clientSS,
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+func buildClientStreamSettings(landing store.Inbound, extra map[string]any, certPin string) map[string]any {
+	netName := "tcp"
+	var origSS map[string]any
+	if ss, ok := extra["streamSettings"].(map[string]any); ok {
+		origSS = ss
+		if n, ok := ss["network"].(string); ok && n != "" {
+			netName = strings.ToLower(n)
+		}
+	}
+	clientSS := map[string]any{"network": netName}
+	if origSS != nil {
+		switch netName {
+		case "xhttp":
+			if xs, ok := origSS["xhttpSettings"]; ok {
+				clientSS["xhttpSettings"] = xs
+			} else if p, ok := origSS["path"].(string); ok && p != "" {
+				clientSS["xhttpSettings"] = map[string]any{"path": p}
+			}
+		case "ws":
+			if ws, ok := origSS["wsSettings"]; ok {
+				clientSS["wsSettings"] = ws
+			} else if p, ok := origSS["path"].(string); ok && p != "" {
+				clientSS["wsSettings"] = map[string]any{"path": p}
+			}
+		case "httpupgrade":
+			if hu, ok := origSS["httpupgradeSettings"]; ok {
+				clientSS["httpupgradeSettings"] = hu
+			} else if p, ok := origSS["path"].(string); ok && p != "" {
+				clientSS["httpupgradeSettings"] = map[string]any{"path": p}
+			}
+		case "grpc":
+			if gr, ok := origSS["grpcSettings"]; ok {
+				clientSS["grpcSettings"] = gr
+			}
+		}
+	}
+	switch strings.ToLower(landing.TLSMode) {
+	case "reality":
+		pubKey := stringVal(extra["publicKey"])
+		sid := stringVal(extra["shortId"])
+		if sid == "" {
+			if sids, ok := extra["shortIds"].([]any); ok && len(sids) > 0 {
+				sid = stringVal(sids[0])
+			}
+		}
+		clientSS["security"] = "reality"
+		clientSS["realitySettings"] = map[string]any{
+			"serverName":  landing.SNIOrDomain,
+			"fingerprint": "chrome",
+			"publicKey":   pubKey,
+			"shortId":     sid,
+		}
+	case "tls":
+		clientSS["security"] = "tls"
+		ts := map[string]any{
+			"serverName": landing.SNIOrDomain,
+		}
+		if certPin != "" {
+			ts["pinnedPeerCertSha256"] = certPin
+		}
+		clientSS["tlsSettings"] = ts
+	}
+	return clientSS
+}
+

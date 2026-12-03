@@ -1,0 +1,185 @@
+/* ==========================================================================
+   3. TACTILE KEYCAP (暖调机械 · 燕麦点阵手账与 3px 实体键帽按压感)
+   ========================================================================== */
+[data-panel-theme="tactile-keycap"] {
+  --bg-canvas: #eeefe9;
+  --bg-surface: #fcfcfa;
+  --bg-subtle: #dfe1d8;
+  --ink-primary: #23251d;
+  --ink-secondary: #5d6054;
+  --accent-primary: #f7a501;
+  --accent-primary-ink: #23251d;
+  --accent-secondary: #1d8a70;
+  --accent-warm: #d44d42;
+  --border-color: #23251d;
+  --skin-border-w: 1.5px;
+  --skin-radius-card: 10px;
+  --skin-radius-md: 7px;
+  --skin-radius-pill: 6px;
+  --skin-ease: cubic-bezier(0.2, 0.9, 0.3, 1);
+  --skin-duration: 110ms;
+  --shadow-card: 3px 3px 0px #23251d;
+
+  --m-bg: var(--bg-canvas);
+  --m-card: var(--bg-surface);
+  --m-subtle: var(--bg-subtle);
+  --m-subtle-2: #d0d3c6;
+  --m-border: var(--border-color);
+  --m-text: var(--ink-primary);
+  --m-muted: var(--ink-secondary);
+  --m-cocoa: var(--accent-primary);
+  --m-cocoa-fg: var(--accent-primary-ink);
+  --m-rose: #d44d42;
+  --m-rose-fg: #ffffff;
+  --m-rose-soft: rgba(212, 77, 66, 0.14);
+  --m-teal: var(--accent-secondary);
+  --m-teal-soft: rgba(29, 138, 112, 0.14);
+  --m-blue: #2669a3;
+  --m-violet: #6c569e;
+  --m-violet-soft: rgba(108, 86, 158, 0.14);
+  --m-amber: #b37300;
+  --m-amber-soft: rgba(247, 165, 1, 0.22);
+  --m-danger: #c83d33;
+  --m-shadow: var(--shadow-card);
+
+  --p-bg: var(--bg-canvas);
+  --p-card: var(--bg-surface);
+  --p-subtle: var(--bg-subtle);
+  --p-border: var(--border-color);
+  --p-text: var(--ink-primary);
+  --p-muted: var(--ink-secondary);
+  --p-empty: rgba(35, 37, 29, 0.16);
+  --p-accent: var(--accent-primary);
+  --p-accent-ink: var(--accent-primary-ink);
+  --p-ok: #1d8a70;
+  --p-warn: #b87600;
+  --p-info: #2669a3;
+  --p-violet: #6c569e;
+  --p-hot: #d44d42;
+  --p-danger: #c83d33;
+}
+
+[data-panel-theme="tactile-keycap"][data-night="true"] {
+  --bg-canvas: #1b1d17;
+  --bg-surface: #24271f;
+  --bg-subtle: #141611;
+  --ink-primary: #f1f2ec;
+  --ink-secondary: #b4b7aa;
+  --accent-primary: #f7a501;
+  --accent-primary-ink: #1b1d17;
+  --accent-secondary: #34c3a1;
+  --accent-warm: #e66b60;
+  --border-color: #0b0c09;
+  --shadow-card: 3px 3px 0px #0b0c09;
+
+  --m-bg: var(--bg-canvas);
+  --m-card: var(--bg-surface);
+  --m-subtle: var(--bg-subtle);
+  --m-subtle-2: #2f3329;
+  --m-border: #4a4f3f;
+  --m-text: var(--ink-primary);
+  --m-muted: var(--ink-secondary);
+  --m-cocoa: var(--accent-primary);
+  --m-cocoa-fg: var(--accent-primary-ink);
+  --m-rose: #e66b60;
+  --m-rose-fg: #1b1d17;
+  --m-rose-soft: rgba(230, 107, 96, 0.2);
+  --m-teal: #34c3a1;
+  --m-teal-soft: rgba(52, 195, 161, 0.18);
+  --m-blue: #61a8e6;
+  --m-violet: #ab95de;
+  --m-violet-soft: rgba(171, 149, 222, 0.18);
+  --m-amber: #f7a501;
+  --m-amber-soft: rgba(247, 165, 1, 0.22);
+  --m-danger: #f06d62;
+
+  --p-border: #4a4f3f;
+  --p-empty: rgba(241, 242, 236, 0.14);
+  --p-ok: #34c3a1;
+  --p-warn: #f7a501;
+  --p-info: #61a8e6;
+  --p-violet: #ab95de;
+  --p-hot: #e66b60;
+  --p-danger: #f06d62;
+}
+
+/* Signature Dot-Grid Notebook Paper Canvas */
+[data-panel-theme="tactile-keycap"] .m-app,
+[data-panel-theme="tactile-keycap"] .p-app {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(rgba(35, 37, 29, 0.15) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+[data-panel-theme="tactile-keycap"][data-night="true"] .m-app,
+[data-panel-theme="tactile-keycap"][data-night="true"] .p-app {
+  background-image: radial-gradient(rgba(241, 242, 236, 0.09) 1px, transparent 1px);
+}
+
+[data-panel-theme="tactile-keycap"] .m-card,
+[data-panel-theme="tactile-keycap"] .p-card {
+  border: 1.5px solid var(--border-color) !important;
+  border-radius: 10px !important;
+  box-shadow: var(--shadow-card) !important;
+}
+
+[data-panel-theme="tactile-keycap"][data-night="true"] .m-card,
+[data-panel-theme="tactile-keycap"][data-night="true"] .p-card {
+  border-color: #4a4f3f !important;
+  box-shadow: 3px 3px 0px #090a07 !important;
+}
+
+/* Crisp mechanical keycap radii & tactile 3px press physics */
+[data-panel-theme="tactile-keycap"] .m-input,
+[data-panel-theme="tactile-keycap"] button,
+[data-panel-theme="tactile-keycap"] .p-btn,
+[data-panel-theme="tactile-keycap"] .p-pill {
+  border-radius: 7px !important;
+}
+
+[data-panel-theme="tactile-keycap"] .m-input {
+  border: 1.5px solid var(--border-color);
+}
+
+[data-panel-theme="tactile-keycap"][data-night="true"] .m-input {
+  border-color: #4a4f3f;
+}
+
+[data-panel-theme="tactile-keycap"] .m-cocoa,
+[data-panel-theme="tactile-keycap"] .skin-btn-rose,
+[data-panel-theme="tactile-keycap"] .p-pill-active,
+[data-panel-theme="tactile-keycap"] .p-btn {
+  border: 1.5px solid var(--border-color) !important;
+  box-shadow: 2.5px 2.5px 0px var(--border-color);
+  transition: transform 90ms var(--skin-ease), box-shadow 90ms var(--skin-ease);
+}
+
+[data-panel-theme="tactile-keycap"][data-night="true"] .m-cocoa,
+[data-panel-theme="tactile-keycap"][data-night="true"] .skin-btn-rose,
+[data-panel-theme="tactile-keycap"][data-night="true"] .p-pill-active,
+[data-panel-theme="tactile-keycap"][data-night="true"] .p-btn {
+  border-color: #0b0c09 !important;
+  box-shadow: 2.5px 2.5px 0px #090a07;
+}
+
+[data-panel-theme="tactile-keycap"] .m-cocoa:hover,
+[data-panel-theme="tactile-keycap"] .skin-btn-rose:hover,
+[data-panel-theme="tactile-keycap"] .p-btn:hover {
+  transform: translate(-1px, -1px);
+  box-shadow: 3.5px 3.5px 0px var(--border-color);
+}
+
+[data-panel-theme="tactile-keycap"] .m-cocoa:active,
+[data-panel-theme="tactile-keycap"] .skin-btn-rose:active,
+[data-panel-theme="tactile-keycap"] .p-btn:active,
+[data-panel-theme="tactile-keycap"] .p-pill-active:active {
+  transform: translate(3px, 3px) !important;
+  box-shadow: none !important;
+}
+
+[data-panel-theme="tactile-keycap"] .skin-kpi-num,
+[data-panel-theme="tactile-keycap"] .p-kpi-num {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", monospace;
+  letter-spacing: -0.02em;
+}
+

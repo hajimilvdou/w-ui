@@ -1,0 +1,480 @@
+package sub
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"w-ui/pkg/protocol"
+)
+
+func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
+	groups := opts.Groups
+	if len(groups) == 0 {
+		groups = []GroupSpec{
+			{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"自动选择", "DIRECT"}},
+			{Name: "自动选择", Type: "url-test", IncludeAll: true, URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
+		}
+	}
+	primaryGroup := groups[0].Name
+	hardened := !opts.DisableHardenedSecurity
+	blockQUIC := !opts.DisableBlockQUIC
+
+	var b strings.Builder
+	b.WriteString("mixed-port: 7890\n")
+	b.WriteString("allow-lan: false\n")
+	b.WriteString("bind-address: 127.0.0.1\n")
+	b.WriteString("mode: rule\n")
+	b.WriteString("log-level: warning\n")
+	b.WriteString("ipv6: true\n")
+	if hardened {
+		b.WriteString("unified-delay: true\n")
+		b.WriteString("tcp-concurrent: true\n")
+		b.WriteString("find-process-mode: strict\n")
+		b.WriteString("global-client-fingerprint: chrome\n")
+		b.WriteString("sniffer:\n")
+		b.WriteString("  enable: true\n")
+		b.WriteString("  force-dns-mapping: true\n")
+		b.WriteString("  parse-pure-ip: true\n")
+		b.WriteString("  override-destination: true\n")
+		b.WriteString("  sniff:\n")
+		b.WriteString("    HTTP:\n")
+		b.WriteString("      ports: [80, 8080-8880]\n")
+		b.WriteString("      override-destination: true\n")
+		b.WriteString("    TLS:\n")
+		b.WriteString("      ports: [443, 8443]\n")
+		b.WriteString("    QUIC:\n")
+		b.WriteString("      ports: [443, 8443]\n")
+		b.WriteString("  skip-domain:\n")
+		b.WriteString("    - \"Mijia Cloud\"\n")
+		b.WriteString("    - \"+.push.apple.com\"\n")
+		b.WriteString("tun:\n")
+		b.WriteString("  enable: false\n")
+		b.WriteString("  stack: mixed\n")
+		b.WriteString("  auto-route: true\n")
+		b.WriteString("  auto-redirect: true\n")
+		b.WriteString("  auto-detect-interface: true\n")
+		b.WriteString("  strict-route: true\n")
+		b.WriteString("  dns-hijack:\n")
+		b.WriteString("    - \"any:53\"\n")
+		b.WriteString("    - \"tcp://any:53\"\n")
+		b.WriteString("dns:\n")
+		b.WriteString("  enable: true\n")
+		b.WriteString("  cache-algorithm: arc\n")
+		b.WriteString("  ipv6: true\n")
+		b.WriteString("  enhanced-mode: fake-ip\n")
+		b.WriteString("  fake-ip-range: 198.18.0.1/16\n")
+		b.WriteString("  respect-rules: true\n")
+		b.WriteString("  default-nameserver:\n")
+		b.WriteString("    - 223.5.5.5\n")
+		b.WriteString("    - 119.29.29.29\n")
+		b.WriteString("  proxy-server-nameserver:\n")
+		b.WriteString("    - https://223.5.5.5/dns-query\n")
+		b.WriteString("    - https://1.12.12.12/dns-query\n")
+		b.WriteString("  direct-nameserver:\n")
+		b.WriteString("    - https://223.5.5.5/dns-query\n")
+		b.WriteString("    - https://1.12.12.12/dns-query\n")
+		b.WriteString("  nameserver:\n")
+		b.WriteString("    - https://1.1.1.1/dns-query\n")
+		b.WriteString("    - https://8.8.8.8/dns-query\n")
+		b.WriteString("  nameserver-policy:\n")
+		b.WriteString("    \"+.cn\":\n")
+		b.WriteString("      - https://223.5.5.5/dns-query\n")
+		b.WriteString("      - https://1.12.12.12/dns-query\n")
+		b.WriteString("    \"+.edu.cn\":\n")
+		b.WriteString("      - https://223.5.5.5/dns-query\n")
+		b.WriteString("      - https://1.12.12.12/dns-query\n")
+		b.WriteString("  fake-ip-filter:\n")
+		b.WriteString("    - \"*.lan\"\n")
+		b.WriteString("    - \"*.local\"\n")
+		b.WriteString("    - \"*.arpa\"\n")
+		b.WriteString("    - \"localhost.ptlogin2.qq.com\"\n")
+		b.WriteString("    - \"+.msftconnecttest.com\"\n")
+		b.WriteString("    - \"+.msftncsi.com\"\n")
+		b.WriteString("    - \"time.*.com\"\n")
+		b.WriteString("    - \"ntp.*.com\"\n")
+		b.WriteString("    - \"+.stun.*.*\"\n")
+		b.WriteString("    - \"+.stun.*.*.*\"\n")
+		b.WriteString("    - \"+.edu.cn\"\n\n")
+	} else {
+		b.WriteString("dns:\n")
+		b.WriteString("  enable: true\n")
+		b.WriteString("  enhanced-mode: fake-ip\n")
+		b.WriteString("  default-nameserver:\n")
+		b.WriteString("    - 223.5.5.5\n")
+		b.WriteString("    - 119.29.29.29\n")
+		b.WriteString("  nameserver:\n")
+		b.WriteString("    - https://223.5.5.5/dns-query\n")
+		b.WriteString("    - https://1.12.12.12/dns-query\n")
+		b.WriteString("  fallback:\n")
+		b.WriteString("    - https://1.1.1.1/dns-query\n")
+		b.WriteString("    - https://8.8.8.8/dns-query\n\n")
+	}
+
+	// Track logical nodes (for visual proxy groups) AND hidden dual-stack fallback groups.
+	type fallbackEntry struct {
+		GroupName string
+		Members   []string
+	}
+	var fallbacks []fallbackEntry
+	prepared := prepareDisplayNodes(nodes, opts.AppendMultLabel, nil)
+	logicalNodes := make([]ProxyNodeIR, 0, len(prepared))
+
+	b.WriteString("proxies:\n")
+	for _, node := range prepared {
+		endpoints, needFB := node.ExpandDualStackEntry()
+		if len(endpoints) == 0 {
+			continue
+		}
+		logicalNodes = append(logicalNodes, node)
+		if needFB {
+			members := make([]string, 0, len(endpoints))
+			for _, ep := range endpoints {
+				writeClashProxyYAML(&b, ep, opts.SkipValidCAPin)
+				members = append(members, ep.Name)
+			}
+			fallbacks = append(fallbacks, fallbackEntry{
+				GroupName: node.Name,
+				Members:   members,
+			})
+		} else {
+			writeClashProxyYAML(&b, endpoints[0], opts.SkipValidCAPin)
+		}
+	}
+
+	b.WriteString("\nproxy-groups:\n")
+	for _, g := range groups {
+		matched := matchGroupNodes(g, logicalNodes)
+		b.WriteString("  - name: " + yamlQuote(g.Name) + "\n")
+		gType := strings.TrimSpace(g.Type)
+		if gType == "" {
+			gType = "select"
+		}
+		b.WriteString("    type: " + safeClashRuleScalar(gType) + "\n")
+		if gType != "select" {
+			testURL := firstNonEmpty(g.URL, "https://cp.cloudflare.com/generate_204")
+			interval := g.Interval
+			if interval <= 0 {
+				interval = 300
+			}
+			b.WriteString("    url: " + yamlQuote(testURL) + "\n")
+			fmt.Fprintf(&b, "    interval: %d\n", interval)
+			if gType == "url-test" && g.Tolerance > 0 {
+				fmt.Fprintf(&b, "    tolerance: %d\n", g.Tolerance)
+			}
+		}
+		b.WriteString("    proxies:\n")
+		emitted := 0
+		for _, fixed := range g.Proxies {
+			b.WriteString("      - " + yamlQuote(fixed) + "\n")
+			emitted++
+		}
+		for _, m := range matched {
+			b.WriteString("      - " + yamlQuote(m.Name) + "\n")
+			emitted++
+		}
+		if emitted == 0 {
+			b.WriteString("      - DIRECT\n")
+		}
+	}
+
+	// Emit hidden per-node Dual-Stack Fallback Groups so raw-IP dual-stack nodes seamlessly fail over
+	// between IPv4 and IPv6 according to EntryIPMode priority!
+	for _, fb := range fallbacks {
+		b.WriteString("  - name: " + yamlQuote(fb.GroupName) + "\n")
+		b.WriteString("    type: fallback\n")
+		b.WriteString("    hidden: true\n")
+		b.WriteString("    url: \"https://cp.cloudflare.com/generate_204\"\n")
+		b.WriteString("    interval: 60\n")
+		b.WriteString("    proxies:\n")
+		for _, m := range fb.Members {
+			b.WriteString("      - " + yamlQuote(m) + "\n")
+		}
+	}
+
+	// Emit upstream continuously-updated GitHub rule-providers + RULE-SET routing rules.
+	providers := clashProvidersForSource(opts.RuleSource, opts.CustomRules)
+	b.WriteString("\nrule-providers:\n")
+	for _, rp := range providers {
+		rpURL := rp.DirectURL
+		if rpURL == "" {
+			rpURL = buildMirrorURL(opts.CDNMirror, rp.Owner, rp.Repo, rp.Branch, rp.Path)
+		}
+		interval := rp.Interval
+		if interval <= 0 {
+			interval = 86400
+		}
+		b.WriteString("  " + safeClashRuleScalar(rp.Key) + ":\n")
+		b.WriteString("    type: http\n")
+		b.WriteString("    behavior: " + safeClashRuleScalar(rp.Behavior) + "\n")
+		if rp.Format != "" {
+			b.WriteString("    format: " + safeClashRuleScalar(rp.Format) + "\n")
+		}
+		b.WriteString("    url: " + yamlQuote(rpURL) + "\n")
+		if hardened {
+			b.WriteString("    proxy: " + yamlQuote(primaryGroup) + "\n")
+		}
+		ext := rp.Format
+		if ext == "" {
+			ext = "yaml"
+		}
+		b.WriteString("    path: " + yamlQuote("./ruleset/"+rp.Key+"."+ext) + "\n")
+		fmt.Fprintf(&b, "    interval: %d\n", interval)
+	}
+
+	b.WriteString("\nrules:\n")
+	if hardened {
+		b.WriteString("  - DOMAIN-SUFFIX,local,DIRECT\n")
+		b.WriteString("  - DOMAIN-SUFFIX,lan,DIRECT\n")
+		b.WriteString("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n")
+		b.WriteString("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n")
+		b.WriteString("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve\n")
+		b.WriteString("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n")
+		b.WriteString("  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve\n")
+	}
+	if blockQUIC {
+		b.WriteString("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n")
+	}
+	for _, rp := range providers {
+		target := resolveRoleTarget(rp.Role, rp.CustomDest, groups)
+		var ruleLine string
+		if rp.NoResolve {
+			ruleLine = fmt.Sprintf("RULE-SET,%s,%s,no-resolve", rp.Key, target)
+		} else {
+			ruleLine = fmt.Sprintf("RULE-SET,%s,%s", rp.Key, target)
+		}
+		b.WriteString("  - " + safeClashRuleScalar(ruleLine) + "\n")
+	}
+	b.WriteString("  - " + safeClashRuleScalar("MATCH,"+primaryGroup) + "\n")
+
+	return []byte(b.String()), nil
+}
+
+// writeClashProxyYAML writes deterministic key-ordered Clash/Mihomo YAML for a single proxy endpoint.
+func writeClashProxyYAML(b *strings.Builder, n ProxyNodeIR, skipValidCAPin bool) {
+	pType := strings.ToLower(n.Protocol)
+	if pType == "ss2022" || pType == "shadowsocks" {
+		pType = "ss"
+	}
+	if pType == "socks" {
+		pType = "socks5"
+	}
+	b.WriteString("  - name: " + yamlQuote(n.Name) + "\n")
+	b.WriteString("    type: " + pType + "\n")
+	b.WriteString("    server: " + yamlQuote(n.Server) + "\n")
+	fmt.Fprintf(b, "    port: %d\n", n.Port)
+	if pType != "http" {
+		b.WriteString("    udp: true\n")
+	}
+	if n.DialerProxy != "" {
+		b.WriteString("    dialer-proxy: " + yamlQuote(n.DialerProxy) + "\n")
+	}
+
+	// Domain-based dual-stack priority: emit Mihomo native ip-version preference.
+	if ipVer := clashIPVersion(n.EntryIPMode); ipVer != "" && n.Server != n.ServerIPv4 && n.Server != n.ServerIPv6 {
+		b.WriteString("    ip-version: " + ipVer + "\n")
+	}
+
+	switch pType {
+	case "anytls":
+		b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+		b.WriteString("    client-fingerprint: " + yamlQuote(firstNonEmpty(n.Fingerprint, "chrome")) + "\n")
+		b.WriteString("    idle-session-check-interval: 30\n")
+		b.WriteString("    idle-session-timeout: 30\n")
+		b.WriteString("    min-idle-session: 0\n")
+		if n.SNI != "" {
+			b.WriteString("    sni: " + yamlQuote(n.SNI) + "\n")
+		}
+		alpn := n.ALPN
+		if len(alpn) == 0 {
+			alpn = []string{"h2", "http/1.1"}
+		}
+		b.WriteString("    alpn:\n")
+		for _, a := range alpn {
+			b.WriteString("      - " + yamlQuote(a) + "\n")
+		}
+		if n.SkipCertVerify {
+			b.WriteString("    skip-cert-verify: true\n")
+		}
+
+	case "vless":
+		b.WriteString("    uuid: " + yamlQuote(n.UUID) + "\n")
+		if n.Flow != "" {
+			b.WriteString("    flow: " + yamlQuote(n.Flow) + "\n")
+		}
+		netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
+		clashNet := netType
+		if netType == "httpupgrade" {
+			clashNet = "ws"
+		}
+		b.WriteString("    network: " + clashNet + "\n")
+		if n.TLS {
+			b.WriteString("    tls: true\n")
+		}
+		if n.SNI != "" {
+			b.WriteString("    servername: " + yamlQuote(n.SNI) + "\n")
+		}
+		if n.Fingerprint != "" {
+			b.WriteString("    client-fingerprint: " + yamlQuote(n.Fingerprint) + "\n")
+		}
+		if n.RealityPubKey != "" {
+			b.WriteString("    reality-opts:\n")
+			b.WriteString("      public-key: " + yamlQuote(n.RealityPubKey) + "\n")
+			if n.RealityShortID != "" {
+				b.WriteString("      short-id: " + yamlQuote(n.RealityShortID) + "\n")
+			}
+			// Critical Xray-core 25.5+/26.x REALITY post-quantum compatibility for Mihomo!
+			b.WriteString("      support-x25519mlkem768: true\n")
+		} else if n.TLS && n.SkipCertVerify {
+			b.WriteString("    skip-cert-verify: true\n")
+		}
+		writeClashTransportOpts(b, netType, n)
+
+	case "trojan":
+		b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+		if n.SNI != "" {
+			b.WriteString("    sni: " + yamlQuote(n.SNI) + "\n")
+		}
+		if n.Fingerprint != "" {
+			b.WriteString("    client-fingerprint: " + yamlQuote(n.Fingerprint) + "\n")
+		}
+		netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
+		if netType != "tcp" {
+			clashNet := netType
+			if netType == "httpupgrade" {
+				clashNet = "ws"
+			}
+			b.WriteString("    network: " + clashNet + "\n")
+			writeClashTransportOpts(b, netType, n)
+		}
+		if n.RealityPubKey != "" {
+			b.WriteString("    reality-opts:\n")
+			b.WriteString("      public-key: " + yamlQuote(n.RealityPubKey) + "\n")
+			if n.RealityShortID != "" {
+				b.WriteString("      short-id: " + yamlQuote(n.RealityShortID) + "\n")
+			}
+			b.WriteString("      support-x25519mlkem768: true\n")
+		} else if n.SkipCertVerify {
+			b.WriteString("    skip-cert-verify: true\n")
+		}
+
+	case "vmess":
+		b.WriteString("    uuid: " + yamlQuote(n.UUID) + "\n")
+		fmt.Fprintf(b, "    alterId: %d\n", n.AlterID)
+		b.WriteString("    cipher: " + yamlQuote(firstNonEmpty(n.Security, "auto")) + "\n")
+		netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
+		clashNet := netType
+		if netType == "httpupgrade" {
+			clashNet = "ws"
+		}
+		b.WriteString("    network: " + clashNet + "\n")
+		if n.TLS {
+			b.WriteString("    tls: true\n")
+			if n.SNI != "" {
+				b.WriteString("    servername: " + yamlQuote(n.SNI) + "\n")
+			}
+			if n.Fingerprint != "" {
+				b.WriteString("    client-fingerprint: " + yamlQuote(n.Fingerprint) + "\n")
+			}
+			if n.SkipCertVerify {
+				b.WriteString("    skip-cert-verify: true\n")
+			}
+		}
+		writeClashTransportOpts(b, netType, n)
+
+	case "hysteria2":
+		b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+		if n.PortHopRange != "" {
+			b.WriteString("    ports: " + yamlQuote(n.PortHopRange) + "\n")
+		}
+		if n.ObfsPassword != "" {
+			b.WriteString("    obfs: " + yamlQuote(firstNonEmpty(n.Obfs, "salamander")) + "\n")
+			b.WriteString("    obfs-password: " + yamlQuote(n.ObfsPassword) + "\n")
+		}
+		if n.UpMbps > 0 {
+			b.WriteString("    up: " + yamlQuote(fmt.Sprintf("%d Mbps", n.UpMbps)) + "\n")
+		}
+		if n.DownMbps > 0 {
+			b.WriteString("    down: " + yamlQuote(fmt.Sprintf("%d Mbps", n.DownMbps)) + "\n")
+		}
+		if n.SNI != "" {
+			b.WriteString("    sni: " + yamlQuote(n.SNI) + "\n")
+		}
+		if n.PinSHA256 != "" && !(skipValidCAPin && n.IsValidCACert) {
+			b.WriteString("    fingerprint: " + yamlQuote(n.PinSHA256) + "\n")
+		}
+		if n.SkipCertVerify {
+			b.WriteString("    skip-cert-verify: true\n")
+		}
+
+	case "ss":
+		b.WriteString("    cipher: " + yamlQuote(n.Method) + "\n")
+		b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+
+	case "socks5", "http":
+		if n.Username != "" {
+			b.WriteString("    username: " + yamlQuote(n.Username) + "\n")
+		}
+		if n.Password != "" {
+			b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+		}
+		if n.TLS {
+			b.WriteString("    tls: true\n")
+			if n.SkipCertVerify {
+				b.WriteString("    skip-cert-verify: true\n")
+			}
+		}
+	}
+}
+
+func writeClashTransportOpts(b *strings.Builder, netType string, n ProxyNodeIR) {
+	switch netType {
+	case "ws", "httpupgrade":
+		if n.Path != "" || n.Host != "" || netType == "httpupgrade" {
+			b.WriteString("    ws-opts:\n")
+			b.WriteString("      path: " + yamlQuote(firstNonEmpty(n.Path, "/")) + "\n")
+			if n.Host != "" {
+				b.WriteString("      headers:\n")
+				b.WriteString("        Host: " + yamlQuote(n.Host) + "\n")
+			}
+			if netType == "httpupgrade" {
+				b.WriteString("      v2ray-http-upgrade: true\n")
+			}
+		}
+	case "xhttp":
+		if n.Path != "" || n.Host != "" {
+			b.WriteString("    xhttp-opts:\n")
+			if n.Path != "" {
+				b.WriteString("      path: " + yamlQuote(n.Path) + "\n")
+			}
+			if n.Host != "" {
+				b.WriteString("      host: " + yamlQuote(n.Host) + "\n")
+			}
+		}
+	case "grpc":
+		svc := firstNonEmpty(n.ServiceName, strings.TrimPrefix(n.Path, "/"))
+		if svc != "" {
+			b.WriteString("    grpc-opts:\n")
+			b.WriteString("      grpc-service-name: " + yamlQuote(svc) + "\n")
+		}
+	}
+}
+
+func clashIPVersion(mode protocol.IPStackMode) string {
+	switch mode {
+	case protocol.IPModeV4Only:
+		return "ipv4"
+	case protocol.IPModeV6Only:
+		return "ipv6"
+	case protocol.IPModeDualPreferV6:
+		return "ipv6-prefer"
+	case protocol.IPModeDualPreferV4:
+		return "ipv4-prefer"
+	default:
+		return ""
+	}
+}
+
+func yamlQuote(s string) string {
+	return strconv.Quote(s)
+}

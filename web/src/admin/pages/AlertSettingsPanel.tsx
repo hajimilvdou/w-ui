@@ -1,0 +1,1035 @@
+import React, { useEffect, useState } from 'react'
+import {
+  Activity,
+  Bell,
+  CalendarClock,
+  CheckCircle2,
+  Gauge,
+  Loader2,
+  Mail,
+  MessageSquare,
+  RefreshCw,
+  Save,
+  Send,
+  Smartphone,
+  Trash2,
+  Users,
+  Webhook,
+  WifiOff,
+  XCircle,
+} from 'lucide-react'
+import { apiFetch } from '@shared/format'
+import { SplitPaneSkeleton } from '@shared/PageSkeleton'
+import { SkinSelect } from '@shared/SkinSelect'
+import { fetchSwr, hasSwrCache, readSwrCache, writeSwrCache } from '@shared/swrCache'
+import { ToastFn } from '../types'
+
+interface AlertConfig {
+  enabled: boolean
+  rules: {
+    offline_enabled: boolean
+    offline_grace_sec: number
+    notify_recovery: boolean
+    resource_enabled: boolean
+    cpu_threshold: number
+    mem_threshold: number
+    disk_threshold: number
+    load_threshold: number
+    sustain_sec: number
+    cooldown_min: number
+    traffic_enabled: boolean
+    traffic_warn_pct: number
+    traffic_crit_pct: number
+    expiry_enabled: boolean
+    expiry_warn_days: number[]
+    sub_alerts_enabled?: boolean
+    sub_expiry_warn_days?: number[]
+    sub_quota_warn_pct?: number
+    sub_quota_crit_pct?: number
+  }
+  channels: {
+    telegram: { enabled: boolean; bot_token: string; chat_id: string; api_base: string }
+    webhook: { enabled: boolean; url: string; method: string; headers_json: string; body_template: string }
+    smtp: {
+      enabled: boolean
+      host: string
+      port: number
+      username: string
+      password: string
+      from: string
+      to: string
+      use_tls: boolean
+    }
+    bark: { enabled: boolean; server_url: string; device_key: string; sound: string }
+    wecom: { enabled: boolean; webhook_url: string }
+    feishu: { enabled: boolean; webhook_url: string; secret: string }
+    dingtalk: { enabled: boolean; webhook_url: string; secret: string }
+  }
+}
+
+interface AlertEvent {
+  ID: number
+  NodeID: number
+  NodeName: string
+  RuleType: string
+  Severity: string
+  Title: string
+  Message: string
+  Channel: string
+  Status: string
+  Error: string
+  CreatedAt: string
+}
+
+type ChannelKey = 'telegram' | 'webhook' | 'smtp' | 'bark' | 'wecom' | 'feishu' | 'dingtalk'
+
+const CHANNEL_TABS: { id: ChannelKey; label: string; icon: React.ReactNode }[] = [
+  { id: 'telegram', label: 'Telegram', icon: <Send className="w-3.5 h-3.5" /> },
+  { id: 'webhook', label: 'Webhook', icon: <Webhook className="w-3.5 h-3.5" /> },
+  { id: 'smtp', label: 'SMTP 邮件', icon: <Mail className="w-3.5 h-3.5" /> },
+  { id: 'bark', label: 'Bark', icon: <Smartphone className="w-3.5 h-3.5" /> },
+  { id: 'wecom', label: '企业微信', icon: <MessageSquare className="w-3.5 h-3.5" /> },
+  { id: 'feishu', label: '飞书', icon: <MessageSquare className="w-3.5 h-3.5" /> },
+  { id: 'dingtalk', label: '钉钉', icon: <MessageSquare className="w-3.5 h-3.5" /> },
+]
+
+export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) => {
+  const cachedCfg = readSwrCache<AlertConfig>('./api/alerts/config')
+  const [cfg, setCfg] = useState<AlertConfig | null>(() => cachedCfg ?? null)
+  const [events, setEvents] = useState<AlertEvent[]>(() => readSwrCache<AlertEvent[]>('./api/alerts/events?limit=80') || [])
+  const [activeChannel, setActiveChannel] = useState<ChannelKey>('telegram')
+  const [expiryInput, setExpiryInput] = useState(() => (cachedCfg?.rules?.expiry_warn_days || [7, 3, 1]).join(','))
+  const [subExpiryInput, setSubExpiryInput] = useState(() => (cachedCfg?.rules?.sub_expiry_warn_days || [7, 3, 1]).join(','))
+  const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState<string>('')
+  const [loadingEvents, setLoadingEvents] = useState(false)
+  const [loading, setLoading] = useState<boolean>(() => !hasSwrCache('./api/alerts/config'))
+
+  const loadAll = async () => {
+    setLoading(true)
+    try {
+      const [c, evs] = await Promise.all([
+        fetchSwr<AlertConfig>('./api/alerts/config'),
+        fetchSwr<AlertEvent[]>('./api/alerts/events?limit=80'),
+      ])
+      setCfg(c)
+      setExpiryInput((c.rules.expiry_warn_days || [7, 3, 1]).join(','))
+      setSubExpiryInput((c.rules.sub_expiry_warn_days || [7, 3, 1]).join(','))
+      setEvents(evs || [])
+    } catch (err: any) {
+      notify(err.message, 'err')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadAll()
+  }, [])
+
+  const loadEvents = async () => {
+    setLoadingEvents(true)
+    try {
+      setEvents((await fetchSwr<AlertEvent[]>('./api/alerts/events?limit=80')) || [])
+    } catch (err: any) {
+      notify(err.message, 'err')
+    } finally {
+      setLoadingEvents(false)
+    }
+  }
+
+  const clearEvents = async () => {
+    try {
+      await apiFetch('./api/alerts/events', { method: 'DELETE' })
+      setEvents([])
+      notify('告警历史日志已清空')
+    } catch (err: any) {
+      notify(err.message, 'err')
+    }
+  }
+
+  const buildPayload = (): AlertConfig | null => {
+    if (!cfg) return null
+    const parseDays = (raw: string) =>
+      raw
+        .split(/[,，\s]+/)
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    const days = parseDays(expiryInput)
+    const subDays = parseDays(subExpiryInput)
+    return {
+      ...cfg,
+      rules: {
+        ...cfg.rules,
+        expiry_warn_days: days.length > 0 ? days : [7, 3, 1],
+        sub_expiry_warn_days: subDays.length > 0 ? subDays : [7, 3, 1],
+      },
+    }
+  }
+
+  const saveConfig = async () => {
+    const payload = buildPayload()
+    if (!payload) return
+    setSaving(true)
+    try {
+      const res = await apiFetch<{ config: AlertConfig }>('./api/alerts/config', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      })
+      if (res?.config) {
+        setCfg(res.config)
+        writeSwrCache('./api/alerts/config', res.config)
+      }
+      notify('告警规则与通知渠道已保存并立即生效')
+    } catch (err: any) {
+      notify(err.message, 'err')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const sendTest = async (channel: string) => {
+    const payload = buildPayload()
+    if (!payload) return
+    setTesting(channel)
+    try {
+      const res = await apiFetch<{ results: { channel: string; ok: boolean; error?: string }[] }>('./api/alerts/test', {
+        method: 'POST',
+        body: JSON.stringify({ channel, config: payload }),
+      })
+      const list = res?.results || []
+      const okCnt = list.filter((r) => r.ok).length
+      const failList = list.filter((r) => !r.ok)
+      if (failList.length === 0) {
+        notify(`测试通知发送成功 (${okCnt} 个渠道)`)
+      } else {
+        notify(`部分渠道失败: ${failList.map((f) => `${f.channel}: ${f.error}`).join('; ')}`, 'err')
+      }
+      loadEvents()
+    } catch (err: any) {
+      notify(err.message, 'err')
+    } finally {
+      setTesting('')
+    }
+  }
+
+  if (!cfg) {
+    if (loading) {
+      return <SplitPaneSkeleton />
+    }
+    return (
+      <div className="m-card p-10 text-center text-xs m-muted min-h-[540px] flex flex-col items-center justify-center gap-3">
+        <div>加载告警配置失败，请重试</div>
+        <button
+          type="button"
+          onClick={loadAll}
+          className="px-4 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
+        >
+          重新加载
+        </button>
+      </div>
+    )
+  }
+
+  const setRule = <K extends keyof AlertConfig['rules']>(k: K, v: AlertConfig['rules'][K]) => {
+    setCfg((prev) => (prev ? { ...prev, rules: { ...prev.rules, [k]: v } } : prev))
+  }
+
+  const setChannel = <K extends ChannelKey>(k: K, patch: Partial<AlertConfig['channels'][K]>) => {
+    setCfg((prev) =>
+      prev
+        ? {
+            ...prev,
+            channels: {
+              ...prev.channels,
+              [k]: { ...prev.channels[k], ...patch },
+            },
+          }
+        : prev,
+    )
+  }
+
+  return (
+    <div className="space-y-5 text-[13px] w-full min-h-[540px]" data-settings-panel="alerts">
+      {/* Master Header & Global Toggle */}
+      <div className="m-card p-6 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="text-base font-bold flex items-center gap-2">
+            <Bell className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
+            <span>多渠道探针主动告警引擎</span>
+          </div>
+          <div className="text-xs m-muted">
+            每 15 秒自动巡检全部纳管服务器：离线/恢复、CPU/内存/硬盘/负载过载、月流量配额预警与 VPS 到期续费提醒（内置冷却防抖防刷屏）。
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl m-subtle cursor-pointer font-semibold">
+            <input
+              type="checkbox"
+              data-alert-master-toggle="true"
+              checked={cfg.enabled}
+              onChange={(e) => setCfg({ ...cfg, enabled: e.target.checked })}
+            />
+            <span>{cfg.enabled ? '告警引擎已启用' : '启用告警引擎'}</span>
+          </label>
+          <button
+            type="button"
+            onClick={() => sendTest('all')}
+            disabled={!!testing}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl m-subtle border m-border font-medium cursor-pointer hover:opacity-85"
+          >
+            {testing === 'all' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+            <span>测试全部已启用渠道</span>
+          </button>
+          <button
+            type="button"
+            data-alert-save="true"
+            onClick={saveConfig}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-cocoa font-medium cursor-pointer"
+          >
+            {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+            <span>保存告警配置</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 4 Built-in Alert Rules Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Rule 1: Offline & Recovery */}
+        <div className="m-card p-5 space-y-3.5">
+          <div className="flex items-center justify-between">
+            <div className="font-bold flex items-center gap-2">
+              <WifiOff className="w-4 h-4" style={{ color: 'var(--m-danger)' }} />
+              <span>节点离线与恢复通知</span>
+            </div>
+            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cfg.rules.offline_enabled}
+                onChange={(e) => setRule('offline_enabled', e.target.checked)}
+              />
+              <span>开启</span>
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs m-muted mb-1">离线判定宽限 (秒)</label>
+              <input
+                type="number"
+                min={15}
+                className="m-input w-full font-mono"
+                value={cfg.rules.offline_grace_sec}
+                onChange={(e) => setRule('offline_grace_sec', Number(e.target.value) || 60)}
+              />
+            </div>
+            <label className="flex items-center gap-2 px-3 py-2 rounded-xl m-subtle cursor-pointer self-end text-xs">
+              <input
+                type="checkbox"
+                checked={cfg.rules.notify_recovery}
+                onChange={(e) => setRule('notify_recovery', e.target.checked)}
+              />
+              <span>节点重新上线时推送恢复通知</span>
+            </label>
+          </div>
+        </div>
+
+        {/* Rule 2: Resource Thresholds */}
+        <div className="m-card p-5 space-y-3.5">
+          <div className="flex items-center justify-between">
+            <div className="font-bold flex items-center gap-2">
+              <Gauge className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />
+              <span>资源过载持续阈值告警</span>
+            </div>
+            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cfg.rules.resource_enabled}
+                onChange={(e) => setRule('resource_enabled', e.target.checked)}
+              />
+              <span>开启</span>
+            </label>
+          </div>
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+            <div>
+              <label className="block text-[11px] m-muted mb-1">CPU %</label>
+              <input
+                type="number"
+                className="m-input w-full font-mono"
+                value={cfg.rules.cpu_threshold}
+                onChange={(e) => setRule('cpu_threshold', Number(e.target.value))}
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] m-muted mb-1">内存 %</label>
+              <input
+                type="number"
+                className="m-input w-full font-mono"
+                value={cfg.rules.mem_threshold}
+                onChange={(e) => setRule('mem_threshold', Number(e.target.value))}
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] m-muted mb-1">硬盘 %</label>
+              <input
+                type="number"
+                className="m-input w-full font-mono"
+                value={cfg.rules.disk_threshold}
+                onChange={(e) => setRule('disk_threshold', Number(e.target.value))}
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] m-muted mb-1">Load1 (0关)</label>
+              <input
+                type="number"
+                step="0.5"
+                className="m-input w-full font-mono"
+                value={cfg.rules.load_threshold}
+                onChange={(e) => setRule('load_threshold', Number(e.target.value))}
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] m-muted mb-1">持续 (秒)</label>
+              <input
+                type="number"
+                className="m-input w-full font-mono"
+                value={cfg.rules.sustain_sec}
+                onChange={(e) => setRule('sustain_sec', Number(e.target.value) || 180)}
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] m-muted mb-1">冷却 (分)</label>
+              <input
+                type="number"
+                className="m-input w-full font-mono"
+                value={cfg.rules.cooldown_min}
+                onChange={(e) => setRule('cooldown_min', Number(e.target.value) || 30)}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Rule 3: Monthly Traffic Quota */}
+        <div className="m-card p-5 space-y-3.5">
+          <div className="flex items-center justify-between">
+            <div className="font-bold flex items-center gap-2">
+              <Activity className="w-4 h-4" style={{ color: 'var(--m-blue)' }} />
+              <span>VPS 月流量配额预警</span>
+            </div>
+            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cfg.rules.traffic_enabled}
+                onChange={(e) => setRule('traffic_enabled', e.target.checked)}
+              />
+              <span>开启</span>
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs m-muted mb-1">提醒阈值 (%)</label>
+              <input
+                type="number"
+                className="m-input w-full font-mono"
+                value={cfg.rules.traffic_warn_pct}
+                onChange={(e) => setRule('traffic_warn_pct', Number(e.target.value))}
+              />
+            </div>
+            <div>
+              <label className="block text-xs m-muted mb-1">紧急阈值 (%)</label>
+              <input
+                type="number"
+                className="m-input w-full font-mono"
+                value={cfg.rules.traffic_crit_pct}
+                onChange={(e) => setRule('traffic_crit_pct', Number(e.target.value))}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Rule 4: VPS Expiry Countdown */}
+        <div className="m-card p-5 space-y-3.5">
+          <div className="flex items-center justify-between">
+            <div className="font-bold flex items-center gap-2">
+              <CalendarClock className="w-4 h-4" style={{ color: 'var(--m-violet)' }} />
+              <span>VPS 续费到期倒计时提醒</span>
+            </div>
+            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cfg.rules.expiry_enabled}
+                onChange={(e) => setRule('expiry_enabled', e.target.checked)}
+              />
+              <span>开启</span>
+            </label>
+          </div>
+          <div>
+            <label className="block text-xs m-muted mb-1">提前提醒天数（英文逗号分隔，如 7,3,1）</label>
+            <input
+              className="m-input w-full font-mono"
+              value={expiryInput}
+              onChange={(e) => setExpiryInput(e.target.value)}
+              placeholder="7,3,1"
+            />
+          </div>
+        </div>
+
+        {/* Rule 5 (U11): Subscriber Expiry & Traffic Quota Alerts */}
+        <div className="m-card p-5 space-y-3.5 lg:col-span-2" data-sub-alerts-rule="true">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-bold flex items-center gap-2">
+                <Users className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
+                <span>好友订阅到期与流量配额通知告警</span>
+              </div>
+              <div className="text-xs m-muted mt-0.5">
+                当好友用户订阅临近到期或套餐流量消耗达到阈值时，主动向下方已启用渠道推送提醒，并在好友自助门户顶部同步展示醒目提示条。
+              </div>
+            </div>
+            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer font-medium">
+              <input
+                type="checkbox"
+                data-sub-alerts-toggle="true"
+                checked={cfg.rules.sub_alerts_enabled !== false}
+                onChange={(e) => setRule('sub_alerts_enabled', e.target.checked)}
+              />
+              <span>开启订阅告警</span>
+            </label>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs m-muted mb-1">订阅到期提前提醒天数 (逗号分隔)</label>
+              <input
+                className="m-input w-full font-mono"
+                data-sub-expiry-days="true"
+                value={subExpiryInput}
+                onChange={(e) => setSubExpiryInput(e.target.value)}
+                placeholder="7,3,1"
+              />
+            </div>
+            <div>
+              <label className="block text-xs m-muted mb-1">好友配额预警阈值 (%)</label>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                data-sub-quota-warn="true"
+                className="m-input w-full font-mono"
+                value={cfg.rules.sub_quota_warn_pct ?? 80}
+                onChange={(e) => setRule('sub_quota_warn_pct', Number(e.target.value))}
+              />
+            </div>
+            <div>
+              <label className="block text-xs m-muted mb-1">好友配额告急阈值 (%)</label>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                data-sub-quota-crit="true"
+                className="m-input w-full font-mono"
+                value={cfg.rules.sub_quota_crit_pct ?? 95}
+                onChange={(e) => setRule('sub_quota_crit_pct', Number(e.target.value))}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 7 Notification Channels Configurator */}
+      <div className="m-card p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-bold">通知渠道配置（支持 7 大渠道同时推送）</div>
+          <div className="flex flex-wrap gap-1.5">
+            {CHANNEL_TABS.map((ch) => {
+              const isAct = activeChannel === ch.id
+              const isOn = cfg.channels[ch.id].enabled
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  data-alert-channel-tab={ch.id}
+                  onClick={() => setActiveChannel(ch.id)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer transition ${
+                    isAct ? 'm-cocoa shadow-sm' : 'm-subtle m-muted hover:opacity-85'
+                  }`}
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: isOn ? 'var(--m-teal)' : 'currentColor', opacity: isOn ? 1 : 0.3 }}
+                  />
+                  {ch.icon}
+                  <span>{ch.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <div className="p-4 rounded-2xl m-subtle space-y-4 min-h-[210px]">
+          {activeChannel === 'telegram' && (
+            <>
+              <div className="flex items-center justify-between">
+                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cfg.channels.telegram.enabled}
+                    onChange={(e) => setChannel('telegram', { enabled: e.target.checked })}
+                  />
+                  <span>启用 Telegram Bot 通知</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => sendTest('telegram')}
+                  disabled={!!testing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>测试 Telegram</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs m-muted mb-1">Bot Token</label>
+                  <input
+                    type="password"
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.telegram.bot_token}
+                    onChange={(e) => setChannel('telegram', { bot_token: e.target.value })}
+                    placeholder="123456:ABC-DEF..."
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">Chat ID</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.telegram.chat_id}
+                    onChange={(e) => setChannel('telegram', { chat_id: e.target.value })}
+                    placeholder="-1001234567890"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">API 地址（可填反代）</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.telegram.api_base}
+                    onChange={(e) => setChannel('telegram', { api_base: e.target.value })}
+                    placeholder="https://api.telegram.org"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeChannel === 'webhook' && (
+            <>
+              <div className="flex items-center justify-between">
+                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cfg.channels.webhook.enabled}
+                    onChange={(e) => setChannel('webhook', { enabled: e.target.checked })}
+                  />
+                  <span>启用自定义 Webhook</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => sendTest('webhook')}
+                  disabled={!!testing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>测试 Webhook</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div className="sm:col-span-3">
+                  <label className="block text-xs m-muted mb-1">Webhook URL</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.webhook.url}
+                    onChange={(e) => setChannel('webhook', { url: e.target.value })}
+                    placeholder="https://hooks.example.com/notify"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">请求方法</label>
+                  <SkinSelect
+                    value={cfg.channels.webhook.method || 'POST'}
+                    onChange={(v) => setChannel('webhook', { method: v })}
+                    options={[
+                      { value: 'POST', label: 'POST' },
+                      { value: 'GET', label: 'GET' },
+                    ]}
+                    className="w-full"
+                    testId="webhook-method"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs m-muted mb-1">自定义 Header (JSON，可选)</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.webhook.headers_json}
+                    onChange={(e) => setChannel('webhook', { headers_json: e.target.value })}
+                    placeholder='{"Authorization":"Bearer xxx"}'
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">Body 模板（留空用默认 JSON；支持 &#123;&#123;title&#125;&#125; &#123;&#123;message&#125;&#125; &#123;&#123;node&#125;&#125; &#123;&#123;value&#125;&#125;）</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.webhook.body_template}
+                    onChange={(e) => setChannel('webhook', { body_template: e.target.value })}
+                    placeholder='{"text":"{{title}} - {{message}}"}'
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeChannel === 'smtp' && (
+            <>
+              <div className="flex items-center justify-between">
+                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cfg.channels.smtp.enabled}
+                    onChange={(e) => setChannel('smtp', { enabled: e.target.checked })}
+                  />
+                  <span>启用 SMTP 邮件通知</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => sendTest('smtp')}
+                  disabled={!!testing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>测试邮件</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs m-muted mb-1">SMTP 服务器</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.smtp.host}
+                    onChange={(e) => setChannel('smtp', { host: e.target.value })}
+                    placeholder="smtp.qq.com"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">端口 (465 SSL / 587 STARTTLS)</label>
+                  <input
+                    type="number"
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.smtp.port}
+                    onChange={(e) => setChannel('smtp', { port: Number(e.target.value) || 465 })}
+                  />
+                </div>
+                <label className="flex items-center gap-2 px-3 py-2 rounded-xl border m-border cursor-pointer self-end text-xs">
+                  <input
+                    type="checkbox"
+                    checked={cfg.channels.smtp.use_tls}
+                    onChange={(e) => setChannel('smtp', { use_tls: e.target.checked })}
+                  />
+                  <span>使用 SSL/TLS 加密连接</span>
+                </label>
+                <div>
+                  <label className="block text-xs m-muted mb-1">发件账号 / 用户名</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.smtp.username}
+                    onChange={(e) => setChannel('smtp', { username: e.target.value })}
+                    placeholder="alert@example.com"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">授权码 / 密码</label>
+                  <input
+                    type="password"
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.smtp.password}
+                    onChange={(e) => setChannel('smtp', { password: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">发件人地址 From（选填，默认同账号）</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.smtp.from || ''}
+                    onChange={(e) => setChannel('smtp', { from: e.target.value })}
+                    placeholder="noreply@example.com"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block text-xs m-muted mb-1">收件人邮箱（多个用逗号分隔）</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.smtp.to}
+                    onChange={(e) => setChannel('smtp', { to: e.target.value })}
+                    placeholder="ops@example.com"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeChannel === 'bark' && (
+            <>
+              <div className="flex items-center justify-between">
+                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cfg.channels.bark.enabled}
+                    onChange={(e) => setChannel('bark', { enabled: e.target.checked })}
+                  />
+                  <span>启用 Bark (iOS 强提醒)</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => sendTest('bark')}
+                  disabled={!!testing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>测试 Bark</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs m-muted mb-1">Bark 服务地址</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.bark.server_url}
+                    onChange={(e) => setChannel('bark', { server_url: e.target.value })}
+                    placeholder="https://api.day.app"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">Device Key</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.bark.device_key}
+                    onChange={(e) => setChannel('bark', { device_key: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">提示音（可选）</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.bark.sound}
+                    onChange={(e) => setChannel('bark', { sound: e.target.value })}
+                    placeholder="alarm"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeChannel === 'wecom' && (
+            <>
+              <div className="flex items-center justify-between">
+                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cfg.channels.wecom.enabled}
+                    onChange={(e) => setChannel('wecom', { enabled: e.target.checked })}
+                  />
+                  <span>启用企业微信群机器人</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => sendTest('wecom')}
+                  disabled={!!testing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>测试企业微信</span>
+                </button>
+              </div>
+              <div>
+                <label className="block text-xs m-muted mb-1">群机器人 Webhook URL</label>
+                <input
+                  className="m-input w-full font-mono"
+                  value={cfg.channels.wecom.webhook_url}
+                  onChange={(e) => setChannel('wecom', { webhook_url: e.target.value })}
+                  placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+                />
+              </div>
+            </>
+          )}
+
+          {activeChannel === 'feishu' && (
+            <>
+              <div className="flex items-center justify-between">
+                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cfg.channels.feishu.enabled}
+                    onChange={(e) => setChannel('feishu', { enabled: e.target.checked })}
+                  />
+                  <span>启用飞书自定义机器人</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => sendTest('feishu')}
+                  disabled={!!testing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>测试飞书</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs m-muted mb-1">Webhook URL</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.feishu.webhook_url}
+                    onChange={(e) => setChannel('feishu', { webhook_url: e.target.value })}
+                    placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">签名密钥 Secret（可选）</label>
+                  <input
+                    type="password"
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.feishu.secret}
+                    onChange={(e) => setChannel('feishu', { secret: e.target.value })}
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeChannel === 'dingtalk' && (
+            <>
+              <div className="flex items-center justify-between">
+                <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cfg.channels.dingtalk.enabled}
+                    onChange={(e) => setChannel('dingtalk', { enabled: e.target.checked })}
+                  />
+                  <span>启用钉钉群机器人</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => sendTest('dingtalk')}
+                  disabled={!!testing}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>测试钉钉</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs m-muted mb-1">Webhook URL</label>
+                  <input
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.dingtalk.webhook_url}
+                    onChange={(e) => setChannel('dingtalk', { webhook_url: e.target.value })}
+                    placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs m-muted mb-1">加签密钥 SEC...（可选）</label>
+                  <input
+                    type="password"
+                    className="m-input w-full font-mono"
+                    value={cfg.channels.dingtalk.secret}
+                    onChange={(e) => setChannel('dingtalk', { secret: e.target.value })}
+                  />
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Alert Delivery History Table */}
+      <div className="m-card p-6 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-sm font-bold">最近告警推送记录 ({events.length})</div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={loadEvents}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl m-subtle text-xs cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingEvents ? 'animate-spin' : ''}`} />
+              <span>刷新</span>
+            </button>
+            {events.length > 0 && (
+              <button
+                type="button"
+                onClick={clearEvents}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs text-red-500 hover:bg-red-500/10 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>清空记录</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {events.length === 0 ? (
+          <div className="py-8 text-center text-xs m-muted rounded-xl m-subtle">暂无告警记录</div>
+        ) : (
+          <div className="overflow-x-auto max-h-[300px] overflow-y-auto">
+            <table className="w-full text-xs text-left">
+              <thead>
+                <tr className="m-muted border-b m-border">
+                  <th className="py-2 pr-3">时间</th>
+                  <th className="py-2 pr-3">节点</th>
+                  <th className="py-2 pr-3">类型 / 渠道</th>
+                  <th className="py-2 pr-3">标题与内容</th>
+                  <th className="py-2 text-right">状态</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y m-border">
+                {events.map((ev) => (
+                  <tr key={ev.ID}>
+                    <td className="py-2 pr-3 font-mono whitespace-nowrap m-muted">
+                      {new Date(ev.CreatedAt).toLocaleString()}
+                    </td>
+                    <td className="py-2 pr-3 font-medium whitespace-nowrap">{ev.NodeName || '—'}</td>
+                    <td className="py-2 pr-3 whitespace-nowrap">
+                      <span className="px-1.5 py-0.5 rounded m-subtle font-mono text-[10.5px] uppercase mr-1">
+                        {ev.RuleType}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded m-subtle font-mono text-[10.5px] uppercase">
+                        {ev.Channel}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3">
+                      <div className="font-semibold">{ev.Title}</div>
+                      <div className="text-[11px] m-muted">{ev.Error ? `${ev.Message} (${ev.Error})` : ev.Message}</div>
+                    </td>
+                    <td className="py-2 text-right whitespace-nowrap">
+                      {ev.Status === 'sent' ? (
+                        <span className="inline-flex items-center gap-1 font-semibold" style={{ color: 'var(--m-teal)' }}>
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          成功
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 font-semibold text-red-500">
+                          <XCircle className="w-3.5 h-3.5" />
+                          失败
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

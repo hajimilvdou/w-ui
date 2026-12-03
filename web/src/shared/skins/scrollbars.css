@@ -1,0 +1,192 @@
+/* ==========================================================================
+   GLOBAL SKIN-ADAPTED SCROLLBARS (All 8 Skins · Day & Night · Zero Raw OS Chrome)
+   Applies seamlessly to viewport (html/body), tables, dropdown menus, and panels.
+   Classic colors live in meow.css (panel/portal) and probe.css (monitor);
+   the 7 craft skins below override all scrollbar tokens cleanly across all apps.
+   ========================================================================== */
+:root {
+  --sb-size: 9px;
+  --sb-radius: 999px;
+  --sb-thumb-border: 2px solid transparent;
+}
+
+/* 1. Mochi Clay (soft warm rounded pill) */
+[data-panel-theme="mochi-clay"] {
+  --sb-size: 10px;
+  --sb-track: #f2ebe1;
+  --sb-thumb: #d4c0b0;
+  --sb-thumb-hover: #d1563d;
+  --sb-radius: 999px;
+  --sb-thumb-border: 2px solid transparent;
+}
+[data-panel-theme="mochi-clay"][data-night="true"] {
+  --sb-track: #1b1614;
+  --sb-thumb: #4d403a;
+  --sb-thumb-hover: #f0856e;
+}
+
+/* 2. Matcha Washi (refined slim Japanese ink rail) */
+[data-panel-theme="matcha-washi"] {
+  --sb-size: 7px;
+  --sb-track: #eaece3;
+  --sb-thumb: #b4c0b0;
+  --sb-thumb-hover: #35684c;
+  --sb-radius: 4px;
+  --sb-thumb-border: 1px solid transparent;
+}
+[data-panel-theme="matcha-washi"][data-night="true"] {
+  --sb-track: #111813;
+  --sb-thumb: #2f4338;
+  --sb-thumb-hover: #63a882;
+}
+
+/* 3. Tactile Keycap (crisp mechanical keycap thumb) */
+[data-panel-theme="tactile-keycap"] {
+  --sb-size: 10px;
+  --sb-track: #e4e5dc;
+  --sb-thumb: #b5b5a8;
+  --sb-thumb-hover: #f7a501;
+  --sb-radius: 3px;
+  --sb-thumb-border: 1.5px solid rgba(44, 46, 38, 0.35);
+}
+[data-panel-theme="tactile-keycap"][data-night="true"] {
+  --sb-track: #141611;
+  --sb-thumb: #3c4034;
+  --sb-thumb-hover: #f7a501;
+  --sb-thumb-border: 1.5px solid #090a07;
+}
+
+/* 4. Polar Glass (frosted Nordic translucent rail) */
+[data-panel-theme="polar-glass"] {
+  --sb-size: 8px;
+  --sb-track: rgba(215, 228, 240, 0.55);
+  --sb-thumb: rgba(102, 134, 160, 0.45);
+  --sb-thumb-hover: #3a96ad;
+  --sb-radius: 999px;
+  --sb-thumb-border: 2px solid transparent;
+}
+[data-panel-theme="polar-glass"][data-night="true"] {
+  --sb-track: #151b22;
+  --sb-thumb: rgba(136, 192, 208, 0.32);
+  --sb-thumb-hover: #88c0d0;
+}
+
+/* 5. Cozy Pixel (0px sharp retro handheld bar) */
+[data-panel-theme="cozy-pixel"] {
+  --sb-size: 10px;
+  --sb-track: #dfe7d3;
+  --sb-thumb: #9ab28c;
+  --sb-thumb-hover: #e3784e;
+  --sb-radius: 0px;
+  --sb-thumb-border: 1.5px solid rgba(46, 58, 42, 0.45);
+}
+[data-panel-theme="cozy-pixel"][data-night="true"] {
+  --sb-track: #111915;
+  --sb-thumb: #334a3d;
+  --sb-thumb-hover: #ee8b64;
+  --sb-thumb-border: 1.5px solid #090e0b;
+}
+
+/* 6. Rose Bento (soft editorial rose-pine velvet rail) */
+[data-panel-theme="rose-bento"] {
+  --sb-size: 8px;
+  --sb-track: #f3eae0;
+  --sb-thumb: #d5c1bb;
+  --sb-thumb-hover: #d7827e;
+  --sb-radius: 999px;
+  --sb-thumb-border: 2px solid transparent;
+}
+[data-panel-theme="rose-bento"][data-night="true"] {
+  --sb-track: #171514;
+  --sb-thumb: #463e3c;
+  --sb-thumb-hover: #ebbcba;
+}
+
+/* 7. Liquid Latte (glossy caramel fluid pill) */
+[data-panel-theme="liquid-latte"] {
+  --sb-size: 9px;
+  --sb-track: #ede2d3;
+  --sb-thumb: #cfb9a2;
+  --sb-thumb-hover: #c47443;
+  --sb-radius: 999px;
+  --sb-thumb-border: 2px solid transparent;
+}
+[data-panel-theme="liquid-latte"][data-night="true"] {
+  --sb-track: #140f0c;
+  --sb-thumb: #4a3a30;
+  --sb-thumb-hover: #df8e5c;
+}
+
+/* Firefox-only fallback (never override ::-webkit-scrollbar in Chromium 121+ / Edge / Safari!) */
+@supports not selector(::-webkit-scrollbar) {
+  html,
+  body,
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--sb-thumb) var(--sb-track);
+  }
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+*::-webkit-scrollbar {
+  width: var(--sb-size, 9px);
+  height: var(--sb-size, 9px);
+}
+
+html::-webkit-scrollbar-button,
+body::-webkit-scrollbar-button,
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+html::-webkit-scrollbar-track,
+body::-webkit-scrollbar-track,
+*::-webkit-scrollbar-track {
+  background: var(--sb-track, #f3ede4);
+}
+
+html::-webkit-scrollbar-thumb,
+body::-webkit-scrollbar-thumb,
+*::-webkit-scrollbar-thumb {
+  background-color: var(--sb-thumb, #cbbba9);
+  border-radius: var(--sb-radius, 999px);
+  border: var(--sb-thumb-border, 2px solid transparent);
+  background-clip: content-box;
+  transition: background-color 160ms ease;
+}
+
+html::-webkit-scrollbar-thumb:hover,
+body::-webkit-scrollbar-thumb:hover,
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--sb-thumb-hover, #785443);
+}
+
+html::-webkit-scrollbar-corner,
+body::-webkit-scrollbar-corner,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Dark terminal code block scrollbar override (JSON preview / Nginx / Caddy snippets) */
+.skin-dark-scroll {
+  --sb-track: #1b1714;
+  --sb-thumb: rgba(243, 233, 223, 0.26);
+  --sb-thumb-hover: rgba(243, 233, 223, 0.52);
+  --sb-radius: 999px;
+  --sb-thumb-border: 2px solid transparent;
+}
+
+/* Guarantee hidden-scrollbar containers (e.g. modal inner columns) NEVER render tracks */
+.no-scrollbar {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+

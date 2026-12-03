@@ -1,0 +1,276 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"w-ui/internal/agent/checker"
+	"w-ui/internal/master/alert"
+	"w-ui/internal/master/gateway"
+	"w-ui/internal/master/hub"
+	"w-ui/internal/master/skin"
+	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
+)
+
+type adminCtxKey struct{}
+
+func currentAdminClaims(r *http.Request) *AuthClaims {
+	if c, ok := r.Context().Value(adminCtxKey{}).(*AuthClaims); ok && c != nil {
+		return c
+	}
+	return nil
+}
+
+func currentAdminName(r *http.Request) string {
+	if c := currentAdminClaims(r); c != nil && c.Username != "" {
+		return c.Username
+	}
+	return "admin"
+}
+
+func auditAdmin(r *http.Request, st *store.Store, action, target, detail string) {
+	if st == nil {
+		return
+	}
+	st.RecordAudit(r.Context(), currentAdminName(r), "admin", action, target, detail, ClientIP(r), "ok")
+}
+
+// stripProtectedKeys removes mass-assignment-sensitive keys regardless of snake_case or CamelCase spelling.
+func stripProtectedKeys(patch map[string]any, canonicalBlocked ...string) {
+	blocked := make(map[string]bool, len(canonicalBlocked))
+	for _, b := range canonicalBlocked {
+		blocked[strings.ToLower(strings.ReplaceAll(b, "_", ""))] = true
+	}
+	for k := range patch {
+		norm := strings.ToLower(strings.ReplaceAll(k, "_", ""))
+		if blocked[norm] {
+			delete(patch, k)
+		}
+	}
+}
+
+// validatePortalPath normalizes and validates custom AdminPath / UserPath values.
+func validatePortalPath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", fmt.Errorf("入口路径不能为空")
+	}
+	if strings.ContainsAny(p, " \t\r\n\\?#") || strings.Contains(p, "..") {
+		return "", fmt.Errorf("入口路径不能包含空格、斜杠穿越或特殊查询字符")
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" || p == "/" {
+		return "", fmt.Errorf("入口路径不能为根路径 /")
+	}
+	low := strings.ToLower(p)
+	for _, reserved := range []string{"/api", "/ws", "/s", "/scripts", "/assets", "/manifest.webmanifest"} {
+		if low == reserved || strings.HasPrefix(low, reserved+"/") {
+			return "", fmt.Errorf("入口路径不能使用系统保留前缀 %s", reserved)
+		}
+	}
+	return p, nil
+}
+
+// AdminDeps aggregates Master dependencies injected into the Admin REST API router.
+type AdminDeps struct {
+	Store             *store.Store
+	Hub               *hub.Hub
+	Auth              *AuthService
+	Gateway           *gateway.Gateway
+	TLS               *gateway.TLSManager
+	HTTPSRuntime      *gateway.HTTPSRuntime
+	SubIPCert         *SubIPCertManager
+	Skins             *skin.Manager
+	AlertEngine       *alert.Engine
+	DataDir           string
+	RequestHotRestart func(execPath string)
+}
+
+// NewAdminRouter constructs the complete W-UI Admin REST API mounted under /{AdminPath}/api/*.
+func NewAdminRouter(deps AdminDeps) http.Handler {
+	r := chi.NewRouter()
+	st := deps.Store
+	h := deps.Hub
+	auth := deps.Auth
+	analytics := NewAnalyticsHandler(st, h)
+
+	// ---- Public Bootstrap & Auth Endpoints (inside /{AdminPath}/api/) ----
+	registerAdminPublicAuthRoutes(r, deps)
+
+	// ---- Authenticated Admin Routes ----
+	r.Group(func(pr chi.Router) {
+		pr.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ck, err := r.Cookie(AdminCookieName)
+				if err != nil || ck.Value == "" {
+					writeErr(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				claims, err := auth.ParseToken(ck.Value, "admin")
+				if err != nil {
+					writeErr(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				ctx := context.WithValue(r.Context(), adminCtxKey{}, claims)
+				next.ServeHTTP(w, r.WithContext(ctx))
+			})
+		})
+
+		// Auth management (U1) & Operation Audit Logs (U3)
+		registerAdminProtectedAuthAndAuditRoutes(pr, deps)
+
+		// Analytics (4-Tab 流量信息 + 3-Layer 流量明细)
+		pr.Get("/api/analytics/dashboard", analytics.HandleDashboard)
+		pr.Get("/api/analytics/users", analytics.HandleUsersAnalytics)
+		pr.Get("/api/analytics/nodes", analytics.HandleNodesAnalytics)
+		pr.Get("/api/analytics/servers", analytics.HandleServersAnalytics)
+		pr.Get("/api/analytics/detail", analytics.HandleTrafficDetail)
+
+		// Crypto Tools (REALITY X25519 + SS2022 PSK + SNI Probe)
+		pr.Get("/api/tools/gen-reality-keys", func(w http.ResponseWriter, r *http.Request) {
+			kp, err := hub.GenerateRealityKeyPair()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, kp)
+		})
+		pr.Get("/api/tools/gen-ss2022-key", func(w http.ResponseWriter, r *http.Request) {
+			bits, _ := strconv.Atoi(r.URL.Query().Get("bits"))
+			k, err := hub.GenerateSS2022Key(bits)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"key": k})
+		})
+		pr.Get("/api/tools/check-sni", func(w http.ResponseWriter, r *http.Request) {
+			raw := strings.TrimSpace(r.URL.Query().Get("domains"))
+			var domains []string
+			if raw != "" {
+				for _, d := range strings.Split(raw, ",") {
+					if t := strings.TrimSpace(d); t != "" {
+						domains = append(domains, t)
+					}
+				}
+			}
+			if len(domains) == 0 {
+				domains = []string{"aws.amazon.com", "learn.microsoft.com", "addons.mozilla.org", "www.yahoo.com"}
+			}
+			res := checker.CheckBatch(r.Context(), domains, 4*time.Second)
+			writeJSON(w, http.StatusOK, res)
+		})
+
+		// Domain route registrars
+		registerWizardRoutes(pr, deps)
+		registerAdminNodeRoutes(pr, deps)
+		registerAdminInboundRoutes(pr, deps)
+		registerAdminPlanRoutes(pr, deps)
+		registerAdminUserRoutes(pr, deps)
+		registerAdminSettingsRoutes(pr, deps)
+		registerUpdaterAndCertRoutes(pr, deps)
+		registerCertAndDNSRoutes(r, pr, deps)
+		registerSubIPCertRoutes(pr, deps)
+	})
+
+	return r
+}
+
+func parseID(s string) uint {
+	v, _ := strconv.ParseUint(s, 10, 64)
+	return uint(v)
+}
+
+func bumpNodeVersionAndSync(ctx context.Context, st *store.Store, h *hub.Hub, nodeID uint) {
+	_ = st.DB().WithContext(ctx).Exec("UPDATE nodes SET config_version = config_version + 1 WHERE id = ?", nodeID).Error
+	go func() {
+		_ = h.PushConfigSync(context.Background(), nodeID)
+	}()
+}
+
+// syncNodesWithStaticAuthInbounds triggers a config sync ONLY on nodes hosting SOCKS5 or HTTP
+// direct proxy inbounds (which do not implement Xray's dynamic proxy.UserManager interface).
+func syncNodesWithStaticAuthInbounds(ctx context.Context, st *store.Store, h *hub.Hub) {
+	var nodeIDs []uint
+	if err := st.DB().WithContext(ctx).
+		Model(&store.Inbound{}).
+		Distinct("node_id").
+		Where("enabled = ? AND lower(protocol) IN ?", true, []string{"socks5", "socks", "http"}).
+		Pluck("node_id", &nodeIDs).Error; err != nil {
+		return
+	}
+	for _, nid := range nodeIDs {
+		bumpNodeVersionAndSync(ctx, st, h, nid)
+	}
+}
+
+func userToPolicy(u *store.User) protocol.UserPolicy {
+	return protocol.UserPolicy{
+		UserID:         u.ID,
+		Username:       u.Username,
+		UUID:           u.UUID,
+		SpeedLimitKbps: u.EffectiveSpeedLimitKbps(),
+		MaxConnections: u.Plan.MaxConnections,
+		MaxOnlineIPs:   u.Plan.MaxOnlineIPs,
+		Enabled:        !u.IsBlockedAt(time.Now().UTC()),
+	}
+}
+
+func buildAgentInstallCommand(r *http.Request, installToken string, monitorOnly bool) string {
+	wsScheme, httpScheme := "wss", "https"
+	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		wsScheme, httpScheme = "ws", "http"
+	}
+	wsEndpoint := fmt.Sprintf("%s://%s/ws/agent", wsScheme, r.Host)
+	extra := ""
+	if monitorOnly {
+		extra = " --monitor-only"
+	}
+	return fmt.Sprintf("curl -fsSL %s://%s/scripts/install-agent.sh | sh -s -- --master %q --token %q%s", httpScheme, r.Host, wsEndpoint, installToken, extra)
+}
+
+func buildAgentDockerCommand(r *http.Request, installToken string, monitorOnly bool) string {
+	wsScheme := "wss"
+	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		wsScheme = "ws"
+	}
+	wsEndpoint := fmt.Sprintf("%s://%s/ws/agent", wsScheme, r.Host)
+	monFlag := ""
+	if monitorOnly {
+		monFlag = " --monitor-only"
+	}
+	return fmt.Sprintf(`docker run -d --name w-ui-agent --restart=always --network=host --pid=host \
+  -v /var/lib/w-ui-agent:/data \
+  -v /usr/local/bin/w-ui-agent:/usr/local/bin/w-ui-agent:ro \
+  debian:bookworm-slim /usr/local/bin/w-ui-agent --data-dir /data --master %q --token %q%s`, wsEndpoint, installToken, monFlag)
+}
+
+func fetchRemoteSubscription(ctx context.Context, subURL, ua string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, subURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", ua)
+	client := &http.Client{Timeout: 12 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("upstream status %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	return string(b), err
+}

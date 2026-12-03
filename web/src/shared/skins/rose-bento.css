@@ -1,0 +1,132 @@
+/* ==========================================================================
+   6. ROSE PINE BENTO (晨曦玫瑰松 · 杂志衬线数字与丝绒便当盒)
+   ========================================================================== */
+[data-panel-theme="rose-bento"] {
+  --bg-canvas: #faf4ed;
+  --bg-surface: #fffaf3;
+  --bg-subtle: #f2e9e1;
+  --ink-primary: #2e2b33;
+  --ink-secondary: #6e6a78;
+  --accent-primary: #286983;
+  --accent-primary-ink: #fffaf3;
+  --accent-secondary: #56949f;
+  --accent-warm: #ea9d34;
+  --border-color: rgba(87, 82, 121, 0.12);
+  --skin-border-w: 1px;
+  --skin-radius-card: 24px;
+  --skin-radius-md: 16px;
+  --skin-radius-pill: 999px;
+  --skin-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --skin-duration: 300ms;
+  --shadow-card: 0 2px 4px rgba(68, 52, 48, 0.03), 0 16px 36px -14px rgba(68, 52, 48, 0.09);
+
+  --m-bg: var(--bg-canvas);
+  --m-card: var(--bg-surface);
+  --m-subtle: var(--bg-subtle);
+  --m-subtle-2: #e7ddd4;
+  --m-border: var(--border-color);
+  --m-text: var(--ink-primary);
+  --m-muted: var(--ink-secondary);
+  --m-cocoa: var(--accent-primary);
+  --m-cocoa-fg: var(--accent-primary-ink);
+  --m-rose: #b85d68;
+  --m-rose-fg: #fffaf3;
+  --m-rose-soft: rgba(215, 130, 126, 0.18);
+  --m-teal: var(--accent-secondary);
+  --m-teal-soft: rgba(86, 148, 159, 0.15);
+  --m-blue: #286983;
+  --m-violet: #907aa9;
+  --m-violet-soft: rgba(144, 122, 169, 0.16);
+  --m-amber: #c77f18;
+  --m-amber-soft: rgba(234, 157, 52, 0.18);
+  --m-danger: #b4637a;
+  --m-shadow: var(--shadow-card);
+
+  --p-bg: var(--bg-canvas);
+  --p-card: var(--bg-surface);
+  --p-subtle: var(--bg-subtle);
+  --p-border: var(--border-color);
+  --p-text: var(--ink-primary);
+  --p-muted: var(--ink-secondary);
+  --p-empty: rgba(87, 82, 121, 0.16);
+  --p-accent: var(--accent-primary);
+  --p-accent-ink: var(--accent-primary-ink);
+  --p-ok: #468a84;
+  --p-warn: #c77f18;
+  --p-info: #286983;
+  --p-violet: #907aa9;
+  --p-hot: #d7827e;
+  --p-danger: #b4637a;
+}
+
+[data-panel-theme="rose-bento"][data-night="true"] {
+  --bg-canvas: #1e1c1b;
+  --bg-surface: #272423;
+  --bg-subtle: #322e2c;
+  --ink-primary: #f3ece6;
+  --ink-secondary: #b9b0a8;
+  --accent-primary: #ebbcba;
+  --accent-primary-ink: #1e1c1b;
+  --accent-secondary: #9ccfd8;
+  --accent-warm: #f6c177;
+  --border-color: rgba(243, 236, 230, 0.1);
+  --shadow-card: 0 18px 38px -14px rgba(0, 0, 0, 0.48);
+
+  --m-subtle-2: #3d3836;
+  --m-rose: #ebbcba;
+  --m-rose-fg: #1e1c1b;
+  --m-rose-soft: rgba(235, 188, 186, 0.17);
+  --m-teal: #9ccfd8;
+  --m-teal-soft: rgba(156, 207, 216, 0.16);
+  --m-blue: #9ccfd8;
+  --m-violet: #c4a7e7;
+  --m-violet-soft: rgba(196, 167, 231, 0.17);
+  --m-amber: #f6c177;
+  --m-amber-soft: rgba(246, 193, 119, 0.18);
+  --m-danger: #eb6f92;
+
+  --p-empty: rgba(243, 236, 230, 0.14);
+  --p-ok: #9ccfd8;
+  --p-warn: #f6c177;
+  --p-info: #9ccfd8;
+  --p-violet: #c4a7e7;
+  --p-hot: #ebbcba;
+  --p-danger: #eb6f92;
+}
+
+[data-panel-theme="rose-bento"] .m-app,
+[data-panel-theme="rose-bento"] .p-app {
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(circle at 12% 10%, rgba(215, 130, 126, 0.11), transparent 40%),
+    radial-gradient(circle at 88% 12%, rgba(40, 105, 131, 0.08), transparent 36%);
+}
+
+[data-panel-theme="rose-bento"][data-night="true"] .m-app,
+[data-panel-theme="rose-bento"][data-night="true"] .p-app {
+  background-image:
+    radial-gradient(circle at 12% 10%, rgba(235, 188, 186, 0.08), transparent 42%),
+    radial-gradient(circle at 88% 14%, rgba(156, 207, 216, 0.07), transparent 38%);
+}
+
+[data-panel-theme="rose-bento"] .m-card,
+[data-panel-theme="rose-bento"] .p-card {
+  border-radius: 24px;
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-card);
+  transition: transform 240ms var(--skin-ease);
+}
+
+[data-panel-theme="rose-bento"] .m-card:not(.skin-header-card):hover,
+[data-panel-theme="rose-bento"] .p-card:not(.skin-header-card):not([data-node-card]):hover {
+  transform: translateY(-2px);
+}
+
+/* Signature Editorial Serif Typography for KPI Figures & Titles */
+[data-panel-theme="rose-bento"] .skin-kpi-num,
+[data-panel-theme="rose-bento"] .p-kpi-num,
+[data-panel-theme="rose-bento"] h1 {
+  font-family: "Georgia", "Songti SC", "STSong", "Noto Serif SC", serif !important;
+  letter-spacing: -0.015em;
+}
+

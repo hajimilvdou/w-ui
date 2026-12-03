@@ -1,0 +1,351 @@
+/* ==========================================================================
+   SHARED BUTTON CONTRAST & MONITOR STRUCTURAL CLASSES
+   ========================================================================== */
+.skin-btn-rose {
+  background: var(--m-rose);
+  color: var(--m-rose-fg);
+}
+
+.p-app {
+  background-color: var(--p-bg);
+  color: var(--p-text);
+  min-height: 100vh;
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+.p-card {
+  background: var(--p-card);
+  border: var(--skin-border-w, 1px) solid var(--p-border);
+  border-radius: var(--skin-radius-card, 14px);
+}
+
+.p-subtle {
+  background: var(--p-subtle);
+}
+
+.p-btn {
+  background: var(--p-card);
+  border: var(--skin-border-w, 1px) solid var(--p-border);
+  color: var(--p-muted);
+  border-radius: var(--skin-radius-md, 10px);
+  transition: transform var(--skin-duration) var(--skin-ease), opacity 0.2s ease, background-color 0.2s ease;
+}
+
+.p-btn:hover {
+  color: var(--p-text);
+}
+
+.p-pill {
+  border-radius: var(--skin-radius-pill, 999px);
+  color: var(--p-muted);
+  transition: all var(--skin-duration) var(--skin-ease);
+}
+
+.p-pill-active {
+  background: var(--p-accent);
+  color: var(--p-accent-ink);
+  font-weight: 600;
+}
+
+/* Skin Picker Popover Panel (guarantees solid readability even on glass skins) */
+.skin-popover {
+  background: var(--m-card, var(--p-card));
+  color: var(--m-text, var(--p-text));
+  border: var(--skin-border-w, 1px) solid var(--m-border, var(--p-border));
+  border-radius: var(--skin-radius-card, 16px);
+  box-shadow: 0 20px 44px -10px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+}
+
+[data-panel-theme="polar-glass"] .skin-popover {
+  background: rgba(255, 255, 255, 0.9);
+}
+[data-panel-theme="polar-glass"][data-night="true"] .skin-popover {
+  background: rgba(29, 36, 46, 0.94);
+}
+[data-panel-theme="liquid-latte"] .skin-popover {
+  background: rgba(255, 252, 247, 0.95);
+}
+[data-panel-theme="liquid-latte"][data-night="true"] .skin-popover {
+  background: rgba(34, 26, 22, 0.96);
+}
+[data-panel-theme="cozy-pixel"] .skin-popover {
+  border-radius: 0px !important;
+  border: 2px solid var(--border-color) !important;
+  box-shadow: 4px 4px 0px var(--border-color) !important;
+}
+[data-panel-theme="cozy-pixel"][data-night="true"] .skin-popover {
+  border-color: #4b6959 !important;
+  box-shadow: 4px 4px 0px rgba(0, 0, 0, 0.58) !important;
+}
+[data-panel-theme="tactile-keycap"] .skin-popover {
+  border-radius: 10px !important;
+  border: 1.5px solid var(--border-color) !important;
+  box-shadow: 3px 3px 0px var(--border-color) !important;
+}
+[data-panel-theme="tactile-keycap"][data-night="true"] .skin-popover {
+  border-color: #4a4f3f !important;
+  box-shadow: 3px 3px 0px #090a07 !important;
+}
+
+/* ==========================================================================
+   CUSTOM SKIN-ADAPTED DROPDOWN (<SkinSelect />) ACROSS ALL 8 SKINS
+   ========================================================================== */
+.skin-select-trigger {
+  transition: border-color var(--skin-duration) var(--skin-ease), box-shadow 0.2s ease, transform var(--skin-duration) var(--skin-ease);
+}
+
+.skin-select-trigger[data-skin-select-open="true"] {
+  border-color: var(--m-cocoa, var(--p-accent, #785443));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--m-cocoa, #785443) 18%, transparent);
+}
+
+.skin-select-menu {
+  animation: skinSelectIn 140ms var(--skin-ease);
+}
+
+.skin-select-menu[data-open-up="true"] {
+  animation: skinSelectInUp 140ms var(--skin-ease);
+}
+
+@keyframes skinSelectIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes skinSelectInUp {
+  from {
+    opacity: 0;
+    transform: translateY(calc(-100% + 4px)) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(-100%) scale(1);
+  }
+}
+
+.skin-select-option {
+  color: var(--m-text, var(--p-text));
+}
+
+.skin-select-option-hover {
+  background: var(--m-subtle, var(--p-subtle));
+}
+
+.skin-select-option-selected {
+  background: var(--m-cocoa, var(--p-accent));
+  color: var(--m-cocoa-fg, var(--p-accent-ink, #ffffff));
+}
+
+[data-panel-theme="mochi-clay"] .skin-select-menu {
+  border-radius: 22px;
+  box-shadow:
+    inset 0 2px 3px rgba(255, 255, 255, 0.85),
+    0 16px 34px -8px rgba(88, 64, 48, 0.2);
+}
+
+[data-panel-theme="mochi-clay"] .skin-select-option {
+  border-radius: 14px;
+}
+
+[data-panel-theme="matcha-washi"] .skin-select-menu {
+  border-radius: 12px;
+}
+
+[data-panel-theme="matcha-washi"] .skin-select-option-selected {
+  background: rgba(53, 104, 76, 0.14);
+  color: var(--accent-primary);
+  box-shadow: inset 3px 0 0 var(--accent-primary);
+}
+
+[data-panel-theme="matcha-washi"][data-night="true"] .skin-select-option-selected {
+  background: rgba(99, 168, 130, 0.2);
+  color: var(--accent-primary);
+}
+
+[data-panel-theme="tactile-keycap"] .skin-select-trigger {
+  border: 1.5px solid var(--m-border) !important;
+  box-shadow: 2px 2px 0px var(--border-color);
+}
+
+[data-panel-theme="tactile-keycap"] .skin-select-option {
+  border-radius: 6px !important;
+}
+
+[data-panel-theme="tactile-keycap"] .skin-select-option-selected {
+  border: 1.5px solid var(--border-color);
+  box-shadow: 2px 2px 0px var(--border-color);
+}
+
+[data-panel-theme="cozy-pixel"] .skin-select-trigger {
+  border: 2px solid var(--m-border) !important;
+  border-radius: 0px !important;
+  box-shadow: 3px 3px 0px var(--border-color);
+}
+
+[data-panel-theme="cozy-pixel"] .skin-select-menu,
+[data-panel-theme="cozy-pixel"] .skin-select-option {
+  border-radius: 0px !important;
+}
+
+[data-panel-theme="cozy-pixel"] .skin-select-option-selected {
+  border: 1.5px solid var(--border-color);
+}
+
+[data-panel-theme="liquid-latte"] .skin-select-menu {
+  border-radius: 24px;
+}
+
+[data-panel-theme="liquid-latte"] .skin-select-option {
+  border-radius: 16px;
+}
+
+[data-panel-theme="liquid-latte"] .skin-select-option-selected {
+  background: linear-gradient(135deg, var(--accent-primary), var(--accent-warm));
+  color: var(--accent-primary-ink);
+}
+
+/* Skin-matched accent color for native checkboxes & radio buttons across all 8 skins */
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--m-rose, var(--accent-primary, #c26576));
+}
+
+/* ==========================================================================
+   NAVBAR ANTI-JITTER: Keep nav pill outer dimensions 100% identical across tabs
+   in skins whose active pill uses borders or underline accents.
+   ========================================================================== */
+[data-panel-theme="tactile-keycap"] header nav button {
+  border: 1.5px solid transparent;
+}
+[data-panel-theme="tactile-keycap"] header nav .m-cocoa:hover,
+[data-panel-theme="liquid-latte"] header nav .m-cocoa:hover {
+  transform: none !important;
+}
+[data-panel-theme="cozy-pixel"] header nav button {
+  border: 2px solid transparent;
+}
+[data-panel-theme="matcha-washi"] .skin-nav-active {
+  font-weight: 500 !important;
+}
+
+/* ==========================================================================
+   TCPFIT SERVER TUNING WORKBENCH — 8-SKIN READABILITY & GEOMETRY POLISH
+   ========================================================================== */
+[data-panel-theme="polar-glass"] .tcpfit-modal {
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(26px) saturate(165%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+}
+[data-panel-theme="polar-glass"][data-night="true"] .tcpfit-modal {
+  background: rgba(24, 31, 41, 0.96);
+}
+[data-panel-theme="liquid-latte"] .tcpfit-modal {
+  background: rgba(255, 252, 247, 0.96);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+}
+[data-panel-theme="liquid-latte"][data-night="true"] .tcpfit-modal {
+  background: rgba(31, 24, 20, 0.97);
+}
+[data-panel-theme="cozy-pixel"] .tcpfit-modal,
+[data-panel-theme="cozy-pixel"] .tcpfit-modal .rounded-xl,
+[data-panel-theme="cozy-pixel"] .tcpfit-modal .rounded-2xl,
+[data-panel-theme="cozy-pixel"] .tcpfit-modal .rounded-full {
+  border-radius: 0px !important;
+}
+[data-panel-theme="cozy-pixel"] .tcpfit-modal {
+  border: 2px solid var(--border-color) !important;
+  box-shadow: 6px 6px 0px var(--border-color) !important;
+}
+[data-panel-theme="cozy-pixel"][data-night="true"] .tcpfit-modal {
+  border-color: #4b6959 !important;
+  box-shadow: 6px 6px 0px rgba(0, 0, 0, 0.65) !important;
+}
+[data-panel-theme="tactile-keycap"] .tcpfit-modal {
+  border: 1.5px solid var(--border-color) !important;
+  box-shadow: 4px 4px 0px var(--border-color) !important;
+}
+[data-panel-theme="tactile-keycap"][data-night="true"] .tcpfit-modal {
+  border-color: #4a4f3f !important;
+  box-shadow: 4px 4px 0px #090a07 !important;
+}
+.tcpfit-tab-btn {
+  background: var(--m-subtle);
+  color: var(--m-text);
+  border: 1px solid var(--m-border);
+  opacity: 0.84;
+}
+.tcpfit-tab-btn:hover {
+  opacity: 1;
+}
+
+/* Compact inner metric tiles & segmented controls (never inherit oversized 28px+ page-card radii) */
+.tcpfit-metric-tile {
+  background: var(--m-card);
+  border: 1px solid var(--m-border);
+  border-radius: 12px;
+  padding: 0.75rem 0.9rem;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+.tcpfit-segment {
+  background: var(--m-card);
+  border: 1px solid var(--m-border);
+  border-radius: 11px;
+  padding: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.tcpfit-segment button {
+  border-radius: 8px;
+}
+[data-panel-theme="mochi-clay"] .tcpfit-metric-tile,
+[data-panel-theme="liquid-latte"] .tcpfit-metric-tile {
+  border-radius: 14px;
+  box-shadow: 0 2px 6px rgba(88, 64, 48, 0.07);
+}
+[data-panel-theme="mochi-clay"][data-night="true"] .tcpfit-metric-tile,
+[data-panel-theme="liquid-latte"][data-night="true"] .tcpfit-metric-tile {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+[data-panel-theme="polar-glass"] .tcpfit-metric-tile {
+  background: rgba(255, 255, 255, 0.76);
+  border-radius: 12px;
+}
+[data-panel-theme="polar-glass"][data-night="true"] .tcpfit-metric-tile {
+  background: rgba(255, 255, 255, 0.05);
+}
+[data-panel-theme="tactile-keycap"] .tcpfit-metric-tile,
+[data-panel-theme="tactile-keycap"] .tcpfit-segment {
+  border-radius: 8px;
+  border: 1.5px solid var(--m-border);
+  box-shadow: 2px 2px 0px var(--border-color);
+}
+[data-panel-theme="tactile-keycap"][data-night="true"] .tcpfit-metric-tile,
+[data-panel-theme="tactile-keycap"][data-night="true"] .tcpfit-segment {
+  box-shadow: 2px 2px 0px #090a07;
+}
+[data-panel-theme="cozy-pixel"] .tcpfit-metric-tile,
+[data-panel-theme="cozy-pixel"] .tcpfit-segment,
+[data-panel-theme="cozy-pixel"] .tcpfit-segment button {
+  border-radius: 0px !important;
+  border-width: 2px;
+}
+[data-panel-theme="cozy-pixel"] .tcpfit-metric-tile {
+  box-shadow: 2px 2px 0px var(--border-color);
+}
+[data-panel-theme="cozy-pixel"][data-night="true"] .tcpfit-metric-tile {
+  box-shadow: 2px 2px 0px rgba(0, 0, 0, 0.55);
+}
+
+
+
+

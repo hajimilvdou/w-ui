@@ -1,0 +1,12 @@
+/* Modular 8-Skin Architecture Entry (preserves exact cascade order) */
+@import './skins/base.css';
+@import './skins/mochi-clay.css';
+@import './skins/matcha-washi.css';
+@import './skins/tactile-keycap.css';
+@import './skins/polar-glass.css';
+@import './skins/cozy-pixel.css';
+@import './skins/rose-bento.css';
+@import './skins/liquid-latte.css';
+@import './skins/components.css';
+@import './skins/scrollbars.css';
+@import './skins/status-blocks.css';

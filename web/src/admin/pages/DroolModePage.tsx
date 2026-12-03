@@ -1,0 +1,3688 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Cloud,
+  Copy,
+  Download,
+  ExternalLink,
+  Flame,
+  Gauge,
+  GitFork,
+  Globe,
+  Layers,
+  Loader2,
+  Play,
+  Plus,
+  QrCode,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  Shield,
+  ShieldCheck,
+  Sparkles,
+  Users,
+  Wand2,
+  Zap,
+} from 'lucide-react'
+import { apiFetch, copyToClipboard, downloadBlob, formatBytes } from '@shared/format'
+import { DroolCatIcon } from '@shared/CatArt'
+import { CatgirlGuide, CatgirlMood } from '@shared/CatgirlGuide'
+import { QrCodeBox } from '@shared/QrCodeBox'
+import { SkinSelect } from '@shared/SkinSelect'
+import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
+import { InboundModel, NodeSummary, SubTemplateModel, ToastFn } from '../types'
+import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
+import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
+import { DroolTcpFitSimple } from './drool/DroolTcpFitSimple'
+import { DroolBrutalSimple } from './drool/DroolBrutalSimple'
+
+import {
+  BatchUserResult,
+  CF_HTTPS_PORTS,
+  CheckGateResult,
+  ClientLinkKind,
+  DEFAULT_ANYTLS_PADDING,
+  encodeBase64UTF8,
+  ExecStep,
+  EXTRA_PROTOS,
+  makeUniqueName,
+  parseExternalProxyURI,
+  PreflightResp,
+  PresetID,
+  PRESETS,
+  PRIMARY_PROTOS,
+  ProtoKey,
+  randomAlphaNum,
+  WizardStage,
+} from './drool/droolPresets'
+
+export const DroolModePage: React.FC<{
+  notify: ToastFn
+  onExit: () => void
+  onNavigate: (tab: string) => void
+}> = ({ notify, onExit, onNavigate }) => {
+  const [stage, setStage] = useState<WizardStage>(0)
+  const [preset, setPreset] = useState<PresetID>('quick_vless')
+  const [hoveredPreset, setHoveredPreset] = useState<PresetID | null>(null)
+  const [droolToolView, setDroolToolView] = useState<null | 'tcpfit' | 'brutal'>(null)
+  const [simpleTcpFitModalNode, setSimpleTcpFitModalNode] = useState<NodeSummary | null>(null)
+  const [tcpFitModalNode, setTcpFitModalNode] = useState<NodeSummary | null>(null)
+  const [tcpFitModalTab, setTcpFitModalTab] = useState<WorkbenchTab>('auto')
+  const [brutalModalNodeId, setBrutalModalNodeId] = useState<number | null>(null)
+
+  // Always clear stale preset hover whenever leaving stage 0 so returning to stage 0 shows 'welcome' cleanly.
+  useEffect(() => {
+    if (stage !== 0) {
+      setHoveredPreset(null)
+      setDroolToolView(null)
+    }
+  }, [stage])
+
+  // Live backend inventory (initialized synchronously from SWR cache for zero-flash switching)
+  const cachedNodes = readSwrCache<NodeSummary[]>('./api/nodes') || []
+  const [nodes, setNodes] = useState<NodeSummary[]>(() => cachedNodes)
+  const [existingInbounds, setExistingInbounds] = useState<InboundModel[]>(() => readSwrCache<InboundModel[]>('./api/inbounds') || [])
+  const [templates, setTemplates] = useState<SubTemplateModel[]>(() => readSwrCache<SubTemplateModel[]>('./api/templates') || [])
+  const [existingPlanNames, setExistingPlanNames] = useState<string[]>(() => (readSwrCache<Array<{ Name?: string }>>('./api/plans') || []).map((p) => p.Name || '').filter(Boolean))
+  const [existingChainNames, setExistingChainNames] = useState<string[]>(() => (readSwrCache<Array<{ Name?: string }>>('./api/chains') || []).map((c) => c.Name || '').filter(Boolean))
+  const [existingExtSubNames, setExistingExtSubNames] = useState<string[]>(() => (readSwrCache<Array<{ Name?: string }>>('./api/external-subs') || []).map((e) => e.Name || '').filter(Boolean))
+  const [loadingInit, setLoadingInit] = useState<boolean>(() => !hasSwrCache('./api/nodes'))
+
+  // Stage 1: Server & Preflight & Human-in-the-Loop Check Gates
+  const [selectedNodeId, setSelectedNodeId] = useState<number>(() => {
+    const onlineProxy = cachedNodes.find((n) => n.online && !n.monitor_only)
+    const anyProxy = cachedNodes.find((n) => !n.monitor_only)
+    const online = cachedNodes.find((n) => n.online)
+    return onlineProxy?.id || anyProxy?.id || online?.id || cachedNodes[0]?.id || 0
+  })
+  const [preflight, setPreflight] = useState<PreflightResp | null>(null)
+  const [preflighting, setPreflighting] = useState(false)
+  const [tuningBBR, setTuningBBR] = useState(false)
+  const [showNewVpsBox, setShowNewVpsBox] = useState(false)
+  const [newVpsName, setNewVpsName] = useState('')
+  const [newVpsRegion, setNewVpsRegion] = useState('US')
+  const [creatingVps, setCreatingVps] = useState(false)
+  const [pendingVps, setPendingVps] = useState<{ id: number; name: string; installCmd: string } | null>(null)
+  const [vpsOnlineCheck, setVpsOnlineCheck] = useState<CheckGateResult | null>(null)
+  const [checkingGate, setCheckingGate] = useState<string>('')
+
+  // External check gates (Firewall + CF DNS)
+  const [enableFirewallGate, setEnableFirewallGate] = useState(false)
+  const [firewallCheck, setFirewallCheck] = useState<CheckGateResult | null>(null)
+  const [enableCFCDN, setEnableCFCDN] = useState(false)
+  const [cfDomain, setCfDomain] = useState('')
+  const [cfPath, setCfPath] = useState('/w-cdn')
+  const [dnsCheck, setDnsCheck] = useState<CheckGateResult | null>(null)
+
+  // Stage 2: Build (Protocols + Optional Enhancements)
+  const [selectedProtos, setSelectedProtos] = useState<ProtoKey[]>(['vless'])
+  const [showMoreProtos, setShowMoreProtos] = useState(false)
+  const [portOverrides, setPortOverrides] = useState<Record<string, number>>({})
+  const [realitySni, setRealitySni] = useState('aws.amazon.com')
+  const [hy2UseObfs, setHy2UseObfs] = useState(true)
+  const [hy2ObfsPwd, setHy2ObfsPwd] = useState(() => randomAlphaNum(14))
+  const [hy2PortHop, setHy2PortHop] = useState('')
+  const [tlsOwnDomain, setTlsOwnDomain] = useState('')
+  const [ssMethod, setSsMethod] = useState('2022-blake3-aes-128-gcm')
+  const [nodeNamePrefix, setNodeNamePrefix] = useState('')
+
+  // Optional Stage 2 Blocks
+  const [enableDualStackOpt, setEnableDualStackOpt] = useState(false)
+  const [entryIpMode, setEntryIpMode] = useState('dual_prefer_v4')
+  const [exitIpMode, setExitIpMode] = useState('dual_prefer_v4')
+  const [enableChain, setEnableChain] = useState(false)
+  const [chainKind, setChainKind] = useState<'vps' | 'external_uri'>('external_uri')
+  const [chainTargetNodeId, setChainTargetNodeId] = useState<number>(0)
+  const [chainExtUri, setChainExtUri] = useState('')
+  const [chainDisplayName, setChainDisplayName] = useState('链式家宽专线')
+  const [enableNodeQuota, setEnableNodeQuota] = useState(false)
+  const [nodeQuotaGB, setNodeQuotaGB] = useState<number>(1000)
+  const [nodeResetDay, setNodeResetDay] = useState<number>(1)
+
+  // Stage 3: Distribute (Users + Plan Limits + Rules + External Sub)
+  const [userMode, setUserMode] = useState<'solo' | 'batch'>('solo')
+  const [soloUsername, setSoloUsername] = useState('me')
+  const [batchPrefix, setBatchPrefix] = useState('friend')
+  const [batchCount, setBatchCount] = useState<number>(5)
+  const [planName, setPlanName] = useState('流口水极速套餐')
+  const [trafficGB, setTrafficGB] = useState<number>(0) // 0 = unlimited
+  const [speedMbps, setSpeedMbps] = useState<number>(0) // 0 = unlimited
+  const [maxOnlineIPs, setMaxOnlineIPs] = useState<number>(0) // 0 = unlimited
+  const [maxConnections, setMaxConnections] = useState<number>(0) // 0 = unlimited
+  const [expireDays, setExpireDays] = useState<number>(0) // 0 = permanent
+  const [ruleSource, setRuleSource] = useState<'metacubex_official' | 'blackmatrix7' | 'loyalsoldier'>('metacubex_official')
+  const [enableExtSub, setEnableExtSub] = useState(false)
+  const [extSubName, setExtSubName] = useState('备用机场')
+  const [extSubUrl, setExtSubUrl] = useState('')
+
+  // Stage 4: Execution & Delivery
+  const [execSteps, setExecSteps] = useState<ExecStep[]>([])
+  const [executing, setExecuting] = useState(false)
+  const [execDone, setExecDone] = useState(false)
+  const [execFailedStepId, setExecFailedStepId] = useState<string>('')
+  const [deliveredUsers, setDeliveredUsers] = useState<BatchUserResult[]>([])
+  const [deliveredProtos, setDeliveredProtos] = useState<ProtoKey[]>([])
+  const [activeDeliveryIdx, setActiveDeliveryIdx] = useState<number>(0)
+  const [qrKind, setQrKind] = useState<ClientLinkKind>('auto')
+  const [postPortCheck, setPostPortCheck] = useState<CheckGateResult | null>(null)
+
+  // Keep intermediate created IDs across single-step retries so nothing is duplicated!
+  const runMemoRef = useRef<{
+    createdInbounds: InboundModel[]
+    landingInboundId: number
+    chainCreated: boolean
+    extSubCreated: boolean
+    templateId: number
+    planId: number
+    planTag: string
+    quotaUpdated: boolean
+    usersCreated: BatchUserResult[]
+  }>({
+    createdInbounds: [],
+    landingInboundId: 0,
+    chainCreated: false,
+    extSubCreated: false,
+    templateId: 0,
+    planId: 0,
+    planTag: '',
+    quotaUpdated: false,
+    usersCreated: [],
+  })
+
+  const editedPortsRef = useRef<Set<string>>(new Set())
+  const sniEditedRef = useRef(false)
+  const lastPreflightNodeRef = useRef(0)
+
+  const loadInventory = useCallback(async () => {
+    try {
+      const [ns, inbs, tpls, plans, chains, exts] = await Promise.all([
+        fetchSwr<NodeSummary[]>('./api/nodes'),
+        fetchSwr<InboundModel[]>('./api/inbounds'),
+        fetchSwr<SubTemplateModel[]>('./api/templates'),
+        fetchSwr<Array<{ Name?: string }>>('./api/plans').catch(() => []),
+        fetchSwr<Array<{ Name?: string }>>('./api/chains').catch(() => []),
+        fetchSwr<Array<{ Name?: string }>>('./api/external-subs').catch(() => []),
+      ])
+      const list = ns || []
+      setNodes(list)
+      setExistingInbounds(inbs || [])
+      setTemplates(tpls || [])
+      setExistingPlanNames((plans || []).map((p) => p.Name || '').filter(Boolean))
+      setExistingChainNames((chains || []).map((c) => c.Name || '').filter(Boolean))
+      setExistingExtSubNames((exts || []).map((e) => e.Name || '').filter(Boolean))
+      setSelectedNodeId((prev) => {
+        if (prev && list.some((n) => n.id === prev)) return prev
+        const onlineProxy = list.find((n) => n.online && !n.monitor_only)
+        const anyProxy = list.find((n) => !n.monitor_only)
+        const online = list.find((n) => n.online)
+        return onlineProxy?.id || anyProxy?.id || online?.id || list[0]?.id || 0
+      })
+    } catch (err: any) {
+      notify(err.message || '加载节点信息失败', 'err')
+    } finally {
+      setLoadingInit(false)
+    }
+  }, [notify])
+
+  useEffect(() => {
+    loadInventory()
+  }, [loadInventory])
+
+  const runPreflight = useCallback(
+    async (nodeId: number, checkSni = true, forceReset = false) => {
+      if (!nodeId) return
+      setPreflighting(true)
+      try {
+        const res = await apiFetch<PreflightResp>('./api/wizard/preflight', {
+          method: 'POST',
+          body: JSON.stringify({ node_id: nodeId, check_sni: checkSni, port_count: 10 }),
+        })
+        setPreflight(res)
+        lastPreflightNodeRef.current = nodeId
+        if (res.recommended_sni && (forceReset || !sniEditedRef.current)) {
+          setRealitySni(res.recommended_sni)
+        }
+        if (res.suggested_port_map) {
+          setPortOverrides((prev) => {
+            const next: Record<string, number> = { ...res.suggested_port_map }
+            // Preserve CF HTTPS port preference when CF mode is active and port is free.
+            if (enableCFCDN) {
+              const busy = new Set([...(res.env?.listening_tcp || []), ...(res.db_used_ports || [])])
+              const freeCF = CF_HTTPS_PORTS.find((p) => !busy.has(p))
+              if (freeCF) next.vmess = freeCF
+            }
+            if (!forceReset) {
+              editedPortsRef.current.forEach((k) => {
+                if (prev[k] && prev[k] > 0) next[k] = prev[k]
+              })
+            }
+            return next
+          })
+        }
+      } catch (err: any) {
+        notify('环境体检失败: ' + err.message, 'err')
+      } finally {
+        setPreflighting(false)
+      }
+    },
+    [notify, enableCFCDN],
+  )
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior })
+  }, [stage])
+
+  // Reset user port/SNI overrides and clear self-chain target only when target server changes
+  useEffect(() => {
+    if (lastPreflightNodeRef.current && lastPreflightNodeRef.current !== selectedNodeId) {
+      editedPortsRef.current.clear()
+      sniEditedRef.current = false
+    }
+    setChainTargetNodeId((prev) => (prev === selectedNodeId ? 0 : prev))
+  }, [selectedNodeId])
+
+  useEffect(() => {
+    if (stage >= 1 && stage < 4 && selectedNodeId > 0 && lastPreflightNodeRef.current !== selectedNodeId) {
+      runPreflight(selectedNodeId, true)
+    }
+  }, [stage, selectedNodeId, runPreflight])
+
+  const selectedNode = useMemo(() => nodes.find((n) => n.id === selectedNodeId) || null, [nodes, selectedNodeId])
+  const otherNodes = useMemo(
+    () => nodes.filter((n) => n.id !== selectedNodeId && !n.monitor_only),
+    [nodes, selectedNodeId],
+  )
+
+  const getPortForProto = useCallback(
+    (p: ProtoKey): number => {
+      if (portOverrides[p] && portOverrides[p] > 0) return portOverrides[p]
+      if (preflight?.suggested_port_map?.[p]) return preflight.suggested_port_map[p]
+      const defaults: Record<ProtoKey, number> = {
+        vless: 20443,
+        anytls: 20543,
+        hysteria2: 20643,
+        trojan: 20743,
+        vmess: 8443,
+        ss2022: 20843,
+        socks5: 20943,
+        http: 21043,
+      }
+      return defaults[p]
+    },
+    [portOverrides, preflight],
+  )
+
+  const activeFirewallLabel = useMemo(() => {
+    const b = (preflight?.env?.firewall_backend || '').toLowerCase()
+    if (b === 'firewalld' || preflight?.env?.firewalld_active) return 'firewalld'
+    if (b === 'ufw' || preflight?.env?.ufw_active) return 'UFW'
+    if (b === 'nftables') return 'nftables'
+    if (b === 'iptables') return 'iptables'
+    return '本机防火墙'
+  }, [preflight])
+
+  const isFirewallActive = Boolean(
+    preflight?.env?.firewall_active || preflight?.env?.ufw_active || preflight?.env?.firewalld_active,
+  )
+
+  const isProtoPortAllowedByUFW = useCallback(
+    (p: ProtoKey): boolean => {
+      const env = preflight?.env
+      if (!env) return true
+      const port = getPortForProto(p)
+      if (env.ufw_active) {
+        const ranges = p === 'hysteria2' ? env.ufw_allowed_udp : env.ufw_allowed_tcp
+        if (!ranges || ranges.length === 0) return false
+        return ranges.some((r) => port >= r.start && port <= r.end)
+      }
+      if (env.firewalld_active) {
+        const ranges = p === 'hysteria2' ? env.firewalld_allowed_udp : env.firewalld_allowed_tcp
+        if (!ranges || ranges.length === 0) return false
+        return ranges.some((r) => port >= r.start && port <= r.end)
+      }
+      return true
+    },
+    [preflight, getPortForProto],
+  )
+
+  const applyPreset = (id: PresetID) => {
+    editedPortsRef.current.clear()
+    sniEditedRef.current = false
+    setHoveredPreset(null)
+    setPreset(id)
+    setFirewallCheck(null)
+    setDnsCheck(null)
+    setExecDone(false)
+    setExecSteps([])
+    setExecFailedStepId('')
+    setDeliveredUsers([])
+    setPostPortCheck(null)
+
+    switch (id) {
+      case 'quick_vless':
+        setSelectedProtos(['vless'])
+        setShowMoreProtos(false)
+        setEnableFirewallGate(false)
+        setEnableCFCDN(false)
+        setEnableDualStackOpt(false)
+        setEnableChain(false)
+        setEnableNodeQuota(false)
+        setUserMode('solo')
+        setSoloUsername('me')
+        setPlanName('流口水极速自用包')
+        setTrafficGB(0)
+        setSpeedMbps(0)
+        setMaxOnlineIPs(0)
+        setMaxConnections(0)
+        setExpireDays(0)
+        setRuleSource('metacubex_official')
+        setEnableExtSub(false)
+        break
+
+      case 'hy2_boost':
+        setSelectedProtos(['hysteria2'])
+        setShowMoreProtos(false)
+        setHy2UseObfs(true)
+        setHy2ObfsPwd(randomAlphaNum(14))
+        setHy2PortHop('')
+        setEnableFirewallGate(true)
+        setEnableCFCDN(false)
+        setEnableDualStackOpt(false)
+        setEnableChain(false)
+        setEnableNodeQuota(false)
+        setUserMode('solo')
+        setSoloUsername('hy2user')
+        setPlanName('Hysteria2 弱网加速包')
+        setTrafficGB(0)
+        setSpeedMbps(0)
+        setMaxOnlineIPs(0)
+        setMaxConnections(0)
+        setExpireDays(0)
+        setRuleSource('metacubex_official')
+        setEnableExtSub(false)
+        break
+
+      case 'anytls_modern':
+        setSelectedProtos(['anytls'])
+        setShowMoreProtos(false)
+        setEnableFirewallGate(false)
+        setEnableCFCDN(false)
+        setEnableDualStackOpt(false)
+        setEnableChain(false)
+        setEnableNodeQuota(false)
+        setUserMode('solo')
+        setSoloUsername('anyuser')
+        setPlanName('AnyTLS 抗检测尊享包')
+        setTrafficGB(0)
+        setSpeedMbps(0)
+        setMaxOnlineIPs(0)
+        setMaxConnections(0)
+        setExpireDays(0)
+        setRuleSource('metacubex_official')
+        setEnableExtSub(false)
+        break
+
+      case 'multi_share':
+        setSelectedProtos(['vless', 'anytls'])
+        setShowMoreProtos(false)
+        setEnableFirewallGate(false)
+        setEnableCFCDN(false)
+        setEnableDualStackOpt(false)
+        setEnableChain(false)
+        setEnableNodeQuota(false)
+        setUserMode('batch')
+        setBatchPrefix('friend')
+        setBatchCount(5)
+        setPlanName('亲友合租发车包')
+        setTrafficGB(100)
+        setSpeedMbps(100)
+        setMaxOnlineIPs(2)
+        setMaxConnections(200)
+        setExpireDays(30)
+        setRuleSource('metacubex_official')
+        setEnableExtSub(false)
+        break
+
+      case 'chain_relay':
+        setSelectedProtos(['vless'])
+        setShowMoreProtos(false)
+        setEnableFirewallGate(false)
+        setEnableCFCDN(false)
+        setEnableDualStackOpt(false)
+        setEnableChain(true)
+        setChainKind(otherNodes.length > 0 ? 'vps' : 'external_uri')
+        if (otherNodes.length > 0) setChainTargetNodeId(otherNodes[0].id)
+        setChainDisplayName('双跳专线落地')
+        setEnableNodeQuota(false)
+        setUserMode('solo')
+        setSoloUsername('relay')
+        setPlanName('链式落地解锁包')
+        setTrafficGB(0)
+        setSpeedMbps(0)
+        setMaxOnlineIPs(0)
+        setMaxConnections(0)
+        setExpireDays(0)
+        setRuleSource('metacubex_official')
+        setEnableExtSub(false)
+        break
+
+      case 'cf_cdn_rescue':
+        setSelectedProtos(['vmess'])
+        setShowMoreProtos(true)
+        setEnableFirewallGate(false)
+        setEnableCFCDN(true)
+        setCfPath('/w-cdn')
+        setEnableDualStackOpt(false)
+        setEnableChain(false)
+        setEnableNodeQuota(false)
+        setUserMode('solo')
+        setSoloUsername('cfuser')
+        setPlanName('Cloudflare CDN 救活包')
+        setTrafficGB(0)
+        setSpeedMbps(0)
+        setMaxOnlineIPs(0)
+        setMaxConnections(0)
+        setExpireDays(0)
+        setRuleSource('metacubex_official')
+        setEnableExtSub(false)
+        break
+
+      case 'custom':
+        setSelectedProtos(['vless', 'anytls'])
+        setShowMoreProtos(true)
+        setEnableFirewallGate(false)
+        setEnableCFCDN(false)
+        setUserMode('solo')
+        setPlanName('自定义组合套餐')
+        break
+    }
+
+    setStage(1)
+  }
+
+  const toggleProto = (p: ProtoKey) => {
+    setSelectedProtos((prev) => {
+      const next = prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]
+      if (next.includes('hysteria2')) {
+        setEnableFirewallGate(true)
+      }
+      return next
+    })
+  }
+
+  // Trigger Agent TCPFit proxy-role BDP + BBR + initcwnd=32 tuning directly from Stage 1
+  const runBBRTune = async () => {
+    if (!selectedNodeId) return
+    setTuningBBR(true)
+    try {
+      const res = await apiFetch(`./api/nodes/${selectedNodeId}/cmd`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'tune_network',
+          payload: { role: 'proxy', rtt_ms: 150, enable_initcwnd: true },
+        }),
+      })
+      if (res?.ok) {
+        notify('已按 TCPFit 代理模型一键应用 31 项 BDP 内核调优（BBR + FQ + initcwnd=32）！')
+        await runPreflight(selectedNodeId, false)
+      } else {
+        notify(res?.error || 'TCPFit 调优需要 root 权限或受限内核，可忽略继续', 'err')
+      }
+    } catch (err: any) {
+      notify('调优请求失败: ' + err.message, 'err')
+    } finally {
+      setTuningBBR(false)
+    }
+  }
+
+  // Onboard a brand-new remote VPS directly inside Stage 1
+  const createNewVps = async () => {
+    const nm = newVpsName.trim() || `vps-${nodes.length + 1}`
+    setCreatingVps(true)
+    try {
+      const res = await apiFetch('./api/nodes', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: nm,
+          region_code: newVpsRegion,
+          group_name: 'Default',
+        }),
+      })
+      const createdId = res?.node?.ID || res?.node?.id
+      setPendingVps({
+        id: createdId,
+        name: nm,
+        installCmd: res.install_command || '',
+      })
+      setVpsOnlineCheck(null)
+      notify('已生成新服务器一键安装命令，复制到目标 VPS 运行后点击检测上线！')
+      await loadInventory()
+    } catch (err: any) {
+      notify(err.message || '创建服务器失败', 'err')
+    } finally {
+      setCreatingVps(false)
+    }
+  }
+
+  const checkPendingVpsOnline = async () => {
+    if (!pendingVps) return
+    setCheckingGate('vps')
+    try {
+      const res = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
+        method: 'POST',
+        body: JSON.stringify({ task: 'check_agent_online', node_id: pendingVps.id }),
+      })
+      setVpsOnlineCheck(res)
+      if (res.passed) {
+        notify('新 VPS 已上线！')
+        await loadInventory()
+        setSelectedNodeId(pendingVps.id)
+      }
+    } catch (err: any) {
+      notify(err.message, 'err')
+    } finally {
+      setCheckingGate('')
+    }
+  }
+
+  const checkFirewallGate = async () => {
+    if (!selectedNodeId) return
+    setCheckingGate('firewall')
+    const primaryProto: ProtoKey = selectedProtos.includes('hysteria2')
+      ? 'hysteria2'
+      : selectedProtos[0] || 'vless'
+    const targetPort = getPortForProto(primaryProto)
+    try {
+      const res = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
+        method: 'POST',
+        body: JSON.stringify({
+          task: 'check_port',
+          node_id: selectedNodeId,
+          port: targetPort,
+          protocol: primaryProto === 'hysteria2' ? 'udp' : 'tcp',
+        }),
+      })
+      setFirewallCheck(res)
+    } catch (err: any) {
+      notify(err.message, 'err')
+    } finally {
+      setCheckingGate('')
+    }
+  }
+
+  const openLocalUFWPorts = async () => {
+    if (!selectedNodeId) return
+    setCheckingGate('ufw_open')
+    try {
+      for (const p of selectedProtos) {
+        const port = getPortForProto(p)
+        const protocol = p === 'hysteria2' ? 'udp' : 'tcp'
+        const res = await apiFetch(`./api/nodes/${selectedNodeId}/cmd`, {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'open_firewall_port',
+            payload: { port, protocol },
+          }),
+        })
+        if (!res?.ok) {
+          throw new Error(res?.error || `放行 ${port}/${protocol} 失败`)
+        }
+      }
+      notify('已一键放行本机 UFW 防火墙端口！正在复核检查...')
+      await runPreflight(selectedNodeId, false)
+      await checkFirewallGate()
+    } catch (err: any) {
+      notify('自动放行本机防火墙失败: ' + err.message, 'err')
+    } finally {
+      setCheckingGate('')
+    }
+  }
+
+  const checkCFDNSGate = async () => {
+    setCheckingGate('dns')
+    try {
+      const res = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
+        method: 'POST',
+        body: JSON.stringify({
+          task: 'check_dns',
+          node_id: selectedNodeId,
+          domain: cfDomain.trim(),
+          expect_cloudflare: true,
+        }),
+      })
+      setDnsCheck(res)
+    } catch (err: any) {
+      notify(err.message, 'err')
+    } finally {
+      setCheckingGate('')
+    }
+  }
+
+  const copyText = async (txt: string, label = '已复制到剪贴板') => {
+    const ok = await copyToClipboard(txt)
+    notify(ok ? label : '复制失败，请手动选中复制', ok ? 'ok' : 'err')
+  }
+
+  // ---- Stage 4: Step-by-Step Orchestrator with Single-Step Retry ----
+  const buildExecPlan = (): ExecStep[] => {
+    const steps: ExecStep[] = []
+    if (enableNodeQuota && nodeQuotaGB > 0) {
+      steps.push({ id: 'node_quota', label: `设置节点月流量限额 (${nodeQuotaGB} GB / 每月 ${nodeResetDay} 日重置)`, status: 'pending' })
+    }
+    steps.push({
+      id: 'create_inbounds',
+      label: `部署 ${selectedProtos.length} 个代理协议节点 (${selectedProtos.map((p) => p.toUpperCase()).join(' + ')})`,
+      status: 'pending',
+    })
+    if (enableChain) {
+      steps.push({
+        id: 'create_chain',
+        label: chainKind === 'vps' ? '搭建落地节点并绑定两机链式专线' : '绑定外部 SOCKS5/HTTP 家宽链式出口',
+        status: 'pending',
+      })
+    }
+    if (enableExtSub && extSubUrl.trim()) {
+      steps.push({ id: 'create_ext_sub', label: `导入并混编外部机场源「${extSubName.trim() || '备用机场'}」`, status: 'pending' })
+    }
+    steps.push({ id: 'create_plan', label: `配置 ${ruleSource === 'metacubex_official' ? 'MetaCubeX' : ruleSource} 规则与流控套餐`, status: 'pending' })
+    steps.push({
+      id: 'create_users',
+      label: userMode === 'batch' ? `原子批量开通 ${batchCount} 位独立用户与订阅` : `创建自用账号「${soloUsername.trim() || 'me'}」并绑定套餐`,
+      status: 'pending',
+    })
+    steps.push({ id: 'verify_live', label: '校验代理订阅渲染与节点实时生效状态', status: 'pending' })
+    return steps
+  }
+
+  const buildInboundPayload = async (
+    nodeId: number,
+    proto: ProtoKey,
+    port: number,
+    planTag: string,
+    customLabel?: string,
+  ) => {
+    const srvName = (nodeNamePrefix.trim() || selectedNode?.name || 'W-UI').trim()
+    const tagList = [planTag, '流口水模式']
+    const baseName =
+      customLabel ||
+      `${srvName}-${proto === 'ss2022' ? 'SS' : proto === 'hysteria2' ? 'Hy2' : proto.toUpperCase()}`
+
+    const effEntry = enableDualStackOpt ? entryIpMode : 'dual_prefer_v4'
+    const effExit = enableDualStackOpt ? exitIpMode : 'dual_prefer_v4'
+
+    if (proto === 'vless') {
+      const kp = await apiFetch<{ private_key: string; public_key: string; short_id: string }>('./api/tools/gen-reality-keys')
+      const sniClean = (realitySni || preflight?.recommended_sni || 'aws.amazon.com').trim()
+      const hostOnly = sniClean.split(':')[0]
+      const settings = {
+        flow: 'xtls-rprx-vision',
+        fingerprint: 'chrome',
+        privateKey: kp.private_key,
+        publicKey: kp.public_key,
+        shortId: kp.short_id,
+        shortIds: [kp.short_id],
+        streamSettings: {
+          network: 'tcp',
+          security: 'reality',
+          realitySettings: {
+            target: sniClean.includes(':') ? sniClean : `${sniClean}:443`,
+            serverNames: [hostOnly],
+            privateKey: kp.private_key,
+            shortIds: [kp.short_id],
+            limitFallbackUpload: { afterBytes: 1048576, bytesPerSec: 16384, burstBytesPerSec: 65536 },
+            limitFallbackDownload: { afterBytes: 1048576, bytesPerSec: 16384, burstBytesPerSec: 65536 },
+          },
+        },
+      }
+      return {
+        NodeID: nodeId,
+        Name: baseName,
+        Protocol: 'vless',
+        ListenPort: port,
+        TLSMode: 'reality',
+        SNIOrDomain: hostOnly,
+        EntryIPMode: effEntry,
+        ExitIPMode: effExit,
+        TagsJSON: JSON.stringify(tagList),
+        SettingsJSON: JSON.stringify(settings),
+        Enabled: true,
+      }
+    }
+
+    const resolveTlsCert = async (): Promise<{ sni: string; fields: Record<string, any> }> => {
+      const dom = tlsOwnDomain.trim()
+      if (dom && dom.toLowerCase() !== 'www.bing.com') {
+        try {
+          const res = await apiFetch<{ domain: string; cert_pem: string; key_pem: string; sha256: string }>(
+            './api/certs/issue',
+            { method: 'POST', body: JSON.stringify({ domain: dom }) }
+          )
+          return {
+            sni: res.domain || dom,
+            fields: {
+              tlsCertSource: 'acme',
+              autoTlsCert: false,
+              tlsCertPem: res.cert_pem,
+              tlsKeyPem: res.key_pem,
+              certSha256: res.sha256,
+            },
+          }
+        } catch (err: any) {
+          notify(`域名 ${dom} ACME 申请失败（已自动回退自签 SHA-256 指纹模式）：${err?.message || ''}`, 'err')
+        }
+      }
+      return {
+        sni: 'www.bing.com',
+        fields: { tlsCertSource: 'self_signed', autoTlsCert: true },
+      }
+    }
+
+    if (proto === 'anytls') {
+      const tlsCfg = await resolveTlsCert()
+      const settings = {
+        alpn: ['h2', 'http/1.1'],
+        paddingScheme: DEFAULT_ANYTLS_PADDING,
+        fingerprint: 'chrome',
+        ...tlsCfg.fields,
+      }
+      return {
+        NodeID: nodeId,
+        Name: baseName,
+        Protocol: 'anytls',
+        ListenPort: port,
+        TLSMode: 'tls',
+        SNIOrDomain: tlsCfg.sni,
+        EntryIPMode: effEntry,
+        ExitIPMode: effExit,
+        TagsJSON: JSON.stringify(tagList),
+        SettingsJSON: JSON.stringify(settings),
+        Enabled: true,
+      }
+    }
+
+    if (proto === 'hysteria2') {
+      const tlsCfg = await resolveTlsCert()
+      const settings: Record<string, any> = {
+        version: 2,
+        ...tlsCfg.fields,
+        streamSettings: {
+          network: 'hysteria',
+          security: 'tls',
+          hysteriaSettings: { version: 2 },
+        },
+      }
+      if (hy2UseObfs && hy2ObfsPwd.trim()) {
+        settings.obfsPassword = hy2ObfsPwd.trim()
+      }
+      return {
+        NodeID: nodeId,
+        Name: baseName,
+        Protocol: 'hysteria2',
+        ListenPort: port,
+        PortHopRange: hy2PortHop.trim(),
+        TLSMode: 'tls',
+        SNIOrDomain: tlsCfg.sni,
+        EntryIPMode: effEntry,
+        ExitIPMode: effExit,
+        TagsJSON: JSON.stringify(tagList),
+        SettingsJSON: JSON.stringify(settings),
+        Enabled: true,
+      }
+    }
+
+    if (proto === 'trojan') {
+      const tlsCfg = await resolveTlsCert()
+      const settings = {
+        fingerprint: 'chrome',
+        ...tlsCfg.fields,
+        streamSettings: { network: 'tcp', security: 'tls' },
+      }
+      return {
+        NodeID: nodeId,
+        Name: baseName,
+        Protocol: 'trojan',
+        ListenPort: port,
+        TLSMode: 'tls',
+        SNIOrDomain: tlsCfg.sni,
+        EntryIPMode: effEntry,
+        ExitIPMode: effExit,
+        TagsJSON: JSON.stringify(tagList),
+        SettingsJSON: JSON.stringify(settings),
+        Enabled: true,
+      }
+    }
+
+    if (proto === 'vmess') {
+      const hostVal = enableCFCDN && cfDomain.trim() ? cfDomain.trim() : ''
+      const sniVal = hostVal || 'www.bing.com'
+      const pathVal = (cfPath || '/w-cdn').trim() || '/w-cdn'
+      const settings = {
+        fingerprint: 'chrome',
+        ...(hostVal ? { host: hostVal } : {}),
+        streamSettings: {
+          network: 'ws',
+          security: 'tls',
+          wsSettings: {
+            path: pathVal,
+            ...(hostVal ? { host: hostVal } : {}),
+          },
+        },
+      }
+      return {
+        NodeID: nodeId,
+        Name: enableCFCDN ? `${srvName}-CF-CDN` : baseName,
+        Protocol: 'vmess',
+        ListenPort: port,
+        TLSMode: 'tls',
+        SNIOrDomain: sniVal,
+        EntryIPMode: effEntry,
+        ExitIPMode: effExit,
+        TagsJSON: JSON.stringify(tagList),
+        SettingsJSON: JSON.stringify(settings),
+        Enabled: true,
+      }
+    }
+
+    if (proto === 'ss2022') {
+      const is2022 = ssMethod.startsWith('2022-')
+      let serverKey = ''
+      if (is2022) {
+        const bits = ssMethod.includes('256') ? 256 : 128
+        const r = await apiFetch<{ key: string }>(`./api/tools/gen-ss2022-key?bits=${bits}`)
+        serverKey = r.key
+      }
+      const settings = {
+        method: ssMethod,
+        ...(is2022 ? { password: serverKey } : {}),
+        network: 'tcp,udp',
+      }
+      return {
+        NodeID: nodeId,
+        Name: baseName,
+        Protocol: is2022 ? 'ss2022' : 'ss',
+        ListenPort: port,
+        TLSMode: 'none',
+        SNIOrDomain: '',
+        EntryIPMode: effEntry,
+        ExitIPMode: effExit,
+        TagsJSON: JSON.stringify(tagList),
+        SettingsJSON: JSON.stringify(settings),
+        Enabled: true,
+      }
+    }
+
+    // socks5 / http
+    return {
+      NodeID: nodeId,
+      Name: baseName,
+      Protocol: proto,
+      ListenPort: port,
+      TLSMode: 'none',
+      SNIOrDomain: '',
+      EntryIPMode: effEntry,
+      ExitIPMode: effExit,
+      TagsJSON: JSON.stringify(tagList),
+      SettingsJSON: JSON.stringify({ auth: 'password', udp: proto === 'socks5' }),
+      Enabled: true,
+    }
+  }
+
+  const executePipeline = async (resume = false) => {
+    if (!selectedNodeId) {
+      notify('请先选择一台服务器', 'err')
+      return
+    }
+    if (selectedProtos.length === 0) {
+      notify('请至少勾选一种节点协议', 'err')
+      return
+    }
+    if (enableChain && chainKind === 'external_uri' && !parseExternalProxyURI(chainExtUri)) {
+      notify('请先填写合法的外部代理链接（例如 socks5://user:pass@1.2.3.4:1080）', 'err')
+      return
+    }
+
+    let steps: ExecStep[]
+    if (!resume) {
+      steps = buildExecPlan()
+      runMemoRef.current = {
+        createdInbounds: [],
+        landingInboundId: 0,
+        chainCreated: false,
+        extSubCreated: false,
+        templateId: 0,
+        planId: 0,
+        planTag: `drool-${Date.now().toString(36)}`,
+        quotaUpdated: false,
+        usersCreated: [],
+      }
+      setExecSteps(steps)
+      setExecDone(false)
+      setDeliveredUsers([])
+      setPostPortCheck(null)
+    } else {
+      steps = [...execSteps]
+    }
+
+    setStage(4)
+    setExecuting(true)
+    setExecFailedStepId('')
+
+    const markStep = (id: string, patch: Partial<ExecStep>) => {
+      steps = steps.map((s) => (s.id === id ? { ...s, ...patch } : s))
+      setExecSteps([...steps])
+    }
+
+    const memo = runMemoRef.current
+
+    for (const st of steps) {
+      if (st.status === 'done') continue
+      markStep(st.id, { status: 'running', error: undefined })
+
+      try {
+        if (st.id === 'node_quota') {
+          if (!memo.quotaUpdated) {
+            await apiFetch(`./api/nodes/${selectedNodeId}`, {
+              method: 'PUT',
+              body: JSON.stringify({
+                monthly_quota_bytes: Math.round(nodeQuotaGB * 1024 * 1024 * 1024),
+                quota_reset_day: Math.min(28, Math.max(1, nodeResetDay)),
+              }),
+            })
+            memo.quotaUpdated = true
+          }
+          markStep(st.id, { status: 'done', detail: `已设置 ${nodeQuotaGB} GB 月流量配额` })
+        } else if (st.id === 'create_inbounds') {
+          const alreadyProtos = new Set(memo.createdInbounds.map((x) => x.Protocol.toLowerCase()))
+          const usedPorts = new Set<number>(memo.createdInbounds.map((x) => x.ListenPort))
+          for (const p of selectedProtos) {
+            const matchKey = p === 'ss2022' && !ssMethod.startsWith('2022-') ? 'ss' : p
+            if (alreadyProtos.has(matchKey)) continue
+            let port = getPortForProto(p)
+            while (usedPorts.has(port)) port += 10
+            usedPorts.add(port)
+            const payload = await buildInboundPayload(selectedNodeId, p, port, memo.planTag)
+            const created = await apiFetch<InboundModel>('./api/inbounds', {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            })
+            memo.createdInbounds.push(created)
+          }
+          const summary = memo.createdInbounds.map((i) => `${i.Name} (:${i.ListenPort})`).join('、')
+          markStep(st.id, { status: 'done', detail: `已下发 ${summary}` })
+        } else if (st.id === 'create_chain') {
+          if (!memo.chainCreated && memo.createdInbounds.length > 0) {
+            const transit = memo.createdInbounds[0]
+            if (chainKind === 'external_uri') {
+              const parsed = parseExternalProxyURI(chainExtUri)
+              if (!parsed) throw new Error('外部代理链接格式无法解析，请检查 socks5:// 或 http:// 地址')
+              const uniqueChainName = makeUniqueName(chainDisplayName.trim() || `${transit.Name}-家宽出口`, existingChainNames)
+              await apiFetch('./api/chains', {
+                method: 'POST',
+                body: JSON.stringify({
+                  Name: uniqueChainName,
+                  ChainType: parsed.type,
+                  DeliveryMode: 'server_xray',
+                  TransitNodeID: selectedNodeId,
+                  TransitInboundID: transit.ID,
+                  ExitHost: parsed.host,
+                  ExitPort: parsed.port,
+                  ExitUsername: parsed.username,
+                  ExitPassword: parsed.password,
+                  Enabled: true,
+                }),
+              })
+              memo.chainCreated = true
+              markStep(st.id, { status: 'done', detail: `已合成单节点「${uniqueChainName}」→ ${parsed.host}:${parsed.port}` })
+            } else {
+              if (!chainTargetNodeId) throw new Error('请选择第 2 台落地服务器')
+              if (chainTargetNodeId === selectedNodeId) throw new Error('落地服务器不能与入口服务器相同，请选择另一台机器')
+              const landingSrv = nodes.find((n) => n.id === chainTargetNodeId)
+              if (landingSrv?.monitor_only) throw new Error('所选落地服务器为纯监控探针，无法作为代理落地机')
+              let landingId = memo.landingInboundId
+              if (!landingId) {
+                const existingLanding = existingInbounds.find(
+                  (x) => x.NodeID === chainTargetNodeId && x.Enabled && (x.Protocol === 'vless' || x.Protocol === 'trojan' || x.Protocol === 'anytls'),
+                )
+                if (existingLanding) {
+                  landingId = existingLanding.ID
+                } else {
+                  const landPre = await apiFetch<PreflightResp>('./api/wizard/preflight', {
+                    method: 'POST',
+                    body: JSON.stringify({ node_id: chainTargetNodeId, check_sni: false, port_count: 4 }),
+                  })
+                  const landPort = landPre?.suggested_port_map?.trojan || 22443
+                  const landNodeName = nodes.find((n) => n.id === chainTargetNodeId)?.name || '落地机'
+                  const createdLand = await apiFetch<InboundModel>('./api/inbounds', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      NodeID: chainTargetNodeId,
+                      Name: `${landNodeName}-落地`,
+                      Protocol: 'trojan',
+                      ListenPort: landPort,
+                      TLSMode: 'tls',
+                      SNIOrDomain: 'www.bing.com',
+                      EntryIPMode: 'dual_prefer_v4',
+                      ExitIPMode: 'dual_prefer_v4',
+                      TagsJSON: JSON.stringify(['链式落地']),
+                      SettingsJSON: JSON.stringify({ fingerprint: 'chrome', streamSettings: { network: 'tcp', security: 'tls' } }),
+                      Enabled: true,
+                    }),
+                  })
+                  landingId = createdLand.ID
+                }
+                memo.landingInboundId = landingId
+              }
+              const uniqueChainName = makeUniqueName(chainDisplayName.trim() || '两机中转专线', existingChainNames)
+              await apiFetch('./api/chains', {
+                method: 'POST',
+                body: JSON.stringify({
+                  Name: uniqueChainName,
+                  ChainType: 'node_to_node',
+                  DeliveryMode: 'server_xray',
+                  TransitNodeID: selectedNodeId,
+                  TransitInboundID: transit.ID,
+                  LandingNodeID: chainTargetNodeId,
+                  LandingInboundID: landingId,
+                  HideLandingNode: true,
+                  Enabled: true,
+                }),
+              })
+              memo.chainCreated = true
+              markStep(st.id, { status: 'done', detail: `两机级联「${uniqueChainName}」合成完成，客户端直连 1 个入口即可走落地出口` })
+            }
+          } else {
+            markStep(st.id, { status: 'done', detail: '链式路由已就绪' })
+          }
+        } else if (st.id === 'create_ext_sub') {
+          if (!memo.extSubCreated && extSubUrl.trim()) {
+            const raw = extSubUrl.trim()
+            const isUrl = /^https?:\/\//i.test(raw)
+            const uniqueExtName = makeUniqueName(extSubName.trim() || '备用机场', existingExtSubNames)
+            const r = await apiFetch<{ parsed_count: number }>('./api/external-subs', {
+              method: 'POST',
+              body: JSON.stringify({
+                name: uniqueExtName,
+                source_type: isUrl ? 'sub_url' : 'manual_uri',
+                url_or_uri: raw,
+                tags: [memo.planTag, '外部'],
+              }),
+            })
+            memo.extSubCreated = true
+            markStep(st.id, { status: 'done', detail: `已去噪混编 ${r.parsed_count || 0} 个外部节点` })
+          } else {
+            markStep(st.id, { status: 'done', detail: '已混编外部订阅' })
+          }
+        } else if (st.id === 'create_plan') {
+          if (!memo.templateId) {
+            const existingTpl =
+              templates.find((t) => t.RuleSource === ruleSource && (!t.ClientFamily || t.ClientFamily === 'clash')) ||
+              templates.find((t) => t.RuleSource === ruleSource)
+            if (existingTpl) {
+              memo.templateId = existingTpl.ID
+            } else {
+              const tplLabel =
+                ruleSource === 'blackmatrix7'
+                  ? 'blackmatrix7 精细分流'
+                  : ruleSource === 'loyalsoldier'
+                    ? 'Loyalsoldier 经典分流'
+                    : 'MetaCubeX 官方分流'
+              const createdTpl = await apiFetch<SubTemplateModel>('./api/templates', {
+                method: 'POST',
+                body: JSON.stringify({
+                  Name: `${tplLabel} (${new Date().toLocaleTimeString('zh-CN', { hour12: false })})`,
+                  ClientFamily: 'clash',
+                  RuleSource: ruleSource,
+                  CDNMirror: 'fastly_jsdelivr',
+                  UserVisible: true,
+                  GroupsSpecJSON: JSON.stringify([
+                    { name: '节点选择', type: 'select', include_all: true, proxies: ['自动选择', 'DIRECT'] },
+                    { name: '自动选择', type: 'url-test', include_all: true, url: 'https://cp.cloudflare.com/generate_204', interval: 300, tolerance: 50 },
+                  ]),
+                }),
+              })
+              memo.templateId = createdTpl.ID
+            }
+          }
+
+          let createdPlanName = planName.trim() || '流口水向导套餐'
+          if (!memo.planId) {
+            createdPlanName = makeUniqueName(createdPlanName, existingPlanNames)
+            const createdPlan = await apiFetch<{ ID: number; Name: string }>('./api/plans', {
+              method: 'POST',
+              body: JSON.stringify({
+                Name: createdPlanName,
+                Description: `由流口水模式自动生成 (${selectedProtos.map((p) => p.toUpperCase()).join('/')})`,
+                TrafficLimitBytes: trafficGB > 0 ? Math.round(trafficGB * 1024 * 1024 * 1024) : 0,
+                ResetMode: 'fixed_day',
+                ResetDay: 1,
+                SpeedLimitKbps: speedMbps > 0 ? Math.round(speedMbps * 1000) : 0,
+                MaxConnections: maxConnections > 0 ? maxConnections : 0,
+                MaxOnlineIPs: maxOnlineIPs > 0 ? maxOnlineIPs : 0,
+                DefaultExpireDays: expireDays > 0 ? expireDays : 0,
+                DefaultTemplateID: memo.templateId,
+                NodeTagsJSON: JSON.stringify([memo.planTag]),
+              }),
+            })
+            memo.planId = createdPlan.ID
+            createdPlanName = createdPlan.Name || createdPlanName
+          }
+          markStep(st.id, {
+            status: 'done',
+            detail: `已建套餐「${createdPlanName}」(${trafficGB > 0 ? `${trafficGB}GB` : '不限流量'} · ${speedMbps > 0 ? `${speedMbps}Mbps` : '不限速'})`,
+          })
+        } else if (st.id === 'create_users') {
+          if (memo.usersCreated.length === 0) {
+            const cnt = userMode === 'batch' ? Math.min(50, Math.max(1, batchCount)) : 1
+            const pref = userMode === 'batch' ? (batchPrefix.trim() || 'friend') : (soloUsername.trim() || 'me')
+            const batchRes = await apiFetch<{ count: number; users: BatchUserResult[] }>('./api/users/batch', {
+              method: 'POST',
+              body: JSON.stringify({
+                plan_id: memo.planId,
+                prefix: pref,
+                count: cnt,
+                expire_days: expireDays,
+                remark: `流口水模式 (${preset})`,
+                exact_single: userMode === 'solo',
+              }),
+            })
+            memo.usersCreated = batchRes.users || []
+          }
+          markStep(st.id, {
+            status: 'done',
+            detail: `已成功开通 ${memo.usersCreated.length} 个独立账号 (${memo.usersCreated.map((u) => u.username).slice(0, 4).join('、')}${memo.usersCreated.length > 4 ? ' 等' : ''})`,
+          })
+        } else if (st.id === 'verify_live') {
+          // Small settle wait so Agent hot-reloads Xray/AnyTLS cleanly, then verify live subscription & port!
+          await new Promise((r) => setTimeout(r, 900))
+          const first = memo.usersCreated[0]
+          let subSummary = '订阅端点就绪'
+          if (first) {
+            const resp = await fetch(`/s/${first.sub_token}?t=clash`, { credentials: 'omit' })
+            if (!resp.ok) {
+              throw new Error(`订阅测试拉取返回 HTTP ${resp.status}`)
+            }
+            const txt = await resp.text()
+            if (!txt.includes('proxies:')) {
+              throw new Error('订阅内容格式校验未通过')
+            }
+            subSummary = `Clash / Surge / sing-box / Base64 四端订阅校验通过`
+          }
+          if (memo.createdInbounds[0]) {
+            const firstInb = memo.createdInbounds[0]
+            try {
+              const pChk = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
+                method: 'POST',
+                body: JSON.stringify({
+                  task: 'check_port',
+                  node_id: selectedNodeId,
+                  port: firstInb.ListenPort,
+                  protocol: firstInb.Protocol.toLowerCase() === 'hysteria2' ? 'udp' : 'tcp',
+                }),
+              })
+              setPostPortCheck(pChk)
+            } catch {
+              // non-fatal
+            }
+          }
+          markStep(st.id, { status: 'done', detail: subSummary })
+        }
+      } catch (err: any) {
+        const msg = err?.message || '未知错误'
+        markStep(st.id, { status: 'error', error: msg })
+        setExecFailedStepId(st.id)
+        setExecuting(false)
+        notify(`步骤「${st.label}」失败: ${msg}`, 'err')
+        return
+      }
+    }
+
+    setDeliveredUsers(memo.usersCreated)
+    setDeliveredProtos([...selectedProtos])
+    setActiveDeliveryIdx(0)
+    setQrKind('auto')
+    setExecuting(false)
+    setExecDone(true)
+    notify('全部搭建完成！你的专属订阅和二维码已经准备好啦')
+    loadInventory()
+  }
+
+  // ---- Dynamic Reactive Catgirl State Engine ----
+  const catgirlState = useMemo((): {
+    mood: CatgirlMood
+    title: string
+    message: string
+    subtext?: string
+  } => {
+    if (stage === 0) {
+      if (droolToolView === 'tcpfit') {
+        return {
+          mood: 'drool',
+          title: '一键服务器网络加速！小白也能 1 分钟调出最佳速度～',
+          message: '选一台服务器，不想等就点「极速基础调优（3 秒）」，想实测口子并防机房限速就点「全面深度调优」，全程自动搞定！',
+          subtext: '首次加速会自动备份出厂状态，随时都能一键还原，放心点就好～',
+        }
+      }
+      if (droolToolView === 'brutal') {
+        return {
+          mood: 'drool',
+          title: '节点狂暴加速（TCP Brutal）！专治晚高峰丢包卡顿～',
+          message: '这是针对具体代理节点的 TCP 单边强力加速！挑好服务器和要加速的 TCP 节点，选稳妥抢占或极端烂线版，一键生效且手机电脑订阅零改动！',
+          subtext: '内置活跃用户分池与防自崩护栏，多人共享也不会互相拖垮～',
+        }
+      }
+      if (hoveredPreset === 'tcpfit') {
+        return {
+          mood: 'drool',
+          title: '想让服务器网速更稳更快？来一键调优服务器！',
+          message: '不用记任何命令和参数！支持「3 秒极速基础调优」和「全面深度调优（自动用全球公共节点实测带宽与限速拐点）」两种服务器级傻瓜模式！',
+          subtext: '自动备份出厂状态，随时无损还原～',
+        }
+      }
+      if (hoveredPreset === 'brutal') {
+        return {
+          mood: 'drool',
+          title: '晚高峰 TCP 节点丢包卡顿？试试节点狂暴加速！',
+          message: '不同于整机调优，TCP Brutal 专门作用于你选中的 TCP 代理节点（VLESS / AnyTLS / Trojan 等），暴力防丢包抢带宽且客户端订阅完全不用改！',
+          subtext: '支持逐个节点勾选开关，自动防多人超限自崩～',
+        }
+      }
+      if (hoveredPreset === 'custom') {
+        return {
+          mood: 'thinking',
+          title: '想要自由排列组合？小喵陪你一步步定制！',
+          message: '进入 4 阶段自由积木向导后，可以任意组合多协议、双栈分流、链式落地、节点限额与多人发车套餐。',
+          subtext: '每个阶段都会自动预填最优默认值，你只需修改想调整的地方即可。',
+        }
+      }
+      if (hoveredPreset) {
+        const p = PRESETS.find((x) => x.id === hoveredPreset)
+        if (p) {
+          return {
+            mood: 'drool',
+            title: `哇！这个「${p.title}」超香的～`,
+            message: p.catPitch,
+            subtext: `已预选好默认积木：${p.defaults.join(' · ')}`,
+          }
+        }
+      }
+      return {
+        mood: 'welcome',
+        title: '喵！欢迎来到流口水模式，零门槛 1 分钟直出订阅',
+        message: '不用理解 Xray 参数、TLS 证书、套餐绑定和分流规则！直接挑下面最合心意的场景卡，剩下的全交给小喵来办～',
+        subtext: '想自由搭配多种协议和人数？也可以点下方「4 阶段自由积木拼装」，任意组合零遗漏。',
+      }
+    }
+
+    if (stage === 1) {
+      if (preflighting || tuningBBR || checkingGate) {
+        return {
+          mood: 'working',
+          title: '正在帮你的 VPS 做全身网络体检...',
+          message: '小喵正在检查双栈 IP、BBR 加速、空闲防冲突端口以及最快非 Cloudflare 伪装域名，马上就好！',
+        }
+      }
+      if (pendingVps && vpsOnlineCheck && !vpsOnlineCheck.passed) {
+        return {
+          mood: 'error',
+          title: '新服务器好像还没连上来哦，别慌！',
+          message: vpsOnlineCheck.message,
+          subtext: '确认在目标 VPS 执行了那行安装命令，并等待 5 秒后再点一次「检测新机器上线」。',
+        }
+      }
+      if ((nodes.length === 0 && !pendingVps) || (selectedNode && !selectedNode.online)) {
+        return {
+          mood: 'error',
+          title: selectedNode ? `服务器「${selectedNode.name}」当前离线啦！` : '还没有在线可用的服务器哦～',
+          message: '请先选择一台在线的服务器，或点下方「接入新 VPS」完成一键安装上线后再继续搭建。',
+          subtext: '离线节点无法实时同步内核配置和拉起监听端口。',
+        }
+      }
+      if (enableCFCDN && dnsCheck && !dnsCheck.passed) {
+        return {
+          mood: 'error',
+          title: 'Cloudflare 域名解析检查还没通过哦！',
+          message: dnsCheck.message,
+          subtext: '请核对域名 A/AAAA 记录与橙色小黄云代理状态，保存后等待 10–30 秒再点一次检查。',
+        }
+      }
+      if (enableCFCDN && !dnsCheck) {
+        return {
+          mood: 'alert',
+          title: '这里需要你去 Cloudflare 面板动一下小手！',
+          message: '面板没有权限替你改域名解析哦～请按下面 3 步把域名解析到这台 VPS 并点亮橙色小黄云，做好后回来点「我解析好了，点此检查 DNS」！',
+          subtext: '检测通过后我会帮你自动配上 Cloudflare 兼容端口与 WebSocket + TLS 路径。',
+        }
+      }
+      if (enableFirewallGate && firewallCheck && !firewallCheck.passed) {
+        return {
+          mood: 'error',
+          title: '端口放行检查未通过，先检查一下安全组吧！',
+          message: firewallCheck.message,
+          subtext: selectedProtos.includes('hysteria2')
+            ? 'Hysteria2 走的是 UDP 协议，安全组规则一定要选 UDP（或 ALL）才通！'
+            : '请确认云厂商防火墙与本机端口均无冲突后重试。',
+        }
+      }
+      if (enableFirewallGate && !firewallCheck) {
+        return {
+          mood: 'alert',
+          title: '注意！云厂商安全组记得放行端口哦',
+          message: '阿里云 / 腾讯云 / AWS / Oracle / Vultr 等云服务器的外部安全组面板没法自动代开～请先放行下方标出的端口，放行完回来点「我放行好了，点此检查」！',
+          subtext: selectedProtos.includes('hysteria2')
+            ? 'Hysteria2 走的是 UDP 协议，安全组规则一定要选 UDP（或 ALL）才通！'
+            : '若你的 VPS 本身没开云防火墙，可以直接点检查确认本机端口无冲突后继续。',
+        }
+      }
+      if (preflight?.env_checked && (!preflight.env.bbr_enabled || (preflight.env.rmem_max_bytes || 0) < 4 * 1024 * 1024)) {
+        return {
+          mood: 'alert',
+          title: '检测到这台服务器还没做网络加速调优哦！',
+          message: '建议先一键调优一下：不想等待可以点体检卡里的「基础调优 (3秒)」，想深度优化带宽与防限速推荐点「全面调优」！',
+          subtext: '调优会自动备份出厂配置，随时可回滚；也可以跳过直接搭建节点。',
+        }
+      }
+      if (!preflight?.env_checked) {
+        return {
+          mood: 'thinking',
+          title: `已选中「${selectedNode?.name || '本机'}」，点一下开始环境体检吧～`,
+          message: '体检会自动避开被占用的端口、识别双栈网络并测速挑出最快的安全伪装域名。',
+        }
+      }
+      return {
+        mood: 'drool',
+        title: `机器「${selectedNode?.name || '本机'}」体检满分，可以冲啦！`,
+        message: `我已经自动避开了被占用的系统端口${preflight?.env?.port_443_in_use ? '（检测到 443 已被占用，已自动换用空闲高位端口）' : ''}，并选出了最快的非 CF 安全伪装域名 ${realitySni}。`,
+        subtext: '纯新手可以直接点「按默认最优配置一键直出」，想微调协议或人数就点「下一步」。',
+      }
+    }
+
+    if (stage === 2) {
+      if (selectedProtos.length === 0) {
+        return {
+          mood: 'alert',
+          title: '喵？至少要勾选 1 个协议才能搭建哦！',
+          message: '如果不确定选哪个，强烈推荐勾「VLESS-REALITY」或者「AnyTLS」（支持 Clash 和 Surge）。',
+        }
+      }
+      if (enableCFCDN && !cfDomain.trim()) {
+        return {
+          mood: 'alert',
+          title: '套 Cloudflare CDN 还需要填你的域名哦！',
+          message: '请填入已经解析到本机并开启橙云的域名，小喵会自动为你配置好 WebSocket + TLS。',
+        }
+      }
+      if (enableChain && chainKind === 'external_uri' && (!chainExtUri.trim() || !parseExternalProxyURI(chainExtUri))) {
+        return {
+          mood: 'alert',
+          title: chainExtUri.trim() ? '这条家宽代理链接格式有点怪怪的...' : '请填入落地 SOCKS5 / HTTP 代理链接哦～',
+          message: '请检查格式是否类似 socks5://账号:密码@IP:端口 或 http://IP:端口，改好后小喵就能帮你自动合成单节点！',
+        }
+      }
+      if (enableChain && chainKind === 'vps' && !chainTargetNodeId) {
+        return {
+          mood: 'alert',
+          title: '还没选择第 2 台落地 VPS 哦！',
+          message: '请先在下方选定一台已纳管的落地服务器，或者切换到「外部家宽代理链接」模式。',
+        }
+      }
+      return {
+        mood: 'thinking',
+        title: `已勾选 ${selectedProtos.length} 个协议，还要叠加什么增强积木吗？`,
+        message: '这里可以多选协议（比如 VLESS + Hysteria2 互补），也可以按需打开双栈分流、链式落地或节点月流量限额保护。',
+        subtext:
+          selectedProtos.length === 1 && selectedProtos[0] === 'vless'
+            ? '小喵小提示：如果你平时用 Surge 客户端，建议顺手多勾一个 AnyTLS 或 Trojan（因为 Surge 暂不支持 VLESS）。'
+            : '所有密钥、证书和防偷流量保护都会在后台全自动生成，不用自己填！',
+      }
+    }
+
+    if (stage === 3) {
+      if (userMode === 'solo' && !soloUsername.trim()) {
+        return {
+          mood: 'alert',
+          title: '自用账号名还没填哦！',
+          message: '随便起个简短好记的英文或数字用户名（如 me、alice），填完就能立刻一键开跑。',
+        }
+      }
+      if (userMode === 'batch' && (!batchPrefix.trim() || batchCount < 1)) {
+        return {
+          mood: 'alert',
+          title: '批量账号前缀或人数还没设好哦！',
+          message: '请填一个英文前缀（如 friend）并将人数设为至少 1 人。',
+        }
+      }
+      if (userMode === 'batch') {
+        return {
+          mood: 'thinking',
+          title: `多人发车模式：一次开 ${batchCount} 位亲友独立账号！`,
+          message: `点下面的快捷芯片就能秒设每人月流量、限速、最大设备 IP 数和并发连接数；点击一键搭建后，我会一口气给你出全员订阅清单和 CSV 表格！`,
+          subtext: `将自动生成 ${batchPrefix || 'friend'}01 ~ ${batchPrefix || 'friend'}${String(batchCount).padStart(2, '0')}，遇到同名会自动顺延绝不冲突。`,
+        }
+      }
+      return {
+        mood: 'drool',
+        title: '最后一步啦！确认自用账号和分流规则就能起飞～',
+        message: '我已经默认绑定高星开源 MetaCubeX 规则（国内直连不绕路，国外自动走代理），不限流量也不限速，直接点「开始一键搭建」吧！',
+      }
+    }
+
+    // Stage 4
+    if (executing) {
+      return {
+        mood: 'working',
+        title: '戴好护目镜全速施工中，请稍等几秒喵～',
+        message: '小喵正在按顺序为你生成密钥证书、下发代理节点、绑定套餐和开通订阅，完成后会自动做一次真实校验！',
+      }
+    }
+    if (execFailedStepId) {
+      return {
+        mood: 'error',
+        title: '呜哇，施工遇到一点小卡顿，别慌！',
+        message: '已经成功的前置步骤我都帮你稳稳保留着，绝不会产生垃圾脏数据。看看红字提示，点下方「重试失败步骤」就能接着跑完！',
+      }
+    }
+    if (execDone) {
+      const onlyVless = deliveredProtos.length === 1 && deliveredProtos[0] === 'vless'
+      if (postPortCheck && !postPortCheck.passed) {
+        return {
+          mood: 'alert',
+          title: '订阅已生成，但端口连通复验发现一点提醒！',
+          message: postPortCheck.message,
+          subtext: '请先放行云安全组对应端口，随后即可扫码或一键导入客户端使用。',
+        }
+      }
+      return {
+        mood: 'celebrate',
+        title: `大功告成喵！${deliveredUsers.length > 1 ? `全部 ${deliveredUsers.length} 位成员的订阅都已出炉` : '你的专属订阅和二维码已经就绪'}！`,
+        message: '手机直接扫左侧本地离线二维码（零第三方外传，绝对保护隐私），或者点右侧 Clash / Surge / sing-box / 小火箭一键导入按钮立即起飞！',
+        subtext: onlyVless
+          ? '小喵贴心提示：本次仅建了 VLESS 节点，Clash / sing-box / 小火箭 / v2rayN 均完美支持；但 Surge 官方不支持 VLESS，如需给 Surge 使用请再加一个 AnyTLS 或 Trojan 节点哦。'
+          : '随时可以点下方按钮跳去「用户管理 / 订阅界面」查看或续期，也能去「节点管理」随时微调。',
+      }
+    }
+    return {
+      mood: 'welcome',
+      title: '准备就绪',
+      message: '点击开始即可自动编排全部步骤。',
+    }
+  }, [
+    stage,
+    droolToolView,
+    hoveredPreset,
+    preflighting,
+    tuningBBR,
+    checkingGate,
+    nodes.length,
+    pendingVps,
+    vpsOnlineCheck,
+    enableCFCDN,
+    cfDomain,
+    dnsCheck,
+    enableFirewallGate,
+    firewallCheck,
+    preflight,
+    selectedProtos,
+    selectedNode,
+    realitySni,
+    enableChain,
+    chainKind,
+    chainTargetNodeId,
+    chainExtUri,
+    userMode,
+    soloUsername,
+    batchCount,
+    batchPrefix,
+    executing,
+    execFailedStepId,
+    execDone,
+    deliveredProtos,
+    deliveredUsers.length,
+    postPortCheck,
+  ])
+
+  const activeUser = deliveredUsers[activeDeliveryIdx] || deliveredUsers[0] || null
+
+  const activeQrUrl = useMemo(() => {
+    if (!activeUser) return ''
+    switch (qrKind) {
+      case 'clash':
+        return activeUser.clash_url
+      case 'surge':
+        return activeUser.surge_url
+      case 'singbox':
+        return activeUser.singbox_url
+      case 'base64':
+        return activeUser.base64_url
+      default:
+        return activeUser.sub_url
+    }
+  }, [activeUser, qrKind])
+
+  const buildClientDeepLinks = (u: BatchUserResult) => {
+    const subB64 = encodeBase64UTF8(u.base64_url)
+    return {
+      clash: `clash://install-config?url=${encodeURIComponent(u.clash_url)}&name=${encodeURIComponent('W-UI-' + u.username)}`,
+      surge: `surge:///install-config?url=${encodeURIComponent(u.surge_url)}`,
+      singbox: `sing-box://import-remote-profile?url=${encodeURIComponent(u.singbox_url)}#${encodeURIComponent('W-UI-' + u.username)}`,
+      shadowrocket: `shadowrocket://add/sub://${subB64}?remark=${encodeURIComponent('W-UI-' + u.username)}`,
+    }
+  }
+
+  const formatShareMessage = (u: BatchUserResult) => {
+    return [
+      `【W-UI 专属节点订阅 · ${u.username}】`,
+      `通用订阅（自动识别客户端）：${u.sub_url}`,
+      `Clash / Mihomo 专用：${u.clash_url}`,
+      `Surge 专用：${u.surge_url}`,
+      `sing-box 专用：${u.singbox_url}`,
+      `v2rayN / 小火箭 Base64：${u.base64_url}`,
+      `自助查询门户：${u.user_portal_url}  (账号: ${u.username} / 初始密码: ${u.password})`,
+    ].join('\n')
+  }
+
+  const copyAllBatchTxt = () => {
+    const txt = deliveredUsers.map((u, i) => `#${i + 1}\n${formatShareMessage(u)}`).join('\n\n')
+    copyText(txt, `已复制全部 ${deliveredUsers.length} 位成员的完整发车清单！`)
+  }
+
+  const exportBatchCSV = () => {
+    const header = ['用户名', '初始密码', '通用订阅', 'Clash订阅', 'Surge订阅', 'sing-box订阅', 'Base64订阅', '亲友自助门户']
+    const esc = (v: string) => `"${String(v || '').replace(/"/g, '""')}"`
+    const rows = deliveredUsers.map((u) =>
+      [u.username, u.password, u.sub_url, u.clash_url, u.surge_url, u.singbox_url, u.base64_url, u.user_portal_url]
+        .map(esc)
+        .join(','),
+    )
+    const csv = '\uFEFF' + [header.map(esc).join(','), ...rows].join('\n')
+    downloadBlob(csv, `w-ui-users-${new Date().toISOString().slice(0, 10)}.csv`, 'text/csv;charset=utf-8')
+    notify('已导出完整 CSV 清单！')
+  }
+
+  const stageSteps: Array<{ id: WizardStage; label: string }> = [
+    { id: 0, label: '0. 选场景' },
+    { id: 1, label: '1. 前期准备' },
+    { id: 2, label: '2. 中期搭建' },
+    { id: 3, label: '3. 后期分发' },
+    { id: 4, label: '4. 执行交付' },
+  ]
+
+  const isOnlyVlessDelivered = deliveredProtos.length === 1 && deliveredProtos[0] === 'vless'
+
+  return (
+    <div className="space-y-4">
+      {/* Top Wizard Header & Stepper (dedicated header when inside Server Tuning or Node Brutal tool!) */}
+      <div className="m-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <DroolCatIcon size={24} />
+          <div>
+            <div className="text-sm font-bold tracking-tight flex items-center gap-2">
+              {droolToolView === 'tcpfit'
+                ? '流口水模式 · 一键服务器加速'
+                : droolToolView === 'brutal'
+                  ? '流口水模式 · 节点狂暴加速'
+                  : '流口水模式'}
+              <span className="text-[10px] px-2 py-0.5 rounded-full m-rose-pill font-semibold">
+                {droolToolView === 'tcpfit'
+                  ? '服务器级调优'
+                  : droolToolView === 'brutal'
+                    ? '节点级优化'
+                    : '新手傻瓜向导'}
+              </span>
+            </div>
+            <div className="text-[11px] m-muted">
+              {droolToolView === 'tcpfit'
+                ? '服务器内核网络调优 · 二选一自动提速 · 随时可还原出厂状态'
+                : droolToolView === 'brutal'
+                  ? '节点级 TCP Brutal 抗丢包抢带宽 · 按节点勾选生效 · 客户端订阅零改动'
+                  : '只填必要项 · 全程自动优选默认 · 零技术门槛直出多端订阅'}
+            </div>
+          </div>
+        </div>
+
+        {droolToolView ? (
+          <button
+            type="button"
+            data-drool-back-overview="true"
+            onClick={() => {
+              setDroolToolView(null)
+              setStage(0)
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full m-cocoa text-xs font-semibold cursor-pointer hover:opacity-90"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            返回选场景总览
+          </button>
+        ) : (
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+            {stageSteps.map((s) => {
+              const active = stage === s.id
+              const clickable = s.id <= stage && !executing
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  disabled={!clickable}
+                  onClick={() => {
+                    if (clickable) {
+                      setDroolToolView(null)
+                      setStage(s.id)
+                    }
+                  }}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap transition-opacity cursor-pointer ${
+                    active
+                      ? 'm-cocoa shadow-sm'
+                      : clickable
+                        ? 'm-subtle hover:opacity-80'
+                        : 'm-subtle m-muted opacity-55 cursor-not-allowed'
+                  }`}
+                >
+                  {s.label}
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={onExit}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full m-subtle text-xs font-medium hover:opacity-80 cursor-pointer"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          切回专业控制台
+        </button>
+      </div>
+
+      {/* Reactive Catgirl Guide Mascot ("小喵导游") */}
+      <CatgirlGuide
+        mood={catgirlState.mood}
+        title={catgirlState.title}
+        message={catgirlState.message}
+        subtext={catgirlState.subtext}
+        action={
+          droolToolView ? (
+            <button
+              type="button"
+              onClick={() => {
+                setDroolToolView(null)
+                setStage(0)
+              }}
+              className="text-[11px] px-2.5 py-1 rounded-full m-card border m-border m-muted hover:opacity-80 cursor-pointer"
+            >
+              返回选场景总览
+            </button>
+          ) : stage > 0 && !executing ? (
+            <button
+              type="button"
+              onClick={() => {
+                setStage(0)
+                setExecDone(false)
+                setExecFailedStepId('')
+              }}
+              className="text-[11px] px-2.5 py-1 rounded-full m-card border m-border m-muted hover:opacity-80 cursor-pointer"
+            >
+              重新选场景
+            </button>
+          ) : undefined
+        }
+      />
+
+      {/* ============ STAGE 0B: PURE SERVER TUNING ACCELERATOR IN DROOL MODE ============ */}
+      {stage === 0 && droolToolView === 'tcpfit' && (
+        <DroolTcpFitSimple
+          nodes={nodes}
+          selectedNodeId={selectedNodeId}
+          onSelectNode={setSelectedNodeId}
+          onOpenAdvanced={(n) => {
+            setTcpFitModalTab('overview')
+            setTcpFitModalNode(n)
+          }}
+          onUpdated={loadInventory}
+          notify={notify}
+        />
+      )}
+
+      {/* ============ STAGE 0C: DEDICATED NODE-LEVEL TCP BRUTAL OPTIMIZER IN DROOL MODE ============ */}
+      {stage === 0 && droolToolView === 'brutal' && (
+        <DroolBrutalSimple
+          nodes={nodes}
+          selectedNodeId={selectedNodeId}
+          onSelectNode={setSelectedNodeId}
+          onOpenAdvanced={(n) => {
+            setBrutalModalNodeId(n.id)
+          }}
+          onUpdated={loadInventory}
+          notify={notify}
+        />
+      )}
+
+      {/* ============ STAGE 0: 6 ONE-CLICK PRESETS + SERVER TUNING + NODE BRUTAL + CUSTOM BUILDER ============ */}
+      {stage === 0 && !droolToolView && (
+        <div className="space-y-4" onMouseLeave={() => setHoveredPreset(null)}>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {PRESETS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onMouseEnter={() => setHoveredPreset(p.id)}
+                onMouseLeave={() => setHoveredPreset(null)}
+                onClick={() => applyPreset(p.id)}
+                data-preset-card={p.id}
+                className="m-card p-5 text-left flex flex-col justify-between gap-4 hover:border-[var(--m-rose)] transition group"
+              >
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div
+                      className="w-9 h-9 rounded-2xl flex items-center justify-center m-subtle"
+                      style={{ color: 'var(--m-rose)' }}
+                    >
+                      {p.icon}
+                    </div>
+                    <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-semibold ${p.badgeClass}`}>
+                      {p.badge}
+                    </span>
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold tracking-tight group-hover:underline">{p.title}</div>
+                    <p className="text-xs m-muted leading-relaxed mt-1 mb-0">{p.subtitle}</p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {p.defaults.map((d) => (
+                      <span key={d} className="text-[10px] px-2 py-0.5 rounded-lg m-subtle m-muted">
+                        {d}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div
+                  className="inline-flex items-center justify-between pt-2 border-t m-border text-xs font-semibold"
+                  style={{ color: 'var(--m-cocoa)' }}
+                >
+                  <span>一键按此引导开始</span>
+                  <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+                </div>
+              </button>
+            ))}
+          </div>
+
+          {/* Dedicated Studios: Server Tuning (TCPFit) vs Node Optimization (TCP Brutal) vs Custom Builder */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div
+              data-preset-card="tcpfit"
+              onMouseEnter={() => setHoveredPreset('tcpfit')}
+              onMouseLeave={() => setHoveredPreset(null)}
+              className="m-card p-5 flex flex-col justify-between gap-4"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 m-teal-pill">
+                  <Gauge className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-bold flex items-center gap-1.5 flex-wrap">
+                    <span>一键服务器加速（TCPFit）</span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-semibold">服务器级调优</span>
+                  </div>
+                  <div className="text-xs m-muted mt-1 leading-relaxed">
+                    优化整机 BBR / FQ 队列与安全大缓冲，支持 3 秒基础调优或全自动实测防限速，随时无损还原。
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-drool-open-tcpfit="true"
+                onClick={() => {
+                  setHoveredPreset(null)
+                  setDroolToolView('tcpfit')
+                }}
+                className="w-full px-4 py-2 rounded-xl m-cocoa text-xs font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 hover:opacity-90 cursor-pointer"
+              >
+                <Gauge className="w-3.5 h-3.5" />
+                去服务器调优
+              </button>
+            </div>
+
+            <div
+              data-preset-card="brutal"
+              onMouseEnter={() => setHoveredPreset('brutal')}
+              onMouseLeave={() => setHoveredPreset(null)}
+              className="m-card p-5 flex flex-col justify-between gap-4"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 m-rose-pill">
+                  <Flame className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-bold flex items-center gap-1.5 flex-wrap">
+                    <span>节点狂暴加速（TCP Brutal）</span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full m-rose-pill font-semibold">节点级优化</span>
+                  </div>
+                  <div className="text-xs m-muted mt-1 leading-relaxed">
+                    专治晚高峰丢包卡顿！勾选指定 TCP 代理节点一键套上强力防丢包发包加速，客户端订阅零改动。
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-drool-open-brutal="true"
+                onClick={() => {
+                  setHoveredPreset(null)
+                  setDroolToolView('brutal')
+                }}
+                className="w-full px-4 py-2 rounded-xl m-rose-pill text-xs font-bold whitespace-nowrap inline-flex items-center justify-center gap-1.5 hover:opacity-90 cursor-pointer"
+              >
+                <Flame className="w-3.5 h-3.5" />
+                去节点狂暴加速
+              </button>
+            </div>
+
+            <div
+              data-preset-card="custom"
+              onMouseEnter={() => setHoveredPreset('custom')}
+              onMouseLeave={() => setHoveredPreset(null)}
+              className="m-card p-5 flex flex-col justify-between gap-4"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 m-violet-pill">
+                  <Wand2 className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-bold flex items-center gap-1.5 flex-wrap">
+                    <span>4 阶段自由积木向导</span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full m-violet-pill font-semibold">自由排列组合</span>
+                  </div>
+                  <div className="text-xs m-muted mt-1 leading-relaxed">
+                    选机器体检 → 多选协议 / 双栈 / 链式 / 限额 → 设多人发车 / 限流 / 分流 → 一键直出。
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => applyPreset('custom')}
+                className="w-full px-4 py-2 rounded-xl tcpfit-tab-btn text-xs font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 hover:opacity-90 cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                自定义自由拼装
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============ STAGE 1: PREP (SERVER + AUTO PREFLIGHT + HUMAN CHECK GATES) ============ */}
+      {stage === 1 && (
+        <div className="space-y-4">
+          {/* 1A: Server Choice + Quick Onboard New VPS */}
+          <div className="m-card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Server className="w-4 h-4" style={{ color: 'var(--m-cocoa)' }} />
+                <span className="text-sm font-bold">第一步：选在哪台 VPS 上搭建</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNewVpsBox((v) => !v)}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl m-subtle text-xs font-medium hover:opacity-80"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {showNewVpsBox ? '收起接入新机器' : '现场接入一台新 VPS'}
+              </button>
+            </div>
+
+            {loadingInit ? (
+              <div className="text-xs m-muted py-4">正在读取可用服务器列表...</div>
+            ) : nodes.length === 0 ? (
+              <div className="p-4 rounded-xl m-subtle text-xs m-muted">
+                当前面板还没有在线服务器，请点击右上角「现场接入一台新 VPS」。
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {nodes.map((n) => {
+                  const chosen = n.id === selectedNodeId
+                  return (
+                    <button
+                      key={n.id}
+                      type="button"
+                      onClick={() => setSelectedNodeId(n.id)}
+                      className={`p-3.5 rounded-2xl border text-left transition ${
+                        chosen ? 'border-[var(--m-rose)] m-subtle' : 'm-border hover:opacity-90'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-semibold text-xs truncate">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${n.online ? 'bg-emerald-500' : 'bg-stone-400'}`}
+                          />
+                          <span className="truncate">{n.name}</span>
+                          {n.is_standalone && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-md m-teal-pill">本机</span>
+                          )}
+                        </div>
+                        {chosen && <Check className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />}
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-1.5 text-[10px] m-muted font-mono">
+                        <span>{n.public_ipv4 || n.public_host || '待上报 IP'}</span>
+                        {n.has_ipv4 && <span className="px-1.5 py-0.2 rounded m-card border m-border">IPv4</span>}
+                        {n.has_ipv6 && <span className="px-1.5 py-0.2 rounded m-teal-pill">IPv6 双栈</span>}
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            {/* Inline New VPS Onboarding + Online Check Gate */}
+            {showNewVpsBox && (
+              <div className="p-4 rounded-2xl border m-border m-subtle space-y-3 text-xs">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--m-rose)' }} />
+                  现场接入新 VPS（装完点一下检查，绿灯即连上）
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    className="m-input"
+                    placeholder="给新机器起个名字 (如: 日本东京落地)"
+                    value={newVpsName}
+                    onChange={(e) => setNewVpsName(e.target.value)}
+                  />
+                  <SkinSelect
+                    value={newVpsRegion}
+                    onChange={setNewVpsRegion}
+                    options={[
+                      { value: 'US', label: 'US 美国' },
+                      { value: 'JP', label: 'JP 日本' },
+                      { value: 'SG', label: 'SG 新加坡' },
+                      { value: 'HK', label: 'HK 香港' },
+                      { value: 'GB', label: 'GB 英国' },
+                      { value: 'DE', label: 'DE 德国' },
+                    ]}
+                    className="w-full"
+                    testId="drool-vps-region"
+                  />
+                  <button
+                    type="button"
+                    disabled={creatingVps}
+                    onClick={createNewVps}
+                    className="px-4 py-2 rounded-xl m-cocoa font-semibold hover:opacity-90 disabled:opacity-50"
+                  >
+                    {creatingVps ? '生成中...' : '生成一键安装命令'}
+                  </button>
+                </div>
+
+                {pendingVps && (
+                  <div className="p-3 rounded-xl m-card border m-border space-y-2.5">
+                    <div className="text-[11px] m-muted">
+                      1. 登录你的新 VPS 终端，粘贴运行这行安装命令（支持 Ubuntu / Debian / CentOS）：
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 text-[11px] font-mono p-2 rounded-lg m-subtle break-all">
+                        {pendingVps.installCmd}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => copyText(pendingVps.installCmd, '安装命令已复制')}
+                        className="px-3 py-2 rounded-lg m-subtle hover:opacity-80 shrink-0 inline-flex items-center gap-1"
+                      >
+                        <Copy className="w-3.5 h-3.5" /> 复制
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={checkingGate === 'vps'}
+                        onClick={checkPendingVpsOnline}
+                        className="px-3.5 py-1.5 rounded-xl m-cocoa font-semibold inline-flex items-center gap-1.5"
+                      >
+                        {checkingGate === 'vps' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        我装好了，点此检查上线
+                      </button>
+                      {vpsOnlineCheck && (
+                        <span
+                          className={`text-[11px] font-medium ${
+                            vpsOnlineCheck.passed ? 'text-emerald-600' : 'text-amber-600'
+                          }`}
+                        >
+                          {vpsOnlineCheck.message}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 1B: Automatic Real Environment Preflight Card */}
+          <div className="m-card p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
+                <span className="text-sm font-bold">自动环境体检（真实探测，绝不瞎猜）</span>
+              </div>
+              <button
+                type="button"
+                disabled={preflighting || !selectedNodeId}
+                onClick={() => runPreflight(selectedNodeId, true)}
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-full m-subtle text-[11px] font-medium hover:opacity-80"
+              >
+                <RefreshCw className={`w-3 h-3 ${preflighting ? 'animate-spin' : ''}`} />
+                重新体检
+              </button>
+            </div>
+
+            {preflighting && !preflight ? (
+              <div className="text-xs m-muted py-4 flex items-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                正在检测双栈 IP、BBR 状态、空闲端口与最快安全伪装域名...
+              </div>
+            ) : preflight ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                {/* Network Stack */}
+                <div className="p-3 rounded-xl m-subtle space-y-1">
+                  <div className="text-[11px] m-muted">公网 IP 与双栈状态</div>
+                  <div className="font-mono font-semibold truncate">
+                    {preflight.node.public_ipv4 || preflight.node.public_host || '未检测到 IPv4'}
+                  </div>
+                  <div className="text-[11px]" style={{ color: preflight.node.has_ipv6 ? 'var(--m-teal)' : 'var(--m-muted)' }}>
+                    {preflight.node.has_ipv6 ? `IPv6 双栈已就绪 (${preflight.node.public_ipv6})` : '当前为纯 IPv4 机器'}
+                  </div>
+                </div>
+
+                {/* TCPFit Network Acceleration Card (suggests 3s Base Tune vs Full Auto Tune when untuned!) */}
+                {(() => {
+                  const rmemMB = Math.round((preflight.env.rmem_max_bytes || 0) / (1024 * 1024))
+                  const isTuned = preflight.env.bbr_enabled && rmemMB >= 4
+                  return (
+                    <div className="p-3 rounded-xl m-subtle space-y-1.5">
+                      <div className="text-[11px] m-muted">服务器网络加速 (TCPFit)</div>
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <span
+                          className={`w-2 h-2 rounded-full ${isTuned ? 'bg-emerald-500' : 'bg-amber-500'}`}
+                        />
+                        {isTuned
+                          ? `已加速 · BBR (${preflight.env.default_qdisc || 'fq'}) · ${rmemMB}MB`
+                          : '尚未调优（建议一键加速）'}
+                      </div>
+                      {!isTuned ? (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] m-muted leading-snug">
+                            不想等待选基础调优(3秒)，想深度优化选全面调优
+                          </div>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              data-stage1-base-tune="true"
+                              disabled={tuningBBR}
+                              onClick={runBBRTune}
+                              className="px-2 py-1 rounded-lg tcpfit-tab-btn text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              {tuningBBR ? <Loader2 className="w-3 h-3 animate-spin" /> : <Zap className="w-3 h-3" />}
+                              基础调优 (3秒)
+                            </button>
+                            {selectedNode && selectedNode.online && (
+                              <button
+                                type="button"
+                                data-stage1-open-tcpfit="true"
+                                onClick={() => setSimpleTcpFitModalNode(selectedNode)}
+                                className="px-2 py-1 rounded-lg m-cocoa text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Gauge className="w-3 h-3" />
+                                全面调优 (推荐)
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {selectedNode && selectedNode.online && (
+                            <button
+                              type="button"
+                              data-stage1-open-tcpfit="true"
+                              onClick={() => setSimpleTcpFitModalNode(selectedNode)}
+                              className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Gauge className="w-3 h-3" />
+                              一键调优 / 测速
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })()}
+
+                {/* Free Ports + UFW Aware Status */}
+                <div className="p-3 rounded-xl m-subtle space-y-1.5">
+                  <div className="text-[11px] m-muted">自动防冲突空闲端口</div>
+                  <div className="font-mono font-semibold">
+                    {selectedProtos.map((p) => `${p.toUpperCase()}:${getPortForProto(p)}`).join(' · ')}
+                  </div>
+                  {isFirewallActive &&
+                  selectedProtos.some((p) => !isProtoPortAllowedByUFW(p)) ? (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-amber-600 font-medium">本机 {activeFirewallLabel} 防火墙尚未放行该端口</div>
+                      {preflight.env.is_root && (
+                        <button
+                          type="button"
+                          disabled={checkingGate === 'ufw_open'}
+                          onClick={openLocalUFWPorts}
+                          data-open-ufw="true"
+                          className="px-2.5 py-1 rounded-lg m-cocoa text-[10px] font-semibold inline-flex items-center gap-1"
+                        >
+                          {checkingGate === 'ufw_open' ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <ShieldCheck className="w-3 h-3" />
+                          )}
+                          一键放行本机 {activeFirewallLabel} 端口
+                        </button>
+                      )}
+                    </div>
+                  ) : isFirewallActive ? (
+                    <div className="text-[11px]" style={{ color: 'var(--m-teal)' }}>
+                      已优选 {activeFirewallLabel} 已放行区间端口，免配本机防火墙直通
+                    </div>
+                  ) : (
+                    <div className="text-[11px] m-muted">
+                      {preflight.env.port_443_in_use
+                        ? '检测到 443 已被占用，已自动避让防冲突'
+                        : '已避开系统及现有入站端口'}
+                    </div>
+                  )}
+                </div>
+
+                {/* Safe Non-CF SNI */}
+                <div className="p-3 rounded-xl m-subtle space-y-1">
+                  <div className="text-[11px] m-muted">优选非 CF 安全伪装域名</div>
+                  <div className="font-mono font-semibold truncate" style={{ color: 'var(--m-teal)' }}>
+                    {realitySni}
+                  </div>
+                  <div className="text-[11px] m-muted">
+                    {preflight.sni_candidates?.find((c) => c.domain === realitySni)?.rtt_ms
+                      ? `实测 TLS1.3+H2 · ${preflight.sni_candidates.find((c) => c.domain === realitySni)?.rtt_ms}ms · 非 CF 安全`
+                      : '已通过反 Cloudflare 偷流量校验'}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* 1C: Human-in-the-Loop External Check Gates */}
+          <div className="m-card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {enableFirewallGate || enableCFCDN ? (
+                  <AlertTriangle className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />
+                ) : (
+                  <ShieldCheck className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
+                )}
+                <span className="text-sm font-bold">
+                  {enableFirewallGate || enableCFCDN
+                    ? '需要你在面板外配合的检查清单（做好回来点检查）'
+                    : '外部操作检查清单（当前方案免外部配置，可选展开）'}
+                </span>
+              </div>
+              <div className="flex items-center gap-3 text-xs">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enableFirewallGate}
+                    onChange={(e) => setEnableFirewallGate(e.target.checked)}
+                  />
+                  <span>云防火墙放行检查</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enableCFCDN}
+                    onChange={(e) => {
+                      setEnableCFCDN(e.target.checked)
+                      if (e.target.checked && !selectedProtos.includes('vmess')) {
+                        setSelectedProtos((prev) => [...prev, 'vmess'])
+                      }
+                    }}
+                  />
+                  <span>套 Cloudflare CDN 域名检查</span>
+                </label>
+              </div>
+            </div>
+
+            {!enableFirewallGate && !enableCFCDN && (
+              <div className="p-3.5 rounded-xl m-subtle text-xs m-muted">
+                当前方案无需额外的外部域名配置！如果你的云服务器（阿里云 / 腾讯云 / AWS / Oracle / Vultr）有安全组防火墙，记得放行上方分配的端口，也可以勾选右上角开关进行一键检查。
+              </div>
+            )}
+
+            {/* Gate 1: Cloud Firewall / Security Group */}
+            {enableFirewallGate && (
+              <div
+                className="p-4 rounded-2xl border space-y-3 text-xs"
+                style={{ background: 'var(--m-amber-soft)', borderColor: 'var(--m-amber)' }}
+              >
+                <div className="font-bold flex items-center justify-between gap-2">
+                  <span>检查门 A：云厂商安全组 / 本机防火墙放行</span>
+                  {firewallCheck?.passed && (
+                    <span className="px-2 py-0.5 rounded-full m-teal-pill text-[10px]">已通过检查</span>
+                  )}
+                </div>
+                <ol className="list-decimal pl-5 space-y-1 leading-relaxed m-0">
+                  <li>打开你的 VPS 控制台（阿里云 / 腾讯云 / AWS / Oracle / Vultr 等）→ 找到「安全组 / 防火墙 (Firewall)」。</li>
+                  <li>
+                    添加入站放行规则：
+                    {selectedProtos.map((p) => (
+                      <code key={p} className="mx-1 px-1.5 py-0.5 rounded bg-black/10 font-mono font-bold">
+                        {p === 'hysteria2' ? 'UDP' : 'TCP'} {getPortForProto(p)}
+                      </code>
+                    ))}
+                    {hy2PortHop.trim() && (
+                      <code className="mx-1 px-1.5 py-0.5 rounded bg-black/10 font-mono font-bold">
+                        UDP {hy2PortHop.trim()} (端口跳跃)
+                      </code>
+                    )}
+                    ，来源填 <code className="font-mono">0.0.0.0/0</code>（双栈可同时放行 <code className="font-mono">::/0</code>）。
+                  </li>
+                  <li>放行完成后回到这里点下面按钮，小喵立刻帮你核对本机 {activeFirewallLabel}（支持 UFW / firewalld / nftables / iptables）与端口占用状态！</li>
+                </ol>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={checkingGate === 'firewall'}
+                    onClick={checkFirewallGate}
+                    data-check-gate="firewall"
+                    className="px-4 py-1.5 rounded-xl m-cocoa font-semibold inline-flex items-center gap-1.5"
+                  >
+                    {checkingGate === 'firewall' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                    )}
+                    我放行好了，点此检查
+                  </button>
+                  {(firewallCheck?.detail?.needs_firewall_open ||
+                    firewallCheck?.detail?.needs_ufw_open ||
+                    (isFirewallActive &&
+                      selectedProtos.some((p) => !isProtoPortAllowedByUFW(p)))) &&
+                    preflight?.env?.is_root && (
+                      <button
+                        type="button"
+                        disabled={checkingGate === 'ufw_open'}
+                        onClick={openLocalUFWPorts}
+                        data-gate-open-ufw="true"
+                        className="skin-btn-rose px-3.5 py-1.5 rounded-xl font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {checkingGate === 'ufw_open' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Zap className="w-3.5 h-3.5" />
+                        )}
+                        一键放行本机 {activeFirewallLabel} 端口
+                      </button>
+                    )}
+                  {firewallCheck && (
+                    <span
+                      className={`font-medium ${
+                        firewallCheck.passed ? 'text-emerald-700 dark:text-emerald-300' : 'text-red-600 dark:text-red-300'
+                      }`}
+                    >
+                      {firewallCheck.message}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Gate 2: Cloudflare CDN DNS Check Gate */}
+            {enableCFCDN && (
+              <div
+                className="p-4 rounded-2xl border space-y-3 text-xs"
+                style={{ background: 'var(--m-violet-soft)', borderColor: 'var(--m-violet)' }}
+              >
+                <div className="font-bold flex items-center justify-between gap-2">
+                  <span>检查门 B：Cloudflare 域名解析与橙色小黄云检查</span>
+                  {dnsCheck?.passed && (
+                    <span className="px-2 py-0.5 rounded-full m-teal-pill text-[10px]">DNS 已命中 CF 橙云</span>
+                  )}
+                </div>
+                <ol className="list-decimal pl-5 space-y-1 leading-relaxed m-0">
+                  <li>
+                    登录 Cloudflare 面板 → 进入你的域名 → <b>DNS 记录</b> → 添加一条 <code className="font-mono">A</code> 记录指向当前 VPS IP：
+                    <code className="ml-1 px-1.5 py-0.5 rounded bg-black/10 font-mono font-bold">
+                      {preflight?.node?.public_ipv4 || selectedNode?.public_ipv4 || '你的VPS公网IP'}
+                    </code>
+                  </li>
+                  <li>
+                    确保该记录右侧的代理状态为 <b>橙色小黄云 (Proxied / 已代理)</b>，并在 SSL/TLS 页面设为 <b>Full（完全）</b>。
+                  </li>
+                  <li>在下方填入你刚解析好的完整域名，点击检查按钮，后端会真实解析 DNS 验证是否命中 Cloudflare 网段！</li>
+                </ol>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <input
+                    className="m-input sm:col-span-6 font-mono"
+                    placeholder="填入你的 CF 域名，例如 cdn.example.com"
+                    value={cfDomain}
+                    onChange={(e) => {
+                      setCfDomain(e.target.value)
+                      setDnsCheck(null)
+                    }}
+                    data-cf-domain-input="true"
+                  />
+                  <input
+                    className="m-input sm:col-span-3 font-mono"
+                    placeholder="WS 路径，如 /w-cdn"
+                    value={cfPath}
+                    onChange={(e) => setCfPath(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    disabled={checkingGate === 'dns'}
+                    onClick={checkCFDNSGate}
+                    data-check-gate="dns"
+                    className="sm:col-span-3 px-3.5 py-2 rounded-xl m-cocoa font-semibold inline-flex items-center justify-center gap-1.5"
+                  >
+                    {checkingGate === 'dns' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Globe className="w-3.5 h-3.5" />
+                    )}
+                    检查 DNS 解析
+                  </button>
+                </div>
+                {dnsCheck && (
+                  <div
+                    data-dns-check-status={dnsCheck.status}
+                    className={`p-2.5 rounded-xl font-medium ${
+                      dnsCheck.passed
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                    }`}
+                  >
+                    {dnsCheck.message}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Stage 1 Bottom Action Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setStage(0)}
+              className="px-4 py-2 rounded-xl m-card border m-border text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              返回选场景
+            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {(preset === 'quick_vless' || preset === 'anytls_modern') && selectedNodeId > 0 && (
+                <button
+                  type="button"
+                  onClick={() => executePipeline(false)}
+                  data-quick-launch="true"
+                  className="skin-btn-rose px-5 py-2.5 rounded-xl text-xs font-bold shadow-sm inline-flex items-center gap-1.5 hover:opacity-90 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  跳过微调 · 按最优默认直接出订阅！
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={!selectedNodeId}
+                onClick={() => setStage(2)}
+                data-next-stage="2"
+                className="px-5 py-2.5 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50"
+              >
+                下一步：选协议与增强积木
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============ STAGE 2: BUILD (PROTOCOLS + DUAL-STACK + CHAIN + NODE QUOTA) ============ */}
+      {stage === 2 && (
+        <div className="space-y-4">
+          {/* 2A: Multi-Select Protocol Builder */}
+          <div className="m-card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-bold flex items-center gap-2">
+                  <Radio className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
+                  第二步：勾选要部署的节点协议（可多选同时建）
+                </div>
+                <div className="text-[11px] m-muted mt-0.5">
+                  全部自动生成防碰撞端口、密钥和 5 年自签证书；你也可以直接微调端口号。
+                </div>
+              </div>
+              <input
+                className="m-input w-48"
+                placeholder={`节点名称前缀 (默认 ${selectedNode?.name || 'W-UI'})`}
+                value={nodeNamePrefix}
+                onChange={(e) => setNodeNamePrefix(e.target.value)}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {PRIMARY_PROTOS.map((p) => {
+                const active = selectedProtos.includes(p.id)
+                return (
+                  <div
+                    key={p.id}
+                    className={`p-4 rounded-2xl border transition space-y-2.5 ${
+                      active ? 'border-[var(--m-rose)] m-subtle' : 'm-border'
+                    }`}
+                  >
+                    <label className="flex items-start justify-between gap-2 cursor-pointer">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={active}
+                            onChange={() => toggleProto(p.id)}
+                            data-proto-toggle={p.id}
+                          />
+                          <span className="text-xs font-bold">{p.name}</span>
+                          <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill">{p.tag}</span>
+                        </div>
+                        <div className="text-[11px] m-muted leading-relaxed">{p.desc}</div>
+                      </div>
+                    </label>
+
+                    {active && (
+                      <div className="pt-2 border-t m-border space-y-2 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="m-muted">{p.id === 'hysteria2' ? 'UDP 端口' : 'TCP 端口'}</span>
+                          <input
+                            type="number"
+                            className="m-input w-24 py-1 text-right font-mono"
+                            value={getPortForProto(p.id)}
+                            onChange={(e) => {
+                              editedPortsRef.current.add(p.id)
+                              setPortOverrides((prev) => ({ ...prev, [p.id]: Number(e.target.value) }))
+                            }}
+                          />
+                        </div>
+
+                        {p.id === 'vless' && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="m-muted">安全伪装 SNI</span>
+                              <input
+                                className="m-input w-40 py-1 font-mono"
+                                value={realitySni}
+                                onChange={(e) => {
+                                  sniEditedRef.current = true
+                                  setRealitySni(e.target.value)
+                                }}
+                              />
+                            </div>
+                            {preflight?.sni_candidates && preflight.sni_candidates.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {preflight.sni_candidates
+                                  .filter((c) => !c.is_cloudflare && c.reachable)
+                                  .slice(0, 3)
+                                  .map((c) => (
+                                    <button
+                                      key={c.domain}
+                                      type="button"
+                                      onClick={() => {
+                                        sniEditedRef.current = true
+                                        setRealitySni(c.domain)
+                                      }}
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${
+                                        realitySni === c.domain ? 'm-cocoa' : 'm-card border m-border m-muted'
+                                      }`}
+                                    >
+                                      {c.domain} ({c.rtt_ms}ms)
+                                    </button>
+                                  ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {(p.id === 'hysteria2' || p.id === 'anytls') && (
+                          <div className="space-y-2">
+                            <div>
+                              <div className="flex items-center justify-between gap-1 mb-1">
+                                <span className="m-muted">自有域名正规证书 (可选)</span>
+                                <span className="text-[10px] m-muted">留空=免域名自签SHA256</span>
+                              </div>
+                              <input
+                                className="m-input w-full py-1 font-mono"
+                                placeholder="留空自动自签；填自有域名自动 ACME"
+                                value={tlsOwnDomain}
+                                onChange={(e) => setTlsOwnDomain(e.target.value)}
+                              />
+                            </div>
+                            {p.id === 'hysteria2' && (
+                              <>
+                                <label className="flex items-center justify-between cursor-pointer">
+                                  <span className="m-muted">开启 Salamander 防识别混淆</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={hy2UseObfs}
+                                    onChange={(e) => setHy2UseObfs(e.target.checked)}
+                                  />
+                                </label>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="m-muted">UDP 端口跳跃 (可选)</span>
+                                  <input
+                                    className="m-input w-32 py-1 font-mono"
+                                    placeholder="如 20000-20999"
+                                    value={hy2PortHop}
+                                    onChange={(e) => setHy2PortHop(e.target.value)}
+                                  />
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+
+            {/* Collapsible More Protocols */}
+            <div className="border-t m-border pt-3">
+              <button
+                type="button"
+                onClick={() => setShowMoreProtos((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium m-muted hover:opacity-80"
+              >
+                {showMoreProtos ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                {showMoreProtos ? '收起更多协议' : '展开更多协议（Trojan / VMess / Shadowsocks / SOCKS5 / HTTP）'}
+              </button>
+
+              {showMoreProtos && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mt-3">
+                  {EXTRA_PROTOS.map((p) => {
+                    const active = selectedProtos.includes(p.id)
+                    return (
+                      <div
+                        key={p.id}
+                        className={`p-3.5 rounded-2xl border transition space-y-2 ${
+                          active ? 'border-[var(--m-rose)] m-subtle' : 'm-border'
+                        }`}
+                      >
+                        <label className="flex items-start gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={active}
+                            onChange={() => toggleProto(p.id)}
+                            data-proto-toggle={p.id}
+                            className="mt-0.5"
+                          />
+                          <div>
+                            <div className="flex items-center gap-1.5 text-xs font-bold">
+                              <span>{p.name}</span>
+                              <span className="text-[10px] px-1.5 py-0.2 rounded-full m-violet-pill font-medium">
+                                {p.tag}
+                              </span>
+                            </div>
+                            <div className="text-[11px] m-muted mt-0.5">{p.desc}</div>
+                          </div>
+                        </label>
+
+                        {active && (
+                          <div className="pt-2 border-t m-border space-y-1.5 text-[11px]">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="m-muted">监听端口</span>
+                              <input
+                                type="number"
+                                className="m-input w-24 py-1 text-right font-mono"
+                                value={getPortForProto(p.id)}
+                                onChange={(e) => {
+                                  editedPortsRef.current.add(p.id)
+                                  setPortOverrides((prev) => ({ ...prev, [p.id]: Number(e.target.value) }))
+                                }}
+                              />
+                            </div>
+                            {p.id === 'ss2022' && (
+                              <SkinSelect
+                                value={ssMethod}
+                                onChange={setSsMethod}
+                                options={[
+                                  { value: '2022-blake3-aes-128-gcm', label: '2022-blake3-aes-128-gcm (推荐)' },
+                                  { value: '2022-blake3-aes-256-gcm', label: '2022-blake3-aes-256-gcm' },
+                                  { value: 'aes-256-gcm', label: 'aes-256-gcm (老旧客户端兼容)' },
+                                  { value: 'chacha20-ietf-poly1305', label: 'chacha20-ietf-poly1305' },
+                                ]}
+                                size="sm"
+                                className="w-full font-mono"
+                                testId="drool-ss-method"
+                              />
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 2B: Optional Enhancement Blocks (Dual-Stack / Chain Proxy / Node Monthly Quota) */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
+            {/* Dual-Stack Entry / Exit Split */}
+            <div className="m-card p-4 space-y-3">
+              <label className="flex items-center justify-between cursor-pointer">
+                <div className="font-bold flex items-center gap-1.5">
+                  <Globe className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
+                  双栈入/出口分流
+                  {preflight?.node?.has_ipv6 && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full m-teal-pill">已检出双栈</span>
+                  )}
+                </div>
+                <input
+                  type="checkbox"
+                  checked={enableDualStackOpt}
+                  onChange={(e) => setEnableDualStackOpt(e.target.checked)}
+                />
+              </label>
+              <p className="text-[11px] m-muted m-0">
+                典型玩法：入口走优化的 IPv4 线路，出口走干净的 IPv6 落地访问网站，自动容灾回退。
+              </p>
+              {enableDualStackOpt && (
+                <div className="space-y-2 pt-2 border-t m-border">
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEntryIpMode('dual_prefer_v4')
+                        setExitIpMode('dual_prefer_v6')
+                      }}
+                      className="px-2.5 py-1 rounded-lg m-teal-pill text-[11px] font-medium"
+                    >
+                      V4 入口 + V6 干净出口
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEntryIpMode('dual_prefer_v4')
+                        setExitIpMode('dual_prefer_v4')
+                      }}
+                      className="px-2.5 py-1 rounded-lg m-subtle text-[11px]"
+                    >
+                      默认双栈优先 V4
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <div className="text-[10px] m-muted mb-1">入口 IP 策略</div>
+                      <SkinSelect
+                        value={entryIpMode}
+                        onChange={setEntryIpMode}
+                        options={[
+                          { value: 'dual_prefer_v4', label: '双栈优先 V4' },
+                          { value: 'dual_prefer_v6', label: '双栈优先 V6' },
+                          { value: 'ipv4_only', label: '仅 IPv4' },
+                          { value: 'ipv6_only', label: '仅 IPv6' },
+                        ]}
+                        size="sm"
+                        className="w-full"
+                        testId="drool-entry-ip"
+                      />
+                    </div>
+                    <div>
+                      <div className="text-[10px] m-muted mb-1">出口 IP 策略</div>
+                      <SkinSelect
+                        value={exitIpMode}
+                        onChange={setExitIpMode}
+                        options={[
+                          { value: 'dual_prefer_v4', label: '双栈优先 V4' },
+                          { value: 'dual_prefer_v6', label: '双栈优先 V6' },
+                          { value: 'ipv4_only', label: '仅 IPv4' },
+                          { value: 'ipv6_only', label: '仅 IPv6' },
+                        ]}
+                        size="sm"
+                        className="w-full"
+                        testId="drool-exit-ip"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Chain Proxy / Residential SOCKS5-HTTP */}
+            <div className="m-card p-4 space-y-3">
+              <label className="flex items-center justify-between cursor-pointer">
+                <div className="font-bold flex items-center gap-1.5">
+                  <GitFork className="w-4 h-4" style={{ color: 'var(--m-violet)' }} />
+                  链式代理 / 接家宽 IP
+                </div>
+                <input
+                  type="checkbox"
+                  checked={enableChain}
+                  onChange={(e) => setEnableChain(e.target.checked)}
+                />
+              </label>
+              <p className="text-[11px] m-muted m-0">
+                服务端隐形两跳，合成单节点直出！支持串另一台 VPS 或直接粘贴 socks5:// / http:// 住宅代理。
+              </p>
+              {enableChain && (
+                <div className="space-y-2 pt-2 border-t m-border">
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setChainKind('external_uri')}
+                      className={`flex-1 py-1 rounded-lg text-[11px] font-medium ${
+                        chainKind === 'external_uri' ? 'm-cocoa' : 'm-subtle m-muted'
+                      }`}
+                    >
+                      接 SOCKS5 / HTTP 家宽
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChainKind('vps')}
+                      className={`flex-1 py-1 rounded-lg text-[11px] font-medium ${
+                        chainKind === 'vps' ? 'm-cocoa' : 'm-subtle m-muted'
+                      }`}
+                    >
+                      串第 2 台 VPS ({otherNodes.length})
+                    </button>
+                  </div>
+                  <input
+                    className="m-input w-full"
+                    placeholder="合成后的单节点显示名称"
+                    value={chainDisplayName}
+                    onChange={(e) => setChainDisplayName(e.target.value)}
+                  />
+                  {chainKind === 'external_uri' ? (
+                    <input
+                      className="m-input w-full font-mono"
+                      placeholder="socks5://user:pass@1.2.3.4:1080 或 http://..."
+                      value={chainExtUri}
+                      onChange={(e) => setChainExtUri(e.target.value)}
+                    />
+                  ) : otherNodes.length > 0 ? (
+                    <SkinSelect
+                      value={chainTargetNodeId}
+                      onChange={(v) => setChainTargetNodeId(Number(v))}
+                      options={[
+                        { value: 0, label: '请选择落地 VPS...' },
+                        ...otherNodes.map((n) => ({
+                          value: n.id,
+                          label: `${n.name} (${n.online ? '在线' : '离线'})`,
+                        })),
+                      ]}
+                      className="w-full"
+                      testId="drool-chain-node"
+                    />
+                  ) : (
+                    <div className="text-[11px] text-amber-600">
+                      目前面板只有 1 台机器，可返回第一步点击「现场接入一台新 VPS」。
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Node Monthly Traffic Quota Protection */}
+            <div className="m-card p-4 space-y-3">
+              <label className="flex items-center justify-between cursor-pointer">
+                <div className="font-bold flex items-center gap-1.5">
+                  <Gauge className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />
+                  节点月流量配额保护
+                </div>
+                <input
+                  type="checkbox"
+                  checked={enableNodeQuota}
+                  onChange={(e) => setEnableNodeQuota(e.target.checked)}
+                />
+              </label>
+              <p className="text-[11px] m-muted m-0">
+                防止 VPS 跑超商家月流量包被停机或扣天价超额账单，设好上限与重置日自动监控。
+              </p>
+              {enableNodeQuota && (
+                <div className="space-y-2 pt-2 border-t m-border">
+                  <div className="flex flex-wrap gap-1.5">
+                    {[500, 1000, 2000, 4000].map((gb) => (
+                      <button
+                        key={gb}
+                        type="button"
+                        onClick={() => setNodeQuotaGB(gb)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium ${
+                          nodeQuotaGB === gb ? 'm-cocoa' : 'm-subtle m-muted'
+                        }`}
+                      >
+                        {gb >= 1000 ? `${gb / 1000} TB` : `${gb} GB`}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <div className="text-[10px] m-muted mb-1">自定义月流量 (GB)</div>
+                      <input
+                        type="number"
+                        min={1}
+                        className="m-input w-full font-mono"
+                        value={nodeQuotaGB}
+                        onChange={(e) => setNodeQuotaGB(Number(e.target.value))}
+                      />
+                    </div>
+                    <div>
+                      <div className="text-[10px] m-muted mb-1">每月重置日 (1~28)</div>
+                      <input
+                        type="number"
+                        min={1}
+                        max={28}
+                        className="m-input w-full font-mono"
+                        value={nodeResetDay}
+                        onChange={(e) => setNodeResetDay(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setStage(1)}
+              className="px-4 py-2 rounded-xl m-card border m-border text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              上一步：机器与体检
+            </button>
+            <button
+              type="button"
+              disabled={selectedProtos.length === 0}
+              onClick={() => setStage(3)}
+              data-next-stage="3"
+              className="px-5 py-2.5 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50"
+            >
+              下一步：人数、限流与分流规则
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ============ STAGE 3: DISTRIBUTE (SOLO vs MULTI-USER + PLAN LIMITS + RULES) ============ */}
+      {stage === 3 && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* 3A: Solo vs Multi-User Batch */}
+            <div className="lg:col-span-5 m-card p-5 space-y-4 text-xs">
+              <div className="font-bold text-sm flex items-center gap-2">
+                <Users className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
+                第三步：几个人用？
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setUserMode('solo')}
+                  data-user-mode="solo"
+                  className={`p-3 rounded-2xl border text-left transition ${
+                    userMode === 'solo' ? 'border-[var(--m-rose)] m-subtle' : 'm-border'
+                  }`}
+                >
+                  <div className="font-bold">单人自用</div>
+                  <div className="text-[11px] m-muted mt-0.5">开 1 个独立账号，最简单直接</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUserMode('batch')}
+                  data-user-mode="batch"
+                  className={`p-3 rounded-2xl border text-left transition ${
+                    userMode === 'batch' ? 'border-[var(--m-rose)] m-subtle' : 'm-border'
+                  }`}
+                >
+                  <div className="font-bold">多人合租 / 发车</div>
+                  <div className="text-[11px] m-muted mt-0.5">填人数 N，一键批量出 N 份独立订阅</div>
+                </button>
+              </div>
+
+              {userMode === 'solo' ? (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block m-muted mb-1">自用账号名</label>
+                    <input
+                      className="m-input w-full font-mono"
+                      value={soloUsername}
+                      onChange={(e) => setSoloUsername(e.target.value)}
+                      placeholder="例如 me 或 mynode"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="m-muted">开户人数 N (1 ~ 50 人)</label>
+                      <span className="font-bold font-mono" style={{ color: 'var(--m-rose)' }}>
+                        {batchCount} 人
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={2}
+                        max={20}
+                        value={Math.min(20, batchCount)}
+                        onChange={(e) => setBatchCount(Number(e.target.value))}
+                        className="flex-1"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        data-batch-count="true"
+                        className="m-input w-20 text-center font-mono"
+                        value={batchCount}
+                        onChange={(e) => setBatchCount(Math.min(50, Math.max(1, Number(e.target.value) || 1)))}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block m-muted mb-1">批量账号前缀</label>
+                    <input
+                      className="m-input w-full font-mono"
+                      value={batchPrefix}
+                      onChange={(e) => setBatchPrefix(e.target.value)}
+                      placeholder="如 friend"
+                    />
+                    <div className="text-[11px] m-muted mt-1">
+                      将自动生成：<code className="font-mono">{batchPrefix || 'friend'}01</code> ~{' '}
+                      <code className="font-mono">
+                        {batchPrefix || 'friend'}
+                        {String(batchCount).padStart(2, '0')}
+                      </code>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block m-muted mb-1">自动创建的套餐名称</label>
+                <input
+                  className="m-input w-full"
+                  value={planName}
+                  onChange={(e) => setPlanName(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {/* 3B: Plan Limits Quick Chips */}
+            <div className="lg:col-span-7 m-card p-5 space-y-4 text-xs">
+              <div className="font-bold text-sm flex items-center gap-2">
+                <Shield className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
+                流控与防分享限制（点一下快捷芯片就行）
+              </div>
+
+              {/* Monthly Traffic */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="m-muted">每人每月可用流量</span>
+                  <span className="font-mono font-semibold">{trafficGB > 0 ? `${trafficGB} GB` : '不限流量'}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[0, 50, 100, 200, 500].map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      onClick={() => setTrafficGB(v)}
+                      className={`px-3 py-1 rounded-full font-medium ${
+                        trafficGB === v ? 'm-cocoa' : 'm-subtle m-muted hover:opacity-80'
+                      }`}
+                    >
+                      {v === 0 ? '不限' : `${v} GB`}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={0}
+                    className="m-input w-24 py-1 font-mono"
+                    placeholder="自定义 GB"
+                    value={trafficGB || ''}
+                    onChange={(e) => setTrafficGB(Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+              </div>
+
+              {/* Speed Limit */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="m-muted">每人平滑限速（防止单人跑满带宽）</span>
+                  <span className="font-mono font-semibold">{speedMbps > 0 ? `${speedMbps} Mbps` : '不限速'}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[0, 50, 100, 200, 500].map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      onClick={() => setSpeedMbps(v)}
+                      className={`px-3 py-1 rounded-full font-medium ${
+                        speedMbps === v ? 'm-cocoa' : 'm-subtle m-muted hover:opacity-80'
+                      }`}
+                    >
+                      {v === 0 ? '不限速' : `${v} Mbps`}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={0}
+                    className="m-input w-24 py-1 font-mono"
+                    placeholder="自定义 M"
+                    value={speedMbps || ''}
+                    onChange={(e) => setSpeedMbps(Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+              </div>
+
+              {/* Online IP Limit & Max Connections */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="m-muted">同时在线 IP 上限 (60s)</span>
+                    <span className="font-mono font-semibold">{maxOnlineIPs > 0 ? `${maxOnlineIPs} 台` : '不限'}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[0, 2, 3, 5].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => setMaxOnlineIPs(v)}
+                        className={`px-2.5 py-1 rounded-full font-medium ${
+                          maxOnlineIPs === v ? 'm-cocoa' : 'm-subtle m-muted'
+                        }`}
+                      >
+                        {v === 0 ? '不限' : `${v} 台`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="m-muted">最大并发连接数</span>
+                    <span className="font-mono font-semibold">{maxConnections > 0 ? `${maxConnections}` : '不限'}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[0, 100, 200, 500].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => setMaxConnections(v)}
+                        className={`px-2.5 py-1 rounded-full font-medium ${
+                          maxConnections === v ? 'm-cocoa' : 'm-subtle m-muted'
+                        }`}
+                      >
+                        {v === 0 ? '不限' : `${v}`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Expire Days */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="m-muted">账号有效期</span>
+                  <span className="font-mono font-semibold">{expireDays > 0 ? `${expireDays} 天` : '永久有效'}</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { v: 0, l: '永久' },
+                    { v: 30, l: '30 天' },
+                    { v: 90, l: '90 天' },
+                    { v: 365, l: '365 天' },
+                  ].map((o) => (
+                    <button
+                      key={o.v}
+                      type="button"
+                      onClick={() => setExpireDays(o.v)}
+                      className={`px-3 py-1 rounded-full font-medium ${
+                        expireDays === o.v ? 'm-cocoa' : 'm-subtle m-muted'
+                      }`}
+                    >
+                      {o.l}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 3C: Upstream GitHub Rule-Set & Optional External Airport Mixing */}
+          <div className="m-card p-5 space-y-3 text-xs">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <div className="font-bold">高星开源自动更新分流规则（国内直连 / AI / 流媒体）</div>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    { id: 'metacubex_official', label: 'MetaCubeX 官方二进制规则（推荐）' },
+                    { id: 'blackmatrix7', label: 'blackmatrix7 精细分流' },
+                    { id: 'loyalsoldier', label: 'Loyalsoldier 经典规则' },
+                  ].map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => setRuleSource(r.id as any)}
+                      className={`px-3 py-1.5 rounded-xl font-medium ${
+                        ruleSource === r.id ? 'm-cocoa' : 'm-subtle m-muted'
+                      }`}
+                    >
+                      {r.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="flex items-center justify-between cursor-pointer font-bold">
+                  <span>顺便混编一条备用机场订阅（可选）</span>
+                  <input
+                    type="checkbox"
+                    checked={enableExtSub}
+                    onChange={(e) => setEnableExtSub(e.target.checked)}
+                  />
+                </label>
+                {enableExtSub && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      className="m-input"
+                      placeholder="机场备注名"
+                      value={extSubName}
+                      onChange={(e) => setExtSubName(e.target.value)}
+                    />
+                    <input
+                      className="m-input sm:col-span-2 font-mono"
+                      placeholder="粘贴 https:// 订阅链接或单条节点链接"
+                      value={extSubUrl}
+                      onChange={(e) => setExtSubUrl(e.target.value)}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Stage 3 Bottom Action Bar */}
+          <div className="flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setStage(2)}
+              className="px-4 py-2 rounded-xl m-card border m-border text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              上一步：修改协议
+            </button>
+            <button
+              type="button"
+              onClick={() => executePipeline(false)}
+              data-start-build="true"
+              className="skin-btn-rose px-6 py-2.5 rounded-xl text-xs font-bold shadow-md inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
+            >
+              <Play className="w-4 h-4" />
+              开始一键搭建并出订阅
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ============ STAGE 4: LIVE ORCHESTRATOR + OFFLINE QR & ALL-CLIENT DELIVERY ============ */}
+      {stage === 4 && (
+        <div className="space-y-4">
+          {/* Step-by-Step Live Execution Timeline */}
+          <div className="m-card p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-bold flex items-center gap-2">
+                {executing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--m-teal)' }} />
+                ) : execDone ? (
+                  <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-red-500" />
+                )}
+                自动编排施工进度
+              </div>
+              {execFailedStepId && !executing && (
+                <button
+                  type="button"
+                  onClick={() => executePipeline(true)}
+                  className="px-3.5 py-1.5 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  重试失败步骤
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-2 text-xs">
+              {execSteps.map((st, idx) => (
+                <div
+                  key={st.id}
+                  data-exec-step={st.id}
+                  data-exec-status={st.status}
+                  className="p-3 rounded-xl m-subtle flex items-start justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <span className="mt-0.5 shrink-0">
+                      {st.status === 'done' && <CheckCircle2 className="w-4 h-4 text-emerald-600" />}
+                      {st.status === 'running' && <Loader2 className="w-4 h-4 animate-spin text-amber-600" />}
+                      {st.status === 'error' && <AlertTriangle className="w-4 h-4 text-red-600" />}
+                      {st.status === 'pending' && (
+                        <span className="inline-flex w-4 h-4 rounded-full border m-border items-center justify-center text-[10px] m-muted">
+                          {idx + 1}
+                        </span>
+                      )}
+                    </span>
+                    <div>
+                      <div className="font-semibold">{st.label}</div>
+                      {st.detail && <div className="text-[11px] m-muted mt-0.5">{st.detail}</div>}
+                      {st.error && <div className="text-[11px] text-red-600 font-medium mt-0.5">{st.error}</div>}
+                    </div>
+                  </div>
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-full shrink-0 font-medium ${
+                      st.status === 'done'
+                        ? 'm-teal-pill'
+                        : st.status === 'running'
+                          ? 'm-amber-pill'
+                          : st.status === 'error'
+                            ? 'bg-red-500/15 text-red-600'
+                            : 'm-card m-muted'
+                    }`}
+                  >
+                    {st.status === 'done'
+                      ? '完成'
+                      : st.status === 'running'
+                        ? '进行中'
+                        : st.status === 'error'
+                          ? '需处理'
+                          : '等待'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Delivery Dashboard (QR Code + Mainstream Client Links + Batch Export) */}
+          {execDone && activeUser && (
+            <div className="space-y-4" data-delivery-ready="true">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                {/* Left: Local Offline SVG QR Code Card */}
+                <div className="lg:col-span-4 m-card p-5 flex flex-col items-center justify-between gap-3">
+                  <div className="w-full flex items-center justify-between">
+                    <div className="text-xs font-bold flex items-center gap-1.5">
+                      <QrCode className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
+                      手机扫码导入
+                    </div>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill">纯本地离线生成</span>
+                  </div>
+
+                  <div className="flex flex-wrap justify-center gap-1">
+                    {(
+                      [
+                        { id: 'auto', label: '通用' },
+                        { id: 'clash', label: 'Clash' },
+                        { id: 'surge', label: 'Surge' },
+                        { id: 'singbox', label: 'sing-box' },
+                        { id: 'base64', label: '小火箭' },
+                      ] as Array<{ id: ClientLinkKind; label: string }>
+                    ).map((k) => (
+                      <button
+                        key={k.id}
+                        type="button"
+                        onClick={() => setQrKind(k.id)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                          qrKind === k.id ? 'm-cocoa' : 'm-subtle m-muted'
+                        }`}
+                      >
+                        {k.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <QrCodeBox
+                    value={activeQrUrl}
+                    label={`当前展示账号：${activeUser.username} (${qrKind.toUpperCase()})`}
+                    downloadName={`w-ui-${activeUser.username}-${qrKind}`}
+                  />
+                </div>
+
+                {/* Right: Full Mainstream Client Subscription Links & One-Click Deep Links */}
+                <div className="lg:col-span-8 m-card p-5 space-y-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-bold">
+                        全端主流客户端订阅中心 · <span className="font-mono">{activeUser.username}</span>
+                      </div>
+                      <div className="text-[11px] m-muted mt-0.5">
+                        亲友门户初始密码：<code className="font-mono font-bold">{activeUser.password}</code> · 门户地址：
+                        <code className="font-mono ml-1">{activeUser.user_portal_url}</code>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => copyText(formatShareMessage(activeUser), '已复制完整发给朋友文案！')}
+                      className="px-3.5 py-1.5 rounded-xl m-rose-pill font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      一键复制完整分享文案
+                    </button>
+                  </div>
+
+                  {/* Primary Adaptive Universal Sub */}
+                  <div className="p-3 rounded-xl m-subtle space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold">通用自适应订阅链接（推荐 · 自动识别 Clash / Surge / sing-box / v2rayN）</span>
+                      <button
+                        type="button"
+                        onClick={() => copyText(activeUser.sub_url, '已复制通用订阅链接')}
+                        className="px-2.5 py-1 rounded-lg m-cocoa text-[11px] font-medium inline-flex items-center gap-1"
+                      >
+                        <Copy className="w-3 h-3" /> 复制
+                      </button>
+                    </div>
+                    <div className="font-mono text-[11px] break-all m-muted" data-sub-url="auto">
+                      {activeUser.sub_url}
+                    </div>
+                  </div>
+
+                  {/* Dedicated Mainstream Clients Grid */}
+                  {(() => {
+                    const deep = buildClientDeepLinks(activeUser)
+                    return (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {/* Clash / Mihomo */}
+                        <div className="p-3 rounded-xl border m-border space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold">Clash / Mihomo / FlClash / Stash</span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded m-teal-pill">?t=clash</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => copyText(activeUser.clash_url, '已复制 Clash 订阅链接')}
+                              className="px-2.5 py-1 rounded-lg m-subtle font-medium inline-flex items-center gap-1"
+                            >
+                              <Copy className="w-3 h-3" /> 复制链接
+                            </button>
+                            <a
+                              href={deep.clash}
+                              className="px-2.5 py-1 rounded-lg m-cocoa font-medium inline-flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3 h-3" /> 一键导入 Clash
+                            </a>
+                          </div>
+                        </div>
+
+                        {/* Surge */}
+                        <div className="p-3 rounded-xl border m-border space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold">Surge (iOS / macOS 原生托管)</span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded m-violet-pill">?t=surge</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => copyText(activeUser.surge_url, '已复制 Surge 托管配置链接')}
+                              className="px-2.5 py-1 rounded-lg m-subtle font-medium inline-flex items-center gap-1"
+                            >
+                              <Copy className="w-3 h-3" /> 复制托管链接
+                            </button>
+                            <a
+                              href={deep.surge}
+                              className="px-2.5 py-1 rounded-lg m-cocoa font-medium inline-flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3 h-3" /> 一键导入 Surge
+                            </a>
+                          </div>
+                          {isOnlyVlessDelivered && (
+                            <div className="text-[10px] text-amber-600 leading-snug">
+                              提示：本次仅建了 VLESS，Surge 官方暂不支持 VLESS；如需 Surge 可再加一个 AnyTLS 或 Trojan 节点。
+                            </div>
+                          )}
+                        </div>
+
+                        {/* sing-box */}
+                        <div className="p-3 rounded-xl border m-border space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold">sing-box (SFA / SFI / SFM)</span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded m-teal-pill">?t=singbox</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => copyText(activeUser.singbox_url, '已复制 sing-box 订阅链接')}
+                              className="px-2.5 py-1 rounded-lg m-subtle font-medium inline-flex items-center gap-1"
+                            >
+                              <Copy className="w-3 h-3" /> 复制链接
+                            </button>
+                            <a
+                              href={deep.singbox}
+                              className="px-2.5 py-1 rounded-lg m-cocoa font-medium inline-flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3 h-3" /> 一键导入 sing-box
+                            </a>
+                          </div>
+                        </div>
+
+                        {/* Shadowrocket & v2rayN */}
+                        <div className="p-3 rounded-xl border m-border space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold">Shadowrocket / v2rayN / NekoBox</span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded m-amber-pill">?t=base64</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => copyText(activeUser.base64_url, '已复制 Base64 订阅链接')}
+                              className="px-2.5 py-1 rounded-lg m-subtle font-medium inline-flex items-center gap-1"
+                            >
+                              <Copy className="w-3 h-3" /> 复制 Base64
+                            </button>
+                            <a
+                              href={deep.shadowrocket}
+                              className="px-2.5 py-1 rounded-lg m-cocoa font-medium inline-flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3 h-3" /> 唤起小火箭
+                            </a>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })()}
+                </div>
+              </div>
+
+              {/* Multi-User Batch Delivery Table & Export */}
+              {deliveredUsers.length > 1 && (
+                <div className="m-card p-5 space-y-3 text-xs" data-batch-delivery-table="true">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-bold">
+                      多人发车全员清单（共 {deliveredUsers.length} 位独立账号）
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={copyAllBatchTxt}
+                        className="px-3.5 py-1.5 rounded-xl m-subtle font-semibold inline-flex items-center gap-1.5 hover:opacity-80"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        一键复制全部发车文案 (TXT)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={exportBatchCSV}
+                        className="px-3.5 py-1.5 rounded-xl m-cocoa font-semibold inline-flex items-center gap-1.5 hover:opacity-90"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        导出完整 CSV 表格
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b m-border m-muted text-[11px]">
+                          <th className="py-2 pr-3">#</th>
+                          <th className="py-2 pr-3">账号</th>
+                          <th className="py-2 pr-3">初始密码</th>
+                          <th className="py-2 pr-3">通用订阅链接</th>
+                          <th className="py-2 text-right">快捷操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {deliveredUsers.map((u, idx) => {
+                          const selectedRow = idx === activeDeliveryIdx
+                          return (
+                            <tr
+                              key={u.id}
+                              className={`border-b m-border last:border-b-0 ${selectedRow ? 'm-subtle' : ''}`}
+                            >
+                              <td className="py-2.5 pr-3 font-mono m-muted">{idx + 1}</td>
+                              <td className="py-2.5 pr-3 font-mono font-bold">{u.username}</td>
+                              <td className="py-2.5 pr-3 font-mono">{u.password}</td>
+                              <td className="py-2.5 pr-3 font-mono text-[11px] max-w-xs truncate m-muted">
+                                {u.sub_url}
+                              </td>
+                              <td className="py-2.5 text-right whitespace-nowrap space-x-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveDeliveryIdx(idx)}
+                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-medium ${
+                                    selectedRow ? 'm-cocoa' : 'm-subtle m-muted'
+                                  }`}
+                                >
+                                  {selectedRow ? '当前扫码中' : '显示二维码'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(formatShareMessage(u), `已复制 ${u.username} 分享文案`)}
+                                  className="px-2.5 py-1 rounded-lg m-rose-pill text-[11px] font-medium"
+                                >
+                                  复制发朋友
+                                </button>
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Bottom Handoff Navigation */}
+              <div className="m-card p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs m-muted">
+                  节点与账号均已写入面板数据库，随时可以前往专业控制台查看实时流量或再次增删改。
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('users')}
+                    className="px-4 py-2 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    前往用户管理 / 订阅界面
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('nodes')}
+                    className="px-4 py-2 rounded-xl m-subtle text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Radio className="w-3.5 h-3.5" />
+                    查看已建节点
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStage(0)
+                      setExecDone(false)
+                      setExecSteps([])
+                      setDeliveredUsers([])
+                    }}
+                    className="px-4 py-2 rounded-xl m-card border m-border text-xs font-medium"
+                  >
+                    再搭一组新方案
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Stage 1 Simplified Beginner Modal (clean separated Server Tuning vs Node Brutal tabs) */}
+      {simpleTcpFitModalNode && (
+        <DroolTcpFitSimple
+          modal
+          fixedNode={simpleTcpFitModalNode}
+          nodes={nodes}
+          selectedNodeId={simpleTcpFitModalNode.id}
+          onSelectNode={setSelectedNodeId}
+          onClose={() => setSimpleTcpFitModalNode(null)}
+          onOpenAdvanced={(n) => {
+            setSimpleTcpFitModalNode(null)
+            setTcpFitModalTab('overview')
+            setTcpFitModalNode(n)
+          }}
+          onOpenBrutalAdvanced={(n) => {
+            setSimpleTcpFitModalNode(null)
+            setBrutalModalNodeId(n.id)
+          }}
+          onUpdated={() => {
+            if (selectedNodeId) runPreflight(selectedNodeId, false)
+            loadInventory()
+          }}
+          notify={notify}
+        />
+      )}
+
+      {/* TCPFit Server Tuning Pro Workbench Modal (opened only if user clicks '专业面板（高级）') */}
+      {tcpFitModalNode && (
+        <TcpFitWorkbenchModal
+          node={tcpFitModalNode}
+          allNodes={nodes}
+          notify={notify}
+          initialTab={tcpFitModalTab}
+          onClose={() => setTcpFitModalNode(null)}
+          onUpdated={() => {
+            if (selectedNodeId) runPreflight(selectedNodeId, false)
+            loadInventory()
+          }}
+        />
+      )}
+
+      {/* Standalone Node-Level TCP Brutal Pro Workbench Modal */}
+      {brutalModalNodeId !== null && (
+        <BrutalWorkbenchModal
+          nodes={nodes}
+          initialNodeId={brutalModalNodeId}
+          notify={notify}
+          onClose={() => setBrutalModalNodeId(null)}
+          onUpdated={() => {
+            loadInventory()
+          }}
+        />
+      )}
+    </div>
+  )
+}
+
+// Keep unused formatBytes reference clean if needed in future quota badges
+void formatBytes

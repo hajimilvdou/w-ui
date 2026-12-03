@@ -1,0 +1,704 @@
+package xray
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	xprotocol "github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
+	xcore "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/inbound"
+	"github.com/xtls/xray-core/proxy"
+	hysteriaAccount "github.com/xtls/xray-core/proxy/hysteria/account"
+	"github.com/xtls/xray-core/proxy/shadowsocks"
+	"github.com/xtls/xray-core/proxy/shadowsocks_2022"
+	"github.com/xtls/xray-core/proxy/trojan"
+	"github.com/xtls/xray-core/proxy/vless"
+	"github.com/xtls/xray-core/proxy/vmess"
+	"google.golang.org/protobuf/types/known/emptypb"
+
+	"w-ui/internal/agent/brutal"
+	"w-ui/internal/core"
+	"w-ui/pkg/protocol"
+)
+
+// Engine implements core.CoreEngine by embedding Xray-core + official sing-anytls in-process
+// with WuiDispatcher and PolicyEnforcer hooked directly into the connection dispatch path.
+type Engine struct {
+	mu        sync.Mutex
+	instance  *xcore.Instance
+	runCancel context.CancelFunc
+	lastCfg   *protocol.ConfigSyncPayload
+	bootID    string
+
+	anytlsMgr  *anytlsManager
+	trojanMgr  *trojanChainManager
+	brutalMgr  *brutalInboundManager
+	tracker    *core.TrafficTracker
+	enforcer   *core.PolicyEnforcer
+	inbMeta    map[string]protocol.InboundRuntimeSpec
+	egress     EgressCapabilities
+	lastSample time.Time
+}
+
+// NewEngine constructs an embedded Xray-core + AnyTLS Engine ready to Start.
+func NewEngine() *Engine {
+	tracker := core.NewTrafficTracker()
+	return &Engine{
+		anytlsMgr:  newAnyTLSManager(),
+		trojanMgr:  newTrojanChainManager(),
+		brutalMgr:  newBrutalInboundManager(),
+		tracker:    tracker,
+		enforcer:   core.NewPolicyEnforcer(tracker),
+		inbMeta:    make(map[string]protocol.InboundRuntimeSpec),
+		egress:     EgressCapabilities{HasIPv4: true, HasIPv6: true},
+		lastSample: time.Now(),
+	}
+}
+
+// SetBrutalController injects the shared TCP Brutal v2 / Skyline controller into both
+// AnyTLS direct listeners and Xray transparent port-takeover wrappers.
+func (e *Engine) SetBrutalController(ctrl *brutal.Controller) {
+	e.anytlsMgr.SetBrutalController(ctrl)
+	e.brutalMgr.SetController(ctrl)
+}
+
+// SetEgressCapabilities records real probed VPS IPv4/IPv6 reachability for dual_prefer_* failover.
+// Returns true if the probed capabilities changed compared to the previous value.
+func (e *Engine) SetEgressCapabilities(hasIPv4, hasIPv6 bool) bool {
+	e.mu.Lock()
+	next := EgressCapabilities{HasIPv4: hasIPv4, HasIPv6: hasIPv6}
+	changed := e.egress != next
+	e.egress = next
+	e.mu.Unlock()
+	return changed
+}
+
+// Start compiles cfg, injects WuiDispatcher via native Xray DI, and starts embedded Xray-core & AnyTLS listeners.
+func (e *Engine) Start(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.startLocked(ctx, cfg)
+}
+
+// Reload gracefully swaps the embedded Xray-core & AnyTLS instances with an updated configuration.
+// It validates the new configuration before tearing down the running instance and attempts rollback on bind error.
+func (e *Engine) Reload(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if cfg == nil {
+		return fmt.Errorf("nil ConfigSyncPayload")
+	}
+
+	// Pre-validate Xray JSON/protobuf compilation before stopping the active proxy instance.
+	// Skip AnyTLS/Trojan chains during pre-validation (they are rewritten to loopback SOCKS5 during startLocked).
+	preCfg := *cfg
+	preChains := make([]protocol.ChainOutboundSpec, 0, len(cfg.ChainOutbounds))
+	for _, ch := range cfg.ChainOutbounds {
+		p := strings.ToLower(strings.TrimSpace(ch.Protocol))
+		if p != "anytls" && p != "trojan" {
+			preChains = append(preChains, ch)
+		}
+	}
+	preCfg.ChainOutbounds = preChains
+	if _, err := CompileConfigWithEgress(&preCfg, e.egress); err != nil {
+		return fmt.Errorf("pre-validate config before reload: %w", err)
+	}
+
+	prevCfg := e.lastCfg
+	e.stopLocked()
+
+	if err := e.startLocked(ctx, cfg); err != nil {
+		if prevCfg != nil {
+			_ = e.startLocked(ctx, prevCfg)
+		}
+		return err
+	}
+	return nil
+}
+
+// Stop shuts down embedded AnyTLS listeners and the Xray-core instance.
+func (e *Engine) Stop() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.stopLocked()
+}
+
+func (e *Engine) stopLocked() error {
+	if e.runCancel != nil {
+		e.runCancel()
+		e.runCancel = nil
+	}
+	e.brutalMgr.Stop()
+	e.anytlsMgr.Stop()
+	e.trojanMgr.Stop()
+	if e.instance == nil {
+		return nil
+	}
+	err := e.instance.Close()
+	e.instance = nil
+	return err
+}
+
+func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
+	if cfg == nil {
+		return fmt.Errorf("nil ConfigSyncPayload")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, runCancel := context.WithCancel(ctx)
+
+	// Prepare loopback bridges for any chain whose landing hop uses AnyTLS or Trojan.
+	rewrittenChains, err := e.anytlsMgr.PrepareChainBridges(runCtx, cfg.ChainOutbounds)
+	if err != nil {
+		runCancel()
+		return err
+	}
+	rewrittenChains, err = e.trojanMgr.PrepareChainBridges(runCtx, rewrittenChains)
+	if err != nil {
+		e.anytlsMgr.Stop()
+		runCancel()
+		return err
+	}
+	xrayCfg := *cfg
+	xrayCfg.ChainOutbounds = rewrittenChains
+
+	// Prepare transparent zero-copy TCP Brutal / Skyline listeners for flagged Xray TCP inbounds.
+	brutalCfg, plannedBrutal, err := e.brutalMgr.PrepareInbounds(&xrayCfg)
+	if err != nil {
+		e.anytlsMgr.Stop()
+		e.trojanMgr.Stop()
+		runCancel()
+		return err
+	}
+
+	compiled, err := CompileConfigWithEgress(brutalCfg, e.egress)
+	if err != nil {
+		e.anytlsMgr.Stop()
+		e.trojanMgr.Stop()
+		runCancel()
+		return err
+	}
+
+	// Sync policy enforcer BEFORE accepting traffic so limits and blocked_clients are active immediately.
+	e.enforcer.SyncUsers(cfg.Users, cfg.BlockedUsers)
+
+	// Replace Xray's DefaultDispatcher config with WuiDispatcher so router, dns, and all inbounds
+	// resolve WuiDispatcher natively via core.RequireFeatures.
+	pb := compiled.ProtoConfig
+	replaced := false
+	for i, app := range pb.App {
+		if strings.HasSuffix(app.Type, "dispatcher.Config") {
+			pb.App[i] = serial.ToTypedMessage(&emptypb.Empty{})
+			replaced = true
+		}
+	}
+	if !replaced {
+		pb.App = append(pb.App, serial.ToTypedMessage(&emptypb.Empty{}))
+	}
+
+	ctxWithParams := context.WithValue(runCtx, wuiDispatcherCtxKey{}, &wuiDispatcherParams{
+		enforcer: e.enforcer,
+		tagMeta:  compiled.TagMeta,
+	})
+
+	inst, err := xcore.NewWithContext(ctxWithParams, pb)
+	if err != nil {
+		e.anytlsMgr.Stop()
+		e.trojanMgr.Stop()
+		runCancel()
+		return fmt.Errorf("create xray instance: %w", err)
+	}
+
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
+		e.anytlsMgr.Stop()
+		e.trojanMgr.Stop()
+		runCancel()
+		return fmt.Errorf("start xray instance: %w", err)
+	}
+
+	// Start public transparent TCP Brutal / Skyline listeners forwarding into Xray loopback ports.
+	if err := e.brutalMgr.StartPlanned(runCtx, plannedBrutal); err != nil {
+		_ = inst.Close()
+		e.anytlsMgr.Stop()
+		e.trojanMgr.Stop()
+		runCancel()
+		return err
+	}
+
+	// Start in-process AnyTLS inbounds backed by inst's WuiDispatcher + Freedom/Chain outbounds.
+	if err := e.anytlsMgr.StartInbounds(runCtx, cfg, inst); err != nil {
+		e.brutalMgr.Stop()
+		_ = inst.Close()
+		e.anytlsMgr.Stop()
+		e.trojanMgr.Stop()
+		runCancel()
+		return err
+	}
+
+	e.instance = inst
+	e.runCancel = runCancel
+	e.lastCfg = cloneProxyConfig(cfg)
+	e.bootID = uuid.NewString()
+	e.inbMeta = make(map[string]protocol.InboundRuntimeSpec, len(cfg.Inbounds))
+	for _, spec := range cfg.Inbounds {
+		e.inbMeta[spec.Tag] = spec
+	}
+	return nil
+}
+
+// AddUser hot-adds or updates a user on target inbounds via Xray's proxy.UserManager and AnyTLS manager without restarting.
+func (e *Engine) AddUser(inboundTags []string, u protocol.UserPolicy) error {
+	e.enforcer.UpsertUser(u)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	tags := inboundTags
+	if len(tags) == 0 {
+		for tag := range e.inbMeta {
+			tags = append(tags, tag)
+		}
+	}
+	specs := make(map[string]protocol.InboundRuntimeSpec, len(tags))
+	for _, t := range tags {
+		if sp, ok := e.inbMeta[t]; ok {
+			specs[t] = sp
+		}
+	}
+
+	// Hot-update AnyTLS inbounds lock-free.
+	e.anytlsMgr.UpsertUser(tags, u)
+
+	if e.instance == nil {
+		return nil
+	}
+
+	ibm, ok := e.instance.GetFeature(inbound.ManagerType()).(inbound.Manager)
+	if !ok || ibm == nil {
+		return nil
+	}
+
+	ctx := context.Background()
+	var errs []error
+	for tag, sp := range specs {
+		protoLower := strings.ToLower(strings.TrimSpace(sp.Protocol))
+		if protoLower == "anytls" || protoLower == "socks5" || protoLower == "socks" || protoLower == "http" {
+			continue
+		}
+		h, err := ibm.GetHandler(ctx, tag)
+		if err != nil {
+			continue
+		}
+		gi, ok := h.(proxy.GetInbound)
+		if !ok {
+			continue
+		}
+		um, ok := gi.GetInbound().(proxy.UserManager)
+		if !ok {
+			continue
+		}
+		// Remove stale entry first if re-upserting.
+		_ = um.RemoveUser(ctx, u.UUID)
+		if !u.Enabled {
+			continue
+		}
+		memUser, err := buildMemoryUser(sp, u)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("build memory user for %q: %w", tag, err))
+			continue
+		}
+		if err := um.AddUser(ctx, memUser); err != nil {
+			errs = append(errs, fmt.Errorf("hot AddUser on %q: %w", tag, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// RemoveUser hot-removes a user and immediately terminates their active connections.
+func (e *Engine) RemoveUser(inboundTags []string, userID uint) error {
+	return e.RemoveUserByUUID(inboundTags, userID, "")
+}
+
+// RemoveUserByUUID hot-removes a user by ID with an optional UUID fallback if already evicted from PolicyEnforcer.
+func (e *Engine) RemoveUserByUUID(inboundTags []string, userID uint, fallbackUUID string) error {
+	userUUID := e.enforcer.RemoveUser(userID)
+	if userUUID == "" {
+		userUUID = strings.TrimSpace(fallbackUUID)
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	tags := inboundTags
+	if len(tags) == 0 {
+		for tag := range e.inbMeta {
+			tags = append(tags, tag)
+		}
+	}
+
+	if userUUID == "" {
+		return nil
+	}
+
+	e.anytlsMgr.RemoveUser(tags, userUUID)
+
+	if e.instance == nil {
+		return nil
+	}
+
+	ibm, ok := e.instance.GetFeature(inbound.ManagerType()).(inbound.Manager)
+	if !ok || ibm == nil {
+		return nil
+	}
+
+	ctx := context.Background()
+	for _, tag := range tags {
+		h, err := ibm.GetHandler(ctx, tag)
+		if err != nil {
+			continue
+		}
+		if gi, ok := h.(proxy.GetInbound); ok {
+			if um, ok := gi.GetInbound().(proxy.UserManager); ok {
+				_ = um.RemoveUser(ctx, userUUID)
+			}
+		}
+	}
+	return nil
+}
+
+// SetBlockedUsers updates the authoritative blocked_clients set and kicks active sessions immediately.
+func (e *Engine) SetBlockedUsers(blockedKeys []string) {
+	e.enforcer.SetBlockedUUIDs(blockedKeys)
+}
+
+// UpdateQuotaRemaining refreshes per-user remaining byte thresholds from Master TrafficAck.
+func (e *Engine) UpdateQuotaRemaining(rem map[uint]int64) {
+	e.enforcer.UpdateQuotaRemaining(rem)
+}
+
+// ShouldFlushQuotaEarly reports whether any quota-limited user reached their local threshold.
+func (e *Engine) ShouldFlushQuotaEarly() bool {
+	return e.enforcer.ShouldFlushQuotaEarly()
+}
+
+// ApplyConfigHot applies user/policy/ACL changes in-place without restarting Xray or dropping
+// active connections whenever listener structure and chain outbounds are unchanged.
+// Returns (true, nil) when applied hot, or (false, nil) if a full Reload is required.
+func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPayload) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.instance == nil || e.lastCfg == nil || cfg == nil {
+		return false, nil
+	}
+	if !proxyTopologyMatches(e.lastCfg, cfg) {
+		return false, nil
+	}
+
+	oldActive := activeUserMap(e.lastCfg)
+	newActive := activeUserMap(cfg)
+
+	// Static-auth inbounds (socks5 / http) lack proxy.UserManager; if their authorized UUID set changed, fall back to Reload.
+	oldInbByTag := make(map[string]protocol.InboundRuntimeSpec, len(e.lastCfg.Inbounds))
+	for _, inb := range e.lastCfg.Inbounds {
+		oldInbByTag[inb.Tag] = inb
+	}
+	for _, newInb := range cfg.Inbounds {
+		p := strings.ToLower(strings.TrimSpace(newInb.Protocol))
+		if p != "socks5" && p != "socks" && p != "http" {
+			continue
+		}
+		oldInb := oldInbByTag[newInb.Tag]
+		oldList := resolveInboundUsers(oldInb.UserIDs, oldActive, e.lastCfg.Users)
+		newList := resolveInboundUsers(newInb.UserIDs, newActive, cfg.Users)
+		if !sameInboundUserUUIDs(oldList, newList) {
+			return false, nil
+		}
+	}
+
+	// 1. Hot-update PolicyEnforcer (updates speed limits, max_connections, max_online_ips, over_limit_action,
+	//    quota_remaining_bytes, and kicks disabled/blocked users) WITHOUT dropping active valid streams!
+	e.enforcer.SyncUsers(cfg.Users, cfg.BlockedUsers)
+
+	// 2. Apply exact per-inbound UserManager / AnyTLS ACL diffs without touching unchanged sessions.
+	ibm, _ := e.instance.GetFeature(inbound.ManagerType()).(inbound.Manager)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, newInb := range cfg.Inbounds {
+		p := strings.ToLower(strings.TrimSpace(newInb.Protocol))
+		if p == "socks5" || p == "socks" || p == "http" {
+			continue
+		}
+		oldInb := oldInbByTag[newInb.Tag]
+		oldList := resolveInboundUsers(oldInb.UserIDs, oldActive, e.lastCfg.Users)
+		newList := resolveInboundUsers(newInb.UserIDs, newActive, cfg.Users)
+
+		oldByUUID := make(map[string]protocol.UserPolicy, len(oldList))
+		for _, u := range oldList {
+			oldByUUID[u.UUID] = u
+		}
+		newByUUID := make(map[string]protocol.UserPolicy, len(newList))
+		for _, u := range newList {
+			newByUUID[u.UUID] = u
+		}
+
+		if p == "anytls" {
+			for uuid := range oldByUUID {
+				if _, keep := newByUUID[uuid]; !keep {
+					e.anytlsMgr.RemoveUser([]string{newInb.Tag}, uuid)
+				}
+			}
+			for uuid, u := range newByUUID {
+				if _, had := oldByUUID[uuid]; !had {
+					e.anytlsMgr.UpsertUser([]string{newInb.Tag}, u)
+				}
+			}
+			continue
+		}
+
+		if ibm == nil {
+			continue
+		}
+		h, err := ibm.GetHandler(ctx, newInb.Tag)
+		if err != nil {
+			continue
+		}
+		gi, ok := h.(proxy.GetInbound)
+		if !ok {
+			continue
+		}
+		um, ok := gi.GetInbound().(proxy.UserManager)
+		if !ok {
+			continue
+		}
+		for uuid := range oldByUUID {
+			if _, keep := newByUUID[uuid]; !keep {
+				_ = um.RemoveUser(ctx, uuid)
+			}
+		}
+		for uuid, u := range newByUUID {
+			if _, had := oldByUUID[uuid]; !had {
+				if memUser, merr := buildMemoryUser(newInb, u); merr == nil {
+					_ = um.AddUser(ctx, memUser)
+				}
+			}
+		}
+	}
+
+	e.lastCfg = cloneProxyConfig(cfg)
+	return true, nil
+}
+
+func cloneProxyConfig(cfg *protocol.ConfigSyncPayload) *protocol.ConfigSyncPayload {
+	if cfg == nil {
+		return nil
+	}
+	cp := *cfg
+	cp.Inbounds = append([]protocol.InboundRuntimeSpec(nil), cfg.Inbounds...)
+	for i := range cp.Inbounds {
+		if cfg.Inbounds[i].UserIDs != nil {
+			cp.Inbounds[i].UserIDs = append([]uint(nil), cfg.Inbounds[i].UserIDs...)
+		}
+	}
+	cp.ChainOutbounds = append([]protocol.ChainOutboundSpec(nil), cfg.ChainOutbounds...)
+	cp.Users = append([]protocol.UserPolicy(nil), cfg.Users...)
+	cp.BlockedUsers = append([]string(nil), cfg.BlockedUsers...)
+	cp.ProbeTargets = append([]protocol.ProbeTargetSpec(nil), cfg.ProbeTargets...)
+	return &cp
+}
+
+func proxyTopologyMatches(a, b *protocol.ConfigSyncPayload) bool {
+	if a.MonitorOnly != b.MonitorOnly || len(a.Inbounds) != len(b.Inbounds) || len(a.ChainOutbounds) != len(b.ChainOutbounds) {
+		return false
+	}
+	ca, _ := json.Marshal(a.ChainOutbounds)
+	cb, _ := json.Marshal(b.ChainOutbounds)
+	if !bytes.Equal(ca, cb) {
+		return false
+	}
+	for i := range a.Inbounds {
+		ia, ib := a.Inbounds[i], b.Inbounds[i]
+		if ia.InboundID != ib.InboundID ||
+			ia.Tag != ib.Tag ||
+			ia.Protocol != ib.Protocol ||
+			ia.ListenPort != ib.ListenPort ||
+			ia.PortHopRange != ib.PortHopRange ||
+			ia.TLSMode != ib.TLSMode ||
+			ia.SNIOrDomain != ib.SNIOrDomain ||
+			ia.EntryIPMode != ib.EntryIPMode ||
+			ia.ExitIPMode != ib.ExitIPMode ||
+			!bytes.Equal(ia.SettingsJSON, ib.SettingsJSON) {
+			return false
+		}
+	}
+	return true
+}
+
+func activeUserMap(cfg *protocol.ConfigSyncPayload) map[uint]protocol.UserPolicy {
+	blocked := make(map[string]struct{}, len(cfg.BlockedUsers))
+	for _, id := range cfg.BlockedUsers {
+		blocked[id] = struct{}{}
+	}
+	m := make(map[uint]protocol.UserPolicy, len(cfg.Users))
+	for _, u := range cfg.Users {
+		if _, isBlocked := blocked[u.UUID]; u.Enabled && !isBlocked {
+			m[u.UserID] = u
+		}
+	}
+	return m
+}
+
+func sameInboundUserUUIDs(a, b []protocol.UserPolicy) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]int, len(a))
+	for _, u := range a {
+		seen[u.UUID]++
+	}
+	for _, u := range b {
+		if seen[u.UUID] == 0 {
+			return false
+		}
+		seen[u.UUID]--
+	}
+	return true
+}
+
+// SnapshotTrafficDelta atomically drains accumulated per-user billing deltas.
+func (e *Engine) SnapshotTrafficDelta() []core.TrafficDelta {
+	deltas, _, _ := e.tracker.SnapshotBillingDelta()
+	return deltas
+}
+
+// SnapshotFullBilling drains per-user deltas along with L2 proxy and chain node-wide totals.
+func (e *Engine) SnapshotFullBilling() (bootID string, deltas []core.TrafficDelta, proxyBytes, chainBytes int64) {
+	e.mu.Lock()
+	bootID = e.bootID
+	e.mu.Unlock()
+	deltas, proxyBytes, chainBytes = e.tracker.SnapshotBillingDelta()
+	return bootID, deltas, proxyBytes, chainBytes
+}
+
+// ActiveStats returns current active connections, online user count, and optional live per-user speeds.
+func (e *Engine) ActiveStats(includeUserSpeeds bool) core.RuntimeStats {
+	e.mu.Lock()
+	bootID := e.bootID
+	now := time.Now()
+	elapsed := now.Sub(e.lastSample).Seconds()
+	if includeUserSpeeds {
+		e.lastSample = now
+	}
+	e.mu.Unlock()
+
+	totalConns, onlineUsers, perUser := e.enforcer.ActiveSummary()
+	stats := core.RuntimeStats{
+		XrayBootID:  bootID,
+		ActiveConns: totalConns,
+		OnlineUsers: onlineUsers,
+	}
+
+	if includeUserSpeeds {
+		speeds := e.tracker.SampleUserSpeeds(elapsed)
+		seen := make(map[uint]struct{}, len(perUser)+len(speeds))
+		for uid := range perUser {
+			seen[uid] = struct{}{}
+		}
+		for uid := range speeds {
+			seen[uid] = struct{}{}
+		}
+		for uid := range seen {
+			sp := speeds[uid]
+			pu := perUser[uid]
+			stats.UserSpeeds = append(stats.UserSpeeds, protocol.UserLiveSpeed{
+				UserID:      uid,
+				UpBps:       sp[0],
+				DownBps:     sp[1],
+				ActiveConns: pu[0],
+				OnlineIPs:   pu[1],
+			})
+		}
+	}
+	return stats
+}
+
+func buildMemoryUser(sp protocol.InboundRuntimeSpec, u protocol.UserPolicy) (*xprotocol.MemoryUser, error) {
+	extra := map[string]any{}
+	if len(sp.SettingsJSON) > 0 {
+		_ = json.Unmarshal(sp.SettingsJSON, &extra)
+	}
+	var acct serial.TypedMessage
+	switch strings.ToLower(strings.TrimSpace(sp.Protocol)) {
+	case "vless":
+		flow, _ := extra["flow"].(string)
+		a := &vless.Account{Id: u.UUID, Flow: flow}
+		acct = *serial.ToTypedMessage(a)
+	case "trojan":
+		a := &trojan.Account{Password: u.UUID}
+		acct = *serial.ToTypedMessage(a)
+	case "vmess":
+		a := &vmess.Account{
+			Id: u.UUID,
+			SecuritySettings: &xprotocol.SecurityConfig{
+				Type: xprotocol.SecurityType_AUTO,
+			},
+		}
+		acct = *serial.ToTypedMessage(a)
+	case "hysteria2", "hysteria":
+		a := &hysteriaAccount.Account{Auth: u.UUID}
+		acct = *serial.ToTypedMessage(a)
+	case "ss2022", "shadowsocks2022", "shadowsocks", "ss":
+		method, _ := extra["method"].(string)
+		if method == "" {
+			method = "2022-blake3-aes-128-gcm"
+		}
+		if strings.HasPrefix(strings.ToLower(method), "2022-") {
+			key := protocol.DeriveSS2022UserKey(u.UUID, method)
+			a := &shadowsocks_2022.Account{Key: key}
+			acct = *serial.ToTypedMessage(a)
+		} else {
+			a := &shadowsocks.Account{
+				Password:   protocol.DeriveProxyPassword(u.UUID),
+				CipherType: ssCipherFromString(method),
+			}
+			acct = *serial.ToTypedMessage(a)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported hot user protocol %q", sp.Protocol)
+	}
+	pu := &xprotocol.User{
+		Level:   0,
+		Email:   u.UUID,
+		Account: &acct,
+	}
+	return pu.ToMemoryUser()
+}
+
+func ssCipherFromString(method string) shadowsocks.CipherType {
+	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "aes-128-gcm", "aead_aes_128_gcm":
+		return shadowsocks.CipherType_AES_128_GCM
+	case "aes-256-gcm", "aead_aes_256_gcm":
+		return shadowsocks.CipherType_AES_256_GCM
+	case "chacha20-poly1305", "chacha20-ietf-poly1305", "aead_chacha20_poly1305":
+		return shadowsocks.CipherType_CHACHA20_POLY1305
+	case "xchacha20-poly1305", "xchacha20-ietf-poly1305":
+		return shadowsocks.CipherType_XCHACHA20_POLY1305
+	default:
+		return shadowsocks.CipherType_AES_256_GCM
+	}
+}
+
+var _ core.CoreEngine = (*Engine)(nil)
+

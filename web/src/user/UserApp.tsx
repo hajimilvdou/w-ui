@@ -1,0 +1,901 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  CalendarClock,
+  Check,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Laptop,
+  LogOut,
+  Moon,
+  QrCode,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Sun,
+} from 'lucide-react'
+import { SmilingCatLogo } from '@shared/CatArt'
+import { ConfirmProvider, useConfirm } from '@shared/ConfirmDialog'
+import { apiFetch, copyToClipboard, formatBytes, formatShortDate, formatSpeed } from '@shared/format'
+import { Modal } from '@shared/Modal'
+import { QrCodeBox } from '@shared/QrCodeBox'
+import { SkinPicker, SkinSvgFilters } from '@shared/SkinPicker'
+import { SkinSelect } from '@shared/SkinSelect'
+import { SkinMeterBar, StatusTooltipHost } from '@shared/StatusBlocks'
+import {
+  applyDocumentSkin,
+  loadStoredSkin,
+  normalizeSkinID,
+  saveStoredSkin,
+  SkinID,
+  usePolarSpotlight,
+} from '@shared/themes'
+
+interface UserAlertBanner {
+  level: 'warning' | 'critical' | 'info'
+  code: string
+  title: string
+  message: string
+  days_left?: number
+  pct?: number
+}
+
+interface UserProfile {
+  username: string
+  nickname: string
+  plan_name: string
+  traffic_used_bytes: number
+  traffic_limit_bytes: number
+  speed_limit_kbps: number
+  max_connections: number
+  max_online_ips: number
+  monthly_reset_enabled?: boolean
+  reset_day: number
+  days_until_reset?: number
+  expire_at: string | null
+  enabled: boolean
+  sub_enabled: boolean
+  sub_url: string
+  node_count: number
+  live_up_bps: number
+  live_down_bps: number
+  active_conns: number
+  online_ips: number
+  preferred_template_id: number
+  available_templates: { id: number; name: string; client_family: string }[]
+  alerts?: UserAlertBanner[]
+}
+
+type DeviceTab = 'ios' | 'android' | 'desktop' | 'qr'
+
+function encodeBase64UrlUTF8(str: string): string {
+  try {
+    const bytes = new TextEncoder().encode(str)
+    let bin = ''
+    bytes.forEach((b) => {
+      bin += String.fromCharCode(b)
+    })
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  } catch {
+    return ''
+  }
+}
+
+const UserPortalInner: React.FC = () => {
+  const confirm = useConfirm()
+  const initialPref = useMemo(() => loadStoredSkin('portal', 'classic', false), [])
+  const [skin, setSkin] = useState<SkinID>(initialPref.theme)
+  const [dark, setDark] = useState<boolean>(initialPref.night)
+  const skinCustomizedRef = useRef<boolean>(initialPref.customized)
+  const [profile, setProfile] = useState<UserProfile | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [err, setErr] = useState('')
+  const [notice, setNotice] = useState('')
+  const [copiedFmt, setCopiedFmt] = useState('')
+
+  // U9: Device-guided onboarding tabs + offline QR format
+  const [deviceTab, setDeviceTab] = useState<DeviceTab>('ios')
+  const [qrFormat, setQrFormat] = useState<'auto' | 'clash' | 'base64' | 'singbox' | 'surge'>('auto')
+
+  // U10: Self-service password change modal
+  const [pwdModalOpen, setPwdModalOpen] = useState(false)
+  const [curPwd, setCurPwd] = useState('')
+  const [newPwd, setNewPwd] = useState('')
+  const [confirmPwd, setConfirmPwd] = useState('')
+  const [changingPwd, setChangingPwd] = useState(false)
+
+  usePolarSpotlight(skin === 'polar-glass')
+
+  useEffect(() => {
+    applyDocumentSkin(skin, dark)
+  }, [skin, dark])
+
+  const onSelectSkin = (id: SkinID) => {
+    setSkin(id)
+    skinCustomizedRef.current = true
+    saveStoredSkin('portal', id, dark, true)
+  }
+
+  const onToggleNight = () => {
+    const next = !dark
+    setDark(next)
+    skinCustomizedRef.current = true
+    saveStoredSkin('portal', skin, next, true)
+  }
+
+  const loadMe = useCallback(async () => {
+    try {
+      const st = await apiFetch<{ authed: boolean; panel_theme?: string; panel_night?: boolean }>('./api/auth/status')
+      if (!skinCustomizedRef.current) {
+        if (st?.panel_theme) setSkin(normalizeSkinID(st.panel_theme))
+        if (typeof st?.panel_night === 'boolean') setDark(st.panel_night)
+      }
+      if (!st?.authed) {
+        setProfile(null)
+        return
+      }
+      const data = await apiFetch<UserProfile>('./api/me')
+      setProfile(data)
+    } catch {
+      setProfile(null)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    loadMe()
+  }, [loadMe])
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setProfile(null)
+      setNotice('')
+    }
+    window.addEventListener('wui:unauthorized', onUnauthorized)
+    return () => window.removeEventListener('wui:unauthorized', onUnauthorized)
+  }, [])
+
+  // Refresh live traffic / speed / online status every 15s while logged in and tab is visible
+  const isLoggedIn = Boolean(profile)
+  useEffect(() => {
+    if (!isLoggedIn) return
+    const refresh = () => {
+      if (document.visibilityState === 'visible') {
+        apiFetch<UserProfile>('./api/me')
+          .then((data) => setProfile(data))
+          .catch(() => {})
+      }
+    }
+    const timer = window.setInterval(refresh, 15000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [isLoggedIn])
+
+  const onLogin = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setErr('')
+    setNotice('')
+    try {
+      await apiFetch('./api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      })
+      await loadMe()
+    } catch (ex: any) {
+      setErr(ex.message || '登录失败')
+    }
+  }
+
+  const onLogout = async () => {
+    setErr('')
+    setNotice('')
+    try {
+      await apiFetch('./api/auth/logout', { method: 'POST' })
+    } catch {
+      // clear local state even if network fails
+    } finally {
+      setProfile(null)
+    }
+  }
+
+  const buildSubUrl = useCallback(
+    (suffix: string) => {
+      if (!profile) return ''
+      return suffix && suffix !== 'auto' ? `${profile.sub_url}?t=${suffix}` : profile.sub_url
+    },
+    [profile]
+  )
+
+  const copyLink = async (suffix: string, label: string) => {
+    if (!profile) return
+    setErr('')
+    const url = buildSubUrl(suffix)
+    const ok = await copyToClipboard(url)
+    if (!ok) {
+      setErr('复制失败，请手动选中上方订阅链接复制')
+      return
+    }
+    setCopiedFmt(label)
+    window.setTimeout(() => setCopiedFmt(''), 1500)
+  }
+
+  const onSwitchTemplate = async (tplID: number) => {
+    setErr('')
+    setNotice('')
+    try {
+      await apiFetch('./api/me/template', {
+        method: 'PUT',
+        body: JSON.stringify({ template_id: tplID }),
+      })
+      setNotice('分流模板已更新，在代理客户端刷新订阅即可生效')
+      await loadMe()
+    } catch (ex: any) {
+      setErr(ex.message)
+    }
+  }
+
+  const onResetToken = async () => {
+    const ok = await confirm({
+      title: '重置专属订阅链接',
+      message: '确认重置订阅链接？重置后旧链接会立即失效，需要在所有客户端重新导入新链接。',
+      confirmLabel: '确认重置',
+      danger: true,
+    })
+    if (!ok) return
+    setErr('')
+    setNotice('')
+    try {
+      await apiFetch('./api/me/reset-token', { method: 'POST' })
+      setNotice('已生成全新 32 位订阅链接，旧链接已立即失效')
+      await loadMe()
+    } catch (ex: any) {
+      setErr(ex.message)
+    }
+  }
+
+  const onSubmitPasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setErr('')
+    setNotice('')
+    if (newPwd.length < 4) {
+      setErr('新密码至少需要 4 位字符')
+      return
+    }
+    if (newPwd !== confirmPwd) {
+      setErr('两次输入的新密码不一致')
+      return
+    }
+    setChangingPwd(true)
+    try {
+      await apiFetch('./api/me/password', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: curPwd, new_password: newPwd }),
+      })
+      setCurPwd('')
+      setNewPwd('')
+      setConfirmPwd('')
+      setPwdModalOpen(false)
+      setNotice('登录密码已修改成功，下次登录请使用新密码')
+    } catch (ex: any) {
+      setErr(ex.message || '修改密码失败')
+    } finally {
+      setChangingPwd(false)
+    }
+  }
+
+  const deepLinks = useMemo(() => {
+    if (!profile) return null
+    const subAuto = buildSubUrl('')
+    const subClash = buildSubUrl('clash')
+    const subSurge = buildSubUrl('surge')
+    const subSingbox = buildSubUrl('singbox')
+    const subBase64 = buildSubUrl('base64')
+    const profileName = encodeURIComponent(profile.plan_name || profile.username || 'Subscription')
+    const srPayload = encodeBase64UrlUTF8(`${subBase64}#${profile.plan_name || profile.username}`)
+    return {
+      shadowrocket: `shadowrocket://add/sub://${srPayload}?remark=${profileName}`,
+      stash: `stash://install-config?url=${encodeURIComponent(subClash)}&name=${profileName}`,
+      surge: `surge:///install-config?url=${encodeURIComponent(subSurge)}`,
+      singbox: `sing-box://import-remote-profile?url=${encodeURIComponent(subSingbox)}#${profileName}`,
+      clash: `clash://install-config?url=${encodeURIComponent(subClash)}&name=${profileName}`,
+      v2rayng: `v2rayng://install-config?url=${encodeURIComponent(subBase64)}`,
+      qrValue: qrFormat === 'base64' ? `sub://${srPayload}` : buildSubUrl(qrFormat === 'auto' ? '' : qrFormat),
+      subAuto,
+    }
+  }, [profile, buildSubUrl, qrFormat])
+
+  const usedPct =
+    profile && profile.traffic_limit_bytes > 0
+      ? Math.min(100, (profile.traffic_used_bytes / profile.traffic_limit_bytes) * 100)
+      : 0
+
+  const speedLimitLabel =
+    !profile || profile.speed_limit_kbps <= 0
+      ? '不限速'
+      : profile.speed_limit_kbps >= 1000
+        ? `限速 ${Number((profile.speed_limit_kbps / 1000).toFixed(1))} Mbps`
+        : `限速 ${profile.speed_limit_kbps} Kbps`
+
+  const themeClass = skin === 'classic' ? (dark ? 'theme-meow-dark' : 'theme-meow-light') : ''
+
+  return (
+    <div
+      className={`${themeClass} m-app px-4 py-8 transition-colors`}
+      data-panel-theme={skin}
+      data-night={dark ? 'true' : 'false'}
+    >
+      <SkinSvgFilters />
+      <StatusTooltipHost />
+      <div className="max-w-3xl mx-auto space-y-5">
+        <div className="m-card skin-header-card px-4 py-2.5 flex items-center justify-between relative z-30">
+          <div className="flex items-center gap-2.5">
+            <span className="w-9 h-9 rounded-full flex items-center justify-center m-rose-pill border m-border">
+              <SmilingCatLogo size={24} />
+            </span>
+            <span className="font-bold text-sm tracking-tight">个人订阅中心</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <SkinPicker
+              theme={skin}
+              night={dark}
+              onSelectTheme={onSelectSkin}
+              onToggleNight={onToggleNight}
+              variant="panel"
+            />
+            <button
+              type="button"
+              onClick={onToggleNight}
+              data-night-toggle="true"
+              className="w-8 h-8 rounded-full m-subtle m-muted flex items-center justify-center cursor-pointer"
+              aria-label="切换日夜模式"
+            >
+              {dark ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+            {profile && (
+              <>
+                <button
+                  type="button"
+                  data-change-password-btn="true"
+                  onClick={() => setPwdModalOpen(true)}
+                  className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:opacity-85"
+                >
+                  <KeyRound size={13} /> 改密
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:text-red-500"
+                >
+                  <LogOut size={13} /> 退出
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {loading ? (
+          <div className="m-card p-10 text-center text-xs m-muted">加载中...</div>
+        ) : !profile ? (
+          <form onSubmit={onLogin} className="m-card max-w-md mx-auto p-6 space-y-4">
+            <div className="text-center space-y-1">
+              <div className="w-12 h-12 rounded-full m-rose-pill border m-border mx-auto flex items-center justify-center">
+                <SmilingCatLogo size={30} />
+              </div>
+              <h1 className="text-base font-bold pt-1">登录查看个人订阅</h1>
+              <p className="text-xs m-muted">请输入管理员分配的用户名与密码</p>
+            </div>
+            {err && <div className="text-xs p-2.5 rounded-xl m-rose-pill">{err}</div>}
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block m-muted mb-1">用户名</label>
+                <input
+                  required
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  className="m-input w-full"
+                  placeholder="输入用户名"
+                />
+              </div>
+              <div>
+                <label className="block m-muted mb-1">密码</label>
+                <input
+                  required
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="m-input w-full"
+                  placeholder="输入密码"
+                />
+              </div>
+            </div>
+            <button type="submit" className="w-full py-2.5 rounded-full m-cocoa text-xs font-semibold cursor-pointer">
+              立即登录
+            </button>
+          </form>
+        ) : (
+          <div className="space-y-4">
+            {notice && (
+              <div data-user-notice="true" className="m-card px-4 py-2.5 text-xs m-teal-pill font-medium">
+                {notice}
+              </div>
+            )}
+            {err && (
+              <div data-user-error="true" className="m-card px-4 py-2.5 text-xs m-rose-pill font-medium">
+                {err}
+              </div>
+            )}
+
+            {/* U11: Structured Subscription Expiry & Quota Alert Banners */}
+            {profile.alerts && profile.alerts.length > 0 && (
+              <div className="space-y-2" data-user-alerts="true">
+                {profile.alerts.map((al, idx) => {
+                  const isCrit = al.level === 'critical'
+                  return (
+                    <div
+                      key={`${al.code}-${idx}`}
+                      data-user-alert-code={al.code}
+                      className="m-card px-4 py-3 border flex items-start gap-3 text-xs"
+                      style={{
+                        borderColor: isCrit ? 'var(--m-danger)' : 'var(--m-amber)',
+                        backgroundColor: isCrit
+                          ? 'color-mix(in srgb, var(--m-danger) 10%, var(--m-card))'
+                          : 'color-mix(in srgb, var(--m-amber) 12%, var(--m-card))',
+                      }}
+                    >
+                      {isCrit ? (
+                        <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--m-danger)' }} />
+                      ) : (
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--m-amber)' }} />
+                      )}
+                      <div className="min-w-0">
+                        <div className="font-bold">{al.title}</div>
+                        <div className="m-muted mt-0.5 leading-relaxed">{al.message}</div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            <div className="m-card p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-base font-bold">你好，{profile.nickname || profile.username}</div>
+                <div className="text-xs m-muted mt-0.5">
+                  套餐：{profile.plan_name} · 可用节点 {profile.node_count} 个
+                </div>
+              </div>
+              <span className="px-3 py-1 rounded-full m-rose-pill text-xs font-semibold">{speedLimitLabel}</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="m-card p-4 space-y-2">
+                <div className="m-muted">本周期已用流量（双向×倍率）</div>
+                <div className="skin-kpi-num text-xl font-bold font-mono">
+                  {formatBytes(profile.traffic_used_bytes)}{' '}
+                  <span className="text-xs font-normal font-sans m-muted">
+                    / {profile.traffic_limit_bytes > 0 ? formatBytes(profile.traffic_limit_bytes) : '不限'}
+                  </span>
+                </div>
+                <SkinMeterBar
+                  pct={usedPct}
+                  color={usedPct >= 95 ? 'var(--m-danger)' : usedPct >= 80 ? 'var(--m-amber)' : 'var(--m-teal)'}
+                  label="本周期已用流量"
+                  valueText={`${formatBytes(profile.traffic_used_bytes)} / ${profile.traffic_limit_bytes > 0 ? formatBytes(profile.traffic_limit_bytes) : '不限'}`}
+                  detailText={`已消耗 ${usedPct.toFixed(1)}% · 每月 ${profile.reset_day} 日重置`}
+                />
+                {/* U10: Traffic Reset Countdown */}
+                <div className="flex items-center justify-between gap-2 m-muted">
+                  <span>{profile.monthly_reset_enabled === false ? '周期不自动重置' : `每月 ${profile.reset_day} 日重置`}</span>
+                  {profile.monthly_reset_enabled !== false && typeof profile.days_until_reset === 'number' && (
+                    <span
+                      data-reset-countdown="true"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full m-subtle font-mono text-[10.5px] font-semibold"
+                      style={{ color: 'var(--m-teal)' }}
+                    >
+                      <CalendarClock size={11} />
+                      距重置 {profile.days_until_reset} 天
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="m-card p-4 space-y-1.5">
+                <div className="m-muted">在线设备与实时速率</div>
+                <div className="skin-kpi-num text-xl font-bold font-mono">
+                  {profile.online_ips}{' '}
+                  <span className="text-xs font-normal font-sans m-muted">
+                    / {profile.max_online_ips > 0 ? `${profile.max_online_ips} 台` : '不限设备'}
+                  </span>
+                </div>
+                <div className="font-mono">
+                  <span style={{ color: 'var(--m-blue)' }}>↓ {formatSpeed(profile.live_down_bps)}</span>
+                  <span className="mx-1.5 m-muted">·</span>
+                  <span style={{ color: 'var(--m-teal)' }}>↑ {formatSpeed(profile.live_up_bps)}</span>
+                </div>
+                <div className="m-muted">当前并发连接：{profile.active_conns}</div>
+              </div>
+
+              <div className="m-card p-4 space-y-1.5">
+                <div className="m-muted">到期时间</div>
+                <div className="skin-kpi-num text-base font-bold font-mono">{formatShortDate(profile.expire_at)}</div>
+                <div
+                  className="flex items-center gap-1.5 pt-1"
+                  style={{ color: profile.sub_enabled ? 'var(--m-teal)' : 'var(--m-danger)' }}
+                >
+                  <ShieldCheck size={14} /> <span>{profile.sub_enabled ? '订阅通道正常' : '订阅已暂停'}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* U9: Device-Guided 1-Click Import & Offline QR Onboarding Card */}
+            {deepLinks && (
+              <div className="m-card p-5 space-y-4 text-xs" data-device-onboarding="true">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold">客户端一键导入与离线二维码</div>
+                    <div className="m-muted mt-0.5">按当前设备选择对应客户端，一键拉起导入或使用本机纯离线二维码扫码订阅</div>
+                  </div>
+                  <div className="inline-flex items-center gap-1 p-1 rounded-full m-subtle border m-border">
+                    {(
+                      [
+                        ['ios', 'iOS', <Smartphone key="i" size={12} />],
+                        ['android', 'Android', <Smartphone key="a" size={12} />],
+                        ['desktop', 'Win / Mac', <Laptop key="d" size={12} />],
+                        ['qr', '离线二维码', <QrCode key="q" size={12} />],
+                      ] as const
+                    ).map(([id, label, icon]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        data-device-tab={id}
+                        onClick={() => setDeviceTab(id)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-medium cursor-pointer transition ${
+                          deviceTab === id ? 'm-cocoa shadow-sm' : 'm-muted hover:opacity-80'
+                        }`}
+                      >
+                        {icon}
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {deviceTab === 'ios' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" data-device-panel="ios">
+                    <a
+                      href={deepLinks.shadowrocket}
+                      data-deeplink="shadowrocket"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">Shadowrocket (小火箭)</div>
+                        <div className="text-[11px] m-muted mt-0.5">一键拉起添加 Base64 托管节点</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                    <a
+                      href={deepLinks.stash}
+                      data-deeplink="stash"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">Stash (Clash 核心)</div>
+                        <div className="text-[11px] m-muted mt-0.5">一键导入 Clash/Mihomo 分流规则</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                    <a
+                      href={deepLinks.surge}
+                      data-deeplink="surge"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">Surge iOS</div>
+                        <div className="text-[11px] m-muted mt-0.5">一键导入原生 Surge 托管配置</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                    <a
+                      href={deepLinks.singbox}
+                      data-deeplink="singbox-ios"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">sing-box (SFI)</div>
+                        <div className="text-[11px] m-muted mt-0.5">原生支持 AnyTLS / Hysteria2 / REALITY</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                  </div>
+                )}
+
+                {deviceTab === 'android' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" data-device-panel="android">
+                    <a
+                      href={deepLinks.clash}
+                      data-deeplink="clash-android"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">FlClash / Clash Meta</div>
+                        <div className="text-[11px] m-muted mt-0.5">推荐 · 全协议与规则集支持</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                    <a
+                      href={deepLinks.singbox}
+                      data-deeplink="singbox-android"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">sing-box (SFA)</div>
+                        <div className="text-[11px] m-muted mt-0.5">轻量高性能原生内核</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                    <a
+                      href={deepLinks.v2rayng}
+                      data-deeplink="v2rayng"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">v2rayNG</div>
+                        <div className="text-[11px] m-muted mt-0.5">通用 V2Ray / Xray 节点订阅</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                  </div>
+                )}
+
+                {deviceTab === 'desktop' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" data-device-panel="desktop">
+                    <a
+                      href={deepLinks.clash}
+                      data-deeplink="clash-desktop"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">Clash Verge / Mihomo Party</div>
+                        <div className="text-[11px] m-muted mt-0.5">Windows / macOS / Linux 一键拉起</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                    <a
+                      href={deepLinks.surge}
+                      data-deeplink="surge-mac"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">Surge Mac</div>
+                        <div className="text-[11px] m-muted mt-0.5">macOS 原生托管配置文件</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                    <a
+                      href={deepLinks.singbox}
+                      data-deeplink="singbox-desktop"
+                      className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
+                    >
+                      <div>
+                        <div className="font-bold">sing-box (SFM)</div>
+                        <div className="text-[11px] m-muted mt-0.5">macOS / Windows 远端 JSON 配置</div>
+                      </div>
+                      <ExternalLink size={14} className="m-muted shrink-0" />
+                    </a>
+                  </div>
+                )}
+
+                {deviceTab === 'qr' && (
+                  <div
+                    className="p-4 rounded-2xl m-subtle flex flex-col sm:flex-row items-center gap-5"
+                    data-device-panel="qr"
+                  >
+                    <QrCodeBox
+                      value={deepLinks.qrValue}
+                      size={168}
+                      label={`本地离线生成 · ${qrFormat.toUpperCase()}`}
+                      downloadName={`sub-${profile.username}-${qrFormat}`}
+                    />
+                    <div className="space-y-3 flex-1 min-w-0">
+                      <div className="font-bold text-sm">纯浏览器离线渲染 · 零第三方泄露</div>
+                      <div className="m-muted leading-relaxed">
+                        二维码完全在您的设备本地通过 SVG 生成，不经过任何外部服务器。请切换与手机客户端匹配的订阅格式后直接扫码导入：
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            ['auto', '通用自动识别'],
+                            ['base64', 'Shadowrocket 扫码'],
+                            ['clash', 'Clash / Stash'],
+                            ['singbox', 'sing-box'],
+                            ['surge', 'Surge'],
+                          ] as const
+                        ).map(([fmt, label]) => (
+                          <button
+                            key={fmt}
+                            type="button"
+                            onClick={() => setQrFormat(fmt)}
+                            className={`px-3 py-1 rounded-full font-medium cursor-pointer ${
+                              qrFormat === fmt ? 'm-cocoa' : 'm-card border m-border m-muted hover:opacity-85'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="m-card p-5 space-y-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-sm font-bold">专属订阅链接（自动识别客户端）</span>
+                <button
+                  type="button"
+                  onClick={onResetToken}
+                  className="px-3 py-1.5 rounded-full border m-border flex items-center gap-1.5 cursor-pointer font-medium"
+                  style={{ color: 'var(--m-danger)' }}
+                >
+                  <RefreshCw size={13} /> 重置泄露链接
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <input readOnly value={profile.sub_url} className="m-input flex-1 min-w-[240px] font-mono" />
+                <button
+                  type="button"
+                  onClick={() => copyLink('', 'auto')}
+                  className="px-4 py-2 rounded-full m-cocoa font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedFmt === 'auto' ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{copiedFmt === 'auto' ? '已复制' : '复制通用订阅'}</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="m-muted">指定格式复制：</span>
+                {[
+                  ['clash', 'Clash / Mihomo'],
+                  ['surge', 'Surge 托管配置'],
+                  ['singbox', 'sing-box JSON'],
+                  ['base64', 'Shadowrocket / 通用 Base64'],
+                ].map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => copyLink(key, key)}
+                    className="px-3 py-1 rounded-full m-subtle cursor-pointer hover:opacity-80"
+                  >
+                    {copiedFmt === key ? '已复制' : label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="pt-3 border-t m-border flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <span className="m-muted shrink-0">我的分流模板：</span>
+                  <SkinSelect
+                    value={profile.preferred_template_id}
+                    onChange={(v) => onSwitchTemplate(Number(v))}
+                    options={[
+                      { value: 0, label: '跟随套餐默认' },
+                      ...profile.available_templates.map((t) => ({
+                        value: t.id,
+                        label: `${t.name} (${t.client_family})`,
+                      })),
+                    ]}
+                    className="min-w-[180px]"
+                    testId="user-template"
+                  />
+                </div>
+                <span className="m-muted">切换后在客户端刷新订阅即自动套用新分组</span>
+              </div>
+            </div>
+
+            <div className="m-card p-5 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-bold flex items-center gap-1.5">
+                  <ShieldCheck size={15} /> 安全防泄露使用建议（校园网 / 公共 Wi-Fi 必看）
+                </span>
+                <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">已内置防 DNS 泄露配置</span>
+              </div>
+              <div className="m-muted leading-relaxed space-y-1.5">
+                <p>1. <strong>强烈建议开启客户端 TUN（虚拟网卡）模式</strong>：不要仅使用“系统代理”，否则命令行、部分桌面软件、UDP 与系统 DNS 会绕过代理明文发出；订阅中已为您预置防泄露 TUN 参数，开启即生效。</p>
+                <p>2. <strong>禁止开启“允许局域网连接”</strong>：保持仅本机回环监听，避免同网段设备扫描到本地代理端口；请勿在校园网内直连运行 BT/P2P 下载。</p>
+                {profile.sub_url.startsWith('http://') && (
+                  <p className="p-2.5 rounded-xl m-amber-pill">
+                    提示：当前订阅链接为明文 <code>http://</code>，校园网/公共网络环境下建议请管理员为面板开启 HTTPS 后再更新订阅。
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* U10: User Self-Service Password Change Modal */}
+      <Modal
+        open={pwdModalOpen}
+        onClose={() => setPwdModalOpen(false)}
+        title="修改门户登录密码"
+        subtitle="密码修改后立即生效，不会影响已发放的代理节点与订阅链接"
+        maxWidthClass="max-w-md"
+        dataAttr="user-change-password"
+      >
+        <form onSubmit={onSubmitPasswordChange} className="space-y-3.5 text-xs">
+          <div>
+            <label className="block m-muted mb-1">当前密码</label>
+            <input
+              type="password"
+              data-user-cur-pwd="true"
+              required
+              className="m-input w-full"
+              value={curPwd}
+              onChange={(e) => setCurPwd(e.target.value)}
+              placeholder="输入当前登录密码"
+            />
+          </div>
+          <div>
+            <label className="block m-muted mb-1">新密码 (至少 4 位)</label>
+            <input
+              type="password"
+              data-user-new-pwd="true"
+              required
+              minLength={4}
+              className="m-input w-full"
+              value={newPwd}
+              onChange={(e) => setNewPwd(e.target.value)}
+              placeholder="输入新密码"
+            />
+          </div>
+          <div>
+            <label className="block m-muted mb-1">确认新密码</label>
+            <input
+              type="password"
+              data-user-confirm-pwd="true"
+              required
+              minLength={4}
+              className="m-input w-full"
+              value={confirmPwd}
+              onChange={(e) => setConfirmPwd(e.target.value)}
+              placeholder="再次输入新密码"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setPwdModalOpen(false)}
+              className="px-4 py-2 rounded-xl m-subtle cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              data-user-save-pwd="true"
+              disabled={changingPwd}
+              className="px-5 py-2 rounded-xl m-cocoa font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {changingPwd ? '提交中...' : '保存新密码'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+    </div>
+  )
+}
+
+export const UserApp: React.FC = () => (
+  <ConfirmProvider>
+    <UserPortalInner />
+  </ConfirmProvider>
+)

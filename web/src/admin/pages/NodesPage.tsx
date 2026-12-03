@@ -1,0 +1,780 @@
+import React, { useEffect, useMemo, useState } from 'react'
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Edit3,
+  Eye,
+  EyeOff,
+  FileKey2,
+  Flame,
+  Globe,
+  KeyRound,
+  Loader2,
+  Lock,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { apiFetch, formatEntryExitLabel } from '@shared/format'
+import { useConfirm } from '@shared/ConfirmDialog'
+import { RegionFlag } from '@shared/Flags'
+import { TableSkeleton } from '@shared/PageSkeleton'
+import { SkinSelect } from '@shared/SkinSelect'
+import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
+import { BrutalHostStatus, ExternalSubModel, InboundModel, NodeSummary, ToastFn } from '../types'
+import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
+import { EditInboundModal } from './nodes/EditInboundModal'
+import { AddNodeWizardModal } from './nodes/AddNodeWizardModal'
+
+interface HostBrutalReadiness {
+  checked: boolean
+  loaded: boolean
+  supported: boolean
+  unsupportedReason?: string
+  engineLabel?: string
+}
+
+function parseCmdOutput(raw: any): any {
+  if (typeof raw !== 'string') return raw
+  const s = raw.trim()
+  if (!s) return null
+  try {
+    return JSON.parse(s)
+  } catch {
+    return null
+  }
+}
+
+export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
+  const confirm = useConfirm()
+  const [nodes, setNodes] = useState<NodeSummary[]>(() => readSwrCache<NodeSummary[]>('./api/nodes') || [])
+  const [inbounds, setInbounds] = useState<InboundModel[]>(() => readSwrCache<InboundModel[]>('./api/inbounds') || [])
+  const [extSubs, setExtSubs] = useState<ExternalSubModel[]>(() => readSwrCache<ExternalSubModel[]>('./api/external-subs') || [])
+  const [loaded, setLoaded] = useState<boolean>(() => hasSwrCache('./api/inbounds'))
+  const [hideAddr, setHideAddr] = useState(false)
+  const [protoFilter, setProtoFilter] = useState('ALL')
+  const [search, setSearch] = useState('')
+  const [extOpen, setExtOpen] = useState(false)
+  const [wizardOpen, setWizardOpen] = useState(false)
+  const [editingInb, setEditingInb] = useState<InboundModel | null>(null)
+  const [brutalModalOpen, setBrutalModalOpen] = useState(false)
+  const [brutalModalNodeId, setBrutalModalNodeId] = useState<number | undefined>(undefined)
+  const [hostBrutalMap, setHostBrutalMap] = useState<Record<number, HostBrutalReadiness>>({})
+  const [togglingBrutalId, setTogglingBrutalId] = useState<number | null>(null)
+
+  // External Sub drawer form
+  const [extName, setExtName] = useState('')
+  const [extType, setExtType] = useState<'sub_url' | 'manual_uri'>('manual_uri')
+  const [extBody, setExtBody] = useState('')
+  const [extTags, setExtTags] = useState('外部')
+  const [extPreview, setExtPreview] = useState<{ count: number; nodes: any[] } | null>(null)
+
+  const probeNodeBrutal = async (nodeId: number): Promise<HostBrutalReadiness | null> => {
+    try {
+      const res = await apiFetch(`./api/nodes/${nodeId}/cmd`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'brutal_detect', payload: {} }),
+      })
+      if (res?.ok === false) return null
+      const st = parseCmdOutput(res?.output) as BrutalHostStatus | null
+      if (!st) return null
+      const ready: HostBrutalReadiness = {
+        checked: true,
+        loaded: Boolean(st.brutal_loaded || st.skyline_active),
+        supported: Boolean(st.brutal_supported || st.skyline_supported || st.brutal_loaded || st.skyline_active),
+        unsupportedReason: st.brutal_unsupported_reason || st.skyline_unsupported_reason || '',
+        engineLabel: st.skyline_active && !st.brutal_loaded ? 'Skyline' : 'Brutal',
+      }
+      setHostBrutalMap((prev) => ({ ...prev, [nodeId]: ready }))
+      return ready
+    } catch {
+      return null
+    }
+  }
+
+  const probeOnlineNodesBrutal = (nodeList: NodeSummary[]) => {
+    const targets = nodeList.filter((n) => n.online && !n.monitor_only)
+    targets.forEach((n) => {
+      void probeNodeBrutal(n.id)
+    })
+  }
+
+  const loadAll = async () => {
+    try {
+      const [ns, inbs, exts] = await Promise.all([
+        fetchSwr<NodeSummary[]>('./api/nodes'),
+        fetchSwr<InboundModel[]>('./api/inbounds'),
+        fetchSwr<ExternalSubModel[]>('./api/external-subs'),
+      ])
+      const list = ns || []
+      setNodes(list)
+      setInbounds(inbs || [])
+      setExtSubs(exts || [])
+      probeOnlineNodesBrutal(list)
+    } catch (err: any) {
+      notify(err.message || '加载节点失败', 'err')
+    } finally {
+      setLoaded(true)
+    }
+  }
+
+  useEffect(() => {
+    loadAll()
+  }, [])
+
+  const nodeById = useMemo(() => {
+    const m: Record<number, NodeSummary> = {}
+    nodes.forEach((n) => (m[n.id] = n))
+    return m
+  }, [nodes])
+
+  const filteredInbounds = useMemo(() => {
+    return inbounds.filter((inb) => {
+      const p = inb.Protocol.toUpperCase()
+      if (protoFilter !== 'ALL') {
+        if (protoFilter === 'SS2022') {
+          if (!p.startsWith('SS') && p !== 'SHADOWSOCKS') return false
+        } else if (protoFilter === 'DIRECT') {
+          if (p !== 'SOCKS5' && p !== 'SOCKS' && p !== 'HTTP') return false
+        } else if (p !== protoFilter) {
+          return false
+        }
+      }
+      if (search.trim()) {
+        const q = search.toLowerCase()
+        const srv = nodeById[inb.NodeID]?.name || ''
+        if (!inb.Name.toLowerCase().includes(q) && !srv.toLowerCase().includes(q) && !inb.Tag.toLowerCase().includes(q)) {
+          return false
+        }
+      }
+      return true
+    })
+  }, [inbounds, protoFilter, search, nodeById])
+
+  const openBrutalWorkbench = (nodeId?: number) => {
+    setBrutalModalNodeId(nodeId)
+    setBrutalModalOpen(true)
+  }
+
+  const toggleInbound = async (inb: InboundModel) => {
+    try {
+      await apiFetch(`./api/inbounds/${inb.ID}`, {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: !inb.Enabled }),
+      })
+      notify(inb.Enabled ? '已停用入站节点' : '已启用入站节点')
+      loadAll()
+    } catch (err: any) {
+      notify(err.message, 'err')
+    }
+  }
+
+  const toggleInboundBrutal = async (inb: InboundModel) => {
+    const srv = nodeById[inb.NodeID]
+    let curEnabled = false
+    let settings: Record<string, any> = {}
+    try {
+      settings = JSON.parse(inb.SettingsJSON || '{}') as Record<string, any>
+      curEnabled = Boolean(settings?.tcpBrutal?.enabled)
+    } catch {
+      settings = {}
+    }
+
+    if (srv && !srv.online) {
+      notify(`所属服务器「${srv.name}」当前离线，无法切换节点狂暴加速`, 'err')
+      return
+    }
+
+    setTogglingBrutalId(inb.ID)
+    try {
+      // Check live host Brutal engine readiness before turning ON (or if DB was stale without engine).
+      let readiness: HostBrutalReadiness | null = hostBrutalMap[inb.NodeID] || null
+      if (!readiness || !readiness.checked) {
+        readiness = await probeNodeBrutal(inb.NodeID)
+      }
+
+      if (!curEnabled) {
+        if (readiness && !readiness.loaded) {
+          if (!readiness.supported) {
+            notify(
+              `「${srv?.name || '该服务器'}」不支持 TCP Brutal：${readiness.unsupportedReason || '需 KVM 且 Linux 内核 ≥ 5.10'}`,
+              'err',
+            )
+            return
+          }
+          notify(`「${srv?.name || '该服务器'}」尚未安装 Brutal 内核引擎，已为你打开节点狂暴加速台，一键安装后即可随时秒开关！`)
+          openBrutalWorkbench(inb.NodeID)
+          return
+        }
+      } else if (readiness && !readiness.loaded) {
+        // Node had stale enabled=true while host kernel isn't loaded: turn it off cleanly AND offer quick hint.
+        const cur = settings.tcpBrutal && typeof settings.tcpBrutal === 'object' ? settings.tcpBrutal : {}
+        settings.tcpBrutal = { ...cur, enabled: false }
+        await apiFetch(`./api/inbounds/${inb.ID}`, {
+          method: 'PUT',
+          body: JSON.stringify({ settings_json: JSON.stringify(settings) }),
+        })
+        notify(`已关闭「${inb.Name}」的狂暴加速标记（如需使用请先点右上角「狂暴加速」为所属服务器安装引擎）`)
+        loadAll()
+        return
+      }
+
+      const cur = settings.tcpBrutal && typeof settings.tcpBrutal === 'object' ? settings.tcpBrutal : {}
+      const nextEnabled = !curEnabled
+      settings.tcpBrutal = { ...cur, enabled: nextEnabled }
+      await apiFetch(`./api/inbounds/${inb.ID}`, {
+        method: 'PUT',
+        body: JSON.stringify({ settings_json: JSON.stringify(settings) }),
+      })
+      notify(
+        nextEnabled
+          ? `「${inb.Name}」已开启 TCP 狂暴加速（客户端零改动，自动继承所属服务器带宽池与防自崩策略）`
+          : `「${inb.Name}」已关闭 TCP 狂暴加速`,
+      )
+      loadAll()
+    } catch (err: any) {
+      notify(err.message || '切换狂暴加速失败', 'err')
+    } finally {
+      setTogglingBrutalId(null)
+    }
+  }
+
+  const deleteInbound = async (inb: InboundModel) => {
+    if (!(await confirm({ title: '删除代理节点', message: `确认删除入站节点「${inb.Name}」吗？`, confirmLabel: '确认删除', danger: true }))) return
+    try {
+      await apiFetch(`./api/inbounds/${inb.ID}`, { method: 'DELETE' })
+      notify('节点已删除并触发 Agent 同步')
+      loadAll()
+    } catch (err: any) {
+      notify(err.message, 'err')
+    }
+  }
+
+  const previewExt = async () => {
+    try {
+      const res = await apiFetch('./api/external-subs/parse-preview', {
+        method: 'POST',
+        body: JSON.stringify({
+          raw: extBody,
+          tags: extTags
+            .split(/[,，]/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }),
+      })
+      setExtPreview(res)
+    } catch (err: any) {
+      notify(err.message, 'err')
+    }
+  }
+
+  const createExt = async () => {
+    if (!extName.trim() || !extBody.trim()) {
+      notify('请填写外部来源名称与订阅链接/节点 URI', 'err')
+      return
+    }
+    try {
+      const res = await apiFetch('./api/external-subs', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: extName.trim(),
+          source_type: extType,
+          url_or_uri: extBody.trim(),
+          tags: extTags
+            .split(/[,，]/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        }),
+      })
+      notify(`导入成功，已解析 ${res.parsed_count} 个外部节点`)
+      setExtName('')
+      setExtBody('')
+      setExtPreview(null)
+      loadAll()
+    } catch (err: any) {
+      notify(err.message, 'err')
+    }
+  }
+
+  const syncExt = async (id: number) => {
+    try {
+      const res = await apiFetch(`./api/external-subs/${id}/sync`, { method: 'POST' })
+      notify(`同步成功，当前 ${res.parsed_count} 个节点`)
+      loadAll()
+    } catch (err: any) {
+      notify(err.message, 'err')
+    }
+  }
+
+  const deleteExt = async (id: number) => {
+    if (!(await confirm({ title: '移除外部订阅源', message: '确认移除该外部订阅源及其导入的外部节点？', confirmLabel: '确认移除', danger: true }))) return
+    try {
+      await apiFetch(`./api/external-subs/${id}`, { method: 'DELETE' })
+      notify('已移除外部订阅源')
+      loadAll()
+    } catch (err: any) {
+      notify(err.message, 'err')
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Collapsible External Node Import Drawer */}
+      <div className="m-card overflow-hidden">
+        <button
+          onClick={() => setExtOpen((v) => !v)}
+          className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:opacity-90"
+        >
+          <div className="flex items-center gap-2.5">
+            <Globe className="w-4 h-4" style={{ color: 'var(--m-violet)' }} />
+            <span className="text-sm font-semibold">导入外部机场订阅 / 单节点 URI</span>
+            <span className="text-[11px] px-2 py-0.5 rounded-full m-violet-pill">
+              已接入 {extSubs.length} 个外部源
+            </span>
+          </div>
+          {extOpen ? <ChevronUp className="w-4 h-4 m-muted" /> : <ChevronDown className="w-4 h-4 m-muted" />}
+        </button>
+
+        {extOpen && (
+          <div className="px-5 pb-5 pt-2 border-t m-border space-y-4">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-7 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    className="m-input"
+                    placeholder="来源名称 (如: 备用机场)"
+                    value={extName}
+                    onChange={(e) => setExtName(e.target.value)}
+                  />
+                  <SkinSelect
+                    value={extType}
+                    onChange={(v) => setExtType(v as 'sub_url' | 'manual_uri')}
+                    options={[
+                      { value: 'manual_uri', label: '手工粘贴分享链接 / Base64' },
+                      { value: 'sub_url', label: '远程机场订阅 URL' },
+                    ]}
+                    className="w-full"
+                    testId="ext-sub-type"
+                  />
+                  <input
+                    className="m-input"
+                    placeholder="标签 (逗号分隔)"
+                    value={extTags}
+                    onChange={(e) => setExtTags(e.target.value)}
+                  />
+                </div>
+                <textarea
+                  rows={3}
+                  className="m-input w-full font-mono"
+                  placeholder={
+                    extType === 'sub_url'
+                      ? '输入 https://... 外部机场订阅链接 (拉取时自动过滤“剩余/流量/到期”噪音节点)'
+                      : '粘贴 anytls:// / vless:// / hysteria2:// / trojan:// / vmess:// / ss:// / socks:// 链接，或整段 Base64 订阅内容'
+                  }
+                  value={extBody}
+                  onChange={(e) => setExtBody(e.target.value)}
+                />
+                <div className="flex items-center gap-2">
+                  {extType === 'manual_uri' && (
+                    <button
+                      onClick={previewExt}
+                      className="px-3.5 py-1.5 rounded-xl m-subtle text-xs font-medium hover:opacity-80"
+                    >
+                      解析预览
+                    </button>
+                  )}
+                  <button
+                    onClick={createExt}
+                    className="px-4 py-1.5 rounded-xl m-cocoa text-xs font-medium hover:opacity-90"
+                  >
+                    保存并混编入套餐
+                  </button>
+                  {extPreview && (
+                    <span className="text-xs m-teal-pill px-2.5 py-1 rounded-full">
+                      已识别 {extPreview.count} 个有效节点
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 space-y-2">
+                <div className="text-xs font-semibold m-muted">已保存的外部订阅源</div>
+                {extSubs.length === 0 ? (
+                  <div className="text-xs m-muted py-6 text-center rounded-xl m-subtle">暂无外部导入源</div>
+                ) : (
+                  <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
+                    {extSubs.map((es) => {
+                      let cnt = 0
+                      try {
+                        cnt = JSON.parse(es.ParsedNodesJSON || '[]').length
+                      } catch {
+                        // ignore
+                      }
+                      return (
+                        <div
+                          key={es.ID}
+                          className="flex items-center justify-between px-3 py-2 rounded-xl m-subtle text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-medium truncate">{es.Name}</div>
+                            <div className="text-[10px] m-muted">
+                              {es.SourceType === 'sub_url' ? '订阅 URL' : '手工 URI'} · {cnt} 个节点
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              onClick={() => syncExt(es.ID)}
+                              title="重新拉取同步"
+                              className="p-1.5 rounded-lg hover:bg-black/5"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={() => deleteExt(es.ID)}
+                              title="删除"
+                              className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-2xl m-card">
+            {(
+              [
+                ['ALL', '全部'],
+                ['VLESS', 'VLESS'],
+                ['ANYTLS', 'AnyTLS'],
+                ['HYSTERIA2', 'Hysteria2'],
+                ['TROJAN', 'Trojan'],
+                ['VMESS', 'VMess'],
+                ['SS2022', 'SS/2022'],
+                ['DIRECT', 'SOCKS5/HTTP'],
+              ] as const
+            ).map(([p, lbl]) => (
+              <button
+                key={p}
+                onClick={() => setProtoFilter(p)}
+                className={`px-2.5 py-1 rounded-xl text-xs font-medium ${
+                  protoFilter === p ? 'm-cocoa' : 'm-muted'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 m-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索节点或服务器..."
+              className="m-input pl-9 w-52"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            onClick={() => setHideAddr((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full m-card text-xs m-muted cursor-pointer"
+          >
+            {hideAddr ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            {hideAddr ? '显示地址' : '隐藏地址'}
+          </button>
+          <button
+            type="button"
+            data-nodes-brutal-btn="true"
+            onClick={() => openBrutalWorkbench()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full m-rose-pill text-xs font-semibold shadow-xs hover:opacity-90 cursor-pointer"
+            title="节点级 TCP 狂暴加速控制台（安装引擎、策略池、按端口细调）"
+          >
+            <Flame className="w-3.5 h-3.5" />
+            狂暴加速
+          </button>
+          <button
+            onClick={() => setWizardOpen(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium shadow-sm hover:opacity-90 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            新增自建节点
+          </button>
+        </div>
+      </div>
+
+      {/* Inbound Nodes Table */}
+      <div className="m-card p-5 overflow-x-auto">
+        {!loaded && inbounds.length === 0 ? (
+          <TableSkeleton rows={5} cols={6} bare />
+        ) : filteredInbounds.length === 0 ? (
+          <div className="py-12 text-center space-y-2">
+            <div className="text-sm font-medium">暂无自建代理入站节点</div>
+            <div className="text-xs m-muted">
+              点击右上角「新增自建节点」通过 2 步向导快速下发 AnyTLS / VLESS / Hysteria2 / Trojan / VMess / Shadowsocks / SOCKS5 / HTTP
+            </div>
+          </div>
+        ) : (
+          <table className="w-full text-xs text-left">
+            <thead>
+              <tr className="m-muted border-b m-border">
+                <th className="py-2 pr-3">节点名称</th>
+                <th className="py-2 pr-3">所属服务器</th>
+                <th className="py-2 pr-3">协议 / TLS</th>
+                <th className="py-2 pr-3">端口 / 跳跃</th>
+                <th className="py-2 pr-3">入口 & 出口双栈策略</th>
+                <th className="py-2 pr-3">状态</th>
+                <th className="py-2 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y m-border">
+              {filteredInbounds.map((inb) => {
+                const srv = nodeById[inb.NodeID]
+                return (
+                  <tr key={inb.ID}>
+                    <td className="py-3 pr-3">
+                      <div className="font-semibold">{inb.Name}</div>
+                      <div className="text-[10px] font-mono m-muted">{inb.Tag}</div>
+                    </td>
+                    <td className="py-3 pr-3">
+                      <div className="inline-flex items-center gap-1.5">
+                        <RegionFlag code={srv?.region_code} />
+                        <span className="font-medium">{srv?.name || `#${inb.NodeID}`}</span>
+                      </div>
+                      <div className="text-[10px] font-mono m-muted">
+                        {hideAddr ? '***.***.***.***' : srv?.public_host || srv?.public_ipv4 || srv?.public_ipv6 || '自动'}
+                      </div>
+                    </td>
+                    <td className="py-3 pr-3">
+                      {(() => {
+                        let meta = inb.TLSMode || 'none'
+                        let certBadge: { text: string; cls: string } | null = null
+                        try {
+                          const s = JSON.parse(inb.SettingsJSON || '{}')
+                          const p = inb.Protocol.toLowerCase()
+                          const net = s?.streamSettings?.network
+                          const src = String(s?.tlsCertSource || '').toLowerCase()
+                          const isTls = p === 'hysteria2' || p === 'anytls' || inb.TLSMode?.toLowerCase() === 'tls'
+                          if (isTls) {
+                            if (src === 'acme') {
+                              certBadge = { text: 'ACME正规', cls: 'm-teal-pill' }
+                            } else if (src === 'custom' || (s?.certFile && s?.keyFile)) {
+                              certBadge = { text: '自有证书', cls: 'm-teal-pill' }
+                            } else {
+                              certBadge = { text: '自签SHA256', cls: 'm-subtle m-muted' }
+                            }
+                          }
+                          if (p === 'hysteria2') {
+                            meta = s.obfsPassword ? 'salamander · quic' : 'quic · tls'
+                          } else if (p === 'anytls') {
+                            meta = 'padding · tls'
+                          } else if (p === 'socks5' || p === 'http') {
+                            meta = 'auth'
+                          } else if (p.startsWith('ss') || p === 'shadowsocks') {
+                            meta = s.method || 'aead'
+                          } else if (net && net !== 'tcp') {
+                            meta = `${net} · ${inb.TLSMode || 'none'}`
+                          }
+                        } catch {
+                          // fallback to TLSMode
+                        }
+                        return (
+                          <div className="flex items-center flex-wrap gap-1.5">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold m-rose-pill">
+                              {inb.Protocol.toUpperCase()}
+                            </span>
+                            <span className="text-[11px] font-mono m-muted">{meta}</span>
+                            {certBadge && (
+                              <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-medium ${certBadge.cls}`}>
+                                {certBadge.text}
+                              </span>
+                            )}
+                          </div>
+                        )
+                      })()}
+                    </td>
+                    <td className="py-3 pr-3 font-mono">
+                      <div>:{inb.ListenPort}</div>
+                      {inb.PortHopRange && (
+                        <div className="text-[10px] m-muted">跳跃 {inb.PortHopRange}</div>
+                      )}
+                    </td>
+                    <td className="py-3 pr-3">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="px-2 py-0.5 rounded-md text-[10px] m-subtle">
+                          入: {formatEntryExitLabel(inb.EntryIPMode)}
+                        </span>
+                        <ArrowRight className="w-3 h-3 m-muted" />
+                        <span className="px-2 py-0.5 rounded-md text-[10px] m-teal-pill">
+                          出: {formatEntryExitLabel(inb.ExitIPMode)}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="py-3 pr-3">
+                      <div className="flex items-center flex-wrap gap-1.5">
+                        <button
+                          onClick={() => toggleInbound(inb)}
+                          className={`px-2.5 py-0.5 rounded-full text-[10px] font-medium cursor-pointer ${
+                            inb.Enabled ? 'm-teal-pill' : 'm-subtle m-muted'
+                          }`}
+                        >
+                          {inb.Enabled ? '运行中' : '已停用'}
+                        </button>
+                        {(() => {
+                          const pLow = inb.Protocol.toLowerCase()
+                          if (pLow === 'hysteria2' || pLow === 'hysteria') return null
+                          let brutalOn = false
+                          let brutalEngine = 'brutal'
+                          let brutalRate = 0
+                          try {
+                            const s = JSON.parse(inb.SettingsJSON || '{}')
+                            if (s?.tcpBrutal?.enabled) {
+                              brutalOn = true
+                              brutalEngine = s.tcpBrutal.engine || 'brutal'
+                              brutalRate = Number(s.tcpBrutal.rate_mbps || 0)
+                            }
+                          } catch {
+                            // ignore
+                          }
+                          const hostReady = hostBrutalMap[inb.NodeID]
+                          const isBusy = togglingBrutalId === inb.ID
+                          const hostMissingEngine = Boolean(hostReady?.checked && !hostReady.loaded)
+                          const hostUnsupported = Boolean(hostReady?.checked && !hostReady.loaded && !hostReady.supported)
+
+                          let label = brutalOn
+                            ? `${brutalEngine === 'skyline' ? 'Skyline' : 'Brutal'}${brutalRate > 0 ? ` ${brutalRate}M` : ''}`
+                            : '狂暴加速'
+                          let cls = brutalOn ? 'm-rose-pill' : 'm-subtle m-muted hover:opacity-90'
+                          let tip = brutalOn
+                            ? '已开启节点级 TCP 狂暴加速 · 点击一键关闭'
+                            : '所属服务器引擎已就绪 · 点击一键开启该节点 TCP 狂暴加速（无需单独配置，自动继承本机带宽池）'
+
+                          if (hostUnsupported) {
+                            label = brutalOn ? '未生效' : '不支持'
+                            cls = 'm-subtle m-muted opacity-65'
+                            tip = `所属服务器环境不支持 TCP Brutal：${hostReady?.unsupportedReason || '需 KVM 且 Linux ≥ 5.10'}`
+                          } else if (hostMissingEngine) {
+                            if (brutalOn) {
+                              label = '缺引擎'
+                              cls = 'm-amber-pill'
+                              tip = `该节点已勾选狂暴加速，但所属服务器「${srv?.name || ''}」未加载 Brutal 内核模块（当前已回退系统默认）· 点击关闭或点右上角「狂暴加速」安装引擎`
+                            } else {
+                              label = '需装引擎'
+                              cls = 'm-subtle m-muted hover:opacity-90'
+                              tip = `所属服务器「${srv?.name || ''}」尚未安装 Brutal 内核引擎 · 点击直接打开狂暴加速台一键安装`
+                            }
+                          }
+
+                          return (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              data-node-brutal-pill={inb.ID}
+                              data-node-brutal-state={
+                                hostUnsupported
+                                  ? 'unsupported'
+                                  : hostMissingEngine
+                                    ? brutalOn
+                                      ? 'missing-engine-on'
+                                      : 'needs-engine'
+                                    : brutalOn
+                                      ? 'active'
+                                      : 'ready-off'
+                              }
+                              onClick={() => toggleInboundBrutal(inb)}
+                              title={tip}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold cursor-pointer transition disabled:opacity-60 ${cls}`}
+                            >
+                              {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Flame className="w-3 h-3" />}
+                              {label}
+                            </button>
+                          )
+                        })()}
+                      </div>
+                    </td>
+                    <td className="py-3 text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          onClick={() => setEditingInb(inb)}
+                          className="p-1.5 rounded-lg m-subtle hover:opacity-80"
+                          title="编辑节点与双栈策略"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={() => deleteInbound(inb)}
+                          className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10"
+                          title="删除节点"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* 2-Step Node Creation Wizard Modal with Dual-Stack Entry/Exit + Live Xray JSON Preview */}
+      {wizardOpen && (
+        <AddNodeWizardModal
+          nodes={nodes}
+          notify={notify}
+          onClose={() => setWizardOpen(false)}
+          onCreated={() => {
+            setWizardOpen(false)
+            loadAll()
+          }}
+        />
+      )}
+
+      {/* Edit Existing Inbound Modal */}
+      {editingInb && (
+        <EditInboundModal
+          inb={editingInb}
+          notify={notify}
+          onClose={() => setEditingInb(null)}
+          onSaved={() => {
+            setEditingInb(null)
+            loadAll()
+          }}
+        />
+      )}
+
+      {/* Standalone Node-Level TCP Brutal / Skyline Workbench Modal */}
+      {brutalModalOpen && (
+        <BrutalWorkbenchModal
+          nodes={nodes}
+          initialNodeId={brutalModalNodeId}
+          notify={notify}
+          onClose={() => setBrutalModalOpen(false)}
+          onUpdated={() => {
+            loadAll()
+          }}
+        />
+      )}
+    </div>
+  )
+}
+

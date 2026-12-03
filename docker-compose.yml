@@ -1,0 +1,43 @@
+services:
+  w-ui-master:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: w-ui-master
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - wui_data:/var/lib/w-ui
+    environment:
+      - TZ=Asia/Shanghai
+    command:
+      - --data-dir
+      - /var/lib/w-ui
+      - --listen
+      - ":12889"
+      - --standalone
+
+  # Optional remote edge agent example (enable via `docker compose --profile agent up -d`)
+  w-ui-agent:
+    profiles: ["agent"]
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    container_name: w-ui-agent
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - wui_agent_data:/var/lib/w-ui-agent
+    environment:
+      - TZ=Asia/Shanghai
+    command:
+      - --data-dir
+      - /var/lib/w-ui-agent
+      - --master
+      - "${WUI_MASTER_URL:-ws://127.0.0.1:12889/ws/agent}"
+      - --token
+      - "${WUI_INSTALL_TOKEN:-}"
+
+volumes:
+  wui_data:
+  wui_agent_data:
