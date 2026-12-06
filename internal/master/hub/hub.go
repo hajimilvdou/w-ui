@@ -1035,6 +1035,38 @@ func (h *Hub) LiveSnapshot() (map[uint]*NodeLiveState, []LiveSpeedPoint) {
 	return out, gbuf
 }
 
+// LiveSummarySnapshot returns a lightweight read-only copy of online status, latest telemetry,
+// and active per-user speeds without copying carrier/speed history rings.
+func (h *Hub) LiveSummarySnapshot(includeGlobalSpeed bool) (map[uint]*NodeLiveState, []LiveSpeedPoint) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[uint]*NodeLiveState, len(h.liveStates))
+	for id, st := range h.liveStates {
+		cp := &NodeLiveState{
+			Online:          st.Online,
+			LastTelemetry:   st.LastTelemetry,
+			LastUpdated:     st.LastUpdated,
+			LastConfigError: st.LastConfigError,
+		}
+		if st.OfflineSince != nil {
+			t := *st.OfflineSince
+			cp.OfflineSince = &t
+		}
+		if len(st.UserSpeeds) > 0 {
+			cp.UserSpeeds = make(map[uint]protocol.UserLiveSpeed, len(st.UserSpeeds))
+			for uid, us := range st.UserSpeeds {
+				cp.UserSpeeds[uid] = us
+			}
+		}
+		out[id] = cp
+	}
+	var gbuf []LiveSpeedPoint
+	if includeGlobalSpeed && len(h.globalSpeedBuf) > 0 {
+		gbuf = append([]LiveSpeedPoint(nil), h.globalSpeedBuf...)
+	}
+	return out, gbuf
+}
+
 // IsNodeOnline reports whether an Agent currently maintains an active WSS session.
 func (h *Hub) IsNodeOnline(nodeID uint) bool {
 	h.mu.RLock()

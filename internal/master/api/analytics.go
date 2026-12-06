@@ -52,14 +52,15 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	now := time.Now().UTC()
 	startDate, endDate := dateWindowForRange(r.URL.Query().Get("range"), now)
 
+	rdb := a.store.ReadDB().WithContext(ctx)
 	var nodes []store.Node
 	var users []store.User
 	var inbounds []store.Inbound
-	_ = a.store.ReadDB().WithContext(ctx).Order("id asc").Find(&nodes).Error
-	_ = a.store.ReadDB().WithContext(ctx).Preload("Plan").Order("id asc").Find(&users).Error
-	_ = a.store.ReadDB().WithContext(ctx).Order("id asc").Find(&inbounds).Error
+	_ = rdb.Order("id asc").Find(&nodes).Error
+	_ = rdb.Preload("Plan").Order("id asc").Find(&users).Error
+	_ = rdb.Select("id, node_id, name, protocol").Order("id asc").Find(&inbounds).Error
 
-	liveMap, globalSpeedBuf := a.hub.LiveSnapshot()
+	liveMap, globalSpeedBuf := a.hub.LiveSummarySnapshot(true)
 
 	// Live speed & online counts.
 	var totalUpBps, totalDownBps, peakSpeedBps int64
@@ -83,26 +84,35 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// Daily 30-day totals (bars + 7-day rolling avg) reconciled via effectiveNICBytes.
+	// Single query covering both trailing 30-day chart window and each node's active monthly cycle.
 	d30Start := now.AddDate(0, 0, -29).Format("2006-01-02")
+	fetchStart := d30Start
+	for _, n := range nodes {
+		if sd := hub.TrafficCycleStartDate(now, n.QuotaResetDay); sd < fetchStart {
+			fetchStart = sd
+		}
+	}
 	var nodeDaily []store.NodeTrafficDaily
-	_ = a.store.ReadDB().WithContext(ctx).
-		Where("stat_date >= ? AND stat_date <= ?", d30Start, endDate).
+	_ = rdb.
+		Where("stat_date >= ? AND stat_date <= ?", fetchStart, endDate).
 		Find(&nodeDaily).Error
 
-	dayTotals := make(map[string]int64)
-	dayRx := make(map[string]int64)
-	dayTx := make(map[string]int64)
-	dayProxy := make(map[string]int64)
-	dayChain := make(map[string]int64)
-	dayOther := make(map[string]int64)
-	dayPeak := make(map[string]int64)
-	nodePeriodBytes := make(map[uint]int64)
-	nodePeriodProxy := make(map[uint]int64)
-	nodePeriodChain := make(map[uint]int64)
-	nodePeriodOther := make(map[uint]int64)
+	dayTotals := make(map[string]int64, 32)
+	dayRx := make(map[string]int64, 32)
+	dayTx := make(map[string]int64, 32)
+	dayProxy := make(map[string]int64, 32)
+	dayChain := make(map[string]int64, 32)
+	dayOther := make(map[string]int64, 32)
+	dayPeak := make(map[string]int64, 32)
+	nodePeriodBytes := make(map[uint]int64, len(nodes))
+	nodePeriodProxy := make(map[uint]int64, len(nodes))
+	nodePeriodChain := make(map[uint]int64, len(nodes))
+	nodePeriodOther := make(map[uint]int64, len(nodes))
 	var periodUsedBytes, periodProxyBytes, periodChainBytes, periodOtherBytes int64
 	for _, nd := range nodeDaily {
+		if nd.StatDate < d30Start {
+			continue
+		}
 		bytesVal := effectiveNICBytes(nd)
 		otherVal := bytesVal - nd.ProxyTotalBytes - nd.ChainTotalBytes
 		if otherVal < 0 {
@@ -325,8 +335,8 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		topNodes = topNodes[:8]
 	}
 
-	// Server status with cycle-elapsed tick & cycle-accurate quota ratio.
-	cycleTraffic := hub.QueryNodesCycleTraffic(ctx, a.store, nodes, now)
+	// Server status with cycle-elapsed tick & cycle-accurate quota ratio (reuses single nodeDaily query).
+	cycleTraffic := hub.ComputeNodesCycleTrafficFromRows(nodes, nodeDaily, now)
 	var limitedQuotaSum, limitedUsedSum int64
 	serverStatuses := make([]map[string]any, 0, len(nodes))
 	serverDest := make([]map[string]any, 0, len(nodes))
@@ -464,7 +474,7 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 		dau30 = append(dau30, map[string]any{"date": dt, "count": len(dauSets[dt])})
 	}
 
-	liveMap, _ := a.hub.LiveSnapshot()
+	liveMap, _ := a.hub.LiveSummarySnapshot(false)
 	liveByUser := map[uint]struct {
 		up, down   int64
 		conns, ips int
@@ -694,7 +704,7 @@ func (a *AnalyticsHandler) HandleServersAnalytics(w http.ResponseWriter, r *http
 	cycleTraffic := hub.QueryNodesCycleTraffic(ctx, a.store, nodes, now)
 	fxRates := hub.LoadFXRates(ctx, a.store)
 
-	liveMap, _ := a.hub.LiveSnapshot()
+	liveMap, _ := a.hub.LiveSummarySnapshot(false)
 	var onlineCount, totalConns, tightCount int
 	var totalUp, totalDown, totalUsed int64
 	var thisMonthDueCNY, nextMonthDueCNY float64

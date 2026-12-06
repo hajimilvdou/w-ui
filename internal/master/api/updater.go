@@ -153,8 +153,8 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 
 		var nodes []store.Node
 		const defaultUpdateRepo = "hajimilvdou/w-ui"
-		_ = st.DB().WithContext(ctx).Order("id asc").Find(&nodes).Error
-		liveMap, _ := h.LiveSnapshot()
+		_ = st.ReadDB().WithContext(ctx).Order("id asc").Find(&nodes).Error
+		liveMap, _ := h.LiveSummarySnapshot(false)
 		agents := make([]map[string]any, 0, len(nodes))
 		for _, n := range nodes {
 			stLive := liveMap[n.ID]
@@ -450,8 +450,8 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			targetIDs = req.NodeIDs
 
 			var nodes []store.Node
-			_ = st.DB().WithContext(ctx).Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error
-			liveMap, _ := h.LiveSnapshot()
+			_ = st.ReadDB().WithContext(ctx).Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error
+			liveMap, _ := h.LiveSummarySnapshot(false)
 			idFilter := make(map[uint]bool, len(targetIDs))
 			for _, id := range targetIDs {
 				idFilter[id] = true

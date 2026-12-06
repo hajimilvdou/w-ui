@@ -119,7 +119,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 
 			// Aggregate live speed, active conns, and online IPs for this user across all online nodes.
-			liveMap, _ := h.LiveSnapshot()
+			liveMap, _ := h.LiveSummarySnapshot(false)
 			var upBps, downBps int64
 			var activeConns, onlineIPs int
 			for _, ns := range liveMap {

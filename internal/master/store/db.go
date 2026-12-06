@@ -108,19 +108,19 @@ func openSQLiteHandles(dbPath string) (writeDB, readDB *gorm.DB, err error) {
 		lowRAM = true
 	}
 	writerCacheKB := -4000
-	readerCacheKB := -2000
-	readMaxConns := 4
+	readerCacheKB := -4000
+	readMaxConns := 2
 	readIdleConns := 2
 	if lowRAM {
 		writerCacheKB = -2000
-		readerCacheKB = -1000
-		readMaxConns = 2
+		readerCacheKB = -2000
+		readMaxConns = 1
 		readIdleConns = 1
 	}
 
 	dsn := dbPath
 	if dbPath != ":memory:" {
-		dsn = fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(%d)", dbPath, writerCacheKB)
+		dsn = fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(%d)", dbPath, writerCacheKB)
 	}
 
 	wdb, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
@@ -146,6 +146,7 @@ func openSQLiteHandles(dbPath string) (writeDB, readDB *gorm.DB, err error) {
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA synchronous = NORMAL;",
+		"PRAGMA temp_store = MEMORY;",
 	}
 	if dbPath != ":memory:" {
 		pragmas = append([]string{"PRAGMA journal_mode = WAL;"}, pragmas...)
@@ -161,7 +162,7 @@ func openSQLiteHandles(dbPath string) (writeDB, readDB *gorm.DB, err error) {
 	// probe history/SLA/analytics reads never queue behind periodic telemetry writes.
 	rdb := wdb
 	if dbPath != ":memory:" {
-		readDSN := fmt.Sprintf("%s?_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=cache_size(%d)", dbPath, readerCacheKB)
+		readDSN := fmt.Sprintf("%s?_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(%d)", dbPath, readerCacheKB)
 		if openedRead, rerr := gorm.Open(sqlite.Open(readDSN), &gorm.Config{
 			Logger:                 logger.Default.LogMode(logger.Silent),
 			SkipDefaultTransaction: true,
@@ -579,6 +580,7 @@ func (s *Store) migrateAndSeedLocked() error {
 	_ = s.db.Exec("DROP INDEX IF EXISTS idx_latency_node_time;").Error
 	_ = s.db.Exec("DROP INDEX IF EXISTS idx_latency_node_target_time;").Error
 	_ = s.db.Exec("DROP INDEX IF EXISTS idx_node_latency_logs_target_id;").Error
+	_ = s.db.Exec("PRAGMA optimize;").Error
 
 	// Seed default settings once without overwriting existing values.
 	adminRand, err := protocol.GenerateSecureToken(6)

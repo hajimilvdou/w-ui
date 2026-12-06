@@ -23,7 +23,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Get("/api/users", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.User
 		_ = st.ReadDB().WithContext(r.Context()).Preload("Plan").Order("id asc").Find(&list).Error
-		liveMap, _ := h.LiveSnapshot()
+		liveMap, _ := h.LiveSummarySnapshot(false)
 		userPath := st.GetSetting(r.Context(), store.SettingUserPath, "")
 		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
 

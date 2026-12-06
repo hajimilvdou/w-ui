@@ -179,6 +179,57 @@ func QueryNodesCycleTraffic(ctx context.Context, st *store.Store, nodes []store.
 	return out
 }
 
+// ComputeNodesCycleTrafficFromRows computes cycle-accurate traffic totals from already-fetched
+// NodeTrafficDaily rows (covering each node's QuotaResetDay cycle start), avoiding redundant SQLite queries.
+func ComputeNodesCycleTrafficFromRows(nodes []store.Node, dailyRows []store.NodeTrafficDaily, now time.Time) map[uint]NodeCycleTraffic {
+	out := make(map[uint]NodeCycleTraffic, len(nodes))
+	if len(nodes) == 0 {
+		return out
+	}
+
+	startByNode := make(map[uint]string, len(nodes))
+	for _, n := range nodes {
+		startByNode[n.ID] = TrafficCycleStartDate(now, n.QuotaResetDay)
+	}
+
+	type rawAcc struct {
+		total, rx, tx int64
+	}
+	accByNode := make(map[uint]*rawAcc, len(nodes))
+	for _, r := range dailyRows {
+		sd, ok := startByNode[r.NodeID]
+		if !ok || r.StatDate < sd {
+			continue
+		}
+		a := accByNode[r.NodeID]
+		if a == nil {
+			a = &rawAcc{}
+			accByNode[r.NodeID] = a
+		}
+		a.total += r.NICTotalBytes
+		a.rx += r.NICRxBytes
+		a.tx += r.NICTxBytes
+	}
+
+	for _, n := range nodes {
+		var rt, rrx, rtx int64
+		if a := accByNode[n.ID]; a != nil {
+			rt, rrx, rtx = a.total, a.rx, a.tx
+		}
+		used, rx, tx := ComputeMonthlyNodeTraffic(n, rt, rrx, rtx)
+		out[n.ID] = NodeCycleTraffic{
+			CycleStartDate: startByNode[n.ID],
+			RawTotal:       rt,
+			RawRx:          rrx,
+			RawTx:          rtx,
+			Used:           used,
+			Rx:             rx,
+			Tx:             tx,
+		}
+	}
+	return out
+}
+
 // CycleDurationSpec returns (months, nominalDays) for any supported billing cycle.
 func CycleDurationSpec(cycle string) (months int, days float64) {
 	switch strings.ToLower(strings.TrimSpace(cycle)) {
