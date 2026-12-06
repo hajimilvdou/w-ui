@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="4" x2="116" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="48%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#070B14"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(86 38) rotate(132) scale(64 46)">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="64" y1="4" x2="64" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="14" y1="4" x2="114" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.52"/>
+    </linearGradient>
+    <linearGradient id="ribbon-right" x1="58" y1="94" x2="104" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="48%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#5EEAD4"/>
+    </linearGradient>
+    <linearGradient id="ribbon-left" x1="24" y1="34" x2="70" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+    <mask id="weave-cut">
+      <rect width="128" height="128" fill="#FFFFFF"/>
+      <path d="M58 66L69.2 37.6" stroke="#000000" stroke-width="23.2" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#bg)"/>
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#glow)"/>
+  <rect x="4.8" y="4.8" width="118.4" height="118.4" rx="29.2" fill="url(#sheen)"/>
+  <rect x="4" y="4" width="120" height="120" rx="30" stroke="url(#rim)" stroke-width="3.2"/>
+  <path d="M58.8 37.6L82.8 92.4L103.6 37.6" stroke="url(#ribbon-right)" stroke-width="15.2" stroke-linecap="round" stroke-linejoin="round" mask="url(#weave-cut)"/>
+  <path d="M24.4 37.6L45.2 92.4L69.2 37.6" stroke="url(#ribbon-left)" stroke-width="15.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

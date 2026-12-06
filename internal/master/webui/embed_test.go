@@ -84,3 +84,59 @@ func TestAdminHandlerGzipAndImmutableCache(t *testing.T) {
 		t.Fatalf("plain len %d != gunzipped len %d", recPlain.Body.Len(), len(rawJS))
 	}
 }
+
+func TestFaviconsAndCamouflageIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+		title   string
+	}{
+		{"admin", AdminHandler(), "<title>W-UI</title>"},
+		{"user", UserHandler(), "<title>个人订阅中心</title>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tc.handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s / returned %d", tc.name, rec.Code)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, tc.title) {
+				t.Fatalf("%s index.html missing expected title %q", tc.name, tc.title)
+			}
+			if !strings.Contains(body, `rel="icon"`) || !strings.Contains(body, `data:image/svg+xml,`) {
+				t.Fatalf("%s index.html missing inline SVG favicon", tc.name)
+			}
+			if !strings.Contains(body, `rel="apple-touch-icon"`) {
+				t.Fatalf("%s index.html missing apple-touch-icon link", tc.name)
+			}
+
+			recIcon := httptest.NewRecorder()
+			tc.handler.ServeHTTP(recIcon, httptest.NewRequest(http.MethodGet, "/apple-touch-icon.png", nil))
+			if recIcon.Code != http.StatusOK {
+				t.Fatalf("%s /apple-touch-icon.png returned %d", tc.name, recIcon.Code)
+			}
+			if !strings.Contains(recIcon.Header().Get("Content-Type"), "image/png") {
+				t.Fatalf("%s /apple-touch-icon.png content-type=%q, want image/png", tc.name, recIcon.Header().Get("Content-Type"))
+			}
+			if recIcon.Body.Len() < 1000 {
+				t.Fatalf("%s /apple-touch-icon.png unexpectedly small: %d bytes", tc.name, recIcon.Body.Len())
+			}
+		})
+	}
+
+	// Public probe bundle must remain strictly neutral (zero W-UI branding leak).
+	recProbe := httptest.NewRecorder()
+	ProbeHandler().ServeHTTP(recProbe, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recProbe.Code != http.StatusOK {
+		t.Fatalf("probe / returned %d", recProbe.Code)
+	}
+	probeHTML := recProbe.Body.String()
+	if !strings.Contains(probeHTML, "<title>Server Monitor</title>") {
+		t.Fatalf("probe index.html missing neutral title")
+	}
+	if strings.Contains(strings.ToLower(probeHTML), "w-ui") {
+		t.Fatalf("probe index.html leaked W-UI branding")
+	}
+}
+

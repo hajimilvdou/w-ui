@@ -1,5 +1,9 @@
 <div align="center">
 
+<p>
+  <img src="./assets/logo.svg" width="96" height="96" alt="W-UI" />
+</p>
+
 <h1>W-UI</h1>
 
 <p><strong>轻量级多协议代理管理与自适应内核拥塞控制面板（可选探针模块化架构）</strong></p>
