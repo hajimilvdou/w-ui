@@ -136,7 +136,7 @@ func QueryNodesCycleTraffic(ctx context.Context, st *store.Store, nodes []store.
 		Tx       int64
 	}
 	var rows []dailyRow
-	_ = st.DB().WithContext(ctx).
+	_ = st.ReadDB().WithContext(ctx).
 		Model(&store.NodeTrafficDaily{}).
 		Select("node_id, stat_date, nic_total_bytes as total, nic_rx_bytes as rx, nic_tx_bytes as tx").
 		Where("node_id IN ? AND stat_date >= ?", nodeIDs, earliestStart).

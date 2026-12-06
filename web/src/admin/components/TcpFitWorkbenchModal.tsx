@@ -347,7 +347,10 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
     setLoading(true)
     refreshStatus(true)
     return () => {
-      if (pollTimerRef.current) window.clearInterval(pollTimerRef.current)
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current)
+        pollTimerRef.current = null
+      }
     }
   }, [node.id])
 
@@ -367,20 +370,19 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
   }, [siblingNodes, peerNodeId])
 
   useEffect(() => {
-    if (pollTimerRef.current) {
-      window.clearInterval(pollTimerRef.current)
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current)
       pollTimerRef.current = null
     }
     if (!task || task.status !== 'running') return
-    pollTimerRef.current = window.setInterval(async () => {
+    let active = true
+    const poll = async () => {
+      if (!active) return
       try {
         const next: TaskState = await sendNodeCmd('tcpfit_task_status', {})
+        if (!active) return
         setTask(next)
         if (next && next.status !== 'running') {
-          if (pollTimerRef.current) {
-            window.clearInterval(pollTimerRef.current)
-            pollTimerRef.current = null
-          }
           if (next.status === 'done') {
             notify(next.summary || 'TCPFit 任务已完成')
             if (next.recommended_shape_mbit && next.recommended_shape_mbit > 0) {
@@ -393,15 +395,24 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
           }
           refreshStatus(false)
           onUpdated?.()
+          return
         }
       } catch {
         // retry next tick
       }
-    }, 1200)
-    return () => {
-      if (pollTimerRef.current) window.clearInterval(pollTimerRef.current)
+      if (active) {
+        pollTimerRef.current = window.setTimeout(poll, 1200)
+      }
     }
-  }, [task?.status, task?.task_id])
+    pollTimerRef.current = window.setTimeout(poll, 1200)
+    return () => {
+      active = false
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current)
+        pollTimerRef.current = null
+      }
+    }
+  }, [task?.status, task?.task_id, node.id])
 
   const preview = useMemo(
     () => calcPreview(role, Number(bwInput) || 1000, Number(rttInput) || 150, status?.profile?.ram_mb || 1024),

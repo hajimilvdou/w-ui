@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"gorm.io/gorm"
 
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
@@ -24,15 +25,27 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- Servers / Nodes (服务管理) ----
 	pr.Get("/api/nodes", func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
+		rdb := st.ReadDB().WithContext(r.Context())
 		var nodes []store.Node
-		_ = st.DB().WithContext(r.Context()).Order("sort_order asc, id asc").Find(&nodes).Error
+		_ = rdb.Order("sort_order asc, id asc").Find(&nodes).Error
+
+		type inbCountRow struct {
+			NodeID uint  `gorm:"column:node_id"`
+			Cnt    int64 `gorm:"column:cnt"`
+		}
+		var inbCountRows []inbCountRow
+		_ = rdb.Model(&store.Inbound{}).Select("node_id, COUNT(*) AS cnt").Group("node_id").Scan(&inbCountRows).Error
+		inbCounts := make(map[uint]int64, len(inbCountRows))
+		for _, row := range inbCountRows {
+			inbCounts[row.NodeID] = row.Cnt
+		}
+
 		liveMap, _ := h.LiveSnapshot()
 		cycleTraffic := hub.QueryNodesCycleTraffic(r.Context(), st, nodes, now)
 		fxRates := hub.LoadFXRates(r.Context(), st)
 		out := make([]map[string]any, 0, len(nodes))
 		for _, n := range nodes {
-			var inbCnt int64
-			st.DB().Model(&store.Inbound{}).Where("node_id = ?", n.ID).Count(&inbCnt)
+			inbCnt := inbCounts[n.ID]
 			lv := liveMap[n.ID]
 			online := lv != nil && lv.Online
 			var upBps, downBps int64
@@ -130,9 +143,14 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "ids required")
 			return
 		}
-		for idx, nid := range req.IDs {
-			_ = st.DB().WithContext(r.Context()).Model(&store.Node{}).Where("id = ?", nid).Update("sort_order", idx+1).Error
-		}
+		_ = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			for idx, nid := range req.IDs {
+				if err := tx.Model(&store.Node{}).Where("id = ?", nid).Update("sort_order", idx+1).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 		if h != nil {
 			go h.BroadcastProbeRefresh(context.Background())
 		}

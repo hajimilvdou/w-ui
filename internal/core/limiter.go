@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,9 +25,16 @@ var (
 	ErrUserBlocked          = errors.New("user is disabled, expired, or over traffic quota")
 	ErrMaxConnectionsExceed = errors.New("user max concurrent connections exceeded")
 	ErrMaxOnlineIPsExceed   = errors.New("user max online device IPs exceeded")
+
+	closedSessionChan = func() chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}()
 )
 
 // SessionHandle represents one admitted proxied connection (either a net.Conn or an Xray transport.Link).
+// It directly implements context.Context to avoid allocating a separate cancelCtx per connection.
 type SessionHandle struct {
 	enforcer  *PolicyEnforcer
 	state     *userState
@@ -37,26 +45,51 @@ type SessionHandle struct {
 	seq       uint64
 	counter   *InboundUserCounter
 
-	ctx     context.Context
-	cancel  context.CancelFunc
 	onClose func()
 	closed  atomic.Bool
 	evicted atomic.Bool
 
 	cleanupMu sync.Mutex
+	done      chan struct{}
 	cleanups  []func()
 	cleanedUp bool
 }
 
 // Context is cancelled immediately if the user gets blocked/disabled or the session closes.
-func (h *SessionHandle) Context() context.Context { return h.ctx }
+func (h *SessionHandle) Context() context.Context { return h }
+
+func (h *SessionHandle) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (h *SessionHandle) Value(any) any               { return nil }
+
+func (h *SessionHandle) Err() error {
+	if h.closed.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (h *SessionHandle) Done() <-chan struct{} {
+	h.cleanupMu.Lock()
+	defer h.cleanupMu.Unlock()
+	if h.cleanedUp {
+		return closedSessionChan
+	}
+	if h.done == nil {
+		h.done = make(chan struct{})
+	}
+	return h.done
+}
 
 // WaitUp enforces shared per-user uplink token-bucket pacing (smooth throttling without dropping).
 func (h *SessionHandle) WaitUp(n int) error {
 	if h.state == nil {
 		return nil
 	}
-	return waitChunked(h.ctx, h.state.upLimiter.Load(), n)
+	lim := h.state.upLimiter.Load()
+	if lim == nil || n <= 0 {
+		return nil
+	}
+	return waitChunked(h, lim, n)
 }
 
 // WaitDown enforces shared per-user downlink token-bucket pacing (smooth throttling without dropping).
@@ -64,32 +97,24 @@ func (h *SessionHandle) WaitDown(n int) error {
 	if h.state == nil {
 		return nil
 	}
-	return waitChunked(h.ctx, h.state.downLimiter.Load(), n)
+	lim := h.state.downLimiter.Load()
+	if lim == nil || n <= 0 {
+		return nil
+	}
+	return waitChunked(h, lim, n)
 }
 
-// RecordUp atomically adds n uplink bytes to user counter and node-level L2 proxy or chain counter.
+// RecordUp atomically adds n uplink bytes to user counter (which also feeds node-level proxy/chain totals).
 func (h *SessionHandle) RecordUp(n int64) {
-	if n <= 0 {
-		return
-	}
-	h.counter.AddUp(n)
-	if h.isChain {
-		h.enforcer.tracker.AddChainBytes(n)
-	} else {
-		h.enforcer.tracker.AddProxyBytes(n)
+	if n > 0 {
+		h.counter.AddUp(n)
 	}
 }
 
-// RecordDown atomically adds n downlink bytes to user counter and node-level L2 proxy or chain counter.
+// RecordDown atomically adds n downlink bytes to user counter (which also feeds node-level proxy/chain totals).
 func (h *SessionHandle) RecordDown(n int64) {
-	if n <= 0 {
-		return
-	}
-	h.counter.AddDown(n)
-	if h.isChain {
-		h.enforcer.tracker.AddChainBytes(n)
-	} else {
-		h.enforcer.tracker.AddProxyBytes(n)
+	if n > 0 {
+		h.counter.AddDown(n)
 	}
 }
 
@@ -113,14 +138,18 @@ func (h *SessionHandle) finish(invokeOnClose bool) {
 	if !h.closed.CompareAndSwap(false, true) {
 		return
 	}
-	h.cancel()
-	h.enforcer.releaseSession(h)
 
 	h.cleanupMu.Lock()
 	h.cleanedUp = true
+	if h.done != nil {
+		close(h.done)
+	}
 	fns := h.cleanups
 	h.cleanups = nil
 	h.cleanupMu.Unlock()
+
+	h.enforcer.releaseSession(h)
+
 	for _, fn := range fns {
 		fn()
 	}
@@ -140,13 +169,22 @@ func (h *SessionHandle) Release() {
 	h.finish(false)
 }
 
+type cachedCounterKey struct {
+	inboundID uint
+	isChain   bool
+}
+
 type userState struct {
+	mu          sync.Mutex // Lock ordering: ALWAYS acquire PolicyEnforcer.mu before userState.mu.
 	policy      protocol.UserPolicy
+	quotaRem    atomic.Int64
 	upLimiter   atomic.Pointer[rate.Limiter]
 	downLimiter atomic.Pointer[rate.Limiter]
 	sessions    map[*SessionHandle]struct{}
 	ipActive    map[string]int       // clientIP -> count of currently open connections
 	ipLastSeen  map[string]time.Time // clientIP -> last activity timestamp (60s window)
+	counters    map[cachedCounterKey]*InboundUserCounter
+	lastPrune   time.Time
 }
 
 func (st *userState) applySpeedLimit(prevKbps, nextKbps int, isNew bool) {
@@ -195,7 +233,9 @@ func (e *PolicyEnforcer) UpdateQuotaRemaining(rem map[uint]int64) {
 		if !ok || st == nil {
 			continue
 		}
+		st.mu.Lock()
 		st.policy.QuotaRemainingBytes = val
+		st.quotaRem.Store(val)
 		if val < 0 {
 			st.policy.Enabled = false
 			if st.policy.UUID != "" {
@@ -205,6 +245,7 @@ func (e *PolicyEnforcer) UpdateQuotaRemaining(rem map[uint]int64) {
 				toClose = append(toClose, sh)
 			}
 		}
+		st.mu.Unlock()
 	}
 	e.mu.Unlock()
 	for _, sh := range toClose {
@@ -226,7 +267,7 @@ func (e *PolicyEnforcer) ShouldFlushQuotaEarly() bool {
 	defer e.mu.RUnlock()
 	for uid, used := range pending {
 		if st, ok := e.usersByID[uid]; ok && st != nil {
-			rem := st.policy.QuotaRemainingBytes
+			rem := st.quotaRem.Load()
 			if rem != 0 && used >= rem {
 				return true
 			}
@@ -258,7 +299,9 @@ func (e *PolicyEnforcer) SyncUsers(users []protocol.UserPolicy, blockedUUIDs []s
 				ipLastSeen: make(map[string]time.Time),
 			}
 			e.usersByID[u.UserID] = st
-		} else {
+		}
+		st.mu.Lock()
+		if ok {
 			prevKbps = st.policy.SpeedLimitKbps
 			if st.policy.UUID != "" && st.policy.UUID != u.UUID {
 				delete(e.userIDByUUID, st.policy.UUID)
@@ -267,6 +310,7 @@ func (e *PolicyEnforcer) SyncUsers(users []protocol.UserPolicy, blockedUUIDs []s
 		}
 		e.userIDByUUID[u.UUID] = u.UserID
 		st.policy = u
+		st.quotaRem.Store(u.QuotaRemainingBytes)
 		st.applySpeedLimit(prevKbps, u.SpeedLimitKbps, !ok)
 
 		_, isBlocked := e.blockedUUIDs[u.UUID]
@@ -275,15 +319,19 @@ func (e *PolicyEnforcer) SyncUsers(users []protocol.UserPolicy, blockedUUIDs []s
 				toClose = append(toClose, sh)
 			}
 		}
+		st.mu.Unlock()
 	}
 
 	// Disconnect users removed from authoritative set.
 	for uid, st := range e.usersByID {
 		if _, keep := seen[uid]; !keep {
+			st.mu.Lock()
 			for sh := range st.sessions {
 				toClose = append(toClose, sh)
 			}
-			delete(e.userIDByUUID, st.policy.UUID)
+			oldUUID := st.policy.UUID
+			st.mu.Unlock()
+			delete(e.userIDByUUID, oldUUID)
 			delete(e.usersByID, uid)
 		}
 	}
@@ -308,7 +356,9 @@ func (e *PolicyEnforcer) UpsertUser(u protocol.UserPolicy) {
 			ipLastSeen: make(map[string]time.Time),
 		}
 		e.usersByID[u.UserID] = st
-	} else {
+	}
+	st.mu.Lock()
+	if ok {
 		prevKbps = st.policy.SpeedLimitKbps
 		if st.policy.UUID != "" && st.policy.UUID != u.UUID {
 			delete(e.userIDByUUID, st.policy.UUID)
@@ -317,6 +367,7 @@ func (e *PolicyEnforcer) UpsertUser(u protocol.UserPolicy) {
 	}
 	e.userIDByUUID[u.UUID] = u.UserID
 	st.policy = u
+	st.quotaRem.Store(u.QuotaRemainingBytes)
 	st.applySpeedLimit(prevKbps, u.SpeedLimitKbps, !ok)
 	if u.Enabled {
 		delete(e.blockedUUIDs, u.UUID)
@@ -331,6 +382,7 @@ func (e *PolicyEnforcer) UpsertUser(u protocol.UserPolicy) {
 			toClose = append(toClose, sh)
 		}
 	}
+	st.mu.Unlock()
 	e.mu.Unlock()
 
 	for _, sh := range toClose {
@@ -343,14 +395,42 @@ func (e *PolicyEnforcer) RemoveUser(userID uint) (uuid string) {
 	var toClose []*SessionHandle
 	e.mu.Lock()
 	if st, ok := e.usersByID[userID]; ok {
+		st.mu.Lock()
 		uuid = st.policy.UUID
 		for sh := range st.sessions {
 			toClose = append(toClose, sh)
 		}
+		st.mu.Unlock()
 		delete(e.userIDByUUID, uuid)
 		delete(e.usersByID, userID)
 	}
 	e.mu.Unlock()
+
+	for _, sh := range toClose {
+		sh.Close()
+	}
+	return uuid
+}
+
+// KickUserInbounds terminates only a user's active sessions belonging to inboundIDs,
+// keeping the user active and leaving sessions on other allowed inbounds undisturbed.
+func (e *PolicyEnforcer) KickUserInbounds(userID uint, inboundIDs map[uint]struct{}) (uuid string) {
+	if len(inboundIDs) == 0 {
+		return ""
+	}
+	var toClose []*SessionHandle
+	e.mu.RLock()
+	if st, ok := e.usersByID[userID]; ok && st != nil {
+		st.mu.Lock()
+		uuid = st.policy.UUID
+		for sh := range st.sessions {
+			if _, match := inboundIDs[sh.inboundID]; match {
+				toClose = append(toClose, sh)
+			}
+		}
+		st.mu.Unlock()
+	}
+	e.mu.RUnlock()
 
 	for _, sh := range toClose {
 		sh.Close()
@@ -367,9 +447,11 @@ func (e *PolicyEnforcer) SetBlockedUUIDs(blockedUUIDs []string) {
 		e.blockedUUIDs[uuid] = struct{}{}
 		if uid, ok := e.userIDByUUID[uuid]; ok {
 			if st, exists := e.usersByID[uid]; exists {
+				st.mu.Lock()
 				for sh := range st.sessions {
 					toClose = append(toClose, sh)
 				}
+				st.mu.Unlock()
 			}
 		}
 	}
@@ -387,25 +469,42 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 	now := e.nowFn()
 	var toKick []*SessionHandle
 
-	e.mu.Lock()
+	// Hold e.mu.RLock so concurrent sessions across different users run completely in parallel,
+	// while still preventing concurrent policy mutations (e.mu.Lock) from racing on st.
+	e.mu.RLock()
 	if _, blocked := e.blockedUUIDs[userUUID]; blocked {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return nil, ErrUserBlocked
 	}
 	uid, ok := e.userIDByUUID[userUUID]
 	if !ok {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return nil, ErrUserBlocked
 	}
 	st := e.usersByID[uid]
-	if st == nil || !st.policy.Enabled {
-		e.mu.Unlock()
+	if st == nil {
+		e.mu.RUnlock()
 		return nil, ErrUserBlocked
 	}
 
-	// 1. Prune expired IPs (> 60s idle with zero active connections).
-	pruneExpiredIPs(st, now)
+	st.mu.Lock()
+	if !st.policy.Enabled {
+		st.mu.Unlock()
+		e.mu.RUnlock()
+		return nil, ErrUserBlocked
+	}
 
+	ck := cachedCounterKey{inboundID: inboundID, isChain: isChain}
+	counter := st.counters[ck]
+	if counter == nil {
+		counter = e.tracker.CounterFor(uid, inboundID, isChain)
+		if st.counters == nil {
+			st.counters = make(map[cachedCounterKey]*InboundUserCounter, 2)
+		}
+		st.counters[ck] = counter
+	}
+
+	// 1. Lazily prune expired IPs only when needed for IP quota check or periodic map hygiene.
 	action := st.policy.OverLimitAction
 	if action == "" {
 		action = "reject_new"
@@ -428,7 +527,8 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 				toKick = append(toKick, oldest)
 			}
 		default: // reject_new
-			e.mu.Unlock()
+			st.mu.Unlock()
+			e.mu.RUnlock()
 			return nil, ErrMaxConnectionsExceed
 		}
 	}
@@ -436,6 +536,9 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 	// 3. Check 60-second online device IP limit.
 	if ip != "" && st.policy.MaxOnlineIPs > 0 {
 		_, knownIP := st.ipLastSeen[ip]
+		if !knownIP && len(st.ipLastSeen) >= st.policy.MaxOnlineIPs {
+			pruneExpiredIPs(st, now)
+		}
 		if !knownIP && len(st.ipLastSeen) >= st.policy.MaxOnlineIPs {
 			switch action {
 			case "warn_only":
@@ -470,10 +573,13 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 					}
 				}
 			default: // reject_new
-				e.mu.Unlock()
+				st.mu.Unlock()
+				e.mu.RUnlock()
 				return nil, ErrMaxOnlineIPsExceed
 			}
 		}
+	} else if len(st.ipLastSeen) > 32 && now.Sub(st.lastPrune) >= IPWindowDuration {
+		pruneExpiredIPs(st, now)
 	}
 
 	sh := &SessionHandle{
@@ -484,17 +590,17 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 		clientIP:  ip,
 		isChain:   isChain,
 		seq:       e.seqGen.Add(1),
-		counter:   e.tracker.Counter(uid, inboundID),
+		counter:   counter,
 		onClose:   onClose,
 	}
-	sh.ctx, sh.cancel = context.WithCancel(context.Background())
 
 	st.sessions[sh] = struct{}{}
 	if ip != "" {
 		st.ipActive[ip]++
 		st.ipLastSeen[ip] = now
 	}
-	e.mu.Unlock()
+	st.mu.Unlock()
+	e.mu.RUnlock()
 
 	for _, old := range toKick {
 		old.Close()
@@ -518,14 +624,17 @@ func (e *PolicyEnforcer) WrapConn(raw net.Conn, userUUID string, inboundID uint,
 // ActiveSummary returns live node-wide active connections, online user count, and per-user counts.
 func (e *PolicyEnforcer) ActiveSummary() (totalConns int, onlineUsers int, perUser map[uint][2]int) {
 	now := e.nowFn()
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 
 	perUser = make(map[uint][2]int, len(e.usersByID))
 	for uid, st := range e.usersByID {
+		st.mu.Lock()
 		pruneExpiredIPs(st, now)
 		c := len(st.sessions)
 		ips := len(st.ipLastSeen)
+		st.mu.Unlock()
+
 		totalConns += c
 		if uid == 0 {
 			continue
@@ -540,20 +649,22 @@ func (e *PolicyEnforcer) ActiveSummary() (totalConns int, onlineUsers int, perUs
 
 func (e *PolicyEnforcer) releaseSession(sh *SessionHandle) {
 	now := e.nowFn()
-	e.mu.Lock()
-	if st, ok := e.usersByID[sh.userID]; ok {
-		delete(st.sessions, sh)
-		if sh.clientIP != "" && !sh.evicted.Load() {
-			if cnt := st.ipActive[sh.clientIP]; cnt <= 1 {
-				delete(st.ipActive, sh.clientIP)
-			} else {
-				st.ipActive[sh.clientIP] = cnt - 1
-			}
-			// Keep IP in the 60s window until IPWindowDuration after last activity.
-			st.ipLastSeen[sh.clientIP] = now
-		}
+	st := sh.state
+	if st == nil {
+		return
 	}
-	e.mu.Unlock()
+	st.mu.Lock()
+	delete(st.sessions, sh)
+	if sh.clientIP != "" && !sh.evicted.Load() {
+		if cnt := st.ipActive[sh.clientIP]; cnt <= 1 {
+			delete(st.ipActive, sh.clientIP)
+		} else {
+			st.ipActive[sh.clientIP] = cnt - 1
+		}
+		// Keep IP in the 60s window until IPWindowDuration after last activity.
+		st.ipLastSeen[sh.clientIP] = now
+	}
+	st.mu.Unlock()
 }
 
 // MeteredConn wraps a proxied net.Conn with per-user rate limiting and lock-free byte accounting.
@@ -633,18 +744,37 @@ func pruneExpiredIPs(st *userState, now time.Time) {
 			delete(st.ipLastSeen, ip)
 		}
 	}
+	st.lastPrune = now
 }
 
 func normalizeIP(addr string) string {
 	if addr == "" {
 		return ""
 	}
-	host := addr
+	// Zero-allocation fast path for canonical IPv4 "a.b.c.d:port" or bare IPv4.
+	if ap, err := netip.ParseAddrPort(addr); err == nil {
+		a := ap.Addr()
+		if a.Is4() {
+			if colon := strings.LastIndexByte(addr, ':'); colon > 0 {
+				return addr[:colon]
+			}
+		}
+		return a.Unmap().String()
+	}
+	if a, err := netip.ParseAddr(addr); err == nil {
+		if a.Is4() {
+			return addr
+		}
+		return a.Unmap().String()
+	}
 	if h, _, err := net.SplitHostPort(addr); err == nil {
-		host = h
+		if a, err := netip.ParseAddr(h); err == nil {
+			if a.Is4() {
+				return h
+			}
+			return a.Unmap().String()
+		}
+		return h
 	}
-	if parsed, err := netip.ParseAddr(host); err == nil {
-		return parsed.Unmap().String()
-	}
-	return host
+	return addr
 }

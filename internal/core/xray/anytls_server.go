@@ -172,6 +172,24 @@ func (m *anytlsManager) RemoveUser(tags []string, userUUID string) {
 	}
 }
 
+// SyncInboundUsers atomically replaces the full authorized UUID set for one AnyTLS inbound,
+// rebuilding singanytls.Service at most once only when the membership actually changed.
+func (m *anytlsManager) SyncInboundUsers(tag string, users []protocol.UserPolicy) {
+	m.mu.Lock()
+	inb := m.inbounds[tag]
+	m.mu.Unlock()
+	if inb == nil {
+		return
+	}
+	next := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		if u.Enabled && u.UUID != "" {
+			next[u.UUID] = struct{}{}
+		}
+	}
+	inb.SyncUsers(next)
+}
+
 func (m *anytlsManager) selectLocked(tags []string) []*anytlsInbound {
 	if len(tags) == 0 {
 		out := make([]*anytlsInbound, 0, len(m.inbounds))
@@ -325,9 +343,30 @@ func (a *anytlsInbound) RemoveUser(userUUID string) {
 		return
 	}
 	a.usersMu.Lock()
-	delete(a.users, userUUID)
-	_ = a.rebuildServiceLocked()
+	if _, exists := a.users[userUUID]; exists {
+		delete(a.users, userUUID)
+		_ = a.rebuildServiceLocked()
+	}
 	a.usersMu.Unlock()
+}
+
+func (a *anytlsInbound) SyncUsers(next map[string]struct{}) {
+	a.usersMu.Lock()
+	defer a.usersMu.Unlock()
+	if len(a.users) == len(next) {
+		same := true
+		for k := range next {
+			if _, ok := a.users[k]; !ok {
+				same = false
+				break
+			}
+		}
+		if same {
+			return
+		}
+	}
+	a.users = next
+	_ = a.rebuildServiceLocked()
 }
 
 func (a *anytlsInbound) Close() {
@@ -372,15 +411,40 @@ func (a *anytlsInbound) untrackConn(c net.Conn) {
 	a.connsMu.Unlock()
 }
 
+func acceptBackoffSleep(ctx context.Context, prev time.Duration) (time.Duration, bool) {
+	next := 5 * time.Millisecond
+	if prev > 0 {
+		next = prev * 2
+		if next > time.Second {
+			next = time.Second
+		}
+	}
+	timer := time.NewTimer(next)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return next, true
+	case <-ctx.Done():
+		return next, false
+	}
+}
+
 func (a *anytlsInbound) acceptLoop() {
+	var tempDelay time.Duration
 	for {
 		rawConn, err := a.listener.Accept()
 		if err != nil {
 			if a.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			var ok bool
+			tempDelay, ok = acceptBackoffSleep(a.ctx, tempDelay)
+			if !ok {
+				return
+			}
 			continue
 		}
+		tempDelay = 0
 		go a.serveConn(rawConn)
 	}
 }
@@ -395,6 +459,7 @@ func (a *anytlsInbound) serveConn(rawConn net.Conn) {
 		_ = rawConn.Close()
 	}()
 	if tc, ok := rawConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 		if a.brutalCtrl != nil && a.brutalSpec.Enabled {
@@ -540,12 +605,9 @@ func (a *anytlsInbound) handleUoT(dialCtx context.Context, stream net.Conn, lega
 						Port: int(dest.Port),
 					}
 				} else if dest.IsFqdn() {
-					resCtx, resCancel := context.WithTimeout(dialCtx, 3*time.Second)
-					ips, rerr := net.DefaultResolver.LookupIPAddr(resCtx, dest.Fqdn)
-					resCancel()
-					if rerr == nil && len(ips) > 0 && len(ips[0].IP) > 0 {
+					if ip := resolveUoTFQDN(dialCtx, dest.Fqdn, a.spec.ExitIPMode); len(ip) > 0 {
 						udpAddr = &net.UDPAddr{
-							IP:   ips[0].IP,
+							IP:   ip,
 							Port: int(dest.Port),
 						}
 					}
@@ -564,7 +626,9 @@ func (a *anytlsInbound) handleUoT(dialCtx context.Context, stream net.Conn, lega
 	// Xray UDP outbound -> UoT client
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 64*1024)
+		bufPtr := getRelayBuf(64 * 1024)
+		defer putRelayBuf(bufPtr, 64*1024)
+		buf := *bufPtr
 		for {
 			n, addr, err := pktConn.ReadFrom(buf)
 			if n > 0 && addr != nil {
@@ -598,6 +662,29 @@ func socksaddrToXrayDest(netType xnet.Network, addr M.Socksaddr) xnet.Destinatio
 	return xnet.Destination{}
 }
 
+var (
+	relayBufPool32K = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
+	relayBufPool64K = sync.Pool{New: func() any { b := make([]byte, 64*1024); return &b }}
+)
+
+func getRelayBuf(size int) *[]byte {
+	if size >= 64*1024 {
+		return relayBufPool64K.Get().(*[]byte)
+	}
+	return relayBufPool32K.Get().(*[]byte)
+}
+
+func putRelayBuf(p *[]byte, size int) {
+	if p == nil {
+		return
+	}
+	if size >= 64*1024 {
+		relayBufPool64K.Put(p)
+		return
+	}
+	relayBufPool32K.Put(p)
+}
+
 func relayBidirectional(a, b net.Conn) {
 	relayBidirectionalWithBuf(a, b, 32*1024)
 }
@@ -607,27 +694,29 @@ func relayBidirectionalWithBuf(a, b net.Conn, bufSize int) {
 		bufSize = 32 * 1024
 	}
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, bufSize)
-		_, _ = io.CopyBuffer(b, a, buf)
+		bp := getRelayBuf(bufSize)
+		defer putRelayBuf(bp, bufSize)
+		_, _ = io.CopyBuffer(b, a, (*bp)[:bufSize])
 		if cw, ok := b.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
+			_ = b.SetReadDeadline(time.Now().Add(10 * time.Second))
 		} else {
 			_ = b.SetReadDeadline(time.Now().Add(2 * time.Second))
 		}
 	}()
-	go func() {
-		defer wg.Done()
-		buf := make([]byte, bufSize)
-		_, _ = io.CopyBuffer(a, b, buf)
-		if cw, ok := a.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		} else {
-			_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
-		}
-	}()
+
+	bp := getRelayBuf(bufSize)
+	_, _ = io.CopyBuffer(a, b, (*bp)[:bufSize])
+	putRelayBuf(bp, bufSize)
+	if cw, ok := a.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		_ = a.SetReadDeadline(time.Now().Add(10 * time.Second))
+	} else {
+		_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
+	}
 	wg.Wait()
 }
 
@@ -704,6 +793,89 @@ func parseAnyTLSPaddingScheme(extra map[string]any) []byte {
 	return anytlsPadding.DefaultPaddingScheme
 }
 
+type uotDNSEntry struct {
+	ip        net.IP
+	expiresAt time.Time
+}
+
+var (
+	uotDNSMu    sync.RWMutex
+	uotDNSCache = make(map[string]uotDNSEntry)
+)
+
+func resolveUoTFQDN(ctx context.Context, fqdn string, exitMode protocol.IPStackMode) net.IP {
+	fqdn = strings.ToLower(strings.TrimSpace(fqdn))
+	if fqdn == "" {
+		return nil
+	}
+	cacheKey := string(exitMode) + "|" + fqdn
+	now := time.Now()
+	uotDNSMu.RLock()
+	if ent, ok := uotDNSCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+		uotDNSMu.RUnlock()
+		return ent.ip
+	}
+	uotDNSMu.RUnlock()
+
+	resCtx, resCancel := context.WithTimeout(ctx, 3*time.Second)
+	ips, err := net.DefaultResolver.LookupIPAddr(resCtx, fqdn)
+	resCancel()
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+
+	var v4, v6 net.IP
+	for _, ia := range ips {
+		if len(ia.IP) == 0 {
+			continue
+		}
+		if ip4 := ia.IP.To4(); ip4 != nil {
+			if v4 == nil {
+				v4 = ip4
+			}
+		} else if v6 == nil {
+			v6 = ia.IP
+		}
+	}
+	var chosen net.IP
+	switch exitMode {
+	case protocol.IPModeV4Only:
+		chosen = v4
+	case protocol.IPModeV6Only:
+		chosen = v6
+	case protocol.IPModeDualPreferV6:
+		if v6 != nil {
+			chosen = v6
+		} else {
+			chosen = v4
+		}
+	default:
+		if v4 != nil {
+			chosen = v4
+		} else {
+			chosen = v6
+		}
+	}
+	if chosen == nil {
+		return nil
+	}
+
+	uotDNSMu.Lock()
+	if len(uotDNSCache) >= 256 {
+		for k, v := range uotDNSCache {
+			if !now.Before(v.expiresAt) {
+				delete(uotDNSCache, k)
+			}
+		}
+		if len(uotDNSCache) >= 256 {
+			clear(uotDNSCache)
+		}
+	}
+	uotDNSCache[cacheKey] = uotDNSEntry{ip: chosen, expiresAt: now.Add(60 * time.Second)}
+	uotDNSMu.Unlock()
+	return chosen
+}
+
 // ==================== AnyTLS Landing Chain Bridge (Loopback SOCKS5 -> AnyTLS Client) ====================
 
 type anytlsClientBridge struct {
@@ -713,6 +885,10 @@ type anytlsClientBridge struct {
 	pass     string
 	ctx      context.Context
 	cancel   context.CancelFunc
+
+	connsMu sync.Mutex
+	conns   map[net.Conn]struct{}
+	closed  bool
 }
 
 func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*anytlsClientBridge, protocol.ChainOutboundSpec, error) {
@@ -737,10 +913,13 @@ func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 		MinIdleSession:           0,
 		Logger:                   singLogger.NOP(),
 		DialOut: func(dctx context.Context) (net.Conn, error) {
-			dialer := &net.Dialer{Timeout: 10 * time.Second}
+			dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 			raw, err := dialer.DialContext(dctx, "tcp", targetAddr)
 			if err != nil {
 				return nil, err
+			}
+			if tc, ok := raw.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
 			}
 			tlsCfg := &tls.Config{
 				ServerName: sni,
@@ -793,6 +972,7 @@ func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 		pass:     bridgePass,
 		ctx:      ctx,
 		cancel:   cancel,
+		conns:    make(map[net.Conn]struct{}),
 	}
 	go br.acceptLoop()
 
@@ -819,10 +999,39 @@ func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 	return br, rewritten, nil
 }
 
+func (b *anytlsClientBridge) trackConn(c net.Conn) bool {
+	b.connsMu.Lock()
+	defer b.connsMu.Unlock()
+	if b.closed {
+		return false
+	}
+	b.conns[c] = struct{}{}
+	return true
+}
+
+func (b *anytlsClientBridge) untrackConn(c net.Conn) {
+	b.connsMu.Lock()
+	if b.conns != nil {
+		delete(b.conns, c)
+	}
+	b.connsMu.Unlock()
+}
+
 func (b *anytlsClientBridge) Close() {
 	b.cancel()
 	if b.listener != nil {
 		_ = b.listener.Close()
+	}
+	b.connsMu.Lock()
+	b.closed = true
+	active := make([]net.Conn, 0, len(b.conns))
+	for c := range b.conns {
+		active = append(active, c)
+	}
+	b.conns = nil
+	b.connsMu.Unlock()
+	for _, c := range active {
+		_ = c.Close()
 	}
 	if b.client != nil {
 		_ = b.client.Close()
@@ -830,20 +1039,34 @@ func (b *anytlsClientBridge) Close() {
 }
 
 func (b *anytlsClientBridge) acceptLoop() {
+	var tempDelay time.Duration
 	for {
 		c, err := b.listener.Accept()
 		if err != nil {
 			if b.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			var ok bool
+			tempDelay, ok = acceptBackoffSleep(b.ctx, tempDelay)
+			if !ok {
+				return
+			}
 			continue
+		}
+		tempDelay = 0
+		if !b.trackConn(c) {
+			_ = c.Close()
+			return
 		}
 		go b.handleSocks5(c)
 	}
 }
 
 func (b *anytlsClientBridge) handleSocks5(c net.Conn) {
-	defer c.Close()
+	defer func() {
+		b.untrackConn(c)
+		_ = c.Close()
+	}()
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 
 	// 1. Greeting: VER(1) NMETHODS(1) METHODS(N)
@@ -932,7 +1155,14 @@ func (b *anytlsClientBridge) handleSocks5(c net.Conn) {
 		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	defer upConn.Close()
+	if !b.trackConn(upConn) {
+		_ = upConn.Close()
+		return
+	}
+	defer func() {
+		b.untrackConn(upConn)
+		_ = upConn.Close()
+	}()
 
 	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return

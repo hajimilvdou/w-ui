@@ -67,7 +67,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			limit = v
 		}
 		var events []store.AlertEvent
-		_ = st.DB().WithContext(r.Context()).Order("created_at desc, id desc").Limit(limit).Find(&events).Error
+		_ = st.ReadDB().WithContext(r.Context()).Order("created_at desc, id desc").Limit(limit).Find(&events).Error
 		writeJSON(w, http.StatusOK, events)
 	})
 	pr.Delete("/api/alerts/events", func(w http.ResponseWriter, r *http.Request) {
@@ -77,7 +77,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Get("/api/probe-skins", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.ProbeSkin
-		_ = st.DB().WithContext(r.Context()).Order("created_at desc").Find(&list).Error
+		_ = st.ReadDB().WithContext(r.Context()).Order("created_at desc").Find(&list).Error
 		activeID := st.GetSetting(r.Context(), store.SettingActiveProbeSkin, "")
 		writeJSON(w, http.StatusOK, map[string]any{"active_skin_id": activeID, "skins": list})
 	})
@@ -136,7 +136,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Post("/api/probe-skins/{id}/activate", func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
 		var rec store.ProbeSkin
-		if err := st.DB().WithContext(r.Context()).First(&rec, "id = ?", id).Error; err != nil {
+		if err := st.ReadDB().WithContext(r.Context()).First(&rec, "id = ?", id).Error; err != nil {
 			writeErr(w, http.StatusNotFound, "skin not found")
 			return
 		}
@@ -160,7 +160,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Delete("/api/probe-skins/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
 		var rec store.ProbeSkin
-		if err := st.DB().WithContext(r.Context()).First(&rec, "id = ?", id).Error; err == nil {
+		if err := st.ReadDB().WithContext(r.Context()).First(&rec, "id = ?", id).Error; err == nil {
 			if rec.Active {
 				deps.Skins.Activate(nil)
 				_ = st.SetSetting(r.Context(), store.SettingActiveProbeSkin, "")
@@ -173,15 +173,10 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 
 	// ---- System Settings & SQLite Hot Backup ----
 	pr.Get("/api/settings", func(w http.ResponseWriter, r *http.Request) {
-		var rows []store.SystemSetting
-		_ = st.DB().WithContext(r.Context()).Find(&rows).Error
-		m := make(map[string]string, len(rows))
-		for _, row := range rows {
-			if row.Key == jwtSettingKey || row.Key == store.SettingSubIPKeyPEM || row.Key == store.SettingSubIPCertPEM {
-				continue // Never leak signing secret or TLS private key material
-			}
-			m[row.Key] = row.Value
-		}
+		m := st.AllSettings()
+		delete(m, jwtSettingKey)
+		delete(m, store.SettingSubIPKeyPEM)
+		delete(m, store.SettingSubIPCertPEM)
 		writeJSON(w, http.StatusOK, m)
 	})
 
@@ -229,11 +224,9 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		for k, v := range req {
-			if err := st.SetSetting(ctx, k, v); err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
+		if err := st.SetSettings(ctx, req); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 
 		// Hot-reload Gateway domains/paths, probe module state, and CertMagic TLS without restarting Master!
@@ -308,7 +301,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Post("/api/probe/purge", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var skins []store.ProbeSkin
-		_ = st.DB().WithContext(ctx).Find(&skins).Error
+		_ = st.ReadDB().WithContext(ctx).Find(&skins).Error
 		for _, sk := range skins {
 			if strings.TrimSpace(sk.DirPath) != "" {
 				_ = os.RemoveAll(sk.DirPath)
@@ -320,8 +313,10 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		_ = st.DB().WithContext(ctx).Where("1=1").Delete(&store.ProbeSkin{}).Error
 		latRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeLatencyLog{})
 		metRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeMetricsHistory{})
-		_ = st.SetSetting(ctx, store.SettingActiveProbeSkin, "")
-		_ = st.SetSetting(ctx, store.SettingProbeEnabled, "false")
+		_ = st.SetSettings(ctx, map[string]string{
+			store.SettingActiveProbeSkin: "",
+			store.SettingProbeEnabled:    "false",
+		})
 
 		if deps.Gateway != nil {
 			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
@@ -340,11 +335,11 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 
 		auditAdmin(r, st, "probe.purge", "probe_module", fmt.Sprintf("已关闭探针并清理延迟记录 %d 条、趋势记录 %d 条、自定义皮肤 %d 套", latRes.RowsAffected, metRes.RowsAffected, len(skins)))
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":               true,
-			"probe_enabled":    false,
-			"deleted_latency":  latRes.RowsAffected,
-			"deleted_metrics":  metRes.RowsAffected,
-			"deleted_skins":    len(skins),
+			"ok":              true,
+			"probe_enabled":   false,
+			"deleted_latency": latRes.RowsAffected,
+			"deleted_metrics": metRes.RowsAffected,
+			"deleted_skins":   len(skins),
 		})
 	})
 
@@ -413,29 +408,58 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		// Reload JWT signing secret & refresh Gateway / Probe caches so restored state is live immediately.
+		// Reload JWT signing secret, TLS custom certs, Sub-IP cert, active probe skin, and Gateway/Probe caches.
+		ctx := r.Context()
 		if auth != nil {
-			auth.ReloadSecret(r.Context())
+			auth.ReloadSecret(ctx)
 		}
+		probeEnabled := st.IsProbeEnabled(ctx)
 		if deps.Gateway != nil {
 			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
-				ProbeDomain:   st.GetSetting(r.Context(), store.SettingProbeDomain, ""),
-				PanelDomain:   st.GetSetting(r.Context(), store.SettingPanelDomain, ""),
-				AdminPath:     st.GetSetting(r.Context(), store.SettingAdminPath, "/w-admin"),
-				UserPath:      st.GetSetting(r.Context(), store.SettingUserPath, "/u-box"),
-				ProbeDisabled: !st.IsProbeEnabled(r.Context()),
+				ProbeDomain:   st.GetSetting(ctx, store.SettingProbeDomain, ""),
+				PanelDomain:   st.GetSetting(ctx, store.SettingPanelDomain, ""),
+				AdminPath:     st.GetSetting(ctx, store.SettingAdminPath, "/w-admin"),
+				UserPath:      st.GetSetting(ctx, store.SettingUserPath, "/u-box"),
+				ProbeDisabled: !probeEnabled,
 			})
 		}
+		if deps.TLS != nil {
+			SyncCustomCertsToTLS(ctx, st, deps.TLS)
+		}
+		if deps.SubIPCert != nil {
+			deps.SubIPCert.Reevaluate(ctx)
+		}
+		if deps.Skins != nil {
+			activeSkinID := strings.TrimSpace(st.GetSetting(ctx, store.SettingActiveProbeSkin, ""))
+			var act *skin.ActiveSkin
+			if activeSkinID != "" {
+				var rec store.ProbeSkin
+				if err := st.ReadDB().WithContext(ctx).First(&rec, "id = ?", activeSkinID).Error; err == nil {
+					if _, statErr := os.Stat(rec.DirPath); statErr == nil {
+						act = &skin.ActiveSkin{ID: rec.ID, Kind: rec.Kind, DirPath: rec.DirPath}
+						if rec.Kind == "css" {
+							act.CSSBody, _ = os.ReadFile(filepath.Join(rec.DirPath, "custom.css"))
+						}
+					}
+				}
+			}
+			deps.Skins.Activate(act)
+		}
 		if h != nil {
-			go h.BroadcastProbeRefresh(context.Background())
+			h.ClearProbeCaches()
+			if !probeEnabled {
+				h.DisconnectProbeViewers()
+			} else {
+				go h.BroadcastProbeRefresh(context.Background())
+			}
 			go h.BroadcastConfigSync(context.Background())
 		}
 
-		st.RecordAudit(r.Context(), actor, "admin", "backup.restore", header.Filename, "已热恢复数据库并生成恢复前快照 "+filepath.Base(preBackupPath), clientIP, "ok")
+		st.RecordAudit(ctx, actor, "admin", "backup.restore", header.Filename, "已热恢复数据库并生成恢复前快照 "+filepath.Base(preBackupPath), clientIP, "ok")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                 true,
 			"pre_restore_backup": filepath.Base(preBackupPath),
-			"admin_path":         st.GetSetting(r.Context(), store.SettingAdminPath, "/w-admin"),
+			"admin_path":         st.GetSetting(ctx, store.SettingAdminPath, "/w-admin"),
 		})
 	})
 }

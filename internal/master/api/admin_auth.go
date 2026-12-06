@@ -20,7 +20,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 	// ---- Public Bootstrap & Auth Endpoints (inside /{AdminPath}/api/) ----
 	r.Get("/api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		var cnt int64
-		st.DB().WithContext(r.Context()).Model(&store.AdminUser{}).Count(&cnt)
+		st.ReadDB().WithContext(r.Context()).Model(&store.AdminUser{}).Count(&cnt)
 		authed := false
 		username := ""
 		if ck, err := r.Cookie(AdminCookieName); err == nil && ck.Value != "" {
@@ -93,7 +93,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 			return
 		}
 		var adm store.AdminUser
-		if err := st.DB().WithContext(ctx).First(&adm, "username = ?", strings.TrimSpace(req.Username)).Error; err != nil || !CheckPassword(adm.PasswordHash, req.Password) {
+		if err := st.ReadDB().WithContext(ctx).First(&adm, "username = ?", strings.TrimSpace(req.Username)).Error; err != nil || !CheckPassword(adm.PasswordHash, req.Password) {
 			auth.RecordLoginFailure(ctx, r)
 			st.RecordAudit(ctx, strings.TrimSpace(req.Username), "admin", "admin.login", strings.TrimSpace(req.Username), "用户名或密码错误", ClientIP(r), "fail")
 			writeErr(w, http.StatusUnauthorized, "用户名或密码错误")

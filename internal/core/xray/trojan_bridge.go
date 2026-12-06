@@ -84,6 +84,10 @@ type trojanClientBridge struct {
 	pass       string
 	ctx        context.Context
 	cancel     context.CancelFunc
+
+	connsMu sync.Mutex
+	conns   map[net.Conn]struct{}
+	closed  bool
 }
 
 func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*trojanClientBridge, protocol.ChainOutboundSpec, error) {
@@ -97,8 +101,8 @@ func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 		} `json:"settings"`
 		StreamSettings struct {
 			TLSSettings struct {
-				ServerName         string `json:"serverName"`
-				PinnedPeerCertSha  string `json:"pinnedPeerCertSha256"`
+				ServerName        string `json:"serverName"`
+				PinnedPeerCertSha string `json:"pinnedPeerCertSha256"`
 			} `json:"tlsSettings"`
 		} `json:"streamSettings"`
 	}
@@ -151,6 +155,7 @@ func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 		pass:       bridgePass,
 		ctx:        ctx,
 		cancel:     cancel,
+		conns:      make(map[net.Conn]struct{}),
 	}
 	go br.acceptLoop()
 
@@ -177,30 +182,73 @@ func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 	return br, rewritten, nil
 }
 
+func (b *trojanClientBridge) trackConn(c net.Conn) bool {
+	b.connsMu.Lock()
+	defer b.connsMu.Unlock()
+	if b.closed {
+		return false
+	}
+	b.conns[c] = struct{}{}
+	return true
+}
+
+func (b *trojanClientBridge) untrackConn(c net.Conn) {
+	b.connsMu.Lock()
+	if b.conns != nil {
+		delete(b.conns, c)
+	}
+	b.connsMu.Unlock()
+}
+
 func (b *trojanClientBridge) Close() {
 	b.cancel()
 	if b.listener != nil {
 		_ = b.listener.Close()
 	}
+	b.connsMu.Lock()
+	b.closed = true
+	active := make([]net.Conn, 0, len(b.conns))
+	for c := range b.conns {
+		active = append(active, c)
+	}
+	b.conns = nil
+	b.connsMu.Unlock()
+	for _, c := range active {
+		_ = c.Close()
+	}
 }
 
 func (b *trojanClientBridge) acceptLoop() {
+	var tempDelay time.Duration
 	for {
 		c, err := b.listener.Accept()
 		if err != nil {
 			if b.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			var ok bool
+			tempDelay, ok = acceptBackoffSleep(b.ctx, tempDelay)
+			if !ok {
+				return
+			}
 			continue
+		}
+		tempDelay = 0
+		if !b.trackConn(c) {
+			_ = c.Close()
+			return
 		}
 		go b.handleSocks5(c)
 	}
 }
 
 func (b *trojanClientBridge) dialTrojan(ctx context.Context, atyp byte, addrBytes []byte, port uint16) (net.Conn, error) {
-	raw, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", b.targetAddr)
+	raw, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", b.targetAddr)
 	if err != nil {
 		return nil, err
+	}
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
 	}
 	tlsCfg := &tls.Config{
 		ServerName: b.sni,
@@ -243,7 +291,10 @@ func (b *trojanClientBridge) dialTrojan(ctx context.Context, atyp byte, addrByte
 }
 
 func (b *trojanClientBridge) handleSocks5(c net.Conn) {
-	defer c.Close()
+	defer func() {
+		b.untrackConn(c)
+		_ = c.Close()
+	}()
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 
 	hdr := make([]byte, 2)
@@ -329,7 +380,14 @@ func (b *trojanClientBridge) handleSocks5(c net.Conn) {
 		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	defer upConn.Close()
+	if !b.trackConn(upConn) {
+		_ = upConn.Close()
+		return
+	}
+	defer func() {
+		b.untrackConn(upConn)
+		_ = upConn.Close()
+	}()
 
 	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return

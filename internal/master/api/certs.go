@@ -110,7 +110,7 @@ func SyncCustomCertsToTLS(ctx context.Context, st *store.Store, tlsMgr *gateway.
 		return
 	}
 	var rows []store.ManagedCertificate
-	if err := st.DB().WithContext(ctx).Order("id asc").Find(&rows).Error; err != nil {
+	if err := st.ReadDB().WithContext(ctx).Order("id asc").Find(&rows).Error; err != nil {
 		return
 	}
 	entries := make([]gateway.CustomCertEntry, 0, len(rows))
@@ -187,7 +187,7 @@ func deployCertToMatchingInbounds(ctx context.Context, st *store.Store, h *hub.H
 	_ = json.Unmarshal([]byte(cert.SANsJSON), &sans)
 
 	var inbounds []store.Inbound
-	if err := st.DB().WithContext(ctx).Find(&inbounds).Error; err != nil {
+	if err := st.ReadDB().WithContext(ctx).Find(&inbounds).Error; err != nil {
 		return 0
 	}
 	updatedNodeIDs := make(map[uint]bool)
@@ -267,10 +267,11 @@ func reloadGatewayAndTLS(ctx context.Context, deps AdminDeps) {
 	cfToken := deps.Store.GetSetting(ctx, store.SettingCFToken, "")
 	if deps.Gateway != nil {
 		deps.Gateway.UpdateConfig(&gateway.DomainConfig{
-			ProbeDomain: probeDom,
-			PanelDomain: panelDom,
-			AdminPath:   adminPath,
-			UserPath:    userPath,
+			ProbeDomain:   probeDom,
+			PanelDomain:   panelDom,
+			AdminPath:     adminPath,
+			UserPath:      userPath,
+			ProbeDisabled: !deps.Store.IsProbeEnabled(ctx),
 		})
 	}
 	if deps.TLS != nil {
@@ -376,8 +377,9 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 	// ---- Certificates Listing & Summary ----
 	pr.Get("/api/certs", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
+		rdb := st.ReadDB().WithContext(ctx)
 		var rows []store.ManagedCertificate
-		_ = st.DB().WithContext(ctx).Order("id desc").Find(&rows).Error
+		_ = rdb.Omit("CertPEM", "KeyPEM").Order("id desc").Find(&rows).Error
 
 		// Merge any CertMagic disk-cached certs that haven't been indexed into SQLite yet.
 		byDomain := make(map[string]bool, len(rows))
@@ -409,6 +411,8 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 						Status:        "active",
 					}
 					_ = upsertManagedCert(ctx, st, deps.TLS, &rec)
+					rec.CertPEM = ""
+					rec.KeyPEM = ""
 					rows = append(rows, rec)
 					byDomain[dlow] = true
 				}
@@ -417,7 +421,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 
 		// Load provider name map + inbound bindings + panel domains
 		var provs []store.DNSProvider
-		_ = st.DB().WithContext(ctx).Order("id asc").Find(&provs).Error
+		_ = rdb.Select("id, name, provider_type").Order("id asc").Find(&provs).Error
 		provName := make(map[uint]string, len(provs))
 		hasCFProv := false
 		for _, p := range provs {
@@ -427,7 +431,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			}
 		}
 		var inbounds []store.Inbound
-		_ = st.DB().WithContext(ctx).Find(&inbounds).Error
+		_ = rdb.Select("id, protocol, tls_mode, sni_or_domain").Find(&inbounds).Error
 		probeDom := strings.ToLower(strings.TrimSpace(st.GetSetting(ctx, store.SettingProbeDomain, "")))
 		panelDom := strings.ToLower(strings.TrimSpace(st.GetSetting(ctx, store.SettingPanelDomain, "")))
 
@@ -503,7 +507,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 	pr.Get("/api/certs/https-status", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var rows []store.ManagedCertificate
-		_ = st.DB().WithContext(ctx).Find(&rows).Error
+		_ = st.ReadDB().WithContext(ctx).Omit("CertPEM", "KeyPEM").Find(&rows).Error
 		writeJSON(w, http.StatusOK, buildHTTPSStatus(ctx, deps, rows))
 	})
 
@@ -530,9 +534,11 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			mode = "mode_c"
 		}
 		if mode == "mode_b_external_nginx" {
-			_ = st.SetSetting(ctx, store.SettingIngressMode, "mode_b_external_nginx")
-			_ = st.SetSetting(ctx, store.SettingExternalHTTPS, "true")
-			_ = st.SetSetting(ctx, store.SettingHTTPSAutoStart, "false")
+			_ = st.SetSettings(ctx, map[string]string{
+				store.SettingIngressMode:    "mode_b_external_nginx",
+				store.SettingExternalHTTPS:  "true",
+				store.SettingHTTPSAutoStart: "false",
+			})
 			if deps.HTTPSRuntime != nil {
 				deps.HTTPSRuntime.Stop()
 			}
@@ -540,7 +546,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 				deps.SubIPCert.Reevaluate(ctx)
 			}
 			var rows []store.ManagedCertificate
-			_ = st.DB().WithContext(ctx).Find(&rows).Error
+			_ = st.ReadDB().WithContext(ctx).Omit("CertPEM", "KeyPEM").Find(&rows).Error
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":           true,
 				"message":      "已切换为外部反代模式（内置 HTTPS 已停用，请由 Nginx/宝塔/Caddy 接管 443）",
@@ -572,16 +578,18 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		_ = st.SetSetting(ctx, store.SettingIngressMode, mode)
-		_ = st.SetSetting(ctx, store.SettingExternalHTTPS, "false")
-		_ = st.SetSetting(ctx, store.SettingHTTPSAutoStart, "true")
-		_ = st.SetSetting(ctx, store.SettingHTTPSListenAddr, addr)
+		_ = st.SetSettings(ctx, map[string]string{
+			store.SettingIngressMode:     mode,
+			store.SettingExternalHTTPS:   "false",
+			store.SettingHTTPSAutoStart:  "true",
+			store.SettingHTTPSListenAddr: addr,
+		})
 		if deps.SubIPCert != nil {
 			deps.SubIPCert.Reevaluate(ctx)
 		}
 
 		var rows []store.ManagedCertificate
-		_ = st.DB().WithContext(ctx).Find(&rows).Error
+		_ = st.ReadDB().WithContext(ctx).Omit("CertPEM", "KeyPEM").Find(&rows).Error
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":           true,
 			"message":      fmt.Sprintf("内置 HTTPS 服务已热启动（监听 %s），现在可直接用 https:// 域名登录", addr),
@@ -599,7 +607,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			deps.SubIPCert.Reevaluate(ctx)
 		}
 		var rows []store.ManagedCertificate
-		_ = st.DB().WithContext(ctx).Find(&rows).Error
+		_ = st.ReadDB().WithContext(ctx).Omit("CertPEM", "KeyPEM").Find(&rows).Error
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":           true,
 			"message":      "已停止内置 HTTPS 监听（原 HTTP 管理端口仍正常可用）",
@@ -907,7 +915,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 	pr.Get("/api/certs/{id}/pem", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var cert store.ManagedCertificate
-		if err := st.DB().WithContext(r.Context()).First(&cert, id).Error; err != nil {
+		if err := st.ReadDB().WithContext(r.Context()).First(&cert, id).Error; err != nil {
 			writeErr(w, http.StatusNotFound, "证书不存在")
 			return
 		}
@@ -924,7 +932,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 		ctx := r.Context()
 		id := parseID(chi.URLParam(r, "id"))
 		var cert store.ManagedCertificate
-		if err := st.DB().WithContext(ctx).First(&cert, id).Error; err != nil {
+		if err := st.ReadDB().WithContext(ctx).First(&cert, id).Error; err != nil {
 			writeErr(w, http.StatusNotFound, "证书不存在")
 			return
 		}
@@ -936,6 +944,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 		if !req.DeployNodes && !req.BindPanel {
 			req.DeployNodes = true
 		}
+		if req.BindPanel && strings.HasPrefix(strings.TrimSpace(cert.Domain), "*.") {
+			writeErr(w, http.StatusBadRequest, "通配符证书（*.domain）无法直接作为面板访问域名，请先在设置中填写具体子域名")
+			return
+		}
 
 		SyncCustomCertsToTLS(ctx, st, deps.TLS)
 		nodesUpdated := 0
@@ -944,8 +956,8 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 		}
 		panelBoundDomain := ""
 		if req.BindPanel {
-			targetDom := strings.TrimPrefix(cert.Domain, "*.")
-			if targetDom != "" && !strings.HasPrefix(cert.Domain, "*.") {
+			targetDom := strings.TrimSpace(cert.Domain)
+			if targetDom != "" {
 				_ = st.SetSetting(ctx, store.SettingProbeDomain, targetDom)
 				panelBoundDomain = targetDom
 				reloadGatewayAndTLS(ctx, deps)
@@ -984,7 +996,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 		if cert.ChallengeType == "dns01" {
 			if cert.DNSProviderID > 0 {
 				var prov store.DNSProvider
-				if err := st.DB().WithContext(ctx).First(&prov, cert.DNSProviderID).Error; err == nil {
+				if err := st.ReadDB().WithContext(ctx).First(&prov, cert.DNSProviderID).Error; err == nil {
 					provType = prov.ProviderType
 					_ = json.Unmarshal([]byte(prov.CredentialsJSON), &creds)
 				}
@@ -1066,20 +1078,22 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		val := "false"
 		if req.Enabled {
-			val = "true"
-			_ = st.SetSetting(ctx, store.SettingIngressMode, "mode_b_external_nginx")
-			_ = st.SetSetting(ctx, store.SettingHTTPSAutoStart, "false")
+			_ = st.SetSettings(ctx, map[string]string{
+				store.SettingIngressMode:    "mode_b_external_nginx",
+				store.SettingHTTPSAutoStart: "false",
+				store.SettingExternalHTTPS:  "true",
+			})
 			if deps.HTTPSRuntime != nil {
 				deps.HTTPSRuntime.Stop()
 			}
 		} else {
+			patch := map[string]string{store.SettingExternalHTTPS: "false"}
 			if st.GetSetting(ctx, store.SettingIngressMode, "mode_a") == "mode_b_external_nginx" {
-				_ = st.SetSetting(ctx, store.SettingIngressMode, "mode_a")
+				patch[store.SettingIngressMode] = "mode_a"
 			}
+			_ = st.SetSettings(ctx, patch)
 		}
-		_ = st.SetSetting(ctx, store.SettingExternalHTTPS, val)
 		reloadGatewayAndTLS(ctx, deps)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                   true,
@@ -1103,7 +1117,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 	pr.Get("/api/dns-providers", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var list []store.DNSProvider
-		_ = st.DB().WithContext(ctx).Order("id asc").Find(&list).Error
+		_ = st.ReadDB().WithContext(ctx).Order("id asc").Find(&list).Error
 		out := make([]map[string]any, 0, len(list))
 		for _, p := range list {
 			rawCreds := map[string]string{}
@@ -1192,6 +1206,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 		if strings.TrimSpace(req.ProviderType) != "" {
 			existing.ProviderType = strings.ToLower(strings.TrimSpace(req.ProviderType))
 		}
+		var updatedCFToken string
 		if len(req.Credentials) > 0 {
 			merged := map[string]string{}
 			_ = json.Unmarshal([]byte(existing.CredentialsJSON), &merged)
@@ -1207,13 +1222,16 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			cb, _ := json.Marshal(merged)
 			existing.CredentialsJSON = string(cb)
 			if existing.ProviderType == "cloudflare" && merged["api_token"] != "" {
-				_ = st.SetSetting(ctx, store.SettingCFToken, merged["api_token"])
-				reloadGatewayAndTLS(ctx, deps)
+				updatedCFToken = merged["api_token"]
 			}
 		}
 		if err := st.DB().WithContext(ctx).Save(&existing).Error; err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if updatedCFToken != "" {
+			_ = st.SetSetting(ctx, store.SettingCFToken, updatedCFToken)
+			reloadGatewayAndTLS(ctx, deps)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": existing.ID})
 	})
@@ -1222,7 +1240,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 		ctx := r.Context()
 		id := parseID(chi.URLParam(r, "id"))
 		var refCnt int64
-		_ = st.DB().WithContext(ctx).Model(&store.ManagedCertificate{}).Where("dns_provider_id = ?", id).Count(&refCnt).Error
+		_ = st.ReadDB().WithContext(ctx).Model(&store.ManagedCertificate{}).Where("dns_provider_id = ?", id).Count(&refCnt).Error
 		if refCnt > 0 {
 			writeErr(w, http.StatusConflict, fmt.Sprintf("仍有 %d 张证书关联此 DNS 提供商，请先删除或修改相关证书后再删除", refCnt))
 			return
@@ -1249,7 +1267,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 
 		// Fetch Master's known public IPv4 / IPv6 from standalone node
 		var masterNode store.Node
-		_ = st.DB().WithContext(ctx).Order("is_standalone desc, id asc").First(&masterNode).Error
+		_ = st.ReadDB().WithContext(ctx).Order("is_standalone desc, id asc").First(&masterNode).Error
 		masterV4 := strings.TrimSpace(masterNode.PublicIPv4)
 		masterV6 := strings.TrimSpace(masterNode.PublicIPv6)
 

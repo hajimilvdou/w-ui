@@ -89,6 +89,7 @@ type Runner struct {
 	carriersRunning atomic.Bool
 	selfUpdating    atomic.Bool
 	urgentBillingCh chan struct{}
+	billingMu       sync.Mutex
 }
 
 // NewRunner wires all Agent subsystems together.
@@ -1096,6 +1097,9 @@ func (r *Runner) telemetryLoop(ctx context.Context, nodeID uint, send func(*prot
 }
 
 func (r *Runner) snapshotBillingToQueue(nodeID uint) bool {
+	r.billingMu.Lock()
+	defer r.billingMu.Unlock()
+
 	if nodeID == 0 {
 		r.mu.RLock()
 		nodeID = r.nodeID

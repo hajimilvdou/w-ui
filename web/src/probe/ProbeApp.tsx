@@ -310,8 +310,11 @@ export const ProbeApp: React.FC = () => {
         } catch {
           // transient offline, fall through to reconnect timer
         }
-        if (active && !locked) {
-          timer = window.setTimeout(connectWS, 3500)
+        if (active && !locked && !ws && !timer) {
+          timer = window.setTimeout(() => {
+            timer = undefined
+            connectWS()
+          }, 3500)
         }
       }
     }
@@ -361,7 +364,10 @@ export const ProbeApp: React.FC = () => {
 
     loadInitial()
     const poll = window.setInterval(() => {
-      if (!locked) loadInitial()
+      if (locked) return
+      if (document.visibilityState === 'hidden') return
+      if (ws && ws.readyState === WebSocket.OPEN) return
+      loadInitial()
     }, 15000)
 
     return () => {
@@ -370,6 +376,8 @@ export const ProbeApp: React.FC = () => {
       stopWS()
     }
   }, [authGeneration])
+
+  const handleUnauthorized = useCallback(() => setAuthLocked(true), [])
 
   const submitUnlock = useCallback(
     async (e: React.FormEvent) => {
@@ -678,7 +686,7 @@ export const ProbeApp: React.FC = () => {
             showRemaining={snap?.show_remaining_value !== false}
             lang={lang}
             msg={msg}
-            onUnauthorized={() => setAuthLocked(true)}
+            onUnauthorized={handleUnauthorized}
             onBack={() => openNodeDetail(null)}
             onSelectNode={(id) => openNodeDetail(id)}
           />

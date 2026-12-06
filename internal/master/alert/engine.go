@@ -230,9 +230,10 @@ type nodeWatchState struct {
 
 // Engine evaluates probe node & subscriber states on a 15-second tick and dispatches multi-channel notifications.
 type Engine struct {
-	store      *store.Store
-	hub        *hub.Hub
-	httpClient *http.Client
+	store       *store.Store
+	hub         *hub.Hub
+	httpClient  *http.Client
+	dispatchSem chan struct{}
 
 	mu       sync.Mutex
 	states   map[uint]*nodeWatchState
@@ -246,8 +247,9 @@ func NewEngine(st *store.Store, h *hub.Hub) *Engine {
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
-		states:   make(map[uint]*nodeWatchState),
-		subDedup: make(map[string]bool),
+		dispatchSem: make(chan struct{}, 8),
+		states:      make(map[uint]*nodeWatchState),
+		subDedup:    make(map[string]bool),
 	}
 }
 
@@ -260,7 +262,7 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			e.EvaluateOnce(ctx, time.Now().UTC())
+			e.evaluate(ctx, time.Now().UTC(), true)
 		}
 	}
 }
@@ -279,8 +281,12 @@ func (e *Engine) stateFor(nodeID uint) *nodeWatchState {
 	return st
 }
 
-// EvaluateOnce executes one deterministic evaluation cycle (exported for unit tests).
+// EvaluateOnce executes one deterministic evaluation cycle synchronously (exported for unit tests).
 func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
+	e.evaluate(ctx, now, false)
+}
+
+func (e *Engine) evaluate(ctx context.Context, now time.Time, asyncDispatch bool) {
 	if e.store == nil || e.hub == nil {
 		return
 	}
@@ -290,7 +296,7 @@ func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
 	}
 
 	var nodes []store.Node
-	if err := e.store.DB().WithContext(ctx).Find(&nodes).Error; err != nil || len(nodes) == 0 {
+	if err := e.store.ReadDB().WithContext(ctx).Find(&nodes).Error; err != nil || len(nodes) == 0 {
 		return
 	}
 
@@ -303,9 +309,11 @@ func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
 	}
 
 	var toDispatch []Notification
+	liveNodeIDs := make(map[uint]struct{}, len(nodes))
 
 	e.mu.Lock()
 	for _, n := range nodes {
+		liveNodeIDs[n.ID] = struct{}{}
 		ws := e.stateFor(n.ID)
 		lv := liveMap[n.ID]
 		online := lv != nil && lv.Online
@@ -424,6 +432,9 @@ func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
 			if cycleKey == "" {
 				cycleKey = now.Format("2006-01")
 			}
+			if len(ws.trafficDedup) > 16 {
+				clear(ws.trafficDedup)
+			}
 			type tLevel struct {
 				tag      string
 				severity string
@@ -457,17 +468,23 @@ func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
 			}
 		}
 
-		// 4. VPS Billing Expiry Countdown Alerting (respecting auto-renewal, stopping spam after expiry).
+		// 4. VPS Billing Expiry Countdown Alerting (deduplicated per expiry date + threshold to stop daily spam).
 		if cfg.Rules.ExpiryEnabled && n.BillingExpireAt != nil && len(cfg.Rules.ExpiryWarnDays) > 0 {
 			val := hub.ComputeNodeAssetValuation(n, nil, now)
 			if val.ExpireDays != nil && *val.ExpireDays >= 0 {
 				daysLeft := *val.ExpireDays
 				warnDays := append([]int(nil), cfg.Rules.ExpiryWarnDays...)
 				sort.Ints(warnDays)
-				todayKey := now.Format("2006-01-02")
+				expDateKey := val.ExpireDate
+				if expDateKey == "" {
+					expDateKey = n.BillingExpireAt.UTC().Format("2006-01-02")
+				}
+				if len(ws.expiryDedup) > 32 {
+					clear(ws.expiryDedup)
+				}
 				for _, wd := range warnDays {
 					if wd > 0 && daysLeft <= wd {
-						dedupKey := fmt.Sprintf("%s:%d", todayKey, wd)
+						dedupKey := fmt.Sprintf("%s:%d", expDateKey, wd)
 						if !ws.expiryDedup[dedupKey] {
 							ws.expiryDedup[dedupKey] = true
 							sev := "warning"
@@ -492,13 +509,18 @@ func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
 			}
 		}
 	}
+	// Prune watch state for deleted nodes.
+	for nid := range e.states {
+		if _, ok := liveNodeIDs[nid]; !ok {
+			delete(e.states, nid)
+		}
+	}
 	e.mu.Unlock()
 
 	// 5. Subscriber Expiry & Traffic Quota Alerting (U11).
 	if cfg.Rules.SubAlertsEnabled {
 		var users []store.User
 		if err := e.store.ReadDB().WithContext(ctx).Preload("Plan").Where("enabled = ?", true).Find(&users).Error; err == nil && len(users) > 0 {
-			todayKey := now.Format("2006-01-02")
 			monthKey := now.Format("2006-01")
 			warnDays := append([]int(nil), cfg.Rules.SubExpiryWarnDays...)
 			sort.Ints(warnDays)
@@ -507,19 +529,23 @@ func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
 			if e.subDedup == nil {
 				e.subDedup = make(map[string]bool)
 			}
+			if len(e.subDedup) > 5000 {
+				clear(e.subDedup)
+			}
 			for _, u := range users {
 				label := u.Username
 				if strings.TrimSpace(u.Nickname) != "" {
 					label = fmt.Sprintf("%s (%s)", u.Username, strings.TrimSpace(u.Nickname))
 				}
-				// 5a. Subscriber Expiry Warning
+				// 5a. Subscriber Expiry Warning (deduplicated per expiry date + threshold)
 				if u.ExpireAt != nil && len(warnDays) > 0 {
 					rem := u.ExpireAt.UTC().Sub(now)
 					if rem >= 0 {
 						daysLeft := int(rem.Hours() / 24)
+						expKey := u.ExpireAt.UTC().Format("2006-01-02")
 						for _, wd := range warnDays {
 							if wd > 0 && daysLeft <= wd {
-								dk := fmt.Sprintf("sub_exp:%d:%s:%d", u.ID, todayKey, wd)
+								dk := fmt.Sprintf("sub_exp:%d:%s:%d", u.ID, expKey, wd)
 								if !e.subDedup[dk] {
 									e.subDedup[dk] = true
 									sev := "warning"
@@ -534,7 +560,7 @@ func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
 										Metric:   "sub_expiry_days",
 										Value:    fmt.Sprintf("%dd", daysLeft),
 										Title:    fmt.Sprintf("[订阅到期预警] 用户 %s 将在 %d 天后到期", label, daysLeft),
-										Message:  fmt.Sprintf("订阅用户 %s（套餐：%s）将于 %s 到期（剩余 %d 天）。", label, u.Plan.Name, u.ExpireAt.UTC().Format("2006-01-02"), daysLeft),
+										Message:  fmt.Sprintf("订阅用户 %s（套餐：%s）将于 %s 到期（剩余 %d 天）。", label, u.Plan.Name, expKey, daysLeft),
 										Time:     now,
 									})
 								}
@@ -585,7 +611,23 @@ func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
 	}
 
 	for _, notif := range toDispatch {
-		e.dispatchAll(ctx, cfg.Channels, notif)
+		if asyncDispatch && e.dispatchSem != nil {
+			nCopy := notif
+			chsCopy := cfg.Channels
+			select {
+			case e.dispatchSem <- struct{}{}:
+				go func() {
+					defer func() { <-e.dispatchSem }()
+					dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					defer cancel()
+					e.dispatchAll(dctx, chsCopy, nCopy)
+				}()
+			default:
+				log.Printf("[alert] dispatch queue saturated, dropping notification node=%s rule=%s", nCopy.NodeName, nCopy.RuleType)
+			}
+		} else {
+			e.dispatchAll(ctx, cfg.Channels, notif)
+		}
 	}
 }
 
@@ -766,12 +808,46 @@ func renderTemplate(tmpl string, n Notification) string {
 	return r.Replace(tmpl)
 }
 
+func renderTemplateURL(tmpl string, n Notification) string {
+	r := strings.NewReplacer(
+		"{{title}}", url.QueryEscape(n.Title),
+		"{{message}}", url.QueryEscape(n.Message),
+		"{{node}}", url.QueryEscape(n.NodeName),
+		"{{metric}}", url.QueryEscape(n.Metric),
+		"{{value}}", url.QueryEscape(n.Value),
+		"{{level}}", url.QueryEscape(n.Severity),
+		"{{time}}", url.QueryEscape(n.Time.Format(time.RFC3339)),
+	)
+	return r.Replace(tmpl)
+}
+
+func jsonEscapeScalar(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil || len(b) < 2 {
+		return s
+	}
+	return string(b[1 : len(b)-1])
+}
+
+func renderTemplateJSON(tmpl string, n Notification) string {
+	r := strings.NewReplacer(
+		"{{title}}", jsonEscapeScalar(n.Title),
+		"{{message}}", jsonEscapeScalar(n.Message),
+		"{{node}}", jsonEscapeScalar(n.NodeName),
+		"{{metric}}", jsonEscapeScalar(n.Metric),
+		"{{value}}", jsonEscapeScalar(n.Value),
+		"{{level}}", jsonEscapeScalar(n.Severity),
+		"{{time}}", jsonEscapeScalar(n.Time.Format(time.RFC3339)),
+	)
+	return r.Replace(tmpl)
+}
+
 func (e *Engine) sendWebhook(ctx context.Context, cfg WebhookChannel, n Notification) error {
 	endpoint := strings.TrimSpace(cfg.URL)
 	if endpoint == "" {
 		return errors.New("webhook url required")
 	}
-	endpoint = renderTemplate(endpoint, n)
+	endpoint = renderTemplateURL(endpoint, n)
 	method := strings.ToUpper(strings.TrimSpace(cfg.Method))
 	if method == "" {
 		method = http.MethodPost
@@ -782,8 +858,12 @@ func (e *Engine) sendWebhook(ctx context.Context, cfg WebhookChannel, n Notifica
 	}
 	var bodyReader io.Reader
 	if method != http.MethodGet {
-		if strings.TrimSpace(cfg.BodyTemplate) != "" {
-			bodyReader = strings.NewReader(renderTemplate(cfg.BodyTemplate, n))
+		if bodyTmpl := strings.TrimSpace(cfg.BodyTemplate); bodyTmpl != "" {
+			if strings.HasPrefix(bodyTmpl, "{") || strings.HasPrefix(bodyTmpl, "[") {
+				bodyReader = strings.NewReader(renderTemplateJSON(cfg.BodyTemplate, n))
+			} else {
+				bodyReader = strings.NewReader(renderTemplate(cfg.BodyTemplate, n))
+			}
 		} else {
 			raw, _ := json.Marshal(map[string]any{
 				"title":   n.Title,
@@ -947,13 +1027,16 @@ func (e *Engine) sendSMTP(cfg SMTPChannel, n Notification) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
-		_ = conn.Close()
 		return err
 	}
-	defer func() { _ = c.Quit() }()
+	defer func() {
+		_ = c.Quit()
+		_ = c.Close()
+	}()
 	if !(cfg.UseTLS && port == 465) {
 		if ok, _ := c.Extension("STARTTLS"); ok {
 			if err := c.StartTLS(tlsCfg); err != nil {

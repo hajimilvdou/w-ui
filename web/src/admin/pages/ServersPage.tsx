@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -30,6 +30,9 @@ import { ServerFormModal } from './servers/ServerFormModal'
 
 export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
+  const mountedRef = useRef(true)
+  const abortRef = useRef<AbortController | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
   const [nodes, setNodes] = useState<NodeSummary[]>(() => readSwrCache<NodeSummary[]>('./api/nodes') || [])
   const [loaded, setLoaded] = useState<boolean>(() => hasSwrCache('./api/nodes'))
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
@@ -48,20 +51,46 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [tuneTab, setTuneTab] = useState<WorkbenchTab>('overview')
   const [copied, setCopied] = useState(false)
 
-  const load = async () => {
+  const load = async (silent = false) => {
+    abortRef.current?.abort()
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     try {
-      setNodes((await fetchSwr<NodeSummary[]>('./api/nodes')) || [])
+      const data = (await fetchSwr<NodeSummary[]>('./api/nodes', { signal: ctrl.signal })) || []
+      if (!mountedRef.current || ctrl.signal.aborted) return
+      setNodes(data)
     } catch (err: any) {
-      notify(err.message, 'err')
+      if (err?.name === 'AbortError' || !mountedRef.current) return
+      if (!silent) {
+        notify(err.message, 'err')
+      }
     } finally {
-      setLoaded(true)
+      if (mountedRef.current && !ctrl.signal.aborted) {
+        setLoaded(true)
+      }
     }
   }
 
   useEffect(() => {
-    load()
-    const t = window.setInterval(load, 10000)
-    return () => window.clearInterval(t)
+    mountedRef.current = true
+    load(false)
+    const onTick = () => {
+      if (document.visibilityState === 'visible') {
+        load(true)
+      }
+    }
+    const t = window.setInterval(onTick, 10000)
+    document.addEventListener('visibilitychange', onTick)
+    return () => {
+      mountedRef.current = false
+      window.clearInterval(t)
+      document.removeEventListener('visibilitychange', onTick)
+      abortRef.current?.abort()
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
   }, [])
 
   const copyText = async (txt: string) => {
@@ -72,7 +101,13 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     }
     setCopied(true)
     notify('已复制到剪贴板')
-    setTimeout(() => setCopied(false), 1800)
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null
+      if (mountedRef.current) setCopied(false)
+    }, 1800)
   }
 
   const syncNode = async (n: NodeSummary) => {

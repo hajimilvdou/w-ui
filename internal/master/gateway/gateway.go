@@ -1,8 +1,9 @@
 package gateway
 
 import (
-	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"sync/atomic"
 )
@@ -98,15 +99,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := g.cfg.Load()
 	host := strings.ToLower(stripPort(r.Host))
 	path := r.URL.Path
-	if strings.Contains(path, "\\") || strings.ContainsRune(path, 0) {
+	if hasIllegalPathCharsOrDotDot(path) {
 		Silent404(w)
 		return
-	}
-	for _, seg := range strings.Split(path, "/") {
-		if seg == ".." {
-			Silent404(w)
-			return
-		}
 	}
 
 	isSingleMode := cfg.PanelDomain == "" || cfg.PanelDomain == cfg.ProbeDomain
@@ -121,29 +116,27 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
-	if (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) && net.ParseIP(host) == nil {
-		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-	}
-
 	// 2. Panel Host sensitive routes: Agent WSS, Subscription delivery, Admin SPA/API, Friend User Portal.
 	if isPanelHost {
 		switch {
 		case path == "/ws/agent" || path == "/ws/agent/register" || path == "/ws/agent/update-bin":
+			setSecurityHeaders(w, r, host)
 			serveOr404(g.handlers.AgentWS, w, r)
 			return
 		case path == "/scripts/install-agent.sh":
+			setSecurityHeaders(w, r, host)
 			serveOr404(g.handlers.ScriptsHandler, w, r)
 			return
 		case strings.HasPrefix(path, "/s/"):
+			setSecurityHeaders(w, r, host)
 			serveOr404(g.handlers.SubHandler, w, r)
 			return
 		case cfg.AdminPath != "" && matchPrefix(path, cfg.AdminPath):
+			setSecurityHeaders(w, r, host)
 			g.dispatchZone(w, r, cfg.AdminPath, g.handlers.AdminAPI, g.handlers.AdminStatic)
 			return
 		case cfg.UserPath != "" && matchPrefix(path, cfg.UserPath):
+			setSecurityHeaders(w, r, host)
 			g.dispatchZone(w, r, cfg.UserPath, g.handlers.UserAPI, g.handlers.UserStatic)
 			return
 		}
@@ -152,6 +145,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 3. Public Probe Host: strictly sanitized public snapshot, history, badge, summary, manifest, auth gate, WS push, and static/custom skin assets.
 	// When ProbeDisabled is true (default pure-proxy mode), return featureless Silent404 for all public probe endpoints.
 	if isProbeHost && !cfg.ProbeDisabled {
+		setSecurityHeaders(w, r, host)
 		switch {
 		case path == "/api/probe/snapshot":
 			serveOr404(g.handlers.ProbeSnapshot, w, r)
@@ -186,6 +180,51 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	Silent404(w)
 }
 
+func setSecurityHeaders(w http.ResponseWriter, r *http.Request, host string) {
+	hdr := w.Header()
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	hdr.Set("Referrer-Policy", "no-referrer")
+	hdr.Set("X-Frame-Options", "SAMEORIGIN")
+	if (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) && !isIPLiteralHost(host) {
+		hdr.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
+}
+
+func isIPLiteralHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if host[0] == '[' {
+		if end := strings.IndexByte(host, ']'); end > 1 {
+			host = host[1:end]
+		}
+	} else if idx := strings.LastIndexByte(host, ':'); idx > 0 && strings.IndexByte(host, ':') == idx {
+		host = host[:idx]
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	_, err := netip.ParseAddr(host)
+	return err == nil
+}
+
+func hasIllegalPathCharsOrDotDot(path string) bool {
+	segStart := 0
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c == '\\' || c == 0 {
+			return true
+		}
+		if c == '/' {
+			if i-segStart == 2 && path[segStart] == '.' && path[segStart+1] == '.' {
+				return true
+			}
+			segStart = i + 1
+		}
+	}
+	return len(path)-segStart == 2 && path[segStart] == '.' && path[segStart+1] == '.'
+}
+
 func (g *Gateway) dispatchZone(w http.ResponseWriter, r *http.Request, prefix string, apiHandler, staticHandler http.Handler) {
 	// Ensure trailing slash on bare zone root so Vite's relative './assets' and './api' URLs always stay inside the zone!
 	if r.URL.Path == prefix && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
@@ -200,8 +239,21 @@ func (g *Gateway) dispatchZone(w http.ResponseWriter, r *http.Request, prefix st
 	if trimmed == "" {
 		trimmed = "/"
 	}
-	r2 := r.Clone(r.Context())
-	r2.URL.Path = trimmed
+	// Shallow-copy Request and URL (matching stdlib http.StripPrefix) instead of r.Clone()
+	// to avoid deep-cloning r.Header on every Admin/User API and static request.
+	r2 := new(http.Request)
+	*r2 = *r
+	u2 := new(url.URL)
+	*u2 = *r.URL
+	u2.Path = trimmed
+	if r.URL.RawPath != "" {
+		rp := strings.TrimPrefix(r.URL.RawPath, prefix)
+		if rp == "" {
+			rp = "/"
+		}
+		u2.RawPath = rp
+	}
+	r2.URL = u2
 	if strings.HasPrefix(trimmed, "/api/") {
 		serveOr404(apiHandler, w, r2)
 		return
@@ -219,12 +271,13 @@ func serveOr404(h http.Handler, w http.ResponseWriter, r *http.Request) {
 
 // Silent404 returns a featureless empty HTTP 404 response leaving zero framework or proxy fingerprint.
 func Silent404(w http.ResponseWriter) {
-	w.Header().Del("Server")
-	w.Header().Del("X-Powered-By")
-	w.Header().Del("X-Content-Type-Options")
-	w.Header().Del("Referrer-Policy")
-	w.Header().Del("X-Frame-Options")
-	w.Header().Del("Strict-Transport-Security")
+	hdr := w.Header()
+	hdr.Del("Server")
+	hdr.Del("X-Powered-By")
+	hdr.Del("X-Content-Type-Options")
+	hdr.Del("Referrer-Policy")
+	hdr.Del("X-Frame-Options")
+	hdr.Del("Strict-Transport-Security")
 	w.WriteHeader(http.StatusNotFound)
 }
 
@@ -240,7 +293,7 @@ func normalizePrefix(p string) string {
 }
 
 func matchPrefix(path, prefix string) bool {
-	return path == prefix || strings.HasPrefix(path, prefix+"/")
+	return strings.HasPrefix(path, prefix) && (len(path) == len(prefix) || path[len(prefix)] == '/')
 }
 
 func stripPort(host string) string {

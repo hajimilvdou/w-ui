@@ -54,30 +54,31 @@ func GenerateSS2022Key(bits int) (string, error) {
 // BuildNodeConfig compiles the complete authoritative ConfigSyncPayload for nodeID from SQLite.
 func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protocol.ConfigSyncPayload, error) {
 	now := time.Now().UTC()
+	rdb := st.ReadDB().WithContext(ctx)
 
 	var node store.Node
-	if err := st.DB().WithContext(ctx).First(&node, nodeID).Error; err != nil {
+	if err := rdb.First(&node, nodeID).Error; err != nil {
 		return nil, fmt.Errorf("load node %d: %w", nodeID, err)
 	}
 
 	var inbounds []store.Inbound
-	if err := st.DB().WithContext(ctx).Where("node_id = ? AND enabled = ?", nodeID, true).Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
+	if err := rdb.Where("node_id = ? AND enabled = ?", nodeID, true).Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
 		return nil, err
 	}
 
 	var users []store.User
-	if err := st.DB().WithContext(ctx).Preload("Plan").Find(&users).Error; err != nil {
+	if err := rdb.Preload("Plan").Find(&users).Error; err != nil {
 		return nil, err
 	}
 
 	var chains []store.ChainRoute
-	if err := st.DB().WithContext(ctx).Where("transit_node_id = ? AND enabled = ?", nodeID, true).Find(&chains).Error; err != nil {
+	if err := rdb.Where("transit_node_id = ? AND enabled = ?", nodeID, true).Find(&chains).Error; err != nil {
 		return nil, err
 	}
 
 	// Check whether any enabled server-side node_to_node chain targets an inbound on THIS node as its landing hop.
 	var incomingChains []store.ChainRoute
-	_ = st.DB().WithContext(ctx).Where("landing_node_id = ? AND enabled = ?", nodeID, true).Find(&incomingChains).Error
+	_ = rdb.Where("landing_node_id = ? AND enabled = ?", nodeID, true).Find(&incomingChains).Error
 	landingBridgeInbs := make(map[uint]bool)
 	for _, ch := range incomingChains {
 		ct := strings.ToLower(strings.TrimSpace(ch.ChainType))
@@ -87,18 +88,23 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	}
 
 	var targets []store.ProbeTarget
-	if err := st.DB().WithContext(ctx).Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&targets).Error; err != nil {
+	if err := rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&targets).Error; err != nil {
 		return nil, err
 	}
 
-	// Build user policies and authoritative blocked list.
+	// Build user policies, blocked flags, and precompiled per-plan ACLs once outside the O(M*U) loop.
 	userPolicies := make([]protocol.UserPolicy, 0, len(users)+1)
+	userBlocked := make([]bool, len(users))
+	planACLs := make(map[uint]*compiledPlanACL, 8)
 	blocked := make([]string, 0)
 	for i := range users {
 		u := &users[i]
 		isBlocked := u.IsBlockedAt(now)
+		userBlocked[i] = isBlocked
 		if isBlocked {
 			blocked = append(blocked, u.UUID)
+		} else if _, ok := planACLs[u.PlanID]; !ok {
+			planACLs[u.PlanID] = compilePlanACL(u.Plan)
 		}
 		userPolicies = append(userPolicies, protocol.UserPolicy{
 			UserID:              u.ID,
@@ -125,6 +131,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	}
 
 	// Map each inbound to its authorized users based on Plan explicit node selection or NodeTagsJSON.
+	nodeNameLower := strings.ToLower(node.Name)
 	inbSpecs := make([]protocol.InboundRuntimeSpec, 0, len(inbounds))
 	inbByID := make(map[uint]store.Inbound, len(inbounds))
 	for i := range inbounds {
@@ -133,16 +140,17 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		}
 		inb := inbounds[i]
 		inbByID[inb.ID] = inb
+		inbTagsLower := parseLowerTags(inb.TagsJSON)
 
 		// Non-nil empty slice guarantees JSON `"user_ids":[]` so Agent enforces zero authorized users when empty.
 		allowedUIDs := make([]uint, 0, len(users)+1)
 		for j := range users {
-			u := &users[j]
-			if u.IsBlockedAt(now) {
+			if userBlocked[j] {
 				continue
 			}
-			if PlanAllowsInbound(u.Plan, inb, node.Name) {
-				allowedUIDs = append(allowedUIDs, u.ID)
+			acl := planACLs[users[j].PlanID]
+			if acl != nil && acl.allows(inb.ID, inbTagsLower, nodeNameLower) {
+				allowedUIDs = append(allowedUIDs, users[j].ID)
 			}
 		}
 		if landingBridgeInbs[inb.ID] {
@@ -171,6 +179,54 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			SettingsJSON: json.RawMessage(inb.SettingsJSON),
 			UserIDs:      allowedUIDs,
 		})
+	}
+
+	// Preload all landing nodes & inbounds referenced by server-side node_to_node chains in 2 batched queries.
+	landingNodeIDSet := make(map[uint]struct{})
+	landingInbIDSet := make(map[uint]struct{})
+	for _, ch := range chains {
+		if strings.EqualFold(ch.DeliveryMode, "client_dialer") {
+			continue
+		}
+		if _, ok := inbByID[ch.TransitInboundID]; !ok {
+			continue
+		}
+		ct := strings.ToLower(strings.TrimSpace(ch.ChainType))
+		if ct == "" || ct == "node_to_node" {
+			if ch.LandingNodeID > 0 {
+				landingNodeIDSet[ch.LandingNodeID] = struct{}{}
+			}
+			if ch.LandingInboundID > 0 {
+				landingInbIDSet[ch.LandingInboundID] = struct{}{}
+			}
+		}
+	}
+	landingNodeByID := make(map[uint]store.Node, len(landingNodeIDSet))
+	if len(landingNodeIDSet) > 0 {
+		ids := make([]uint, 0, len(landingNodeIDSet))
+		for id := range landingNodeIDSet {
+			ids = append(ids, id)
+		}
+		var lNodes []store.Node
+		_ = rdb.Where("id IN ?", ids).Find(&lNodes).Error
+		for _, ln := range lNodes {
+			landingNodeByID[ln.ID] = ln
+		}
+	}
+	landingInbByID := make(map[uint]store.Inbound, len(landingInbIDSet))
+	if len(landingInbIDSet) > 0 {
+		ids := make([]uint, 0, len(landingInbIDSet))
+		for id := range landingInbIDSet {
+			ids = append(ids, id)
+		}
+		var lInbs []store.Inbound
+		_ = rdb.Where("id IN ?", ids).Find(&lInbs).Error
+		for i := range lInbs {
+			if EnsureInboundAutoTLS(&lInbs[i], false) {
+				_ = st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("id = ?", lInbs[i].ID).Update("settings_json", lInbs[i].SettingsJSON).Error
+			}
+			landingInbByID[lInbs[i].ID] = lInbs[i]
+		}
 	}
 
 	// Build server-side Xray chain outbounds (node_to_node / node_to_socks5 / node_to_http).
@@ -210,16 +266,10 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			})
 
 		default: // node_to_node
-			var landingNode store.Node
-			var landingInb store.Inbound
-			if err := st.DB().WithContext(ctx).First(&landingNode, ch.LandingNodeID).Error; err != nil {
+			landingNode, okNode := landingNodeByID[ch.LandingNodeID]
+			landingInb, okInb := landingInbByID[ch.LandingInboundID]
+			if !okNode || !okInb {
 				continue
-			}
-			if err := st.DB().WithContext(ctx).First(&landingInb, ch.LandingInboundID).Error; err != nil {
-				continue
-			}
-			if EnsureInboundAutoTLS(&landingInb, false) {
-				_ = st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("id = ?", landingInb.ID).Update("settings_json", landingInb.SettingsJSON).Error
 			}
 			targetHost := landingNode.PublicHost
 			if targetHost == "" {
@@ -388,10 +438,14 @@ type planOverridesACL struct {
 	SelectedKeys      []string `json:"selected_keys"`
 }
 
-// PlanAllowsInbound is the single authoritative check for whether a Plan grants access
-// to a specific self-hosted Inbound, honoring explicit_selection/selected_keys first and
-// falling back to legacy NodeTagsJSON when explicit selection is not active.
-func PlanAllowsInbound(plan store.Plan, inb store.Inbound, nodeName string) bool {
+type compiledPlanACL struct {
+	explicit    bool
+	selectedIDs map[uint]struct{}
+	allowAllTag bool
+	allowedTags map[string]struct{}
+}
+
+func compilePlanACL(plan store.Plan) *compiledPlanACL {
 	var ov planOverridesACL
 	if strings.TrimSpace(plan.NodeOverridesJSON) != "" {
 		_ = json.Unmarshal([]byte(plan.NodeOverridesJSON), &ov)
@@ -403,38 +457,71 @@ func PlanAllowsInbound(plan store.Plan, inb store.Inbound, nodeName string) bool
 		explicit = true
 	}
 	if explicit {
-		want := fmt.Sprintf("inb:%d", inb.ID)
+		ids := make(map[uint]struct{}, len(ov.SelectedKeys))
 		for _, k := range ov.SelectedKeys {
-			if strings.TrimSpace(k) == want {
-				return true
+			k = strings.TrimSpace(k)
+			if strings.HasPrefix(k, "inb:") {
+				var id uint
+				if _, err := fmt.Sscanf(k[4:], "%d", &id); err == nil && id > 0 {
+					ids[id] = struct{}{}
+				}
 			}
 		}
-		return false
+		return &compiledPlanACL{explicit: true, selectedIDs: ids}
 	}
-	var inbTags []string
-	_ = json.Unmarshal([]byte(inb.TagsJSON), &inbTags)
-	return planAllowsInbound(plan.NodeTagsJSON, inbTags, nodeName)
-}
-
-func planAllowsInbound(planTagsJSON string, inboundTags []string, nodeName string) bool {
 	var allowed []string
-	_ = json.Unmarshal([]byte(planTagsJSON), &allowed)
+	if strings.TrimSpace(plan.NodeTagsJSON) != "" && plan.NodeTagsJSON != "[]" {
+		_ = json.Unmarshal([]byte(plan.NodeTagsJSON), &allowed)
+	}
 	if len(allowed) == 0 {
-		return true
+		return &compiledPlanACL{allowAllTag: true}
 	}
 	set := make(map[string]struct{}, len(allowed))
 	for _, t := range allowed {
 		set[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
 	}
-	if _, ok := set[strings.ToLower(nodeName)]; ok {
+	return &compiledPlanACL{allowedTags: set}
+}
+
+func (a *compiledPlanACL) allows(inboundID uint, inboundTagsLower []string, nodeNameLower string) bool {
+	if a.explicit {
+		_, ok := a.selectedIDs[inboundID]
+		return ok
+	}
+	if a.allowAllTag {
 		return true
 	}
-	for _, t := range inboundTags {
-		if _, ok := set[strings.ToLower(strings.TrimSpace(t))]; ok {
+	if _, ok := a.allowedTags[nodeNameLower]; ok {
+		return true
+	}
+	for _, t := range inboundTagsLower {
+		if _, ok := a.allowedTags[t]; ok {
 			return true
 		}
 	}
 	return false
+}
+
+func parseLowerTags(tagsJSON string) []string {
+	if strings.TrimSpace(tagsJSON) == "" || tagsJSON == "[]" {
+		return nil
+	}
+	var raw []string
+	if err := json.Unmarshal([]byte(tagsJSON), &raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, t := range raw {
+		out = append(out, strings.ToLower(strings.TrimSpace(t)))
+	}
+	return out
+}
+
+// PlanAllowsInbound is the single authoritative check for whether a Plan grants access
+// to a specific self-hosted Inbound, honoring explicit_selection/selected_keys first and
+// falling back to legacy NodeTagsJSON when explicit selection is not active.
+func PlanAllowsInbound(plan store.Plan, inb store.Inbound, nodeName string) bool {
+	return compilePlanACL(plan).allows(inb.ID, parseLowerTags(inb.TagsJSON), strings.ToLower(nodeName))
 }
 
 func deriveSS2022UserKey(userUUID string) string {
@@ -496,7 +583,8 @@ func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
 				}
 			}
 		}
-		if hasPriv && !forceRegen {
+		// Never rotate an existing REALITY X25519 keypair on SNI edits (forceRegen is only for self-signed TLS certs).
+		if hasPriv {
 			return false
 		}
 		kp, err := GenerateRealityKeyPair()
@@ -539,15 +627,12 @@ func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
 		}
 	}
 	if certSource == "acme" || certSource == "custom" {
-		if strings.TrimSpace(stringVal(extra["tlsCertPem"])) != "" && strings.TrimSpace(stringVal(extra["tlsKeyPem"])) != "" {
-			extra["autoTlsCert"] = false
-			if b, err := json.Marshal(extra); err == nil {
-				inb.SettingsJSON = string(b)
-				return true
+		hasCustomPEM := strings.TrimSpace(stringVal(extra["tlsCertPem"])) != "" && strings.TrimSpace(stringVal(extra["tlsKeyPem"])) != ""
+		hasCustomFiles := strings.TrimSpace(stringVal(extra["certFile"])) != "" && strings.TrimSpace(stringVal(extra["keyFile"])) != ""
+		if hasCustomPEM || hasCustomFiles {
+			if prev, exists := extra["autoTlsCert"].(bool); exists && !prev {
+				return false
 			}
-			return false
-		}
-		if strings.TrimSpace(stringVal(extra["certFile"])) != "" && strings.TrimSpace(stringVal(extra["keyFile"])) != "" {
 			extra["autoTlsCert"] = false
 			if b, err := json.Marshal(extra); err == nil {
 				inb.SettingsJSON = string(b)

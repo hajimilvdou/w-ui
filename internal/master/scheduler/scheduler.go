@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"gorm.io/gorm"
+
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
@@ -95,12 +97,10 @@ func (s *Scheduler) runDailyCertRenewal(ctx context.Context, now time.Time) {
 // EnforceExpiredUsers immediately kicks newly expired users (or rolls over auto_renew plans) every 5 minutes.
 func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 	var users []store.User
-	if err := s.store.DB().WithContext(ctx).Preload("Plan").Where("enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?", true, now).Find(&users).Error; err != nil {
+	if err := s.store.ReadDB().WithContext(ctx).Preload("Plan").Where("enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?", true, now).Find(&users).Error; err != nil {
 		return
 	}
-	if len(users) == 0 {
-		return
-	}
+	activeExpired := make(map[uint]struct{}, len(users))
 	anyRenewed := false
 	for i := range users {
 		u := &users[i]
@@ -122,6 +122,7 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 			continue
 		}
 
+		activeExpired[u.ID] = struct{}{}
 		if u.Plan.ExpireAction == "" || u.Plan.ExpireAction == "disable" {
 			_ = s.store.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", u.ID).Update("enabled", false).Error
 		}
@@ -143,6 +144,15 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 			}, nil)
 		}
 	}
+	// Prune stale entries for users that were renewed, disabled, or deleted.
+	s.enforcedMu.Lock()
+	for uid := range s.enforcedExpire {
+		if _, ok := activeExpired[uid]; !ok {
+			delete(s.enforcedExpire, uid)
+		}
+	}
+	s.enforcedMu.Unlock()
+
 	if anyRenewed && s.hub != nil {
 		s.hub.BroadcastConfigSync(ctx)
 	}
@@ -190,13 +200,19 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 	}
 
 	var users []store.User
-	if err := s.store.DB().WithContext(ctx).Preload("Plan").Find(&users).Error; err != nil {
+	if err := s.store.ReadDB().WithContext(ctx).Preload("Plan").Find(&users).Error; err != nil {
 		return
 	}
 
 	lastDayOfMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 	dayToday := now.Day()
-	anyReset := false
+
+	type renewItem struct {
+		id      uint
+		nextExp time.Time
+	}
+	var toRenew []renewItem
+	var toResetIDs []uint
 
 	for i := range users {
 		u := &users[i]
@@ -206,13 +222,7 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 			if days <= 0 {
 				days = 30
 			}
-			nextExp := now.AddDate(0, 0, days)
-			if err := s.store.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", u.ID).Updates(map[string]any{
-				"expire_at":          &nextExp,
-				"traffic_used_bytes": 0,
-			}).Error; err == nil {
-				anyReset = true
-			}
+			toRenew = append(toRenew, renewItem{id: u.ID, nextExp: now.AddDate(0, 0, days)})
 			continue
 		}
 		if !u.Plan.MonthlyResetEnabled && u.CustomResetDay <= 0 {
@@ -234,9 +244,30 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 			effectiveDay = lastDayOfMonth
 		}
 		if dayToday == effectiveDay && u.TrafficUsedBytes > 0 {
-			if err := s.store.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", u.ID).Update("traffic_used_bytes", 0).Error; err == nil {
-				anyReset = true
+			toResetIDs = append(toResetIDs, u.ID)
+		}
+	}
+
+	anyReset := false
+	if len(toRenew) > 0 || len(toResetIDs) > 0 {
+		if err := s.store.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			for _, item := range toRenew {
+				exp := item.nextExp
+				if err := tx.Model(&store.User{}).Where("id = ?", item.id).Updates(map[string]any{
+					"expire_at":          &exp,
+					"traffic_used_bytes": 0,
+				}).Error; err != nil {
+					return err
+				}
 			}
+			if len(toResetIDs) > 0 {
+				if err := tx.Model(&store.User{}).Where("id IN ?", toResetIDs).Update("traffic_used_bytes", 0).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err == nil {
+			anyReset = true
 		}
 	}
 

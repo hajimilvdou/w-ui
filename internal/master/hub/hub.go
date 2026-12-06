@@ -69,19 +69,43 @@ type probeViewer struct {
 	done   chan struct{}
 }
 
+type observedNodeMeta struct {
+	ipv4 string
+	ipv6 string
+	cc   string
+}
+
+func appendBounded[T any](s []T, max int, v T) []T {
+	if max <= 0 {
+		return s[:0]
+	}
+	if len(s) < max {
+		if cap(s) < max {
+			ns := make([]T, len(s), max)
+			copy(ns, s)
+			s = ns
+		}
+		return append(s, v)
+	}
+	copy(s, s[1:])
+	s[max-1] = v
+	return s[:max]
+}
+
 // Hub orchestrates all Agent WSS sessions, real-time telemetry RingBuffers,
 // on-demand live speed observation, and strictly sanitized public probe broadcasts.
 type Hub struct {
 	store *store.Store
 
-	mu             sync.RWMutex
-	agents         map[uint]*agentConn
-	liveStates     map[uint]*NodeLiveState
-	metricsBuckets map[uint]*minuteMetricsBucket
-	nodeSpecSynced map[uint]bool
-	globalSpeedBuf []LiveSpeedPoint
-	pendingCmds    map[string]chan protocol.CmdResultPayload
-	probeViewers   map[*probeViewer]struct{}
+	mu               sync.RWMutex
+	agents           map[uint]*agentConn
+	liveStates       map[uint]*NodeLiveState
+	metricsBuckets   map[uint]*minuteMetricsBucket
+	nodeSpecSynced   map[uint]bool
+	lastObservedMeta map[uint]observedNodeMeta
+	globalSpeedBuf   []LiveSpeedPoint
+	pendingCmds      map[string]chan protocol.CmdResultPayload
+	probeViewers     map[*probeViewer]struct{}
 
 	broadcastMu        sync.Mutex
 	lastBroadcastAt    time.Time
@@ -101,15 +125,16 @@ type Hub struct {
 // NewHub constructs the Master WebSocket & Telemetry Hub.
 func NewHub(st *store.Store) *Hub {
 	return &Hub{
-		store:           st,
-		agents:          make(map[uint]*agentConn),
-		liveStates:      make(map[uint]*NodeLiveState),
-		metricsBuckets:  make(map[uint]*minuteMetricsBucket),
-		nodeSpecSynced:  make(map[uint]bool),
-		pendingCmds:     make(map[string]chan protocol.CmdResultPayload),
-		probeViewers:    make(map[*probeViewer]struct{}),
-		probeAuthFails:  make(map[string][]time.Time),
-		probeAuthLocked: make(map[string]time.Time),
+		store:            st,
+		agents:           make(map[uint]*agentConn),
+		liveStates:       make(map[uint]*NodeLiveState),
+		metricsBuckets:   make(map[uint]*minuteMetricsBucket),
+		nodeSpecSynced:   make(map[uint]bool),
+		lastObservedMeta: make(map[uint]observedNodeMeta),
+		pendingCmds:      make(map[string]chan protocol.CmdResultPayload),
+		probeViewers:     make(map[*probeViewer]struct{}),
+		probeAuthFails:   make(map[string][]time.Time),
+		probeAuthLocked:  make(map[string]time.Time),
 	}
 }
 
@@ -192,7 +217,7 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	nodeID := uint(nid)
 
 	var node store.Node
-	if err := h.store.DB().WithContext(r.Context()).First(&node, nodeID).Error; err != nil || node.Secret == "" {
+	if err := h.store.ReadDB().WithContext(r.Context()).First(&node, nodeID).Error; err != nil || node.Secret == "" {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
@@ -267,8 +292,9 @@ func (h *Hub) loadRecentCarrierHistory(ctx context.Context, nodeID uint) (map[st
 	if h.store == nil {
 		return histMap, tsMap
 	}
+	rdb := h.store.ReadDB().WithContext(ctx)
 	var targets []store.ProbeTarget
-	if err := h.store.DB().WithContext(ctx).Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&targets).Error; err != nil || len(targets) == 0 {
+	if err := rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&targets).Error; err != nil || len(targets) == 0 {
 		return histMap, tsMap
 	}
 	targetNames := make(map[uint]string, len(targets))
@@ -281,7 +307,7 @@ func (h *Hub) loadRecentCarrierHistory(ctx context.Context, nodeID uint) (map[st
 		limit = 120
 	}
 	var rows []store.NodeLatencyLog
-	if err := h.store.DB().WithContext(ctx).
+	if err := rdb.
 		Where("node_id = ?", nodeID).
 		Order("sampled_at desc, id desc").
 		Limit(limit).
@@ -366,6 +392,7 @@ func (h *Hub) unregisterAgent(ac *agentConn) {
 	if cur, ok := h.agents[ac.nodeID]; ok && cur == ac {
 		delete(h.agents, ac.nodeID)
 		delete(h.nodeSpecSynced, ac.nodeID)
+		delete(h.lastObservedMeta, ac.nodeID)
 		if st, exists := h.liveStates[ac.nodeID]; exists {
 			st.Online = false
 			st.OfflineSince = &now
@@ -391,6 +418,7 @@ func (h *Hub) RemoveNode(nodeID uint) {
 	delete(h.liveStates, nodeID)
 	delete(h.metricsBuckets, nodeID)
 	delete(h.nodeSpecSynced, nodeID)
+	delete(h.lastObservedMeta, nodeID)
 	h.mu.Unlock()
 
 	if activeConn != nil {
@@ -459,15 +487,21 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 			_ = ac.send(ctx, reply)
 		}
 		if res != nil && len(res.NewlyBlockedUsers) > 0 {
-			for i := range res.NewlyBlockedUsers {
-				bu := &res.NewlyBlockedUsers[i]
-				h.PushUserDelta(ctx, protocol.UserDeltaBlock, protocol.UserPolicy{
-					UserID:   bu.ID,
-					Username: bu.Username,
-					UUID:     bu.UUID,
-					Enabled:  false,
-				}, nil)
-			}
+			// Fan out user blocks asynchronously so the reporting agent's WS reader loop never stalls.
+			blockedUsers := append([]store.User(nil), res.NewlyBlockedUsers...)
+			go func() {
+				bctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				for i := range blockedUsers {
+					bu := &blockedUsers[i]
+					h.PushUserDelta(bctx, protocol.UserDeltaBlock, protocol.UserPolicy{
+						UserID:   bu.ID,
+						Username: bu.Username,
+						UUID:     bu.UUID,
+						Enabled:  false,
+					}, nil)
+				}
+			}()
 		}
 
 	case protocol.MsgCmdResult:
@@ -492,6 +526,12 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 
 func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayload) {
 	now := time.Now().UTC()
+	nowUnix := now.Unix()
+	obsMeta := observedNodeMeta{
+		ipv4: tp.PublicIPv4,
+		ipv6: tp.PublicIPv6,
+		cc:   normalizeCountryCode(tp.CountryCode),
+	}
 
 	h.mu.Lock()
 	st, ok := h.liveStates[tp.NodeID]
@@ -535,11 +575,14 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 		needSpecPersist = true
 	}
 
-	pt := LiveSpeedPoint{Timestamp: now.Unix(), UpBps: tp.NetUpBps, DownBps: tp.NetDownBps}
-	st.SpeedHistory = append(st.SpeedHistory, pt)
-	if len(st.SpeedHistory) > maxSpeedHistoryPoints {
-		st.SpeedHistory = st.SpeedHistory[len(st.SpeedHistory)-maxSpeedHistoryPoints:]
+	needMetaCheck := false
+	if (obsMeta.ipv4 != "" || obsMeta.ipv6 != "" || obsMeta.cc != "") && h.lastObservedMeta[tp.NodeID] != obsMeta {
+		h.lastObservedMeta[tp.NodeID] = obsMeta
+		needMetaCheck = true
 	}
+
+	pt := LiveSpeedPoint{Timestamp: nowUnix, UpBps: tp.NetUpBps, DownBps: tp.NetDownBps}
+	st.SpeedHistory = appendBounded(st.SpeedHistory, maxSpeedHistoryPoints, pt)
 
 	next := make(map[uint]protocol.UserLiveSpeed, len(tp.UserSpeeds))
 	for _, us := range tp.UserSpeeds {
@@ -547,26 +590,28 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 	}
 	st.UserSpeeds = next
 
-	nowUnix := now.Unix()
 	for _, c := range tp.Carriers {
 		st.CarrierLatest[c.Name] = c
-		hist := append(st.CarrierHistory[c.Name], c.RTTMs)
-		tsHist := append(st.CarrierHistoryTS[c.Name], nowUnix)
+		hist := appendBounded(st.CarrierHistory[c.Name], maxCarrierHistoryPoints, c.RTTMs)
+		tsHist := appendBounded(st.CarrierHistoryTS[c.Name], maxCarrierHistoryPoints, nowUnix)
 		// Keep timestamps aligned 1:1 with RTT history even if pre-existing slices differed.
-		for len(tsHist) < len(hist) {
-			tsHist = append([]int64{nowUnix - int64(len(hist)-len(tsHist))*30}, tsHist...)
-		}
-		if len(hist) > maxCarrierHistoryPoints {
-			hist = hist[len(hist)-maxCarrierHistoryPoints:]
-		}
-		if len(tsHist) > maxCarrierHistoryPoints {
-			tsHist = tsHist[len(tsHist)-maxCarrierHistoryPoints:]
+		if len(tsHist) < len(hist) {
+			pad := len(hist) - len(tsHist)
+			aligned := make([]int64, len(hist), maxCarrierHistoryPoints)
+			for i := 0; i < pad; i++ {
+				aligned[i] = nowUnix - int64(len(hist)-i)*30
+			}
+			copy(aligned[pad:], tsHist)
+			tsHist = aligned
+		} else if len(tsHist) > len(hist) {
+			copy(tsHist, tsHist[len(tsHist)-len(hist):])
+			tsHist = tsHist[:len(hist)]
 		}
 		st.CarrierHistory[c.Name] = hist
 		st.CarrierHistoryTS[c.Name] = tsHist
 	}
 
-	// Recompute aggregate global speed point across all online nodes.
+	// Recompute aggregate global speed point across all online nodes, coalescing sub-2s multi-node bursts.
 	var totalUp, totalDown int64
 	for _, s := range h.liveStates {
 		if s.Online {
@@ -574,9 +619,11 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 			totalDown += s.LastTelemetry.NetDownBps
 		}
 	}
-	h.globalSpeedBuf = append(h.globalSpeedBuf, LiveSpeedPoint{Timestamp: now.Unix(), UpBps: totalUp, DownBps: totalDown})
-	if len(h.globalSpeedBuf) > maxSpeedHistoryPoints {
-		h.globalSpeedBuf = h.globalSpeedBuf[len(h.globalSpeedBuf)-maxSpeedHistoryPoints:]
+	gPt := LiveSpeedPoint{Timestamp: nowUnix, UpBps: totalUp, DownBps: totalDown}
+	if n := len(h.globalSpeedBuf); n > 0 && nowUnix-h.globalSpeedBuf[n-1].Timestamp < 2 {
+		h.globalSpeedBuf[n-1] = gPt
+	} else {
+		h.globalSpeedBuf = appendBounded(h.globalSpeedBuf, maxSpeedHistoryPoints, gPt)
 	}
 	h.mu.Unlock()
 
@@ -609,20 +656,20 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 		}
 	}
 
-	if tp.PublicIPv4 != "" || tp.PublicIPv6 != "" || tp.CountryCode != "" {
+	if needMetaCheck && h.store != nil {
 		var node store.Node
-		if err := h.store.DB().WithContext(ctx).Select("id, public_ipv4, public_ipv6, region_code").First(&node, tp.NodeID).Error; err == nil {
+		if err := h.store.ReadDB().WithContext(ctx).Select("id, public_ipv4, public_ipv6, region_code").First(&node, tp.NodeID).Error; err == nil {
 			patch := map[string]any{}
-			if tp.PublicIPv4 != "" && (node.PublicIPv4 == "" || node.PublicIPv4 == "127.0.0.1") {
-				patch["public_ipv4"] = tp.PublicIPv4
+			if obsMeta.ipv4 != "" && (node.PublicIPv4 == "" || node.PublicIPv4 == "127.0.0.1") {
+				patch["public_ipv4"] = obsMeta.ipv4
 				patch["has_ipv4"] = true
 			}
-			if tp.PublicIPv6 != "" && (node.PublicIPv6 == "" || node.PublicIPv6 == "::1") {
-				patch["public_ipv6"] = tp.PublicIPv6
+			if obsMeta.ipv6 != "" && (node.PublicIPv6 == "" || node.PublicIPv6 == "::1") {
+				patch["public_ipv6"] = obsMeta.ipv6
 				patch["has_ipv6"] = true
 			}
-			if cc := normalizeCountryCode(tp.CountryCode); cc != "" && (strings.TrimSpace(node.RegionCode) == "" || strings.EqualFold(strings.TrimSpace(node.RegionCode), "AUTO")) {
-				patch["region_code"] = cc
+			if obsMeta.cc != "" && (strings.TrimSpace(node.RegionCode) == "" || strings.EqualFold(strings.TrimSpace(node.RegionCode), "AUTO")) {
+				patch["region_code"] = obsMeta.cc
 			}
 			if len(patch) > 0 {
 				_ = h.store.DB().WithContext(ctx).Model(&store.Node{}).Where("id = ?", tp.NodeID).Updates(patch).Error
@@ -675,7 +722,7 @@ func (h *Hub) PushConfigSync(ctx context.Context, nodeID uint) error {
 	return ac.send(ctx, env)
 }
 
-// BroadcastConfigSync pushes refreshed configurations to all currently connected Agents.
+// BroadcastConfigSync pushes refreshed configurations concurrently to all currently connected Agents.
 func (h *Hub) BroadcastConfigSync(ctx context.Context) {
 	h.mu.RLock()
 	ids := make([]uint, 0, len(h.agents))
@@ -683,12 +730,30 @@ func (h *Hub) BroadcastConfigSync(ctx context.Context) {
 		ids = append(ids, id)
 	}
 	h.mu.RUnlock()
-	for _, id := range ids {
-		_ = h.PushConfigSync(ctx, id)
+	if len(ids) == 0 {
+		return
 	}
+	if len(ids) == 1 {
+		_ = h.PushConfigSync(ctx, ids[0])
+		return
+	}
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(nodeID uint) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			_ = h.PushConfigSync(ctx, nodeID)
+		}(id)
+	}
+	wg.Wait()
 }
 
-// PushUserDelta hot-pushes a single-user change to all connected Agents without interrupting other users.
+// PushUserDelta hot-pushes a single-user change concurrently to all connected Agents without interrupting other users.
 func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction, u protocol.UserPolicy, inboundTags []string) {
 	env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
 		Action:      action,
@@ -704,13 +769,31 @@ func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction
 		conns = append(conns, ac)
 	}
 	h.mu.RUnlock()
-	for _, ac := range conns {
-		_ = ac.send(ctx, env)
+	if len(conns) == 0 {
+		return
 	}
+	if len(conns) == 1 {
+		_ = conns[0].send(ctx, env)
+		return
+	}
+	sem := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+	for _, ac := range conns {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c *agentConn) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			_ = c.send(ctx, env)
+		}(ac)
+	}
+	wg.Wait()
 }
 
 // PushPlanScopedUserDelta computes per-node authorized vs unauthorized inbound tags according to user.Plan
-// and pushes exact hot deltas to every connected Agent so Plan node restrictions are never bypassed.
+// and pushes exact hot deltas concurrently to every connected Agent so Plan node restrictions are never bypassed.
 func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User) {
 	if user == nil || h.store == nil {
 		return
@@ -743,19 +826,23 @@ func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User) {
 		return
 	}
 
+	rdb := h.store.ReadDB().WithContext(ctx)
 	var nodes []store.Node
-	_ = h.store.DB().WithContext(ctx).Find(&nodes).Error
+	_ = rdb.Find(&nodes).Error
 	nodeByID := make(map[uint]store.Node, len(nodes))
 	for _, n := range nodes {
 		nodeByID[n.ID] = n
 	}
 	var inbounds []store.Inbound
-	_ = h.store.DB().WithContext(ctx).Where("enabled = ?", true).Find(&inbounds).Error
+	_ = rdb.Where("enabled = ?", true).Find(&inbounds).Error
 	inbByNode := make(map[uint][]store.Inbound)
 	for _, inb := range inbounds {
 		inbByNode[inb.NodeID] = append(inbByNode[inb.NodeID], inb)
 	}
+	acl := compilePlanACL(user.Plan)
 
+	sem := make(chan struct{}, 16)
+	var wg sync.WaitGroup
 	for _, ac := range conns {
 		n, ok := nodeByID[ac.nodeID]
 		if !ok || n.MonitorOnly {
@@ -763,41 +850,51 @@ func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User) {
 		}
 		nodePol := pol
 		nodePol.QuotaRemainingBytes = store.ComputeQuotaRemainingBytes(user, n.TrafficMultiplier, now)
+		nodeNameLower := strings.ToLower(n.Name)
 		var allowedTags, deniedTags []string
 		for _, inb := range inbByNode[ac.nodeID] {
-			if PlanAllowsInbound(user.Plan, inb, n.Name) {
+			if acl.allows(inb.ID, parseLowerTags(inb.TagsJSON), nodeNameLower) {
 				allowedTags = append(allowedTags, inb.Tag)
 			} else {
 				deniedTags = append(deniedTags, inb.Tag)
 			}
 		}
-		if len(deniedTags) > 0 {
-			if env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-				Action:      protocol.UserDeltaRemove,
-				InboundTags: deniedTags,
-				User:        nodePol,
-			}); err == nil {
-				_ = ac.send(ctx, env)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c *agentConn, np protocol.UserPolicy, allow, deny []string) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			if len(deny) > 0 {
+				if env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
+					Action:      protocol.UserDeltaRemove,
+					InboundTags: deny,
+					User:        np,
+				}); err == nil {
+					_ = c.send(ctx, env)
+				}
 			}
-		}
-		if len(allowedTags) > 0 {
-			if env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-				Action:      protocol.UserDeltaUpsert,
-				InboundTags: allowedTags,
-				User:        nodePol,
-			}); err == nil {
-				_ = ac.send(ctx, env)
+			if len(allow) > 0 {
+				if env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
+					Action:      protocol.UserDeltaUpsert,
+					InboundTags: allow,
+					User:        np,
+				}); err == nil {
+					_ = c.send(ctx, env)
+				}
+			} else if len(deny) == 0 {
+				// Node has no enabled inbounds; ensure user is not lingering.
+				if env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
+					Action: protocol.UserDeltaRemove,
+					User:   np,
+				}); err == nil {
+					_ = c.send(ctx, env)
+				}
 			}
-		} else if len(deniedTags) == 0 {
-			// Node has no enabled inbounds; ensure user is not lingering.
-			if env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-				Action: protocol.UserDeltaRemove,
-				User:   nodePol,
-			}); err == nil {
-				_ = ac.send(ctx, env)
-			}
-		}
+		}(ac, nodePol, allowedTags, deniedTags)
 	}
+	wg.Wait()
 }
 
 // SendCommand executes a structured maintenance action on an online Agent and awaits its result.
@@ -881,9 +978,27 @@ func (h *Hub) broadcastWatchLive(ctx context.Context, enabled bool) {
 		conns = append(conns, ac)
 	}
 	h.mu.RUnlock()
-	for _, ac := range conns {
-		_ = ac.send(ctx, env)
+	if len(conns) == 0 {
+		return
 	}
+	if len(conns) == 1 {
+		_ = conns[0].send(ctx, env)
+		return
+	}
+	sem := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+	for _, ac := range conns {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(c *agentConn) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			_ = c.send(ctx, env)
+		}(ac)
+	}
+	wg.Wait()
 }
 
 // LiveSnapshot returns a deep-copied read-only snapshot of all nodes' in-memory live telemetry.
@@ -966,10 +1081,11 @@ func (h *Hub) PruneStaleCarriers(ctx context.Context) {
 	if h.store == nil {
 		return
 	}
+	rdb := h.store.ReadDB().WithContext(ctx)
 	var enabledTargets []store.ProbeTarget
-	_ = h.store.DB().WithContext(ctx).Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&enabledTargets).Error
+	_ = rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&enabledTargets).Error
 	var nodes []store.Node
-	_ = h.store.DB().WithContext(ctx).Find(&nodes).Error
+	_ = rdb.Find(&nodes).Error
 	nodeByID := make(map[uint]store.Node, len(nodes))
 	for _, n := range nodes {
 		nodeByID[n.ID] = n
@@ -1347,7 +1463,7 @@ func (h *Hub) IsProbeEnabled(ctx context.Context) bool {
 	return h.store.IsProbeEnabled(ctx)
 }
 
-// ClearProbeCaches clears all in-memory carrier latency ring buffers (used when purging/uninstalling probe data).
+// ClearProbeCaches clears all in-memory carrier latency ring buffers, minute metrics buckets, and 24h SLA caches.
 func (h *Hub) ClearProbeCaches() {
 	h.mu.Lock()
 	for _, st := range h.liveStates {
@@ -1355,7 +1471,13 @@ func (h *Hub) ClearProbeCaches() {
 		st.CarrierHistoryTS = make(map[string][]int64)
 		st.CarrierLatest = make(map[string]protocol.CarrierSample)
 	}
+	h.metricsBuckets = make(map[uint]*minuteMetricsBucket)
 	h.mu.Unlock()
+
+	h.slaCacheMu.Lock()
+	h.sla24hCache = nil
+	h.slaCacheAt = time.Time{}
+	h.slaCacheMu.Unlock()
 }
 
 // HandleProbeSnapshot serves GET /api/probe/snapshot for built-in and custom user-uploaded probe skins.

@@ -170,7 +170,12 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 		{"tag": OutboundDirectV6, "protocol": "freedom", "settings": map[string]any{"domainStrategy": "UseIPv6"}},
 		{"tag": OutboundBlock, "protocol": "blackhole", "settings": map[string]any{}},
 	}
+	seenOutbounds := make(map[string]struct{}, len(cfg.ChainOutbounds))
 	for _, ch := range cfg.ChainOutbounds {
+		if _, dup := seenOutbounds[ch.OutboundTag]; dup {
+			continue
+		}
+		seenOutbounds[ch.OutboundTag] = struct{}{}
 		outObj, err := buildChainOutboundJSON(ch)
 		if err != nil {
 			return nil, fmt.Errorf("compile chain outbound %q: %w", ch.OutboundTag, err)

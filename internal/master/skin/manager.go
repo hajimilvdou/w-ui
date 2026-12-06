@@ -56,10 +56,11 @@ var allowedExtensions = map[string]bool{
 
 // ActiveSkin describes the currently mounted custom skin (nil => use embedded built-in probe).
 type ActiveSkin struct {
-	ID      string
-	Kind    string // zip | css
-	DirPath string
-	CSSBody []byte // Populated when Kind == "css"
+	ID          string
+	Kind        string // zip | css
+	DirPath     string
+	resolvedDir string
+	CSSBody     []byte // Populated when Kind == "css"
 }
 
 // Manager validates, extracts, activates, and serves custom user-uploaded probe skins with zero restart.
@@ -223,12 +224,36 @@ func (m *Manager) InstallCSS(cssData []byte) (*ActiveSkin, error) {
 // Activate atomically swaps the live custom skin without restarting Master.
 // Passing nil immediately rolls back to the built-in Cloudflare Server Monitor probe skin.
 func (m *Manager) Activate(s *ActiveSkin) {
+	if s != nil && s.Kind == "zip" && s.DirPath != "" {
+		cp := *s
+		if absBase, err := filepath.Abs(cp.DirPath); err == nil {
+			if evalBase, eerr := filepath.EvalSymlinks(absBase); eerr == nil {
+				absBase = evalBase
+			}
+			cp.resolvedDir = absBase
+		}
+		m.active.Store(&cp)
+		return
+	}
 	m.active.Store(s)
 }
 
 // Active returns the current custom skin, or nil when using the built-in default probe.
 func (m *Manager) Active() *ActiveSkin {
 	return m.active.Load()
+}
+
+func hasDotDotSegment(p string) bool {
+	start := 0
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' {
+			if i-start == 2 && p[start] == '.' && p[start+1] == '.' {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return len(p)-start == 2 && p[start] == '.' && p[start+1] == '.'
 }
 
 // WrapStaticHandler serves the active custom .zip skin if enabled, or falls back to builtInHandler
@@ -259,15 +284,10 @@ func (m *Manager) WrapStaticHandler(builtInHandler http.Handler) http.Handler {
 			lowEsc := strings.ToLower(r.URL.RawPath)
 			if strings.Contains(rawPath, "\\") || strings.ContainsRune(rawPath, 0) ||
 				strings.Contains(lowRaw, "%2e") || strings.Contains(lowRaw, "%2f") || strings.Contains(lowRaw, "%5c") ||
-				strings.Contains(lowEsc, "%2e") || strings.Contains(lowEsc, "%2f") || strings.Contains(lowEsc, "%5c") {
+				strings.Contains(lowEsc, "%2e") || strings.Contains(lowEsc, "%2f") || strings.Contains(lowEsc, "%5c") ||
+				hasDotDotSegment(rawPath) {
 				http.NotFound(w, r)
 				return
-			}
-			for _, seg := range strings.Split(rawPath, "/") {
-				if seg == ".." {
-					http.NotFound(w, r)
-					return
-				}
 			}
 
 			w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -278,13 +298,17 @@ func (m *Manager) WrapStaticHandler(builtInHandler http.Handler) http.Handler {
 			if clean == "" || clean == "." {
 				clean = "index.html"
 			}
-			absBase, err := filepath.Abs(cur.DirPath)
-			if err != nil {
-				http.NotFound(w, r)
-				return
-			}
-			if evalBase, eerr := filepath.EvalSymlinks(absBase); eerr == nil {
-				absBase = evalBase
+			absBase := cur.resolvedDir
+			if absBase == "" {
+				var err error
+				absBase, err = filepath.Abs(cur.DirPath)
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				if evalBase, eerr := filepath.EvalSymlinks(absBase); eerr == nil {
+					absBase = evalBase
+				}
 			}
 			full, err := filepath.Abs(filepath.Join(absBase, filepath.FromSlash(clean)))
 			if err != nil {

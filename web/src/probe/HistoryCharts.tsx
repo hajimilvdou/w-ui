@@ -378,6 +378,8 @@ export const HistoryCharts: React.FC<HistoryChartsProps> = ({ nodeId, msg, onUna
   const [loading, setLoading] = useState(true)
   const abortRef = useRef<AbortController | null>(null)
   const reqSeqRef = useRef(0)
+  const onUnauthorizedRef = useRef(onUnauthorized)
+  onUnauthorizedRef.current = onUnauthorized
 
   // Clear previous node's chart immediately when switching nodes
   useEffect(() => {
@@ -398,7 +400,7 @@ export const HistoryCharts: React.FC<HistoryChartsProps> = ({ nodeId, msg, onUna
       })
       if (seq !== reqSeqRef.current) return
       if (res.status === 401) {
-        onUnauthorized?.()
+        onUnauthorizedRef.current?.()
         return
       }
       if (res.ok) {
@@ -411,7 +413,7 @@ export const HistoryCharts: React.FC<HistoryChartsProps> = ({ nodeId, msg, onUna
     } finally {
       if (seq === reqSeqRef.current) setLoading(false)
     }
-  }, [nodeId, range, onUnauthorized])
+  }, [nodeId, range])
 
   useEffect(() => {
     loadHistory()

@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -22,11 +23,19 @@ var errPeekCaptured = errors.New("sni peek complete")
 // guaranteeing bit-for-bit preservation of TLS fingerprints for both certmagic and Xray REALITY.
 type PrefixConn struct {
 	net.Conn
-	reader io.Reader
+	prefix []byte
 }
 
 func (c *PrefixConn) Read(p []byte) (int, error) {
-	return c.reader.Read(p)
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		if len(c.prefix) == 0 {
+			c.prefix = nil // Release peeked ClientHello buffer for GC once replayed.
+		}
+		return n, nil
+	}
+	return c.Conn.Read(p)
 }
 
 // PeekClientHelloSNI non-destructively reads the TLS ClientHello SNI using Go's stdlib TLS parser
@@ -40,6 +49,7 @@ func PeekClientHelloSNI(raw net.Conn, timeout time.Duration) (string, net.Conn, 
 	defer func() { _ = raw.SetReadDeadline(time.Time{}) }()
 
 	var buf bytes.Buffer
+	buf.Grow(2048)
 	ro := &peekOnlyConn{
 		r: io.TeeReader(io.LimitReader(raw, maxClientHelloPeek), &buf),
 	}
@@ -55,7 +65,7 @@ func PeekClientHelloSNI(raw net.Conn, timeout time.Duration) (string, net.Conn, 
 
 	replayed := &PrefixConn{
 		Conn:   raw,
-		reader: io.MultiReader(bytes.NewReader(buf.Bytes()), raw),
+		prefix: buf.Bytes(),
 	}
 
 	if errors.Is(err, errPeekCaptured) {
@@ -143,6 +153,8 @@ func (l *ChanListener) Close() error {
 
 func (l *ChanListener) Addr() net.Addr { return l.addr }
 
+const maxConcurrentSNIPeeks = 512
+
 // SNIDemuxer implements Mode C (Single-Machine 443 Port Sharing):
 //   - SNI matching panel/probe domains -> forwarded to internal CertMagic HTTPS ChanListener.
 //   - SNI matching local Xray REALITY serverNames -> spliced transparently to local Xray address.
@@ -151,6 +163,7 @@ type SNIDemuxer struct {
 	panelListener *ChanListener
 	isPanelSNI    func(sni string) bool
 	realityTarget func(sni string) string // returns "127.0.0.1:<port>" if SNI belongs to local Xray REALITY
+	peekSem       chan struct{}
 }
 
 func NewSNIDemuxer(
@@ -162,6 +175,7 @@ func NewSNIDemuxer(
 		panelListener: NewChanListener(listenAddr),
 		isPanelSNI:    isPanelSNI,
 		realityTarget: realityTarget,
+		peekSem:       make(chan struct{}, maxConcurrentSNIPeeks),
 	}
 }
 
@@ -170,29 +184,67 @@ func (d *SNIDemuxer) PanelListener() net.Listener {
 	return d.panelListener
 }
 
+func isTransientAcceptError(err error) bool {
+	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EAGAIN) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // Serve accepts connections from rawListener (:443) and dispatches each connection concurrently.
 func (d *SNIDemuxer) Serve(rawListener net.Listener) error {
 	defer func() { _ = d.panelListener.Close() }()
+	var tempDelay time.Duration
 	for {
 		conn, err := rawListener.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
+			if isTransientAcceptError(err) {
+				if tempDelay == 0 {
+					tempDelay = 5 * time.Millisecond
+				} else {
+					tempDelay *= 2
+					if tempDelay > time.Second {
+						tempDelay = time.Second
+					}
+				}
+				time.Sleep(tempDelay)
+				continue
+			}
 			return err
 		}
-		go d.handleConn(conn)
+		tempDelay = 0
+		select {
+		case d.peekSem <- struct{}{}:
+			go d.handleConn(conn)
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func tuneTCPConn(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 }
 
 func (d *SNIDemuxer) handleConn(raw net.Conn) {
 	sni, replayed, err := PeekClientHelloSNI(raw, defaultPeekTimeout)
+	<-d.peekSem
 	if err != nil || sni == "" {
 		_ = raw.Close()
 		return
 	}
 
 	if d.isPanelSNI != nil && d.isPanelSNI(sni) {
+		tuneTCPConn(raw)
 		d.panelListener.Enqueue(replayed)
 		return
 	}
@@ -208,33 +260,64 @@ func (d *SNIDemuxer) handleConn(raw net.Conn) {
 	_ = raw.Close()
 }
 
+func writeAllBytes(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
 func spliceTCP(client net.Conn, targetAddr string) {
 	defer func() { _ = client.Close() }()
-	upstream, err := net.DialTimeout("tcp", targetAddr, 5*time.Second)
+	dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	upstream, err := dialer.Dial("tcp", targetAddr)
 	if err != nil {
 		return
 	}
 	defer func() { _ = upstream.Close() }()
 
+	// Unwrap PrefixConn so we replay the peeked ClientHello once and then pass two raw
+	// *net.TCPConn endpoints into io.Copy, activating Linux splice(2) kernel zero-copy in both directions.
+	rawClient := client
+	var prefix []byte
+	if pc, ok := client.(*PrefixConn); ok {
+		prefix = pc.prefix
+		pc.prefix = nil
+		rawClient = pc.Conn
+	}
+	tuneTCPConn(rawClient)
+	tuneTCPConn(upstream)
+
+	if len(prefix) > 0 {
+		_ = upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := writeAllBytes(upstream, prefix); err != nil {
+			return
+		}
+		_ = upstream.SetWriteDeadline(time.Time{})
+	}
+
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, client)
+		_, _ = io.Copy(upstream, rawClient)
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		_ = upstream.SetReadDeadline(time.Now().Add(5 * time.Second))
 	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(client, upstream)
-		if pc, ok := client.(*PrefixConn); ok {
-			if tc, ok := pc.Conn.(*net.TCPConn); ok {
-				_ = tc.CloseWrite()
-			}
-		}
-		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
-	}()
+
+	_, _ = io.Copy(rawClient, upstream)
+	if tc, ok := rawClient.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+	_ = rawClient.SetReadDeadline(time.Now().Add(5 * time.Second))
 	wg.Wait()
 }

@@ -147,6 +147,16 @@ func newSPAHandler(root fs.FS, isProbe bool) http.Handler {
 			return
 		}
 
+		// Fast path: serve already-cached compressible assets straight from RAM without FS Open/Stat.
+		if v, ok := cache.Load(clean); ok {
+			cc := "no-cache"
+			if strings.HasPrefix(clean, "assets/") {
+				cc = "public, max-age=31536000, immutable"
+			}
+			writeAsset(w, r, clean, cc, v.(*cachedAsset))
+			return
+		}
+
 		if f, err := root.Open(clean); err == nil {
 			st, statErr := f.Stat()
 			_ = f.Close()

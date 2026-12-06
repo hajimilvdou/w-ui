@@ -32,7 +32,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 		if ck, err := r.Cookie(UserCookieName); err == nil && ck.Value != "" {
 			if claims, err := auth.ParseToken(ck.Value, "user"); err == nil {
 				var u store.User
-				if err := st.DB().WithContext(r.Context()).Select("id, enabled").First(&u, claims.SubjectID).Error; err == nil && u.Enabled {
+				if err := st.ReadDB().WithContext(r.Context()).Select("id, enabled").First(&u, claims.SubjectID).Error; err == nil && u.Enabled {
 					authed = true
 				}
 			}
@@ -59,7 +59,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			return
 		}
 		var user store.User
-		if err := st.DB().WithContext(ctx).First(&user, "username = ?", strings.TrimSpace(req.Username)).Error; err != nil || !CheckPassword(user.PasswordHash, req.Password) {
+		if err := st.ReadDB().WithContext(ctx).First(&user, "username = ?", strings.TrimSpace(req.Username)).Error; err != nil || !CheckPassword(user.PasswordHash, req.Password) {
 			auth.RecordLoginFailure(ctx, r)
 			writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 			return
@@ -100,7 +100,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 					return
 				}
 				var u store.User
-				if err := st.DB().WithContext(r.Context()).Select("id, enabled").First(&u, claims.SubjectID).Error; err != nil || !u.Enabled {
+				if err := st.ReadDB().WithContext(r.Context()).Select("id, enabled").First(&u, claims.SubjectID).Error; err != nil || !u.Enabled {
 					writeErr(w, http.StatusUnauthorized, "账号已停用或不存在")
 					return
 				}
@@ -113,7 +113,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			ctx := r.Context()
 			uid := ctx.Value(userCtxKey{}).(uint)
 			var user store.User
-			if err := st.DB().WithContext(ctx).Preload("Plan").First(&user, uid).Error; err != nil {
+			if err := st.ReadDB().WithContext(ctx).Preload("Plan").First(&user, uid).Error; err != nil {
 				writeErr(w, http.StatusNotFound, "user not found")
 				return
 			}
@@ -135,7 +135,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 
 			var templates []store.SubTemplate
-			_ = st.DB().WithContext(ctx).Where("user_visible = ?", true).Order("id asc").Find(&templates).Error
+			_ = st.ReadDB().WithContext(ctx).Where("user_visible = ?", true).Order("id asc").Find(&templates).Error
 			tplItems := make([]map[string]any, 0, len(templates))
 			for _, t := range templates {
 				tplItems = append(tplItems, map[string]any{
@@ -202,7 +202,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 			if req.TemplateID > 0 {
 				var tpl store.SubTemplate
-				if err := st.DB().WithContext(ctx).First(&tpl, "id = ? AND user_visible = ?", req.TemplateID, true).Error; err != nil {
+				if err := st.ReadDB().WithContext(ctx).First(&tpl, "id = ? AND user_visible = ?", req.TemplateID, true).Error; err != nil {
 					writeErr(w, http.StatusForbidden, "template not available")
 					return
 				}
@@ -234,7 +234,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				return
 			}
 			var user store.User
-			if err := st.DB().WithContext(ctx).First(&user, uid).Error; err != nil {
+			if err := st.ReadDB().WithContext(ctx).First(&user, uid).Error; err != nil {
 				writeErr(w, http.StatusNotFound, "用户不存在")
 				return
 			}

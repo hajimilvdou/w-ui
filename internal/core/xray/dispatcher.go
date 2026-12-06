@@ -293,6 +293,22 @@ func (r *meteredUplinkReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	return mb, err
 }
 
+func (r *meteredUplinkReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	tr, ok := r.reader.(buf.TimeoutReader)
+	if !ok {
+		return r.ReadMultiBuffer()
+	}
+	mb, err := tr.ReadMultiBufferTimeout(d)
+	if n := int(mb.Len()); n > 0 {
+		r.handle.RecordUp(int64(n))
+		if waitErr := r.handle.WaitUp(n); waitErr != nil {
+			buf.ReleaseMulti(mb)
+			return nil, waitErr
+		}
+	}
+	return mb, err
+}
+
 func (r *meteredUplinkReader) Interrupt() {
 	common.Interrupt(r.reader)
 }

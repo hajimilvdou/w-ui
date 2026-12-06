@@ -23,7 +23,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- Inbounds / Proxy Nodes (节点管理) ----
 	pr.Get("/api/inbounds", func(w http.ResponseWriter, r *http.Request) {
 		var inbounds []store.Inbound
-		_ = st.DB().WithContext(r.Context()).Order("sort_order asc, id asc").Find(&inbounds).Error
+		_ = st.ReadDB().WithContext(r.Context()).Order("sort_order asc, id asc").Find(&inbounds).Error
 		writeJSON(w, http.StatusOK, inbounds)
 	})
 
@@ -199,7 +199,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- Chained Proxy Routes (链式代理 / 转发管理) ----
 	pr.Get("/api/chains", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.ChainRoute
-		_ = st.DB().WithContext(r.Context()).Order("id asc").Find(&list).Error
+		_ = st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error
 		writeJSON(w, http.StatusOK, list)
 	})
 	pr.Post("/api/chains", func(w http.ResponseWriter, r *http.Request) {
@@ -307,7 +307,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- External Subs & Manual URI Import ----
 	pr.Get("/api/external-subs", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.ExternalSub
-		_ = st.DB().WithContext(r.Context()).Order("id asc").Find(&list).Error
+		_ = st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error
 		writeJSON(w, http.StatusOK, list)
 	})
 	pr.Post("/api/external-subs/parse-preview", func(w http.ResponseWriter, r *http.Request) {

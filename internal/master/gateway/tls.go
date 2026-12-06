@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/certmagic"
@@ -57,13 +58,14 @@ type cachedCustomCert struct {
 // TLSManager wraps Caddy's CertMagic ACME engine with persistent certificate storage,
 // hot-loaded custom/uploaded certificates, and switching between HTTP-01 and multi-provider DNS-01.
 type TLSManager struct {
-	mu          sync.Mutex
-	certDir     string
-	magic       *certmagic.Config
-	domains     []string
-	cfToken     string
-	customMu    sync.RWMutex
-	customCerts map[string]cachedCustomCert
+	mu           sync.Mutex
+	certDir      string
+	magic        *certmagic.Config
+	activeIssuer atomic.Pointer[certmagic.ACMEIssuer]
+	domains      []string
+	cfToken      string
+	customMu     sync.RWMutex
+	customCerts  map[string]cachedCustomCert
 }
 
 // NewTLSManager initializes a CertMagic instance storing certificates under certDir.
@@ -80,22 +82,48 @@ func NewTLSManager(certDir string) (*TLSManager, error) {
 	cfg = certmagic.New(cache, certmagic.Config{
 		Storage: &certmagic.FileStorage{Path: certDir},
 	})
-	cfg.Issuers = []certmagic.Issuer{
-		certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{
-			CA:     certmagic.LetsEncryptProductionCA,
-			Agreed: true,
-		}),
-	}
-	return &TLSManager{
+	initIssuer := certmagic.NewACMEIssuer(cfg, certmagic.ACMEIssuer{
+		CA:     certmagic.LetsEncryptProductionCA,
+		Agreed: true,
+	})
+	cfg.Issuers = []certmagic.Issuer{initIssuer}
+	m := &TLSManager{
 		certDir:     certDir,
 		magic:       cfg,
 		customCerts: make(map[string]cachedCustomCert),
-	}, nil
+	}
+	m.activeIssuer.Store(initIssuer)
+	return m, nil
+}
+
+func preferCustomCert(existing, candidate cachedCustomCert, now time.Time) bool {
+	if existing.cert == nil {
+		return true
+	}
+	exValid := existing.notAfter.IsZero() || now.Before(existing.notAfter)
+	candValid := candidate.notAfter.IsZero() || now.Before(candidate.notAfter)
+	if candValid != exValid {
+		return candValid
+	}
+	if !candidate.notAfter.IsZero() && !existing.notAfter.IsZero() {
+		return candidate.notAfter.After(existing.notAfter)
+	}
+	return true
 }
 
 // LoadCustomCerts hot-loads uploaded / SQLite-managed PEM certificates into memory for panel HTTPS serving.
 func (m *TLSManager) LoadCustomCerts(entries []CustomCertEntry) {
+	now := time.Now()
 	next := make(map[string]cachedCustomCert, len(entries)*2)
+	setIfBetter := func(dom string, item cachedCustomCert) {
+		dom = strings.ToLower(strings.TrimSpace(dom))
+		if dom == "" {
+			return
+		}
+		if cur, ok := next[dom]; !ok || preferCustomCert(cur, item, now) {
+			next[dom] = item
+		}
+	}
 	for _, e := range entries {
 		if strings.TrimSpace(e.CertPEM) == "" || strings.TrimSpace(e.KeyPEM) == "" {
 			continue
@@ -112,20 +140,12 @@ func (m *TLSManager) LoadCustomCerts(entries []CustomCertEntry) {
 		}
 		item := cachedCustomCert{cert: &certCopy, notAfter: notAfter}
 		for _, d := range e.Domains {
-			d = strings.ToLower(strings.TrimSpace(d))
-			if d != "" {
-				next[d] = item
-			}
+			setIfBetter(d, item)
 		}
 		if metaErr == nil {
-			if cn != "" {
-				next[strings.ToLower(cn)] = item
-			}
+			setIfBetter(cn, item)
 			for _, s := range sans {
-				s = strings.ToLower(strings.TrimSpace(s))
-				if s != "" {
-					next[s] = item
-				}
+				setIfBetter(s, item)
 			}
 		}
 	}
@@ -184,8 +204,9 @@ func (m *TLSManager) configureIssuerLocked(cfToken string) {
 		return
 	}
 	m.cfToken = cfToken
+	var issuer *certmagic.ACMEIssuer
 	if cfToken != "" {
-		issuer := certmagic.NewACMEIssuer(m.magic, certmagic.ACMEIssuer{
+		issuer = certmagic.NewACMEIssuer(m.magic, certmagic.ACMEIssuer{
 			CA:     certmagic.LetsEncryptProductionCA,
 			Agreed: true,
 			DNS01Solver: &certmagic.DNS01Solver{
@@ -194,15 +215,14 @@ func (m *TLSManager) configureIssuerLocked(cfToken string) {
 				},
 			},
 		})
-		m.magic.Issuers = []certmagic.Issuer{issuer}
 	} else {
-		m.magic.Issuers = []certmagic.Issuer{
-			certmagic.NewACMEIssuer(m.magic, certmagic.ACMEIssuer{
-				CA:     certmagic.LetsEncryptProductionCA,
-				Agreed: true,
-			}),
-		}
+		issuer = certmagic.NewACMEIssuer(m.magic, certmagic.ACMEIssuer{
+			CA:     certmagic.LetsEncryptProductionCA,
+			Agreed: true,
+		})
 	}
+	m.magic.Issuers = []certmagic.Issuer{issuer}
+	m.activeIssuer.Store(issuer)
 }
 
 func resolveACMECA(caProvider string) string {
@@ -449,18 +469,38 @@ func (m *TLSManager) ListManagedCerts() []ManagedCertSummary {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(strings.ToLower(d.Name()), ".crt") {
+		name := d.Name()
+		if !strings.HasSuffix(strings.ToLower(name), ".crt") {
 			return nil
 		}
-		dom := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
-		dom = strings.ReplaceAll(dom, "wildcard_", "*")
+		ext := filepath.Ext(name)
+		dom := strings.ToLower(strings.ReplaceAll(strings.TrimSuffix(name, ext), "wildcard_", "*"))
 		if _, dup := seen[dom]; dup {
 			return nil
 		}
-		if _, _, _, sum, err := m.ExportManagedCertPEM(dom); err == nil {
-			seen[dom] = struct{}{}
-			out = append(out, sum)
+		keyPath := strings.TrimSuffix(path, ext) + ".key"
+		if _, err := os.Stat(keyPath); err != nil {
+			return nil
 		}
+		cb, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		shaHex, issuer, _, sans, _, notAfter, daysLeft, err := ParseCertFullMeta(cb)
+		if err != nil {
+			return nil
+		}
+		seen[dom] = struct{}{}
+		out = append(out, ManagedCertSummary{
+			Domain:   dom,
+			SANs:     sans,
+			Issuer:   issuer,
+			NotAfter: notAfter.Format("2006-01-02"),
+			DaysLeft: daysLeft,
+			SHA256:   shaHex,
+			CertPath: path,
+			KeyPath:  keyPath,
+		})
 		return nil
 	})
 	return out
@@ -551,7 +591,7 @@ func (m *TLSManager) isAllowedRedirectHost(rawHost string) bool {
 	return false
 }
 
-// HTTPChallengeHandler wraps an HTTP :80 redirect handler with CertMagic's ACME HTTP-01 solver.
+// HTTPChallengeHandler wraps an HTTP :80 redirect handler with CertMagic's active ACME HTTP-01 solver.
 func (m *TLSManager) HTTPChallengeHandler() http.Handler {
 	redirect := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !m.isAllowedRedirectHost(r.Host) {
@@ -566,10 +606,13 @@ func (m *TLSManager) HTTPChallengeHandler() http.Handler {
 		target := "https://" + cleanHost + reqPath
 		http.Redirect(w, r, target, http.StatusMovedPermanently)
 	})
-	if len(m.magic.Issuers) > 0 {
-		if acmeIssuer, ok := m.magic.Issuers[0].(*certmagic.ACMEIssuer); ok {
-			return acmeIssuer.HTTPChallengeHandler(redirect)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
+			if acmeIssuer := m.activeIssuer.Load(); acmeIssuer != nil {
+				acmeIssuer.HTTPChallengeHandler(redirect).ServeHTTP(w, r)
+				return
+			}
 		}
-	}
-	return redirect
+		redirect.ServeHTTP(w, r)
+	})
 }

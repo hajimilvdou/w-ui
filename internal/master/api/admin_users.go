@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
 	"w-ui/internal/master/sub"
@@ -21,7 +22,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- Users (用户管理) ----
 	pr.Get("/api/users", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.User
-		_ = st.DB().WithContext(r.Context()).Preload("Plan").Order("id asc").Find(&list).Error
+		_ = st.ReadDB().WithContext(r.Context()).Preload("Plan").Order("id asc").Find(&list).Error
 		liveMap, _ := h.LiveSnapshot()
 		userPath := st.GetSetting(r.Context(), store.SettingUserPath, "")
 		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
@@ -85,7 +86,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		var plan store.Plan
-		if err := st.DB().WithContext(r.Context()).First(&plan, req.PlanID).Error; err != nil {
+		if err := st.ReadDB().WithContext(r.Context()).First(&plan, req.PlanID).Error; err != nil {
 			writeErr(w, http.StatusBadRequest, "所选套餐不存在")
 			return
 		}
@@ -196,7 +197,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		var u store.User
-		if err := st.DB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
+		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
 			h.PushPlanScopedUserDelta(r.Context(), &u)
 			syncNodesWithStaticAuthInbounds(r.Context(), st, h)
 		}
@@ -213,7 +214,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		var u store.User
-		if err := st.DB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err != nil {
+		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err != nil {
 			writeErr(w, http.StatusNotFound, "user not found")
 			return
 		}
@@ -234,7 +235,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		id := parseID(chi.URLParam(r, "id"))
 		_ = st.DB().WithContext(r.Context()).Model(&store.User{}).Where("id = ?", id).Update("traffic_used_bytes", 0).Error
 		var u store.User
-		if err := st.DB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
+		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
 			h.PushPlanScopedUserDelta(r.Context(), &u)
 			syncNodesWithStaticAuthInbounds(r.Context(), st, h)
 		}
@@ -252,7 +253,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Get("/api/users/{id}/uris", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var u store.User
-		if err := st.DB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err != nil {
+		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err != nil {
 			writeErr(w, http.StatusNotFound, "user not found")
 			return
 		}
@@ -264,7 +265,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Delete("/api/users/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var u store.User
-		if err := st.DB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
+		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
 			_ = st.DB().WithContext(r.Context()).Delete(&store.User{}, id).Error
 			h.PushUserDelta(r.Context(), protocol.UserDeltaRemove, userToPolicy(&u), nil)
 			syncNodesWithStaticAuthInbounds(r.Context(), st, h)
@@ -288,102 +289,98 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		action := strings.ToLower(strings.TrimSpace(req.Action))
 		var users []store.User
-		if err := st.DB().WithContext(ctx).Preload("Plan").Where("id IN ?", req.UserIDs).Find(&users).Error; err != nil || len(users) == 0 {
+		if err := st.ReadDB().WithContext(ctx).Preload("Plan").Where("id IN ?", req.UserIDs).Find(&users).Error; err != nil || len(users) == 0 {
 			writeErr(w, http.StatusNotFound, "未找到匹配的用户")
 			return
 		}
 
-		affected := 0
+		ids := make([]uint, 0, len(users))
+		for i := range users {
+			ids = append(ids, users[i].ID)
+		}
+
+		var targetPlan store.Plan
 		switch action {
 		case "renew_days":
 			if req.Days <= 0 || req.Days > 36500 {
 				writeErr(w, http.StatusBadRequest, "续期天数需在 1 ~ 36500 之间")
 				return
 			}
-			now := time.Now().UTC()
-			for i := range users {
-				u := &users[i]
-				base := now
-				if u.ExpireAt != nil && u.ExpireAt.After(now) {
-					base = *u.ExpireAt
-				}
-				nextExp := base.AddDate(0, 0, req.Days)
-				if err := st.DB().WithContext(ctx).Model(u).Updates(map[string]any{
-					"expire_at": nextExp,
-					"enabled":   true,
-				}).Error; err == nil {
-					u.ExpireAt = &nextExp
-					u.Enabled = true
-					affected++
-					if h != nil {
-						h.PushPlanScopedUserDelta(ctx, u)
-					}
-				}
-			}
-		case "never_expire":
-			for i := range users {
-				u := &users[i]
-				if err := st.DB().WithContext(ctx).Model(u).Updates(map[string]any{
-					"expire_at": nil,
-					"enabled":   true,
-				}).Error; err == nil {
-					u.ExpireAt = nil
-					u.Enabled = true
-					affected++
-					if h != nil {
-						h.PushPlanScopedUserDelta(ctx, u)
-					}
-				}
-			}
 		case "set_plan":
 			if req.PlanID == 0 {
 				writeErr(w, http.StatusBadRequest, "请选择目标套餐")
 				return
 			}
-			var targetPlan store.Plan
-			if err := st.DB().WithContext(ctx).First(&targetPlan, req.PlanID).Error; err != nil {
+			if err := st.ReadDB().WithContext(ctx).First(&targetPlan, req.PlanID).Error; err != nil {
 				writeErr(w, http.StatusBadRequest, "目标套餐不存在")
 				return
 			}
-			for i := range users {
-				u := &users[i]
-				if err := st.DB().WithContext(ctx).Model(u).Update("plan_id", targetPlan.ID).Error; err == nil {
-					u.PlanID = targetPlan.ID
-					u.Plan = targetPlan
-					affected++
-					if h != nil {
-						h.PushPlanScopedUserDelta(ctx, u)
-					}
-				}
-			}
-		case "enable", "disable":
-			want := action == "enable"
-			for i := range users {
-				u := &users[i]
-				if err := st.DB().WithContext(ctx).Model(u).Update("enabled", want).Error; err == nil {
-					u.Enabled = want
-					affected++
-					if h != nil {
-						h.PushPlanScopedUserDelta(ctx, u)
-					}
-				}
-			}
-		case "delete":
-			for i := range users {
-				u := &users[i]
-				if err := st.DB().WithContext(ctx).Delete(u).Error; err == nil {
-					affected++
-					if h != nil {
-						h.PushUserDelta(ctx, protocol.UserDeltaRemove, userToPolicy(u), nil)
-					}
-				}
-			}
+		case "never_expire", "enable", "disable", "delete":
 		default:
 			writeErr(w, http.StatusBadRequest, "不支持的批量操作类型")
 			return
 		}
 
-		syncNodesWithStaticAuthInbounds(ctx, st, h)
+		affected := 0
+		if err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			switch action {
+			case "renew_days":
+				now := time.Now().UTC()
+				for i := range users {
+					u := &users[i]
+					base := now
+					if u.ExpireAt != nil && u.ExpireAt.After(now) {
+						base = *u.ExpireAt
+					}
+					nextExp := base.AddDate(0, 0, req.Days)
+					if err := tx.Model(u).Updates(map[string]any{
+						"expire_at": nextExp,
+						"enabled":   true,
+					}).Error; err != nil {
+						return err
+					}
+					u.ExpireAt = &nextExp
+					u.Enabled = true
+					affected++
+				}
+			case "never_expire":
+				res := tx.Model(&store.User{}).Where("id IN ?", ids).Updates(map[string]any{
+					"expire_at": nil,
+					"enabled":   true,
+				})
+				if res.Error != nil {
+					return res.Error
+				}
+				affected = int(res.RowsAffected)
+			case "set_plan":
+				res := tx.Model(&store.User{}).Where("id IN ?", ids).Update("plan_id", targetPlan.ID)
+				if res.Error != nil {
+					return res.Error
+				}
+				affected = int(res.RowsAffected)
+			case "enable", "disable":
+				want := action == "enable"
+				res := tx.Model(&store.User{}).Where("id IN ?", ids).Update("enabled", want)
+				if res.Error != nil {
+					return res.Error
+				}
+				affected = int(res.RowsAffected)
+			case "delete":
+				res := tx.Where("id IN ?", ids).Delete(&store.User{})
+				if res.Error != nil {
+					return res.Error
+				}
+				affected = int(res.RowsAffected)
+			}
+			return nil
+		}); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		if h != nil {
+			h.BroadcastConfigSync(ctx)
+		}
 		auditAdmin(r, st, "user.batch."+action, fmt.Sprintf("%d users", affected), fmt.Sprintf("action=%s days=%d plan_id=%d affected=%d", action, req.Days, req.PlanID, affected))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "affected": affected})
 	})

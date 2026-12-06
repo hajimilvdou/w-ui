@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // ClientFormat identifies the rendered subscription output format sniffed from User-Agent or ?t= query.
@@ -169,12 +171,49 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, appendMult bool, sanitizeFn func(s
 	return out
 }
 
+var clashRuleReplacer = strings.NewReplacer("\r", "", "\n", " ")
+
 func safeClashRuleScalar(s string) string {
-	s = strings.NewReplacer("\r", "", "\n", " ").Replace(s)
+	if strings.ContainsAny(s, "\r\n") {
+		s = clashRuleReplacer.Replace(s)
+	}
 	if strings.ContainsAny(s, ":#\"'[]{}!&*?|>%@`") {
 		return yamlQuote(s)
 	}
 	return s
+}
+
+type cachedRegexpEntry struct {
+	re *regexp.Regexp
+}
+
+const maxCachedRegexps = 512
+
+var (
+	regexpCache      sync.Map // pattern -> cachedRegexpEntry
+	regexpCacheCount atomic.Int32
+)
+
+func compileCachedRegexp(pattern string) *regexp.Regexp {
+	if v, ok := regexpCache.Load(pattern); ok {
+		return v.(cachedRegexpEntry).re
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		re = nil
+	}
+	// Reset bounded cache if an adversary or admin churns >512 unique patterns.
+	if regexpCacheCount.Load() >= maxCachedRegexps {
+		regexpCache.Range(func(k, _ any) bool {
+			regexpCache.Delete(k)
+			return true
+		})
+		regexpCacheCount.Store(0)
+	}
+	if _, loaded := regexpCache.LoadOrStore(pattern, cachedRegexpEntry{re: re}); !loaded {
+		regexpCacheCount.Add(1)
+	}
+	return re
 }
 
 func matchGroupNodes(g GroupSpec, nodes []ProxyNodeIR) []ProxyNodeIR {
@@ -183,13 +222,13 @@ func matchGroupNodes(g GroupSpec, nodes []ProxyNodeIR) []ProxyNodeIR {
 	}
 	var incRe, excRe, typeRe *regexp.Regexp
 	if strings.TrimSpace(g.Filter) != "" {
-		incRe, _ = regexp.Compile("(?i)" + g.Filter)
+		incRe = compileCachedRegexp("(?i)" + g.Filter)
 	}
 	if strings.TrimSpace(g.ExcludeFilter) != "" {
-		excRe, _ = regexp.Compile("(?i)" + g.ExcludeFilter)
+		excRe = compileCachedRegexp("(?i)" + g.ExcludeFilter)
 	}
 	if strings.TrimSpace(g.IncludeType) != "" {
-		typeRe, _ = regexp.Compile("(?i)^(" + g.IncludeType + ")$")
+		typeRe = compileCachedRegexp("(?i)^(" + g.IncludeType + ")$")
 	}
 
 	out := make([]ProxyNodeIR, 0, len(nodes))

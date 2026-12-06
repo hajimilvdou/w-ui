@@ -131,7 +131,7 @@ func ParseURILines(raw string, tags []string, excludeNameRegex string) []ProxyNo
 
 	var excludeRe *regexp.Regexp
 	if strings.TrimSpace(excludeNameRegex) != "" {
-		excludeRe, _ = regexp.Compile(excludeNameRegex)
+		excludeRe = compileCachedRegexp(excludeNameRegex)
 	}
 
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")

@@ -8,34 +8,38 @@ import (
 type counterKey struct {
 	UserID    uint
 	InboundID uint
+	IsChain   bool
 }
 
-// InboundUserCounter holds lock-free atomic counters for one (user, inbound) pair.
-// Billing delta counters (swapped every 30s) are strictly separate from monotonic totals
-// (diffed every 2s for live speed), preventing high-frequency UI watches from disturbing billing.
+type userInboundKey struct {
+	UserID    uint
+	InboundID uint
+}
+
+// InboundUserCounter holds lock-free atomic counters for one (user, inbound, chain) tuple.
+// A single monotonic atomic counter per direction serves both live speed sampling (2s)
+// and billing deltas (30s, via high-water mark diffing), reducing per-packet atomics from 3 to 1.
+// Cache-line padding prevents false sharing across concurrent users on multi-core hosts.
 type InboundUserCounter struct {
-	billingUp   atomic.Int64
-	billingDown atomic.Int64
-	totalUp     atomic.Int64
-	totalDown   atomic.Int64
+	up       atomic.Int64
+	down     atomic.Int64
+	billedUp atomic.Int64
+	billedDn atomic.Int64
+	_        [32]byte
 }
 
-// AddUp records n uploaded bytes (client -> proxy -> target) with zero lock contention.
+// AddUp records n uploaded bytes (client -> proxy -> target) with a single lock-free atomic add.
 func (c *InboundUserCounter) AddUp(n int64) {
-	if n <= 0 {
-		return
+	if n > 0 {
+		c.up.Add(n)
 	}
-	c.billingUp.Add(n)
-	c.totalUp.Add(n)
 }
 
-// AddDown records n downloaded bytes (target -> proxy -> client) with zero lock contention.
+// AddDown records n downloaded bytes (target -> proxy -> client) with a single lock-free atomic add.
 func (c *InboundUserCounter) AddDown(n int64) {
-	if n <= 0 {
-		return
+	if n > 0 {
+		c.down.Add(n)
 	}
-	c.billingDown.Add(n)
-	c.totalDown.Add(n)
 }
 
 // TrafficTracker manages lock-free atomic byte counters across all users and inbounds.
@@ -58,9 +62,14 @@ func NewTrafficTracker() *TrafficTracker {
 	}
 }
 
-// Counter returns (creating if needed) the lock-free counter for (userID, inboundID).
+// Counter returns (creating if needed) the lock-free non-chain counter for (userID, inboundID).
 func (t *TrafficTracker) Counter(userID, inboundID uint) *InboundUserCounter {
-	key := counterKey{UserID: userID, InboundID: inboundID}
+	return t.CounterFor(userID, inboundID, false)
+}
+
+// CounterFor returns (creating if needed) the lock-free counter for (userID, inboundID, isChain).
+func (t *TrafficTracker) CounterFor(userID, inboundID uint, isChain bool) *InboundUserCounter {
+	key := counterKey{UserID: userID, InboundID: inboundID, IsChain: isChain}
 	t.mu.RLock()
 	c, ok := t.counters[key]
 	t.mu.RUnlock()
@@ -78,14 +87,14 @@ func (t *TrafficTracker) Counter(userID, inboundID uint) *InboundUserCounter {
 	return c
 }
 
-// AddProxyBytes records node-level proxy transfer bytes (L2 layer).
+// AddProxyBytes records extra node-level proxy transfer bytes (L2 layer) outside a session counter.
 func (t *TrafficTracker) AddProxyBytes(n int64) {
 	if n > 0 {
 		t.proxyDelta.Add(n)
 	}
 }
 
-// AddChainBytes records node-level chain transit transfer bytes.
+// AddChainBytes records extra node-level chain transit transfer bytes outside a session counter.
 func (t *TrafficTracker) AddChainBytes(n int64) {
 	if n > 0 {
 		t.chainDelta.Add(n)
@@ -98,15 +107,50 @@ func (t *TrafficTracker) SnapshotBillingDelta() (deltas []TrafficDelta, proxyByt
 	proxyBytes = t.proxyDelta.Swap(0)
 	chainBytes = t.chainDelta.Swap(0)
 
-	t.mu.RLock()
-	defer t.mu.RUnlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	var merged map[userInboundKey]int
 	for k, c := range t.counters {
-		up := c.billingUp.Swap(0)
-		dn := c.billingDown.Swap(0)
+		curUp := c.up.Load()
+		prevUp := c.billedUp.Load()
+		up := curUp - prevUp
+		if up > 0 {
+			c.billedUp.Store(curUp)
+		} else {
+			up = 0
+		}
+
+		curDn := c.down.Load()
+		prevDn := c.billedDn.Load()
+		dn := curDn - prevDn
+		if dn > 0 {
+			c.billedDn.Store(curDn)
+		} else {
+			dn = 0
+		}
+
+		if up == 0 && dn == 0 {
+			continue
+		}
+		if k.IsChain {
+			chainBytes += up + dn
+		} else {
+			proxyBytes += up + dn
+		}
 		if k.UserID == 0 {
 			continue
 		}
-		if up > 0 || dn > 0 {
+
+		uiKey := userInboundKey{UserID: k.UserID, InboundID: k.InboundID}
+		if merged == nil {
+			merged = make(map[userInboundKey]int, len(t.counters))
+		}
+		if idx, exists := merged[uiKey]; exists {
+			deltas[idx].UpBytes += up
+			deltas[idx].DownBytes += dn
+		} else {
+			merged[uiKey] = len(deltas)
 			deltas = append(deltas, TrafficDelta{
 				UserID:    k.UserID,
 				InboundID: k.InboundID,
@@ -133,8 +177,8 @@ func (t *TrafficTracker) SampleUserSpeeds(elapsedSeconds float64) map[uint][2]in
 		if k.UserID == 0 {
 			continue
 		}
-		curUp[k.UserID] += c.totalUp.Load()
-		curDn[k.UserID] += c.totalDown.Load()
+		curUp[k.UserID] += c.up.Load()
+		curDn[k.UserID] += c.down.Load()
 	}
 	t.mu.RUnlock()
 
@@ -172,7 +216,9 @@ func (t *TrafficTracker) PendingUserBytes() map[uint]int64 {
 		if k.UserID == 0 {
 			continue
 		}
-		if tot := c.billingUp.Load() + c.billingDown.Load(); tot > 0 {
+		pendingUp := c.up.Load() - c.billedUp.Load()
+		pendingDn := c.down.Load() - c.billedDn.Load()
+		if tot := pendingUp + pendingDn; tot > 0 {
 			out[k.UserID] += tot
 		}
 	}

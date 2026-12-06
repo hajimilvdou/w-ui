@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -41,6 +41,19 @@ interface HostBrutalReadiness {
   engineLabel?: string
 }
 
+const BRUTAL_READY_CACHE_TTL_MS = 60_000
+const hostBrutalCache = new Map<number, { data: HostBrutalReadiness; ts: number }>()
+
+function readFreshBrutalCache(nodeId: number): HostBrutalReadiness | null {
+  const entry = hostBrutalCache.get(nodeId)
+  if (!entry) return null
+  if (Date.now() - entry.ts > BRUTAL_READY_CACHE_TTL_MS) {
+    hostBrutalCache.delete(nodeId)
+    return null
+  }
+  return entry.data
+}
+
 function parseCmdOutput(raw: any): any {
   if (typeof raw !== 'string') return raw
   const s = raw.trim()
@@ -54,6 +67,7 @@ function parseCmdOutput(raw: any): any {
 
 export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
+  const mountedRef = useRef(true)
   const [nodes, setNodes] = useState<NodeSummary[]>(() => readSwrCache<NodeSummary[]>('./api/nodes') || [])
   const [inbounds, setInbounds] = useState<InboundModel[]>(() => readSwrCache<InboundModel[]>('./api/inbounds') || [])
   const [extSubs, setExtSubs] = useState<ExternalSubModel[]>(() => readSwrCache<ExternalSubModel[]>('./api/external-subs') || [])
@@ -66,7 +80,16 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [editingInb, setEditingInb] = useState<InboundModel | null>(null)
   const [brutalModalOpen, setBrutalModalOpen] = useState(false)
   const [brutalModalNodeId, setBrutalModalNodeId] = useState<number | undefined>(undefined)
-  const [hostBrutalMap, setHostBrutalMap] = useState<Record<number, HostBrutalReadiness>>({})
+  const [hostBrutalMap, setHostBrutalMap] = useState<Record<number, HostBrutalReadiness>>(() => {
+    const init: Record<number, HostBrutalReadiness> = {}
+    const now = Date.now()
+    hostBrutalCache.forEach((v, k) => {
+      if (now - v.ts <= BRUTAL_READY_CACHE_TTL_MS) {
+        init[k] = v.data
+      }
+    })
+    return init
+  })
   const [togglingBrutalId, setTogglingBrutalId] = useState<number | null>(null)
 
   // External Sub drawer form
@@ -76,7 +99,23 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [extTags, setExtTags] = useState('外部')
   const [extPreview, setExtPreview] = useState<{ count: number; nodes: any[] } | null>(null)
 
-  const probeNodeBrutal = async (nodeId: number): Promise<HostBrutalReadiness | null> => {
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const probeNodeBrutal = async (nodeId: number, force = false): Promise<HostBrutalReadiness | null> => {
+    if (!force) {
+      const cached = readFreshBrutalCache(nodeId)
+      if (cached) {
+        if (mountedRef.current) {
+          setHostBrutalMap((prev) => (prev[nodeId] === cached ? prev : { ...prev, [nodeId]: cached }))
+        }
+        return cached
+      }
+    }
     try {
       const res = await apiFetch(`./api/nodes/${nodeId}/cmd`, {
         method: 'POST',
@@ -92,36 +131,45 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         unsupportedReason: st.brutal_unsupported_reason || st.skyline_unsupported_reason || '',
         engineLabel: st.skyline_active && !st.brutal_loaded ? 'Skyline' : 'Brutal',
       }
-      setHostBrutalMap((prev) => ({ ...prev, [nodeId]: ready }))
+      hostBrutalCache.set(nodeId, { data: ready, ts: Date.now() })
+      if (mountedRef.current) {
+        setHostBrutalMap((prev) => ({ ...prev, [nodeId]: ready }))
+      }
       return ready
     } catch {
       return null
     }
   }
 
-  const probeOnlineNodesBrutal = (nodeList: NodeSummary[]) => {
+  const probeOnlineNodesBrutal = (nodeList: NodeSummary[], force = false) => {
     const targets = nodeList.filter((n) => n.online && !n.monitor_only)
     targets.forEach((n) => {
-      void probeNodeBrutal(n.id)
+      if (!force && readFreshBrutalCache(n.id)) return
+      void probeNodeBrutal(n.id, force)
     })
   }
 
-  const loadAll = async () => {
+  const loadAll = async (forceBrutalRefresh = false) => {
     try {
       const [ns, inbs, exts] = await Promise.all([
         fetchSwr<NodeSummary[]>('./api/nodes'),
         fetchSwr<InboundModel[]>('./api/inbounds'),
         fetchSwr<ExternalSubModel[]>('./api/external-subs'),
       ])
+      if (!mountedRef.current) return
       const list = ns || []
       setNodes(list)
       setInbounds(inbs || [])
       setExtSubs(exts || [])
-      probeOnlineNodesBrutal(list)
+      probeOnlineNodesBrutal(list, forceBrutalRefresh)
     } catch (err: any) {
-      notify(err.message || '加载节点失败', 'err')
+      if (mountedRef.current) {
+        notify(err.message || '加载节点失败', 'err')
+      }
     } finally {
-      setLoaded(true)
+      if (mountedRef.current) {
+        setLoaded(true)
+      }
     }
   }
 
@@ -134,6 +182,31 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     nodes.forEach((n) => (m[n.id] = n))
     return m
   }, [nodes])
+
+  const parsedSettingsById = useMemo(() => {
+    const m: Record<number, Record<string, any>> = {}
+    inbounds.forEach((inb) => {
+      try {
+        m[inb.ID] = JSON.parse(inb.SettingsJSON || '{}') as Record<string, any>
+      } catch {
+        m[inb.ID] = {}
+      }
+    })
+    return m
+  }, [inbounds])
+
+  const extSubCountById = useMemo(() => {
+    const m: Record<number, number> = {}
+    extSubs.forEach((es) => {
+      try {
+        const parsed = JSON.parse(es.ParsedNodesJSON || '[]')
+        m[es.ID] = Array.isArray(parsed) ? parsed.length : 0
+      } catch {
+        m[es.ID] = 0
+      }
+    })
+    return m
+  }, [extSubs])
 
   const filteredInbounds = useMemo(() => {
     return inbounds.filter((inb) => {
@@ -411,12 +484,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 ) : (
                   <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
                     {extSubs.map((es) => {
-                      let cnt = 0
-                      try {
-                        cnt = JSON.parse(es.ParsedNodesJSON || '[]').length
-                      } catch {
-                        // ignore
-                      }
+                      const cnt = extSubCountById[es.ID] ?? 0
                       return (
                         <div
                           key={es.ID}
@@ -548,6 +616,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             <tbody className="divide-y m-border">
               {filteredInbounds.map((inb) => {
                 const srv = nodeById[inb.NodeID]
+                const parsedSettings = parsedSettingsById[inb.ID] || {}
                 return (
                   <tr key={inb.ID}>
                     <td className="py-3 pr-3">
@@ -567,34 +636,30 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       {(() => {
                         let meta = inb.TLSMode || 'none'
                         let certBadge: { text: string; cls: string } | null = null
-                        try {
-                          const s = JSON.parse(inb.SettingsJSON || '{}')
-                          const p = inb.Protocol.toLowerCase()
-                          const net = s?.streamSettings?.network
-                          const src = String(s?.tlsCertSource || '').toLowerCase()
-                          const isTls = p === 'hysteria2' || p === 'anytls' || inb.TLSMode?.toLowerCase() === 'tls'
-                          if (isTls) {
-                            if (src === 'acme') {
-                              certBadge = { text: 'ACME正规', cls: 'm-teal-pill' }
-                            } else if (src === 'custom' || (s?.certFile && s?.keyFile)) {
-                              certBadge = { text: '自有证书', cls: 'm-teal-pill' }
-                            } else {
-                              certBadge = { text: '自签SHA256', cls: 'm-subtle m-muted' }
-                            }
+                        const s = parsedSettings
+                        const p = inb.Protocol.toLowerCase()
+                        const net = s?.streamSettings?.network
+                        const src = String(s?.tlsCertSource || '').toLowerCase()
+                        const isTls = p === 'hysteria2' || p === 'anytls' || inb.TLSMode?.toLowerCase() === 'tls'
+                        if (isTls) {
+                          if (src === 'acme') {
+                            certBadge = { text: 'ACME正规', cls: 'm-teal-pill' }
+                          } else if (src === 'custom' || (s?.certFile && s?.keyFile)) {
+                            certBadge = { text: '自有证书', cls: 'm-teal-pill' }
+                          } else {
+                            certBadge = { text: '自签SHA256', cls: 'm-subtle m-muted' }
                           }
-                          if (p === 'hysteria2') {
-                            meta = s.obfsPassword ? 'salamander · quic' : 'quic · tls'
-                          } else if (p === 'anytls') {
-                            meta = 'padding · tls'
-                          } else if (p === 'socks5' || p === 'http') {
-                            meta = 'auth'
-                          } else if (p.startsWith('ss') || p === 'shadowsocks') {
-                            meta = s.method || 'aead'
-                          } else if (net && net !== 'tcp') {
-                            meta = `${net} · ${inb.TLSMode || 'none'}`
-                          }
-                        } catch {
-                          // fallback to TLSMode
+                        }
+                        if (p === 'hysteria2') {
+                          meta = s.obfsPassword ? 'salamander · quic' : 'quic · tls'
+                        } else if (p === 'anytls') {
+                          meta = 'padding · tls'
+                        } else if (p === 'socks5' || p === 'http') {
+                          meta = 'auth'
+                        } else if (p.startsWith('ss') || p === 'shadowsocks') {
+                          meta = s.method || 'aead'
+                        } else if (net && net !== 'tcp') {
+                          meta = `${net} · ${inb.TLSMode || 'none'}`
                         }
                         return (
                           <div className="flex items-center flex-wrap gap-1.5">
@@ -641,19 +706,9 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         {(() => {
                           const pLow = inb.Protocol.toLowerCase()
                           if (pLow === 'hysteria2' || pLow === 'hysteria') return null
-                          let brutalOn = false
-                          let brutalEngine = 'brutal'
-                          let brutalRate = 0
-                          try {
-                            const s = JSON.parse(inb.SettingsJSON || '{}')
-                            if (s?.tcpBrutal?.enabled) {
-                              brutalOn = true
-                              brutalEngine = s.tcpBrutal.engine || 'brutal'
-                              brutalRate = Number(s.tcpBrutal.rate_mbps || 0)
-                            }
-                          } catch {
-                            // ignore
-                          }
+                          const brutalOn = Boolean(parsedSettings?.tcpBrutal?.enabled)
+                          const brutalEngine = parsedSettings?.tcpBrutal?.engine || 'brutal'
+                          const brutalRate = Number(parsedSettings?.tcpBrutal?.rate_mbps || 0)
                           const hostReady = hostBrutalMap[inb.NodeID]
                           const isBusy = togglingBrutalId === inb.ID
                           const hostMissingEngine = Boolean(hostReady?.checked && !hostReady.loaded)
@@ -770,7 +825,8 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           notify={notify}
           onClose={() => setBrutalModalOpen(false)}
           onUpdated={() => {
-            loadAll()
+            hostBrutalCache.clear()
+            loadAll(true)
           }}
         />
       )}

@@ -34,7 +34,7 @@ func (h *Hub) HandleProbeBadgeSVG(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var node store.Node
-	if err := h.store.DB().WithContext(r.Context()).First(&node, uint(nodeID64)).Error; err != nil || !node.PublicVisible {
+	if err := h.store.ReadDB().WithContext(r.Context()).First(&node, uint(nodeID64)).Error; err != nil || !node.PublicVisible {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}

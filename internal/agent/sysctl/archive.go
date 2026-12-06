@@ -175,8 +175,8 @@ func (t *Tuner) SaveArchive(name string, role string, bwMbps, rttMs int) (*Archi
 	if cleanName == "" {
 		cleanName = "snapshot-" + time.Now().Format("0102-1504")
 	}
-	if len(cleanName) > 64 {
-		cleanName = cleanName[:64]
+	if r := []rune(cleanName); len(r) > 64 {
+		cleanName = string(r[:64])
 	}
 
 	vals := make(map[string]string, len(AllTunedKeys))

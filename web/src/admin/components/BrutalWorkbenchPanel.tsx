@@ -133,6 +133,16 @@ export const BrutalWorkbenchPanel: React.FC<{
 
   const pollRef = useRef<number | null>(null)
   const logsEndRef = useRef<HTMLDivElement | null>(null)
+  const activeNodeIdRef = useRef(node.id)
+  const mountedRef = useRef(true)
+  activeNodeIdRef.current = node.id
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const sendCmd = async (action: string, payload: any = {}) => {
     const res = await apiFetch(`./api/nodes/${node.id}/cmd`, {
@@ -144,6 +154,7 @@ export const BrutalWorkbenchPanel: React.FC<{
   }
 
   const refreshAll = async (showSpinner = false) => {
+    const targetNodeId = node.id
     if (showSpinner) setLoading(true)
     setLoadErr('')
     try {
@@ -151,6 +162,7 @@ export const BrutalWorkbenchPanel: React.FC<{
         sendCmd('brutal_detect', {}) as Promise<BrutalHostStatus>,
         apiFetch<InboundModel[]>('./api/inbounds').catch(() => [] as InboundModel[]),
       ])
+      if (!mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
       setStatus(hostSt)
       if (hostSt?.active_task && hostSt.active_task.status !== 'idle') {
         setTask(hostSt.active_task)
@@ -168,7 +180,7 @@ export const BrutalWorkbenchPanel: React.FC<{
         if (hostSt.config.skyline_preset) setSkylinePreset(hostSt.config.skyline_preset)
         if (typeof hostSt.config.skyline_redundancy === 'boolean') setSkylineRedundancy(hostSt.config.skyline_redundancy)
       }
-      const mine = (allInbs || []).filter((it) => it.NodeID === node.id)
+      const mine = (allInbs || []).filter((it) => it.NodeID === targetNodeId)
       setInbounds(mine)
       const drafts: Record<number, InboundBrutalSpec> = {}
       mine.forEach((it) => {
@@ -176,35 +188,42 @@ export const BrutalWorkbenchPanel: React.FC<{
       })
       setInbDrafts(drafts)
     } catch (err: any) {
-      setLoadErr(err.message || '无法读取服务器加速引擎状态')
+      if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+        setLoadErr(err.message || '无法读取服务器加速引擎状态')
+      }
     } finally {
-      setLoading(false)
+      if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+        setLoading(false)
+      }
     }
   }
 
   useEffect(() => {
     refreshAll(true)
     return () => {
-      if (pollRef.current) window.clearInterval(pollRef.current)
+      if (pollRef.current !== null) {
+        window.clearTimeout(pollRef.current)
+        pollRef.current = null
+      }
     }
   }, [node.id])
 
-  // Poll live installation progress while task is running
+  // Poll live installation progress sequentially while task is running
   useEffect(() => {
-    if (pollRef.current) {
-      window.clearInterval(pollRef.current)
+    if (pollRef.current !== null) {
+      window.clearTimeout(pollRef.current)
       pollRef.current = null
     }
     if (!task || task.status !== 'running') return
-    pollRef.current = window.setInterval(async () => {
+    let active = true
+    const targetNodeId = node.id
+    const poll = async () => {
+      if (!active || !mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
       try {
         const next: BrutalInstallTask = await sendCmd('brutal_task_status', {})
+        if (!active || !mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
         setTask(next)
         if (next && next.status !== 'running') {
-          if (pollRef.current) {
-            window.clearInterval(pollRef.current)
-            pollRef.current = null
-          }
           if (next.status === 'done') {
             notify(next.stage || '加速引擎操作已完成')
           } else if (next.status === 'error') {
@@ -212,13 +231,22 @@ export const BrutalWorkbenchPanel: React.FC<{
           }
           await refreshAll(false)
           onUpdated?.()
+          return
         }
       } catch {
         // retry next tick
       }
-    }, 1500)
+      if (active && mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+        pollRef.current = window.setTimeout(poll, 1500)
+      }
+    }
+    pollRef.current = window.setTimeout(poll, 1500)
     return () => {
-      if (pollRef.current) window.clearInterval(pollRef.current)
+      active = false
+      if (pollRef.current !== null) {
+        window.clearTimeout(pollRef.current)
+        pollRef.current = null
+      }
     }
   }, [task?.status, task?.task_id, node.id])
 

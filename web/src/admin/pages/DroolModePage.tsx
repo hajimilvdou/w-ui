@@ -199,6 +199,15 @@ export const DroolModePage: React.FC<{
   const editedPortsRef = useRef<Set<string>>(new Set())
   const sniEditedRef = useRef(false)
   const lastPreflightNodeRef = useRef(0)
+  const preflightSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const loadInventory = useCallback(async () => {
     try {
@@ -210,6 +219,7 @@ export const DroolModePage: React.FC<{
         fetchSwr<Array<{ Name?: string }>>('./api/chains').catch(() => []),
         fetchSwr<Array<{ Name?: string }>>('./api/external-subs').catch(() => []),
       ])
+      if (!mountedRef.current) return
       const list = ns || []
       setNodes(list)
       setExistingInbounds(inbs || [])
@@ -225,9 +235,13 @@ export const DroolModePage: React.FC<{
         return onlineProxy?.id || anyProxy?.id || online?.id || list[0]?.id || 0
       })
     } catch (err: any) {
-      notify(err.message || '加载节点信息失败', 'err')
+      if (mountedRef.current) {
+        notify(err.message || '加载节点信息失败', 'err')
+      }
     } finally {
-      setLoadingInit(false)
+      if (mountedRef.current) {
+        setLoadingInit(false)
+      }
     }
   }, [notify])
 
@@ -238,12 +252,14 @@ export const DroolModePage: React.FC<{
   const runPreflight = useCallback(
     async (nodeId: number, checkSni = true, forceReset = false) => {
       if (!nodeId) return
+      const seq = ++preflightSeqRef.current
       setPreflighting(true)
       try {
         const res = await apiFetch<PreflightResp>('./api/wizard/preflight', {
           method: 'POST',
           body: JSON.stringify({ node_id: nodeId, check_sni: checkSni, port_count: 10 }),
         })
+        if (seq !== preflightSeqRef.current || !mountedRef.current) return
         setPreflight(res)
         lastPreflightNodeRef.current = nodeId
         if (res.recommended_sni && (forceReset || !sniEditedRef.current)) {
@@ -267,9 +283,13 @@ export const DroolModePage: React.FC<{
           })
         }
       } catch (err: any) {
-        notify('环境体检失败: ' + err.message, 'err')
+        if (seq === preflightSeqRef.current && mountedRef.current) {
+          notify('环境体检失败: ' + err.message, 'err')
+        }
       } finally {
-        setPreflighting(false)
+        if (seq === preflightSeqRef.current && mountedRef.current) {
+          setPreflighting(false)
+        }
       }
     },
     [notify, enableCFCDN],
@@ -499,8 +519,19 @@ export const DroolModePage: React.FC<{
         setShowMoreProtos(true)
         setEnableFirewallGate(false)
         setEnableCFCDN(false)
+        setEnableDualStackOpt(false)
+        setEnableChain(false)
+        setEnableNodeQuota(false)
+        setEnableExtSub(false)
         setUserMode('solo')
+        setSoloUsername('me')
         setPlanName('自定义组合套餐')
+        setTrafficGB(0)
+        setSpeedMbps(0)
+        setMaxOnlineIPs(0)
+        setMaxConnections(0)
+        setExpireDays(0)
+        setRuleSource('metacubex_official')
         break
     }
 
@@ -1205,14 +1236,17 @@ export const DroolModePage: React.FC<{
           let subSummary = '订阅端点就绪'
           if (first) {
             const resp = await fetch(`/s/${first.sub_token}?t=clash`, { credentials: 'omit' })
-            if (!resp.ok) {
+            if (resp.status === 403) {
+              subSummary = '账号与订阅已就绪（检测到订阅安全策略已开启：需使用代理客户端或 HTTPS 拉取）'
+            } else if (!resp.ok) {
               throw new Error(`订阅测试拉取返回 HTTP ${resp.status}`)
+            } else {
+              const txt = await resp.text()
+              if (!txt.includes('proxies:')) {
+                throw new Error('订阅内容格式校验未通过')
+              }
+              subSummary = `Clash / Surge / sing-box / Base64 四端订阅校验通过`
             }
-            const txt = await resp.text()
-            if (!txt.includes('proxies:')) {
-              throw new Error('订阅内容格式校验未通过')
-            }
-            subSummary = `Clash / Surge / sing-box / Base64 四端订阅校验通过`
           }
           if (memo.createdInbounds[0]) {
             const firstInb = memo.createdInbounds[0]

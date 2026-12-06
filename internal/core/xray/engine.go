@@ -38,28 +38,32 @@ type Engine struct {
 	lastCfg   *protocol.ConfigSyncPayload
 	bootID    string
 
-	anytlsMgr  *anytlsManager
-	trojanMgr  *trojanChainManager
-	brutalMgr  *brutalInboundManager
-	tracker    *core.TrafficTracker
-	enforcer   *core.PolicyEnforcer
-	inbMeta    map[string]protocol.InboundRuntimeSpec
-	egress     EgressCapabilities
-	lastSample time.Time
+	anytlsMgr           *anytlsManager
+	trojanMgr           *trojanChainManager
+	brutalMgr           *brutalInboundManager
+	tracker             *core.TrafficTracker
+	enforcer            *core.PolicyEnforcer
+	inbMeta             map[string]protocol.InboundRuntimeSpec
+	companionTags       map[string][]string
+	appliedInboundUsers map[string]map[string]struct{}
+	egress              EgressCapabilities
+	lastSample          time.Time
 }
 
 // NewEngine constructs an embedded Xray-core + AnyTLS Engine ready to Start.
 func NewEngine() *Engine {
 	tracker := core.NewTrafficTracker()
 	return &Engine{
-		anytlsMgr:  newAnyTLSManager(),
-		trojanMgr:  newTrojanChainManager(),
-		brutalMgr:  newBrutalInboundManager(),
-		tracker:    tracker,
-		enforcer:   core.NewPolicyEnforcer(tracker),
-		inbMeta:    make(map[string]protocol.InboundRuntimeSpec),
-		egress:     EgressCapabilities{HasIPv4: true, HasIPv6: true},
-		lastSample: time.Now(),
+		anytlsMgr:           newAnyTLSManager(),
+		trojanMgr:           newTrojanChainManager(),
+		brutalMgr:           newBrutalInboundManager(),
+		tracker:             tracker,
+		enforcer:            core.NewPolicyEnforcer(tracker),
+		inbMeta:             make(map[string]protocol.InboundRuntimeSpec),
+		companionTags:       make(map[string][]string),
+		appliedInboundUsers: make(map[string]map[string]struct{}),
+		egress:              EgressCapabilities{HasIPv4: true, HasIPv6: true},
+		lastSample:          time.Now(),
 	}
 }
 
@@ -250,10 +254,41 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 	e.lastCfg = cloneProxyConfig(cfg)
 	e.bootID = uuid.NewString()
 	e.inbMeta = make(map[string]protocol.InboundRuntimeSpec, len(cfg.Inbounds))
+	e.companionTags = make(map[string][]string)
+	e.appliedInboundUsers = make(map[string]map[string]struct{}, len(cfg.Inbounds))
+
+	activeByID := activeUserMap(cfg)
 	for _, spec := range cfg.Inbounds {
 		e.inbMeta[spec.Tag] = spec
+		applied := make(map[string]struct{})
+		for _, u := range resolveInboundUsers(spec.UserIDs, activeByID, cfg.Users) {
+			if u.UUID != "" {
+				applied[u.UUID] = struct{}{}
+			}
+		}
+		e.appliedInboundUsers[spec.Tag] = applied
+	}
+	// Record companion UDP inbound tags synthesized by brutalMgr.PrepareInbounds (e.g. "<tag>__udp").
+	for _, bspec := range brutalCfg.Inbounds {
+		if strings.HasSuffix(bspec.Tag, "__udp") {
+			baseTag := strings.TrimSuffix(bspec.Tag, "__udp")
+			if _, ok := e.inbMeta[baseTag]; ok {
+				e.companionTags[baseTag] = append(e.companionTags[baseTag], bspec.Tag)
+			}
+		}
 	}
 	return nil
+}
+
+func (e *Engine) targetHandlerTagsLocked(baseTag string) []string {
+	comps := e.companionTags[baseTag]
+	if len(comps) == 0 {
+		return []string{baseTag}
+	}
+	out := make([]string, 0, 1+len(comps))
+	out = append(out, baseTag)
+	out = append(out, comps...)
+	return out
 }
 
 // AddUser hot-adds or updates a user on target inbounds via Xray's proxy.UserManager and AnyTLS manager without restarting.
@@ -276,8 +311,20 @@ func (e *Engine) AddUser(inboundTags []string, u protocol.UserPolicy) error {
 		}
 	}
 
-	// Hot-update AnyTLS inbounds lock-free.
+	// Hot-update AnyTLS inbounds lock-free and track applied state.
 	e.anytlsMgr.UpsertUser(tags, u)
+	for tag, sp := range specs {
+		if strings.EqualFold(strings.TrimSpace(sp.Protocol), "anytls") {
+			if e.appliedInboundUsers[tag] == nil {
+				e.appliedInboundUsers[tag] = make(map[string]struct{})
+			}
+			if u.Enabled {
+				e.appliedInboundUsers[tag][u.UUID] = struct{}{}
+			} else {
+				delete(e.appliedInboundUsers[tag], u.UUID)
+			}
+		}
+	}
 
 	if e.instance == nil {
 		return nil
@@ -295,30 +342,48 @@ func (e *Engine) AddUser(inboundTags []string, u protocol.UserPolicy) error {
 		if protoLower == "anytls" || protoLower == "socks5" || protoLower == "socks" || protoLower == "http" {
 			continue
 		}
-		h, err := ibm.GetHandler(ctx, tag)
-		if err != nil {
-			continue
+		if e.appliedInboundUsers[tag] == nil {
+			e.appliedInboundUsers[tag] = make(map[string]struct{})
 		}
-		gi, ok := h.(proxy.GetInbound)
-		if !ok {
-			continue
+		var memUser *xprotocol.MemoryUser
+		if u.Enabled {
+			var err error
+			memUser, err = buildMemoryUser(sp, u)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("build memory user for %q: %w", tag, err))
+				continue
+			}
 		}
-		um, ok := gi.GetInbound().(proxy.UserManager)
-		if !ok {
-			continue
+		tagOK := true
+		for _, handlerTag := range e.targetHandlerTagsLocked(tag) {
+			h, err := ibm.GetHandler(ctx, handlerTag)
+			if err != nil {
+				continue
+			}
+			gi, ok := h.(proxy.GetInbound)
+			if !ok {
+				continue
+			}
+			um, ok := gi.GetInbound().(proxy.UserManager)
+			if !ok {
+				continue
+			}
+			// Remove stale entry first if re-upserting.
+			_ = um.RemoveUser(ctx, u.UUID)
+			if !u.Enabled {
+				continue
+			}
+			if err := um.AddUser(ctx, memUser); err != nil {
+				tagOK = false
+				errs = append(errs, fmt.Errorf("hot AddUser on %q: %w", handlerTag, err))
+			}
 		}
-		// Remove stale entry first if re-upserting.
-		_ = um.RemoveUser(ctx, u.UUID)
-		if !u.Enabled {
-			continue
-		}
-		memUser, err := buildMemoryUser(sp, u)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("build memory user for %q: %w", tag, err))
-			continue
-		}
-		if err := um.AddUser(ctx, memUser); err != nil {
-			errs = append(errs, fmt.Errorf("hot AddUser on %q: %w", tag, err))
+		if tagOK {
+			if u.Enabled {
+				e.appliedInboundUsers[tag][u.UUID] = struct{}{}
+			} else {
+				delete(e.appliedInboundUsers[tag], u.UUID)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -330,8 +395,24 @@ func (e *Engine) RemoveUser(inboundTags []string, userID uint) error {
 }
 
 // RemoveUserByUUID hot-removes a user by ID with an optional UUID fallback if already evicted from PolicyEnforcer.
+// When inboundTags is empty, the user is globally removed from PolicyEnforcer and all inbounds.
+// When inboundTags is non-empty, ONLY sessions on those specific inbounds are terminated so active
+// connections on other plan-allowed inbounds remain completely uninterrupted.
 func (e *Engine) RemoveUserByUUID(inboundTags []string, userID uint, fallbackUUID string) error {
-	userUUID := e.enforcer.RemoveUser(userID)
+	var userUUID string
+	if len(inboundTags) == 0 {
+		userUUID = e.enforcer.RemoveUser(userID)
+	} else {
+		e.mu.Lock()
+		inboundIDs := make(map[uint]struct{}, len(inboundTags))
+		for _, tag := range inboundTags {
+			if sp, ok := e.inbMeta[tag]; ok && sp.InboundID > 0 {
+				inboundIDs[sp.InboundID] = struct{}{}
+			}
+		}
+		e.mu.Unlock()
+		userUUID = e.enforcer.KickUserInbounds(userID, inboundIDs)
+	}
 	if userUUID == "" {
 		userUUID = strings.TrimSpace(fallbackUUID)
 	}
@@ -351,6 +432,16 @@ func (e *Engine) RemoveUserByUUID(inboundTags []string, userID uint, fallbackUUI
 	}
 
 	e.anytlsMgr.RemoveUser(tags, userUUID)
+	for _, tag := range tags {
+		if sp, ok := e.inbMeta[tag]; ok {
+			p := strings.ToLower(strings.TrimSpace(sp.Protocol))
+			if p != "socks5" && p != "socks" && p != "http" {
+				if applied := e.appliedInboundUsers[tag]; applied != nil {
+					delete(applied, userUUID)
+				}
+			}
+		}
+	}
 
 	if e.instance == nil {
 		return nil
@@ -363,13 +454,15 @@ func (e *Engine) RemoveUserByUUID(inboundTags []string, userID uint, fallbackUUI
 
 	ctx := context.Background()
 	for _, tag := range tags {
-		h, err := ibm.GetHandler(ctx, tag)
-		if err != nil {
-			continue
-		}
-		if gi, ok := h.(proxy.GetInbound); ok {
-			if um, ok := gi.GetInbound().(proxy.UserManager); ok {
-				_ = um.RemoveUser(ctx, userUUID)
+		for _, handlerTag := range e.targetHandlerTagsLocked(tag) {
+			h, err := ibm.GetHandler(ctx, handlerTag)
+			if err != nil {
+				continue
+			}
+			if gi, ok := h.(proxy.GetInbound); ok {
+				if um, ok := gi.GetInbound().(proxy.UserManager); ok {
+					_ = um.RemoveUser(ctx, userUUID)
+				}
 			}
 		}
 	}
@@ -405,23 +498,17 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 		return false, nil
 	}
 
-	oldActive := activeUserMap(e.lastCfg)
 	newActive := activeUserMap(cfg)
 
-	// Static-auth inbounds (socks5 / http) lack proxy.UserManager; if their authorized UUID set changed, fall back to Reload.
-	oldInbByTag := make(map[string]protocol.InboundRuntimeSpec, len(e.lastCfg.Inbounds))
-	for _, inb := range e.lastCfg.Inbounds {
-		oldInbByTag[inb.Tag] = inb
-	}
+	// Static-auth inbounds (socks5 / http) lack proxy.UserManager; if their authorized UUID set changed
+	// compared to the live applied set, fall back to full Reload.
 	for _, newInb := range cfg.Inbounds {
 		p := strings.ToLower(strings.TrimSpace(newInb.Protocol))
 		if p != "socks5" && p != "socks" && p != "http" {
 			continue
 		}
-		oldInb := oldInbByTag[newInb.Tag]
-		oldList := resolveInboundUsers(oldInb.UserIDs, oldActive, e.lastCfg.Users)
 		newList := resolveInboundUsers(newInb.UserIDs, newActive, cfg.Users)
-		if !sameInboundUserUUIDs(oldList, newList) {
+		if !sameAppliedUUIDSet(e.appliedInboundUsers[newInb.Tag], newList) {
 			return false, nil
 		}
 	}
@@ -430,7 +517,8 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 	//    quota_remaining_bytes, and kicks disabled/blocked users) WITHOUT dropping active valid streams!
 	e.enforcer.SyncUsers(cfg.Users, cfg.BlockedUsers)
 
-	// 2. Apply exact per-inbound UserManager / AnyTLS ACL diffs without touching unchanged sessions.
+	// 2. Apply exact per-inbound UserManager / AnyTLS ACL diffs against authoritative appliedInboundUsers
+	//    so prior AddUser / RemoveUserByUUID deltas never cause stale diff misses or lockouts.
 	ibm, _ := e.instance.GetFeature(inbound.ManagerType()).(inbound.Manager)
 	if ctx == nil {
 		ctx = context.Background()
@@ -440,64 +528,78 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 		if p == "socks5" || p == "socks" || p == "http" {
 			continue
 		}
-		oldInb := oldInbByTag[newInb.Tag]
-		oldList := resolveInboundUsers(oldInb.UserIDs, oldActive, e.lastCfg.Users)
 		newList := resolveInboundUsers(newInb.UserIDs, newActive, cfg.Users)
-
-		oldByUUID := make(map[string]protocol.UserPolicy, len(oldList))
-		for _, u := range oldList {
-			oldByUUID[u.UUID] = u
-		}
 		newByUUID := make(map[string]protocol.UserPolicy, len(newList))
+		nextSet := make(map[string]struct{}, len(newList))
 		for _, u := range newList {
-			newByUUID[u.UUID] = u
+			if u.UUID != "" {
+				newByUUID[u.UUID] = u
+				nextSet[u.UUID] = struct{}{}
+			}
 		}
 
 		if p == "anytls" {
-			for uuid := range oldByUUID {
-				if _, keep := newByUUID[uuid]; !keep {
-					e.anytlsMgr.RemoveUser([]string{newInb.Tag}, uuid)
-				}
-			}
-			for uuid, u := range newByUUID {
-				if _, had := oldByUUID[uuid]; !had {
-					e.anytlsMgr.UpsertUser([]string{newInb.Tag}, u)
-				}
-			}
+			// Single atomic service rebuild per inbound instead of O(U^2) per-user rebuilds.
+			e.anytlsMgr.SyncInboundUsers(newInb.Tag, newList)
+			e.appliedInboundUsers[newInb.Tag] = nextSet
 			continue
 		}
 
 		if ibm == nil {
 			continue
 		}
-		h, err := ibm.GetHandler(ctx, newInb.Tag)
-		if err != nil {
-			continue
-		}
-		gi, ok := h.(proxy.GetInbound)
-		if !ok {
-			continue
-		}
-		um, ok := gi.GetInbound().(proxy.UserManager)
-		if !ok {
-			continue
-		}
-		for uuid := range oldByUUID {
-			if _, keep := newByUUID[uuid]; !keep {
-				_ = um.RemoveUser(ctx, uuid)
+		oldSet := e.appliedInboundUsers[newInb.Tag]
+		handlerTags := e.targetHandlerTagsLocked(newInb.Tag)
+		var ums []proxy.UserManager
+		for _, hTag := range handlerTags {
+			h, err := ibm.GetHandler(ctx, hTag)
+			if err != nil {
+				continue
+			}
+			gi, ok := h.(proxy.GetInbound)
+			if !ok {
+				continue
+			}
+			if um, ok := gi.GetInbound().(proxy.UserManager); ok {
+				ums = append(ums, um)
 			}
 		}
-		for uuid, u := range newByUUID {
-			if _, had := oldByUUID[uuid]; !had {
-				if memUser, merr := buildMemoryUser(newInb, u); merr == nil {
-					_ = um.AddUser(ctx, memUser)
+		if len(ums) == 0 {
+			continue
+		}
+		for uuid := range oldSet {
+			if _, keep := newByUUID[uuid]; !keep {
+				for _, um := range ums {
+					_ = um.RemoveUser(ctx, uuid)
 				}
 			}
 		}
+		for uuid, u := range newByUUID {
+			if _, had := oldSet[uuid]; !had {
+				if memUser, merr := buildMemoryUser(newInb, u); merr == nil {
+					for _, um := range ums {
+						_ = um.AddUser(ctx, memUser)
+					}
+				}
+			}
+		}
+		e.appliedInboundUsers[newInb.Tag] = nextSet
 	}
 
 	e.lastCfg = cloneProxyConfig(cfg)
 	return true, nil
+}
+
+func sameAppliedUUIDSet(applied map[string]struct{}, next []protocol.UserPolicy) bool {
+	if len(applied) != len(next) {
+		return false
+	}
+	for _, u := range next {
+		if _, ok := applied[u.UUID]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneProxyConfig(cfg *protocol.ConfigSyncPayload) *protocol.ConfigSyncPayload {

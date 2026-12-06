@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,8 +91,9 @@ type Store struct {
 	readDB *gorm.DB
 	dbPath string
 
-	settingsMu    sync.RWMutex
-	settingsCache map[string]string
+	settingsMu     sync.RWMutex
+	settingsCache  map[string]string
+	settingsLoaded bool
 }
 
 func openSQLiteHandles(dbPath string) (writeDB, readDB *gorm.DB, err error) {
@@ -199,7 +201,7 @@ func Open(dbPath string) (*Store, error) {
 
 func (s *Store) reloadSettingsCache() {
 	var rows []SystemSetting
-	if err := s.DB().Find(&rows).Error; err != nil {
+	if err := s.ReadDB().Find(&rows).Error; err != nil {
 		return
 	}
 	fresh := make(map[string]string, len(rows))
@@ -208,6 +210,7 @@ func (s *Store) reloadSettingsCache() {
 	}
 	s.settingsMu.Lock()
 	s.settingsCache = fresh
+	s.settingsLoaded = true
 	s.settingsMu.Unlock()
 }
 
@@ -325,6 +328,29 @@ func ValidateBackupFile(ctx context.Context, candidatePath string) error {
 	return nil
 }
 
+func copyFileStreaming(srcPath, dstPath string, perm os.FileMode) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	return dst.Close()
+}
+
 // RestoreFromFile validates uploadedPath, creates an automatic pre-restore backup snapshot,
 // atomically replaces the active SQLite database file, reopens pools, migrates schema, and refreshes caches.
 func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir string) (string, error) {
@@ -342,13 +368,10 @@ func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir str
 		return "", fmt.Errorf("恢复前自动快照失败: %w", err)
 	}
 
-	// Copy uploaded file into a sibling staging path on the same filesystem for atomic rename.
+	// Stream copy uploaded file into a sibling staging path on the same filesystem for atomic rename
+	// (avoids loading large SQLite backups completely into heap RAM on 1C1G VPS).
 	stagedPath := s.dbPath + ".restoring"
-	rawBytes, err := os.ReadFile(uploadedPath)
-	if err != nil {
-		return preBackup, fmt.Errorf("读取上传文件失败: %w", err)
-	}
-	if err := os.WriteFile(stagedPath, rawBytes, 0o600); err != nil {
+	if err := copyFileStreaming(uploadedPath, stagedPath, 0o600); err != nil {
 		return preBackup, fmt.Errorf("写入暂存数据库失败: %w", err)
 	}
 
@@ -372,8 +395,7 @@ func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir str
 	wdb, rdb, err := openSQLiteHandles(s.dbPath)
 	if err != nil {
 		// Roll back to pre-restore snapshot!
-		if rbBytes, rerr := os.ReadFile(preBackup); rerr == nil {
-			_ = os.WriteFile(s.dbPath, rbBytes, 0o600)
+		if cerr := copyFileStreaming(preBackup, s.dbPath, 0o600); cerr == nil {
 			if rwdb, rrdb, oerr := openSQLiteHandles(s.dbPath); oerr == nil {
 				s.db = rwdb
 				s.readDB = rrdb
@@ -395,19 +417,35 @@ func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir str
 		}
 		s.settingsMu.Lock()
 		s.settingsCache = fresh
+		s.settingsLoaded = true
 		s.settingsMu.Unlock()
 	}
 	return preBackup, nil
 }
 
-// GetSetting reads a SystemSetting key with a fallback default using the in-memory cache.
+// AllSettings returns a snapshot copy of all SystemSetting key-value pairs directly from RAM cache.
+func (s *Store) AllSettings() map[string]string {
+	s.settingsMu.RLock()
+	out := make(map[string]string, len(s.settingsCache))
+	for k, v := range s.settingsCache {
+		out[k] = v
+	}
+	s.settingsMu.RUnlock()
+	return out
+}
+
+// GetSetting reads a SystemSetting key with a fallback default using the authoritative in-memory cache.
 func (s *Store) GetSetting(ctx context.Context, key, fallback string) string {
 	s.settingsMu.RLock()
 	if v, ok := s.settingsCache[key]; ok {
 		s.settingsMu.RUnlock()
 		return v
 	}
+	loaded := s.settingsLoaded
 	s.settingsMu.RUnlock()
+	if loaded {
+		return fallback
+	}
 
 	var row SystemSetting
 	if err := s.ReadDB().WithContext(ctx).First(&row, "key = ?", key).Error; err != nil {
@@ -427,6 +465,33 @@ func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 	}
 	s.settingsMu.Lock()
 	s.settingsCache[key] = value
+	s.settingsMu.Unlock()
+	return nil
+}
+
+// SetSettings atomically upserts multiple SystemSetting pairs in a single SQLite transaction
+// and refreshes the in-memory cache once committed.
+func (s *Store) SetSettings(ctx context.Context, kv map[string]string) error {
+	if len(kv) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for k, v := range kv {
+			row := SystemSetting{Key: k, Value: v, UpdatedAt: now}
+			if err := tx.Save(&row).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.settingsMu.Lock()
+	for k, v := range kv {
+		s.settingsCache[k] = v
+	}
 	s.settingsMu.Unlock()
 	return nil
 }
@@ -510,6 +575,11 @@ func (s *Store) migrateAndSeedLocked() error {
 		return fmt.Errorf("auto-migrate schema: %w", err)
 	}
 
+	// Clean up superseded non-covering latency indexes replaced by covering composite indexes.
+	_ = s.db.Exec("DROP INDEX IF EXISTS idx_latency_node_time;").Error
+	_ = s.db.Exec("DROP INDEX IF EXISTS idx_latency_node_target_time;").Error
+	_ = s.db.Exec("DROP INDEX IF EXISTS idx_node_latency_logs_target_id;").Error
+
 	// Seed default settings once without overwriting existing values.
 	adminRand, err := protocol.GenerateSecureToken(6)
 	if err != nil {
@@ -560,6 +630,7 @@ func (s *Store) migrateAndSeedLocked() error {
 		SettingProbeAccessPassword:  "",
 		SettingMetricsRetentionDays: "7",
 		SettingAlertConfigJSON:      "{}",
+		SettingAdminSessionEpoch:    "0",
 		SettingPanelTheme:           "classic",
 		SettingPanelNight:           "false",
 		SettingSubGlobalEnabled:     "true",
@@ -577,13 +648,22 @@ func (s *Store) migrateAndSeedLocked() error {
 		SettingTrafficRetentionDays: "90",
 		SettingFXRatesJSON:          `{"CNY":1.0,"USD":7.25,"EUR":7.85,"GBP":9.20,"HKD":0.93,"JPY":0.048,"TWD":0.225,"SGD":5.40,"AUD":4.75,"CAD":5.20}`,
 	}
+	var existingKeys []string
+	_ = s.db.Model(&SystemSetting{}).Pluck("key", &existingKeys).Error
+	existingSet := make(map[string]struct{}, len(existingKeys))
+	for _, k := range existingKeys {
+		existingSet[k] = struct{}{}
+	}
+	var toSeed []SystemSetting
+	now := time.Now().UTC()
 	for k, v := range defaults {
-		var count int64
-		s.db.Model(&SystemSetting{}).Where("key = ?", k).Count(&count)
-		if count == 0 {
-			if err := s.db.Create(&SystemSetting{Key: k, Value: v}).Error; err != nil {
-				return fmt.Errorf("seed setting %s: %w", k, err)
-			}
+		if _, ok := existingSet[k]; !ok {
+			toSeed = append(toSeed, SystemSetting{Key: k, Value: v, UpdatedAt: now})
+		}
+	}
+	if len(toSeed) > 0 {
+		if err := s.db.Create(&toSeed).Error; err != nil {
+			return fmt.Errorf("seed default settings: %w", err)
 		}
 	}
 

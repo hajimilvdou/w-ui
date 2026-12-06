@@ -269,6 +269,7 @@ func main() {
 	subIPMgr.StartBackground(ctx)
 
 	// Mode C / --standalone: auto-provision local standalone Node + launch in-process Agent Runner.
+	var agentDone chan struct{}
 	if *standalone {
 		localNode, err := ensureStandaloneNode(ctx, st)
 		if err != nil {
@@ -292,7 +293,9 @@ func main() {
 		if err != nil {
 			log.Fatalf("failed to init standalone local agent: %v", err)
 		}
+		agentDone = make(chan struct{})
 		go func() {
+			defer close(agentDone)
 			if err := runner.Run(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("[standalone-agent] stopped: %v", err)
 			}
@@ -339,6 +342,13 @@ func main() {
 	_ = httpSrv.Shutdown(shCtx)
 	subIPDemux.Shutdown(shCtx)
 	httpsRT.Stop()
+	if agentDone != nil {
+		select {
+		case <-agentDone:
+		case <-time.After(5 * time.Second):
+			log.Printf("[standalone-agent] graceful shutdown timed out after 5s")
+		}
+	}
 	closeDBOnce()
 
 	if hotRestartExec != "" {
@@ -355,7 +365,7 @@ func restoreActiveSkin(ctx context.Context, st *store.Store, mgr *skin.Manager) 
 		return
 	}
 	var rec store.ProbeSkin
-	if err := st.DB().WithContext(ctx).First(&rec, "id = ?", activeID).Error; err != nil {
+	if err := st.ReadDB().WithContext(ctx).First(&rec, "id = ?", activeID).Error; err != nil {
 		return
 	}
 	act := &skin.ActiveSkin{ID: rec.ID, Kind: rec.Kind, DirPath: rec.DirPath}
@@ -457,11 +467,19 @@ func lookupLocalRealityTarget(st *store.Store, sni string) string {
 	}
 	realityCacheMu.RUnlock()
 
+	// Double-checked write lock prevents thundering-herd SQLite queries on public :443.
+	realityCacheMu.Lock()
+	defer realityCacheMu.Unlock()
+	now = time.Now()
+	if now.Before(realityCacheExpiry) && realityCacheMap != nil {
+		return realityCacheMap[key]
+	}
+
 	fresh := make(map[string]string)
 	var localNode store.Node
-	if err := st.DB().First(&localNode, "is_standalone = ?", true).Error; err == nil {
+	if err := st.ReadDB().First(&localNode, "is_standalone = ?", true).Error; err == nil {
 		var inbs []store.Inbound
-		if err := st.DB().Where("node_id = ? AND enabled = ? AND tls_mode = ?", localNode.ID, true, "reality").Find(&inbs).Error; err == nil {
+		if err := st.ReadDB().Where("node_id = ? AND enabled = ? AND tls_mode = ?", localNode.ID, true, "reality").Find(&inbs).Error; err == nil {
 			for _, inb := range inbs {
 				if inb.ListenPort == 443 || inb.ListenPort <= 0 {
 					continue
@@ -477,9 +495,7 @@ func lookupLocalRealityTarget(st *store.Store, sni string) string {
 		}
 	}
 
-	realityCacheMu.Lock()
 	realityCacheMap = fresh
 	realityCacheExpiry = now.Add(5 * time.Second)
-	realityCacheMu.Unlock()
 	return fresh[key]
 }

@@ -72,7 +72,7 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var user store.User
-	if err := h.store.DB().WithContext(ctx).Preload("Plan").First(&user, "sub_token = ?", token).Error; err != nil {
+	if err := h.store.ReadDB().WithContext(ctx).Preload("Plan").First(&user, "sub_token = ?", token).Error; err != nil {
 		gateway.Silent404(w)
 		return
 	}
@@ -141,18 +141,19 @@ type planNodeOverridesDoc struct {
 // (both server-side Xray single-node chains and client-side dialer-proxy/detour chains),
 // and mixed external nodes for a user, honoring per-plan explicit node selection, ordering, aliases, and multipliers.
 func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []sub.ProxyNodeIR {
+	rdb := st.ReadDB().WithContext(ctx)
 	var dbNodes []store.Node
-	_ = st.DB().WithContext(ctx).Find(&dbNodes).Error
+	_ = rdb.Find(&dbNodes).Error
 	nodeByID := make(map[uint]store.Node, len(dbNodes))
 	for _, n := range dbNodes {
 		nodeByID[n.ID] = n
 	}
 
 	var inbounds []store.Inbound
-	_ = st.DB().WithContext(ctx).Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&inbounds).Error
+	_ = rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&inbounds).Error
 
 	var chains []store.ChainRoute
-	_ = st.DB().WithContext(ctx).Where("enabled = ?", true).Order("id asc").Find(&chains).Error
+	_ = rdb.Where("enabled = ?", true).Order("id asc").Find(&chains).Error
 
 	serverChainByTransit := make(map[uint]store.ChainRoute)
 	hiddenLandingInb := make(map[uint]bool)
@@ -166,10 +167,15 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 	}
 
 	var planTags []string
-	_ = json.Unmarshal([]byte(user.Plan.NodeTagsJSON), &planTags)
+	if strings.TrimSpace(user.Plan.NodeTagsJSON) != "" && user.Plan.NodeTagsJSON != "[]" {
+		_ = json.Unmarshal([]byte(user.Plan.NodeTagsJSON), &planTags)
+	}
+	planTagSet := buildLowerTagSet(planTags)
 
 	var overrides planNodeOverridesDoc
-	_ = json.Unmarshal([]byte(user.Plan.NodeOverridesJSON), &overrides)
+	if strings.TrimSpace(user.Plan.NodeOverridesJSON) != "" {
+		_ = json.Unmarshal([]byte(user.Plan.NodeOverridesJSON), &overrides)
+	}
 	explicit := false
 	if overrides.ExplicitSelection != nil {
 		explicit = *overrides.ExplicitSelection
@@ -190,7 +196,7 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 	}
 
 	// Prebuild all candidate IRs keyed by stable key ("inb:<id>" or "ext:<subId>:<idx>").
-	irByKey := make(map[string]sub.ProxyNodeIR)
+	irByKey := make(map[string]sub.ProxyNodeIR, len(inbounds))
 	irByInbID := make(map[uint]sub.ProxyNodeIR, len(inbounds))
 	authorizedInbIDs := make(map[uint]bool, len(inbounds))
 	selectedSet := make(map[string]bool, len(overrides.SelectedKeys))
@@ -219,8 +225,10 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 			}
 		} else {
 			var inbTags []string
-			_ = json.Unmarshal([]byte(inb.TagsJSON), &inbTags)
-			if matchesPlanTags(planTags, inbTags, srv.Name) {
+			if len(planTagSet) > 0 && strings.TrimSpace(inb.TagsJSON) != "" && inb.TagsJSON != "[]" {
+				_ = json.Unmarshal([]byte(inb.TagsJSON), &inbTags)
+			}
+			if matchesPlanTagSet(planTagSet, inbTags, srv.Name) {
 				authorizedInbIDs[inb.ID] = true
 				if !hiddenLandingInb[inb.ID] {
 					defaultOrderKeys = append(defaultOrderKeys, key)
@@ -231,15 +239,17 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 
 	// Prebuild external nodes as well.
 	var extSubs []store.ExternalSub
-	_ = st.DB().WithContext(ctx).Where("enabled = ?", true).Order("id asc").Find(&extSubs).Error
+	_ = rdb.Where("enabled = ?", true).Order("id asc").Find(&extSubs).Error
 	for _, es := range extSubs {
 		var parsed []sub.ProxyNodeIR
 		if err := json.Unmarshal([]byte(es.ParsedNodesJSON), &parsed); err != nil {
 			continue
 		}
 		var esTags []string
-		_ = json.Unmarshal([]byte(es.TagsJSON), &esTags)
-		tagMatched := matchesPlanTags(planTags, esTags, es.Name)
+		if len(planTagSet) > 0 && strings.TrimSpace(es.TagsJSON) != "" && es.TagsJSON != "[]" {
+			_ = json.Unmarshal([]byte(es.TagsJSON), &esTags)
+		}
+		tagMatched := matchesPlanTagSet(planTagSet, esTags, es.Name)
 		for idx, item := range parsed {
 			key := fmt.Sprintf("ext:%d:%d", es.ID, idx)
 			irByKey[key] = applyOverride(key, item)
@@ -564,12 +574,13 @@ func resolveUserTemplateConfig(ctx context.Context, st *store.Store, user *store
 		family = "surge"
 	}
 
+	rdb := st.ReadDB().WithContext(ctx)
 	var tpl store.SubTemplate
 	var err error
 	hasTpl := false
 	if user.PreferredTemplateID > 0 {
 		var pref store.SubTemplate
-		if perr := st.DB().WithContext(ctx).First(&pref, user.PreferredTemplateID).Error; perr == nil {
+		if perr := rdb.First(&pref, user.PreferredTemplateID).Error; perr == nil {
 			prefFam := strings.ToLower(strings.TrimSpace(pref.ClientFamily))
 			if prefFam == "" || prefFam == family {
 				tpl = pref
@@ -592,11 +603,11 @@ func resolveUserTemplateConfig(ctx context.Context, st *store.Store, user *store
 			tplID = user.Plan.DefaultTemplateID
 		}
 		if tplID > 0 {
-			err = st.DB().WithContext(ctx).First(&tpl, tplID).Error
+			err = rdb.First(&tpl, tplID).Error
 		} else {
-			err = st.DB().WithContext(ctx).Where("client_family = ?", family).Order("id asc").First(&tpl).Error
+			err = rdb.Where("client_family = ?", family).Order("id asc").First(&tpl).Error
 			if err != nil {
-				err = st.DB().WithContext(ctx).Order("id asc").First(&tpl).Error
+				err = rdb.Order("id asc").First(&tpl).Error
 			}
 		}
 		if err != nil {
@@ -618,13 +629,20 @@ func resolveUserTemplateConfig(ctx context.Context, st *store.Store, user *store
 	return groups, ruleSource, cdnMirror, customRules
 }
 
-func matchesPlanTags(planTags, itemTags []string, fallbackName string) bool {
-	if len(planTags) == 0 {
-		return true
+func buildLowerTagSet(tags []string) map[string]struct{} {
+	if len(tags) == 0 {
+		return nil
 	}
-	allowed := make(map[string]struct{}, len(planTags))
-	for _, t := range planTags {
-		allowed[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
+	set := make(map[string]struct{}, len(tags))
+	for _, t := range tags {
+		set[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
+	}
+	return set
+}
+
+func matchesPlanTagSet(allowed map[string]struct{}, itemTags []string, fallbackName string) bool {
+	if len(allowed) == 0 {
+		return true
 	}
 	if _, ok := allowed[strings.ToLower(fallbackName)]; ok {
 		return true
@@ -635,6 +653,10 @@ func matchesPlanTags(planTags, itemTags []string, fallbackName string) bool {
 		}
 	}
 	return false
+}
+
+func matchesPlanTags(planTags, itemTags []string, fallbackName string) bool {
+	return matchesPlanTagSet(buildLowerTagSet(planTags), itemTags, fallbackName)
 }
 
 // Unused time reference safeguard for future expiry calculations.

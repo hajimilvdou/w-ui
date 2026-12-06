@@ -55,9 +55,9 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	var nodes []store.Node
 	var users []store.User
 	var inbounds []store.Inbound
-	_ = a.store.DB().WithContext(ctx).Order("id asc").Find(&nodes).Error
-	_ = a.store.DB().WithContext(ctx).Preload("Plan").Order("id asc").Find(&users).Error
-	_ = a.store.DB().WithContext(ctx).Order("id asc").Find(&inbounds).Error
+	_ = a.store.ReadDB().WithContext(ctx).Order("id asc").Find(&nodes).Error
+	_ = a.store.ReadDB().WithContext(ctx).Preload("Plan").Order("id asc").Find(&users).Error
+	_ = a.store.ReadDB().WithContext(ctx).Order("id asc").Find(&inbounds).Error
 
 	liveMap, globalSpeedBuf := a.hub.LiveSnapshot()
 
@@ -86,7 +86,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	// Daily 30-day totals (bars + 7-day rolling avg) reconciled via effectiveNICBytes.
 	d30Start := now.AddDate(0, 0, -29).Format("2006-01-02")
 	var nodeDaily []store.NodeTrafficDaily
-	_ = a.store.DB().WithContext(ctx).
+	_ = a.store.ReadDB().WithContext(ctx).
 		Where("stat_date >= ? AND stat_date <= ?", d30Start, endDate).
 		Find(&nodeDaily).Error
 
@@ -168,7 +168,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 
 	// Top users & top nodes in selected window (strictly scoped to startDate..endDate).
 	var userDaily []store.TrafficDaily
-	_ = a.store.DB().WithContext(ctx).
+	_ = a.store.ReadDB().WithContext(ctx).
 		Where("stat_date >= ? AND stat_date <= ?", startDate, endDate).
 		Find(&userDaily).Error
 
@@ -436,11 +436,11 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 	startDate, endDate := dateWindowForRange(r.URL.Query().Get("range"), now)
 
 	var users []store.User
-	_ = a.store.DB().WithContext(ctx).Preload("Plan").Order("id asc").Find(&users).Error
+	_ = a.store.ReadDB().WithContext(ctx).Preload("Plan").Order("id asc").Find(&users).Error
 
 	d30Start := now.AddDate(0, 0, -29).Format("2006-01-02")
 	var daily []store.TrafficDaily
-	_ = a.store.DB().WithContext(ctx).Where("stat_date >= ? AND stat_date <= ?", d30Start, endDate).Find(&daily).Error
+	_ = a.store.ReadDB().WithContext(ctx).Where("stat_date >= ? AND stat_date <= ?", d30Start, endDate).Find(&daily).Error
 
 	dauSets := map[string]map[uint]struct{}{}
 	userUp := map[uint]int64{}
@@ -600,8 +600,8 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 
 	var nodes []store.Node
 	var inbounds []store.Inbound
-	_ = a.store.DB().WithContext(ctx).Find(&nodes).Error
-	_ = a.store.DB().WithContext(ctx).Order("sort_order asc, id asc").Find(&inbounds).Error
+	_ = a.store.ReadDB().WithContext(ctx).Find(&nodes).Error
+	_ = a.store.ReadDB().WithContext(ctx).Order("sort_order asc, id asc").Find(&inbounds).Error
 
 	nodeMap := map[uint]store.Node{}
 	for _, n := range nodes {
@@ -609,7 +609,7 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 	}
 
 	var daily []store.TrafficDaily
-	_ = a.store.DB().WithContext(ctx).Where("stat_date >= ? AND stat_date <= ?", startDate, endDate).Find(&daily).Error
+	_ = a.store.ReadDB().WithContext(ctx).Where("stat_date >= ? AND stat_date <= ?", startDate, endDate).Find(&daily).Error
 	inbUp := map[uint]int64{}
 	inbDown := map[uint]int64{}
 	for _, d := range daily {
@@ -689,7 +689,7 @@ func (a *AnalyticsHandler) HandleServersAnalytics(w http.ResponseWriter, r *http
 	now := time.Now().UTC()
 
 	var nodes []store.Node
-	_ = a.store.DB().WithContext(ctx).Order("id asc").Find(&nodes).Error
+	_ = a.store.ReadDB().WithContext(ctx).Order("id asc").Find(&nodes).Error
 
 	cycleTraffic := hub.QueryNodesCycleTraffic(ctx, a.store, nodes, now)
 	fxRates := hub.LoadFXRates(ctx, a.store)
@@ -822,10 +822,10 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 	}
 
 	var nodes []store.Node
-	_ = a.store.DB().WithContext(ctx).Order("id asc").Find(&nodes).Error
+	_ = a.store.ReadDB().WithContext(ctx).Order("id asc").Find(&nodes).Error
 
 	var nds []store.NodeTrafficDaily
-	_ = a.store.DB().WithContext(ctx).Where("stat_date >= ? AND stat_date <= ?", from, to).Find(&nds).Error
+	_ = a.store.ReadDB().WithContext(ctx).Where("stat_date >= ? AND stat_date <= ?", from, to).Find(&nds).Error
 
 	cycleTraffic := hub.QueryNodesCycleTraffic(ctx, a.store, nodes, now)
 
@@ -875,7 +875,7 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 	// Ensure 7-day burn-rate forecast always uses real trailing 7 days even when user filters a historical window.
 	if !coversRecent7 {
 		var nds7 []store.NodeTrafficDaily
-		_ = a.store.DB().WithContext(ctx).
+		_ = a.store.ReadDB().WithContext(ctx).
 			Where("stat_date >= ? AND stat_date <= ?", d7Start, todayStr).
 			Find(&nds7).Error
 		for _, nd := range nds7 {

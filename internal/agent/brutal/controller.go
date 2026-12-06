@@ -113,15 +113,17 @@ type guardEvalState struct {
 // reads kernel TCP_INFO send-queue pressure, dynamically redistributes bandwidth via elastic
 // water-filling, adapts cwnd_gain across 3 loss tiers, and enforces triple-trigger anti-collapse.
 type Controller struct {
-	mu           sync.Mutex
-	cfg          protocol.NodeBrutalConfig
-	conns        map[uint64]*trackedConn
-	ports        map[string]registeredPort
-	nextConnID   atomic.Uint64
-	stopCh       chan struct{}
-	stopOnce     sync.Once
-	rebalanceCh  chan struct{}
-	availCCCache struct {
+	mu               sync.Mutex
+	cfg              protocol.NodeBrutalConfig
+	conns            map[uint64]*trackedConn
+	activeByClient   map[string]int
+	ports            map[string]registeredPort
+	nextConnID       atomic.Uint64
+	brutalV1Fallback atomic.Bool
+	stopCh           chan struct{}
+	stopOnce         sync.Once
+	rebalanceCh      chan struct{}
+	availCCCache     struct {
 		checkedAt time.Time
 		hasBrutal bool
 		hasSky    bool
@@ -138,12 +140,13 @@ type Controller struct {
 func NewController() *Controller {
 	def := protocol.DefaultNodeBrutalConfig()
 	c := &Controller{
-		cfg:           def,
-		conns:         make(map[uint64]*trackedConn),
-		ports:         make(map[string]registeredPort),
-		stopCh:        make(chan struct{}),
-		rebalanceCh:   make(chan struct{}, 1),
-		currentTickMs: tickIdleOrSingleMs,
+		cfg:            def,
+		conns:          make(map[uint64]*trackedConn),
+		activeByClient: make(map[string]int),
+		ports:          make(map[string]registeredPort),
+		stopCh:         make(chan struct{}),
+		rebalanceCh:    make(chan struct{}, 1),
+		currentTickMs:  tickIdleOrSingleMs,
 		guard: guardEvalState{
 			effectivePoolMbps: float64(def.TotalRateMbps),
 			effectiveGain:     def.CwndGain,
@@ -200,6 +203,50 @@ func (c *Controller) UpdateConfig(cfg *protocol.NodeBrutalConfig) {
 	c.triggerRebalance()
 }
 
+// UpdatePortPolicy hot-updates live tracked connections belonging to portKey when an operator
+// edits a custom port's engine, strategy, rate cap, or cwnd_gain without dropping active streams.
+func (c *Controller) UpdatePortPolicy(portKey, engine, strategy string, rateMbps, cwndGain int) {
+	c.mu.Lock()
+	cfg := c.cfg
+	reqEngine := strings.ToLower(strings.TrimSpace(engine))
+	if reqEngine == "" || reqEngine == "inherit" {
+		reqEngine = string(cfg.DefaultEngine)
+	}
+	rawStrat := protocol.NormalizeBrutalStrategy(strategy, true)
+	inheritStrat := rawStrat == ""
+	reqStrategy := rawStrat
+	if inheritStrat {
+		reqStrategy = protocol.NormalizeBrutalStrategy(string(cfg.Strategy), false)
+	}
+	customPool := rateMbps > 0
+
+	changed := false
+	for _, tc := range c.conns {
+		if tc.closed.Load() || tc.opts.PortKey != portKey {
+			continue
+		}
+		tc.opts.Engine = engine
+		tc.opts.Strategy = strategy
+		tc.opts.RateMbps = rateMbps
+		tc.opts.CwndGain = cwndGain
+		tc.engineReq = reqEngine
+		tc.inheritStrategy = inheritStrat
+		tc.strategy = reqStrategy
+		tc.customPool = customPool
+		newGID := computeGroupID(reqStrategy, portKey, tc.clientKey, customPool)
+		if newGID != tc.groupID {
+			tc.groupID = newGID
+			tc.needsGroupMigrate = true
+		}
+		changed = true
+	}
+	c.mu.Unlock()
+
+	if changed {
+		c.triggerRebalance()
+	}
+}
+
 // Config returns a normalized copy of the active node Brutal config.
 func (c *Controller) Config() protocol.NodeBrutalConfig {
 	c.mu.Lock()
@@ -251,10 +298,7 @@ func (c *Controller) triggerRebalance() {
 	}
 }
 
-func (c *Controller) probeAvailableCCLocked() (hasBrutal, hasSky bool) {
-	if time.Since(c.availCCCache.checkedAt) < 3*time.Second {
-		return c.availCCCache.hasBrutal, c.availCCCache.hasSky
-	}
+func readAvailableCCProc() (hasBrutal, hasSky bool) {
 	raw, err := os.ReadFile("/proc/sys/net/ipv4/tcp_available_congestion_control")
 	if err == nil {
 		for _, tok := range strings.Fields(string(raw)) {
@@ -266,9 +310,25 @@ func (c *Controller) probeAvailableCCLocked() (hasBrutal, hasSky bool) {
 			}
 		}
 	}
+	return hasBrutal, hasSky
+}
+
+func (c *Controller) probeAvailableCC() (hasBrutal, hasSky bool) {
+	c.mu.Lock()
+	if time.Since(c.availCCCache.checkedAt) < 3*time.Second {
+		hb, hs := c.availCCCache.hasBrutal, c.availCCCache.hasSky
+		c.mu.Unlock()
+		return hb, hs
+	}
+	c.mu.Unlock()
+
+	hasBrutal, hasSky = readAvailableCCProc()
+
+	c.mu.Lock()
 	c.availCCCache.checkedAt = time.Now()
 	c.availCCCache.hasBrutal = hasBrutal
 	c.availCCCache.hasSky = hasSky
+	c.mu.Unlock()
 	return hasBrutal, hasSky
 }
 
@@ -293,9 +353,19 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 		return func() {}
 	}
 
+	hasBrutal, hasSky := c.probeAvailableCC()
+
+	clientKey := strings.TrimSpace(opts.ClientKey)
+	if clientKey == "" {
+		if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok && ta != nil && ta.IP != nil {
+			clientKey = ta.IP.String()
+		} else if conn.RemoteAddr() != nil {
+			clientKey = conn.RemoteAddr().String()
+		}
+	}
+
 	c.mu.Lock()
 	cfg := c.cfg
-	hasBrutal, hasSky := c.probeAvailableCCLocked()
 	effPoolMbps := c.guard.effectivePoolMbps
 	if effPoolMbps <= 0 {
 		effPoolMbps = float64(cfg.TotalRateMbps)
@@ -304,7 +374,6 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 	if effGain <= 0 {
 		effGain = cfg.CwndGain
 	}
-	c.mu.Unlock()
 
 	reqEngine := strings.ToLower(strings.TrimSpace(opts.Engine))
 	if reqEngine == "" || reqEngine == "inherit" {
@@ -316,6 +385,35 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 	if inheritStrat {
 		reqStrategy = protocol.NormalizeBrutalStrategy(string(cfg.Strategy), false)
 	}
+
+	customPool := opts.RateMbps > 0
+	groupID := computeGroupID(reqStrategy, opts.PortKey, clientKey, customPool)
+
+	initRateMbps := effPoolMbps
+	if customPool {
+		initRateMbps = float64(opts.RateMbps)
+	} else if cfg.PerClientMaxMbps > 0 && float64(cfg.PerClientMaxMbps) < initRateMbps {
+		initRateMbps = float64(cfg.PerClientMaxMbps)
+	}
+	initGain := effGain
+	if opts.CwndGain >= MinBrutalCwndGain && opts.CwndGain <= MaxBrutalCwndGain {
+		initGain = opts.CwndGain
+	}
+	initRateBps := mbpsToBytesPerSec(initRateMbps)
+
+	// If another live socket already belongs to this kernel v2 group_id, inherit its current
+	// scheduled rate so opening a parallel connection (e.g. browser tab / multi-thread download)
+	// never clobbers the kernel group's pacing ceiling back to effPoolMbps.
+	for _, existing := range c.conns {
+		if !existing.closed.Load() && existing.engineAct == "brutal" && existing.groupID == groupID && existing.appliedRateBps > 0 {
+			initRateBps = existing.appliedRateBps
+			if opts.CwndGain < MinBrutalCwndGain && existing.appliedGain >= MinBrutalCwndGain {
+				initGain = int(existing.appliedGain)
+			}
+			break
+		}
+	}
+	c.mu.Unlock()
 
 	// Resolve active engine with graceful fail-open.
 	engineAct := "fallback"
@@ -340,67 +438,35 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 		}
 	}
 
-	clientKey := strings.TrimSpace(opts.ClientKey)
-	if clientKey == "" {
-		if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok && ta != nil && ta.IP != nil {
-			clientKey = ta.IP.String()
-		} else if conn.RemoteAddr() != nil {
-			clientKey = conn.RemoteAddr().String()
-		}
-	}
-
-	customPool := opts.RateMbps > 0
-	groupID := computeGroupID(reqStrategy, opts.PortKey, clientKey, customPool)
-
-	initRateMbps := effPoolMbps
-	if customPool {
-		initRateMbps = float64(opts.RateMbps)
-	} else if cfg.PerClientMaxMbps > 0 && float64(cfg.PerClientMaxMbps) < initRateMbps {
-		initRateMbps = float64(cfg.PerClientMaxMbps)
-	}
-	initGain := effGain
-	if opts.CwndGain >= MinBrutalCwndGain && opts.CwndGain <= MaxBrutalCwndGain {
-		initGain = opts.CwndGain
-	}
-	initRateBps := mbpsToBytesPerSec(initRateMbps)
-
-	// If another live socket already belongs to this kernel v2 group_id, inherit its current
-	// scheduled rate so opening a parallel connection (e.g. browser tab / multi-thread download)
-	// never clobbers the kernel group's pacing ceiling back to effPoolMbps.
-	c.mu.Lock()
-	for _, existing := range c.conns {
-		if !existing.closed.Load() && existing.engineAct == "brutal" && existing.groupID == groupID && existing.appliedRateBps > 0 {
-			initRateBps = existing.appliedRateBps
-			if opts.CwndGain < MinBrutalCwndGain && existing.appliedGain >= MinBrutalCwndGain {
-				initGain = int(existing.appliedGain)
-			}
-			break
-		}
-	}
-	c.mu.Unlock()
-
 	var lastErr string
 	if engineAct == "brutal" {
 		var setErr error
-		_ = rc.Control(func(fd uintptr) {
+		var usedV2 bool
+		ctrlErr := rc.Control(func(fd uintptr) {
 			if err := SetTCPCongestion(int(fd), "brutal"); err != nil {
 				setErr = err
 				return
 			}
-			if err := SetBrutalParams(int(fd), initRateBps, uint32(initGain), groupID); err != nil {
-				setErr = err
-			}
+			usedV2, setErr = setBrutalParamsAware(int(fd), initRateBps, uint32(initGain), groupID)
 		})
-		if setErr != nil {
+		if ctrlErr != nil {
+			engineAct = "fallback"
+			lastErr = ctrlErr.Error()
+		} else if setErr != nil {
 			engineAct = "fallback"
 			lastErr = setErr.Error()
+		} else if !usedV2 {
+			c.brutalV1Fallback.Store(true)
 		}
 	} else if engineAct == "skyline" {
 		var setErr error
-		_ = rc.Control(func(fd uintptr) {
+		ctrlErr := rc.Control(func(fd uintptr) {
 			setErr = SetTCPCongestion(int(fd), "skyline_cc")
 		})
-		if setErr != nil {
+		if ctrlErr != nil {
+			engineAct = "fallback"
+			lastErr = ctrlErr.Error()
+		} else if setErr != nil {
 			engineAct = "fallback"
 			lastErr = setErr.Error()
 		}
@@ -430,7 +496,8 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 
 	c.mu.Lock()
 	c.conns[id] = tc
-	needWake := c.currentTickMs > tickMultiUserMs && c.countUniqueClientsLocked() >= 2
+	c.activeByClient[clientKey]++
+	needWake := c.currentTickMs > tickMultiUserMs && len(c.activeByClient) >= 2
 	c.mu.Unlock()
 
 	if needWake {
@@ -442,24 +509,17 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 		detachOnce.Do(func() {
 			tc.closed.Store(true)
 			c.mu.Lock()
-			delete(c.conns, id)
+			if _, ok := c.conns[id]; ok {
+				delete(c.conns, id)
+				if cnt := c.activeByClient[clientKey]; cnt <= 1 {
+					delete(c.activeByClient, clientKey)
+				} else {
+					c.activeByClient[clientKey] = cnt - 1
+				}
+			}
 			c.mu.Unlock()
 		})
 	}
-}
-
-func (c *Controller) countUniqueClientsLocked() int {
-	if len(c.conns) == 0 {
-		return 0
-	}
-	seen := make(map[string]struct{}, 16)
-	for _, tc := range c.conns {
-		if tc.closed.Load() {
-			continue
-		}
-		seen[tc.clientKey] = struct{}{}
-	}
-	return len(seen)
 }
 
 // computeAdaptiveTickMs chooses the empirically optimal S13 scheduling cadence:
@@ -810,7 +870,6 @@ func (c *Controller) step() {
 
 	// Update per-connection metrics and aggregate per-client signals.
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	// Scale active byte threshold cleanly with current adaptive tick cadence (~256 Kbps equivalent).
 	activeMinDeltaB := uint64(math.Max(4096, (float64(tickMs)/500.0)*16384.0))
@@ -1098,57 +1157,121 @@ func (c *Controller) step() {
 
 	c.demandingGroups = totalDemanding
 	c.appLimitedGroups = totalAppLimited
+	isV1 := c.brutalV1Fallback.Load()
+	c.mu.Unlock()
 
-	// Apply syscalls cleanly (1 live representative socket per stable group; every live socket on group_id migration).
+	// Apply syscalls cleanly OUTSIDE c.mu so new accepts/detaches never block on kernel setsockopt.
+	// On tcp-brutal v2, updating 1 live representative socket updates the entire kernel group_id;
+	// on group_id migration or legacy v1 fallback, update every live socket in u.flows.
+	type appliedFlowCommit struct {
+		tc         *trackedConn
+		rateBps    uint64
+		gain       uint32
+		clearMig   bool
+		groupFlows []*trackedConn
+	}
+	commits := make([]appliedFlowCommit, 0, len(updates))
+
 	for _, u := range updates {
-		if u.migrate {
+		if u.migrate || isV1 {
 			for _, tc := range u.flows {
 				if tc.closed.Load() || tc.rawConn == nil {
 					continue
 				}
 				var applyErr error
-				_ = tc.rawConn.Control(func(fd uintptr) {
-					applyErr = SetBrutalParams(int(fd), u.rateBps, u.gain, u.groupID)
+				var usedV2 bool
+				ctrlErr := tc.rawConn.Control(func(fd uintptr) {
+					usedV2, applyErr = setBrutalParamsAware(int(fd), u.rateBps, u.gain, u.groupID)
 				})
-				if applyErr == nil {
-					tc.appliedRateBps = u.rateBps
-					tc.appliedGain = u.gain
-					tc.needsGroupMigrate = false
+				if ctrlErr == nil && applyErr == nil {
+					if !usedV2 && !isV1 {
+						c.brutalV1Fallback.Store(true)
+						isV1 = true
+					}
+					commits = append(commits, appliedFlowCommit{
+						tc:       tc,
+						rateBps:  u.rateBps,
+						gain:     u.gain,
+						clearMig: u.migrate,
+					})
 				}
 			}
 			continue
 		}
 
-		var rep *trackedConn
-		for _, tc := range u.flows {
-			if !tc.closed.Load() && tc.rawConn != nil {
-				rep = tc
+		// Try live flows in the v2 group until one socket succeeds (handles concurrent FD close gracefully).
+		appliedV2 := false
+		for idx, tc := range u.flows {
+			if tc.closed.Load() || tc.rawConn == nil {
+				continue
+			}
+			var applyErr error
+			var usedV2 bool
+			ctrlErr := tc.rawConn.Control(func(fd uintptr) {
+				usedV2, applyErr = setBrutalParamsAware(int(fd), u.rateBps, u.gain, u.groupID)
+			})
+			if ctrlErr != nil || applyErr != nil {
+				continue
+			}
+			if !usedV2 {
+				// Kernel module is legacy v1 (no kernel group_id): mark v1 mode and also update remaining flows now.
+				c.brutalV1Fallback.Store(true)
+				isV1 = true
+				commits = append(commits, appliedFlowCommit{tc: tc, rateBps: u.rateBps, gain: u.gain})
+				for _, rest := range u.flows[idx+1:] {
+					if rest.closed.Load() || rest.rawConn == nil {
+						continue
+					}
+					var rErr error
+					rCtrlErr := rest.rawConn.Control(func(fd uintptr) {
+						_, rErr = setBrutalParamsAware(int(fd), u.rateBps, u.gain, u.groupID)
+					})
+					if rCtrlErr == nil && rErr == nil {
+						commits = append(commits, appliedFlowCommit{tc: rest, rateBps: u.rateBps, gain: u.gain})
+					}
+				}
+				appliedV2 = true
 				break
 			}
+			commits = append(commits, appliedFlowCommit{
+				rateBps:    u.rateBps,
+				gain:       u.gain,
+				groupFlows: u.flows,
+			})
+			appliedV2 = true
+			break
 		}
-		if rep == nil {
-			continue
-		}
-		var applyErr error
-		_ = rep.rawConn.Control(func(fd uintptr) {
-			applyErr = SetBrutalParams(int(fd), u.rateBps, u.gain, u.groupID)
-		})
-		if applyErr == nil {
-			for _, tc := range u.flows {
-				tc.appliedRateBps = u.rateBps
-				tc.appliedGain = u.gain
+		_ = appliedV2
+	}
+
+	if len(commits) > 0 {
+		c.mu.Lock()
+		for _, cm := range commits {
+			if cm.groupFlows != nil {
+				for _, tc := range cm.groupFlows {
+					tc.appliedRateBps = cm.rateBps
+					tc.appliedGain = cm.gain
+				}
+			} else if cm.tc != nil {
+				cm.tc.appliedRateBps = cm.rateBps
+				cm.tc.appliedGain = cm.gain
+				if cm.clearMig {
+					cm.tc.needsGroupMigrate = false
+				}
 			}
 		}
+		c.mu.Unlock()
 	}
 }
 
 // Snapshot returns live node-wide and per-port telemetry for the panel UI.
 func (c *Controller) Snapshot() RuntimeSnapshot {
+	hasBrutal, hasSky := c.probeAvailableCC()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	now := time.Now()
-	hasBrutal, hasSky := c.probeAvailableCCLocked()
 
 	snap := RuntimeSnapshot{
 		Strategy:            string(c.cfg.Strategy),

@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -335,7 +334,7 @@ func (d *SubIPHTTPSDemux) dispatchConn(raw net.Conn) {
 
 	replayed := &PrefixConn{
 		Conn:   raw,
-		reader: io.MultiReader(bytes.NewReader(first[:1]), raw),
+		prefix: first[:],
 	}
 
 	if first[0] == tlsHandshakeRecordByte {

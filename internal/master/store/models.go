@@ -285,13 +285,15 @@ type ProbeTarget struct {
 }
 
 // NodeLatencyLog stores bounded recent latency samples (pruned every hour to keep last N days).
+// Composite covering indexes include (target_id, rtt_ms) so history aggregation and P95/Jitter
+// queries avoid random table B-tree lookups, while idx_latency_sampled_at accelerates hourly prunes.
 type NodeLatencyLog struct {
 	ID        uint      `gorm:"primaryKey"`
-	NodeID    uint      `gorm:"index:idx_latency_node_time;index:idx_latency_node_target_time,priority:1;not null"`
-	TargetID  uint      `gorm:"index;index:idx_latency_node_target_time,priority:2;not null"`
-	RTTMs     float64   `gorm:"not null"` // -1 = unreachable
+	NodeID    uint      `gorm:"index:idx_latency_node_time_cov,priority:1;index:idx_latency_node_target_time_cov,priority:1;not null"`
+	TargetID  uint      `gorm:"index:idx_latency_node_time_cov,priority:3;index:idx_latency_node_target_time_cov,priority:2;not null"`
+	RTTMs     float64   `gorm:"index:idx_latency_node_time_cov,priority:4;index:idx_latency_node_target_time_cov,priority:4;not null"` // -1 = unreachable
 	LossRate  float64   `gorm:"not null"`
-	SampledAt time.Time `gorm:"index:idx_latency_node_time;index:idx_latency_node_target_time,priority:3;not null"`
+	SampledAt time.Time `gorm:"index:idx_latency_sampled_at;index:idx_latency_node_time_cov,priority:2;index:idx_latency_node_target_time_cov,priority:3;not null"`
 }
 
 // NodeMetricsHistory stores 1-minute aggregated hardware, disk IO, network, and connection history
@@ -299,7 +301,7 @@ type NodeLatencyLog struct {
 type NodeMetricsHistory struct {
 	ID           uint      `gorm:"primaryKey"`
 	NodeID       uint      `gorm:"index:idx_metrics_node_time;not null"`
-	SampledAt    time.Time `gorm:"index:idx_metrics_node_time;not null"`
+	SampledAt    time.Time `gorm:"index:idx_metrics_sampled_at;index:idx_metrics_node_time;not null"`
 	CPUPct       float64   `gorm:"not null;default:0"`
 	MemPct       float64   `gorm:"not null;default:0"`
 	SwapPct      float64   `gorm:"not null;default:0"`

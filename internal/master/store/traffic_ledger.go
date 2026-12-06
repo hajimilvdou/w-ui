@@ -67,11 +67,16 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 
 	result := &IngestTrafficResult{}
 
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var nodeMult float64 = 1.0
+	var billedByUser map[uint]int64
+	wasBlocked := make(map[uint]bool)
+
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var node Node
 		if err := tx.First(&node, report.NodeID).Error; err != nil {
 			return fmt.Errorf("load node %d: %w", report.NodeID, err)
 		}
+		nodeMult = node.TrafficMultiplier
 
 		// 1. Idempotency & monotonicity guard against stale/duplicate/replayed reports.
 		var state AgentReportState
@@ -88,7 +93,6 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 			}
 		}
 
-		var billedByUser map[uint]int64
 		if !result.Duplicate {
 			mult := node.TrafficMultiplier
 			if mult < 0 {
@@ -150,8 +154,9 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				}
 				var urows []User
 				if err := tx.Preload("Plan").Where("id IN ?", uids).Find(&urows).Error; err == nil {
-					for _, ur := range urows {
-						userPlanMap[ur.ID] = ur.Plan
+					for i := range urows {
+						userPlanMap[urows[i].ID] = urows[i].Plan
+						wasBlocked[urows[i].ID] = urows[i].IsBlockedAt(now)
 					}
 				}
 			}
@@ -254,33 +259,34 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 		if err := tx.Model(&Node{}).Where("id = ?", report.NodeID).Update("last_seen_at", &utcNow).Error; err != nil {
 			return fmt.Errorf("update node last_seen_at: %w", err)
 		}
-
-		// 6. Compute authoritative blocked_clients fallback list & per-user remaining quota thresholds.
-		var users []User
-		if err := tx.Preload("Plan").Find(&users).Error; err != nil {
-			return fmt.Errorf("load users for blocked list: %w", err)
-		}
-		blocked := make([]string, 0)
-		remMap := make(map[uint]int64)
-		for i := range users {
-			if users[i].IsBlockedAt(now) {
-				blocked = append(blocked, users[i].UUID)
-				if !result.Duplicate && billedByUser[users[i].ID] > 0 {
-					result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, users[i])
-				}
-			}
-			if rem := ComputeQuotaRemainingBytes(&users[i], node.TrafficMultiplier, now); rem != 0 {
-				remMap[users[i].ID] = rem
-			}
-		}
-		result.BlockedClients = blocked
-		if len(remMap) > 0 {
-			result.QuotaRemaining = remMap
-		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// 6. Compute authoritative blocked_clients fallback list & per-user remaining quota thresholds
+	//    outside the write transaction using the concurrent WAL reader pool.
+	var users []User
+	if err := s.ReadDB().WithContext(ctx).Preload("Plan").Find(&users).Error; err != nil {
+		return nil, fmt.Errorf("load users for blocked list: %w", err)
+	}
+	blocked := make([]string, 0)
+	remMap := make(map[uint]int64)
+	for i := range users {
+		if users[i].IsBlockedAt(now) {
+			blocked = append(blocked, users[i].UUID)
+			if !result.Duplicate && billedByUser[users[i].ID] > 0 && !wasBlocked[users[i].ID] {
+				result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, users[i])
+			}
+		}
+		if rem := ComputeQuotaRemainingBytes(&users[i], nodeMult, now); rem != 0 {
+			remMap[users[i].ID] = rem
+		}
+	}
+	result.BlockedClients = blocked
+	if len(remMap) > 0 {
+		result.QuotaRemaining = remMap
 	}
 	return result, nil
 }

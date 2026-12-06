@@ -203,7 +203,7 @@ func bumpNodeVersionAndSync(ctx context.Context, st *store.Store, h *hub.Hub, no
 // direct proxy inbounds (which do not implement Xray's dynamic proxy.UserManager interface).
 func syncNodesWithStaticAuthInbounds(ctx context.Context, st *store.Store, h *hub.Hub) {
 	var nodeIDs []uint
-	if err := st.DB().WithContext(ctx).
+	if err := st.ReadDB().WithContext(ctx).
 		Model(&store.Inbound{}).
 		Distinct("node_id").
 		Where("enabled = ? AND lower(protocol) IN ?", true, []string{"socks5", "socks", "http"}).

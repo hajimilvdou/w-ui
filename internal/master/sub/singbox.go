@@ -77,13 +77,21 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 			addMember("direct")
 		}
 		if g.Type == "url-test" {
+			intervalStr := "5m"
+			if g.Interval > 0 {
+				intervalStr = fmt.Sprintf("%ds", g.Interval)
+			}
+			tol := g.Tolerance
+			if tol <= 0 {
+				tol = 50
+			}
 			groupOutbounds = append(groupOutbounds, map[string]any{
 				"type":      "urltest",
 				"tag":       g.Name,
 				"outbounds": members,
 				"url":       firstNonEmpty(g.URL, "https://cp.cloudflare.com/generate_204"),
-				"interval":  "5m",
-				"tolerance": 50,
+				"interval":  intervalStr,
+				"tolerance": tol,
 			})
 		} else {
 			groupOutbounds = append(groupOutbounds, map[string]any{

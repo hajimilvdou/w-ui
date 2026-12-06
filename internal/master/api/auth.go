@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -37,8 +38,7 @@ type AuthClaims struct {
 // session epoch revocation, and in-memory IP brute-force / subscription rate limiting honoring NeverBanLocalIP.
 type AuthService struct {
 	store     *store.Store
-	secretMu  sync.RWMutex
-	jwtSecret []byte
+	jwtSecret atomic.Pointer[[]byte]
 
 	mu            sync.Mutex
 	loginFailures map[string][]time.Time
@@ -59,13 +59,15 @@ func NewAuthService(st *store.Store) (*AuthService, error) {
 			return nil, err
 		}
 	}
-	return &AuthService{
+	svc := &AuthService{
 		store:         st,
-		jwtSecret:     []byte(sec),
 		loginFailures: make(map[string][]time.Time),
 		lockedUntil:   make(map[string]time.Time),
 		subHits:       make(map[string][]time.Time),
-	}, nil
+	}
+	secBytes := []byte(sec)
+	svc.jwtSecret.Store(&secBytes)
+	return svc, nil
 }
 
 // ReloadSecret reloads the JWT signing secret from SQLite (e.g. after a live backup restore).
@@ -74,18 +76,16 @@ func (a *AuthService) ReloadSecret(ctx context.Context) {
 		return
 	}
 	if sec := strings.TrimSpace(a.store.GetSetting(ctx, jwtSettingKey, "")); sec != "" {
-		a.secretMu.Lock()
-		a.jwtSecret = []byte(sec)
-		a.secretMu.Unlock()
+		secBytes := []byte(sec)
+		a.jwtSecret.Store(&secBytes)
 	}
 }
 
 func (a *AuthService) getSecret() []byte {
-	a.secretMu.RLock()
-	defer a.secretMu.RUnlock()
-	cp := make([]byte, len(a.jwtSecret))
-	copy(cp, a.jwtSecret)
-	return cp
+	if p := a.jwtSecret.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // AdminSessionEpoch returns the current monotonically increasing session epoch for admin JWT validation.

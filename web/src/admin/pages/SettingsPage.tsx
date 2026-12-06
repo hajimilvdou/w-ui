@@ -110,32 +110,41 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const masterBinRef = useRef<HTMLInputElement | null>(null)
   const agentBinRef = useRef<HTMLInputElement | null>(null)
   const restartPollRef = useRef<number | null>(null)
+  const restartPollActiveRef = useRef(false)
+  const dirtyKeysRef = useRef<Set<string>>(new Set())
 
-  const startRestartPoll = () => {
+  const stopRestartPoll = () => {
+    restartPollActiveRef.current = false
     if (restartPollRef.current !== null) {
-      window.clearInterval(restartPollRef.current)
+      window.clearTimeout(restartPollRef.current)
       restartPollRef.current = null
     }
-    restartPollRef.current = window.setInterval(async () => {
+  }
+
+  const startRestartPoll = () => {
+    stopRestartPoll()
+    restartPollActiveRef.current = true
+    const poll = async () => {
+      if (!restartPollActiveRef.current) return
       try {
         await apiFetch('./api/system/version')
-        if (restartPollRef.current !== null) {
-          window.clearInterval(restartPollRef.current)
-          restartPollRef.current = null
-        }
+        if (!restartPollActiveRef.current) return
+        stopRestartPoll()
         window.location.reload()
+        return
       } catch {
         // still restarting
       }
-    }, 1000)
+      if (restartPollActiveRef.current) {
+        restartPollRef.current = window.setTimeout(poll, 1000)
+      }
+    }
+    restartPollRef.current = window.setTimeout(poll, 1000)
   }
 
   useEffect(() => {
     return () => {
-      if (restartPollRef.current !== null) {
-        window.clearInterval(restartPollRef.current)
-        restartPollRef.current = null
-      }
+      stopRestartPoll()
     }
   }, [])
 
@@ -156,6 +165,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const settingsRef = useRef<Record<string, string>>(cachedSettings || {})
 
+  const loadTargets = async () => {
+    try {
+      const pts = await fetchSwr<ProbeTargetModel[]>('./api/probe-targets')
+      setTargets(pts || [])
+    } catch (err: any) {
+      notify(err.message, 'err')
+    }
+  }
+
   const loadAll = async () => {
     try {
       const [st, sk, pts, ver] = await Promise.all([
@@ -164,9 +182,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         fetchSwr<ProbeTargetModel[]>('./api/probe-targets'),
         fetchSwr<any>('./api/system/version').catch(() => null),
       ])
-      const nextSt = st || {}
-      settingsRef.current = nextSt
-      setSettings(nextSt)
+      const mergedSt: Record<string, string> = { ...(st || {}) }
+      dirtyKeysRef.current.forEach((k) => {
+        if (settingsRef.current[k] !== undefined) {
+          mergedSt[k] = settingsRef.current[k]
+        }
+      })
+      settingsRef.current = mergedSt
+      setSettings(mergedSt)
       setSkins(sk?.skins || [])
       setActiveSkinId(sk?.active_skin_id || '')
       setTargets(pts || [])
@@ -183,6 +206,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   }, [])
 
   const setVal = (k: string, v: string) => {
+    dirtyKeysRef.current.add(k)
     settingsRef.current = { ...settingsRef.current, [k]: v }
     setSettings((prev) => ({ ...prev, [k]: v }))
   }
@@ -200,6 +224,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         method: 'PUT',
         body: JSON.stringify(payload),
       })
+      keys.forEach((k) => dirtyKeysRef.current.delete(k))
       writeSwrCache('./api/settings', { ...cur })
       notify('系统设置已热重载生效')
       if (res?.admin_path && payload.admin_path && res.admin_path !== oldPath) {
@@ -233,7 +258,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       notify('探针监测目标已添加并即时热下发至所有 Agent')
       setPtName('')
       setPtHostPort('')
-      loadAll()
+      loadTargets()
     } catch (err: any) {
       notify(err.message, 'err')
     }
@@ -254,7 +279,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       })
       notify('监测目标已更新并同步至全部 Agent')
       setEditingTarget(null)
-      loadAll()
+      loadTargets()
     } catch (err: any) {
       notify(err.message, 'err')
     }
@@ -267,7 +292,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         body: JSON.stringify({ Enabled: !pt.Enabled }),
       })
       notify(pt.Enabled ? `已暂停监测「${pt.Name}」` : `已恢复监测「${pt.Name}」`)
-      loadAll()
+      loadTargets()
     } catch (err: any) {
       notify(err.message, 'err')
     }
@@ -287,7 +312,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       })
     } catch (err: any) {
       notify(err.message, 'err')
-      loadAll()
+      loadTargets()
     }
   }
 
@@ -298,7 +323,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         body: JSON.stringify({ preset }),
       })
       notify(res.added > 0 ? `已导入 ${res.added} 条预设监测线路并立即同步探针主页与 Agent` : '所选预设线路均已存在')
-      loadAll()
+      loadTargets()
     } catch (err: any) {
       notify(err.message, 'err')
     }
@@ -308,7 +333,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     try {
       await apiFetch(`./api/probe-targets/${id}`, { method: 'DELETE' })
       notify('监测目标已移除并立即同步至探针主页')
-      loadAll()
+      loadTargets()
     } catch (err: any) {
       notify(err.message, 'err')
     }

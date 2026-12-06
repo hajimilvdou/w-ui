@@ -1,12 +1,37 @@
 package sub
 
 import (
-	"fmt"
+	"bytes"
 	"strconv"
 	"strings"
 
 	"w-ui/pkg/protocol"
 )
+
+func writeQuotedLine(b *bytes.Buffer, prefix, val string) {
+	b.WriteString(prefix)
+	b.Write(strconv.AppendQuote(b.AvailableBuffer(), val))
+	b.WriteByte('\n')
+}
+
+func writeRawLine(b *bytes.Buffer, prefix, val string) {
+	b.WriteString(prefix)
+	b.WriteString(val)
+	b.WriteByte('\n')
+}
+
+func writeIntLine(b *bytes.Buffer, prefix string, val int) {
+	b.WriteString(prefix)
+	b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(val), 10))
+	b.WriteByte('\n')
+}
+
+func writeMbpsQuotedLine(b *bytes.Buffer, prefix string, mbps int) {
+	b.WriteString(prefix)
+	b.WriteByte('"')
+	b.Write(strconv.AppendInt(b.AvailableBuffer(), int64(mbps), 10))
+	b.WriteString(" Mbps\"\n")
+}
 
 func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	groups := opts.Groups
@@ -20,7 +45,8 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	hardened := !opts.DisableHardenedSecurity
 	blockQUIC := !opts.DisableBlockQUIC
 
-	var b strings.Builder
+	var b bytes.Buffer
+	b.Grow(4096 + len(nodes)*512)
 	b.WriteString("mixed-port: 7890\n")
 	b.WriteString("allow-lan: false\n")
 	b.WriteString("bind-address: 127.0.0.1\n")
@@ -145,32 +171,47 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	b.WriteString("\nproxy-groups:\n")
 	for _, g := range groups {
 		matched := matchGroupNodes(g, logicalNodes)
-		b.WriteString("  - name: " + yamlQuote(g.Name) + "\n")
+		writeQuotedLine(&b, "  - name: ", g.Name)
 		gType := strings.TrimSpace(g.Type)
 		if gType == "" {
 			gType = "select"
 		}
-		b.WriteString("    type: " + safeClashRuleScalar(gType) + "\n")
+		writeRawLine(&b, "    type: ", safeClashRuleScalar(gType))
 		if gType != "select" {
 			testURL := firstNonEmpty(g.URL, "https://cp.cloudflare.com/generate_204")
 			interval := g.Interval
 			if interval <= 0 {
 				interval = 300
 			}
-			b.WriteString("    url: " + yamlQuote(testURL) + "\n")
-			fmt.Fprintf(&b, "    interval: %d\n", interval)
+			writeQuotedLine(&b, "    url: ", testURL)
+			writeIntLine(&b, "    interval: ", interval)
 			if gType == "url-test" && g.Tolerance > 0 {
-				fmt.Fprintf(&b, "    tolerance: %d\n", g.Tolerance)
+				writeIntLine(&b, "    tolerance: ", g.Tolerance)
 			}
 		}
 		b.WriteString("    proxies:\n")
+		seen := make(map[string]struct{}, len(g.Proxies)+len(matched))
 		emitted := 0
 		for _, fixed := range g.Proxies {
-			b.WriteString("      - " + yamlQuote(fixed) + "\n")
+			if fixed == "" {
+				continue
+			}
+			if _, dup := seen[fixed]; dup {
+				continue
+			}
+			seen[fixed] = struct{}{}
+			writeQuotedLine(&b, "      - ", fixed)
 			emitted++
 		}
 		for _, m := range matched {
-			b.WriteString("      - " + yamlQuote(m.Name) + "\n")
+			if m.Name == "" {
+				continue
+			}
+			if _, dup := seen[m.Name]; dup {
+				continue
+			}
+			seen[m.Name] = struct{}{}
+			writeQuotedLine(&b, "      - ", m.Name)
 			emitted++
 		}
 		if emitted == 0 {
@@ -181,14 +222,14 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	// Emit hidden per-node Dual-Stack Fallback Groups so raw-IP dual-stack nodes seamlessly fail over
 	// between IPv4 and IPv6 according to EntryIPMode priority!
 	for _, fb := range fallbacks {
-		b.WriteString("  - name: " + yamlQuote(fb.GroupName) + "\n")
+		writeQuotedLine(&b, "  - name: ", fb.GroupName)
 		b.WriteString("    type: fallback\n")
 		b.WriteString("    hidden: true\n")
 		b.WriteString("    url: \"https://cp.cloudflare.com/generate_204\"\n")
 		b.WriteString("    interval: 60\n")
 		b.WriteString("    proxies:\n")
 		for _, m := range fb.Members {
-			b.WriteString("      - " + yamlQuote(m) + "\n")
+			writeQuotedLine(&b, "      - ", m)
 		}
 	}
 
@@ -204,22 +245,24 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		if interval <= 0 {
 			interval = 86400
 		}
-		b.WriteString("  " + safeClashRuleScalar(rp.Key) + ":\n")
+		b.WriteString("  ")
+		b.WriteString(safeClashRuleScalar(rp.Key))
+		b.WriteString(":\n")
 		b.WriteString("    type: http\n")
-		b.WriteString("    behavior: " + safeClashRuleScalar(rp.Behavior) + "\n")
+		writeRawLine(&b, "    behavior: ", safeClashRuleScalar(rp.Behavior))
 		if rp.Format != "" {
-			b.WriteString("    format: " + safeClashRuleScalar(rp.Format) + "\n")
+			writeRawLine(&b, "    format: ", safeClashRuleScalar(rp.Format))
 		}
-		b.WriteString("    url: " + yamlQuote(rpURL) + "\n")
+		writeQuotedLine(&b, "    url: ", rpURL)
 		if hardened {
-			b.WriteString("    proxy: " + yamlQuote(primaryGroup) + "\n")
+			writeQuotedLine(&b, "    proxy: ", primaryGroup)
 		}
 		ext := rp.Format
 		if ext == "" {
 			ext = "yaml"
 		}
-		b.WriteString("    path: " + yamlQuote("./ruleset/"+rp.Key+"."+ext) + "\n")
-		fmt.Fprintf(&b, "    interval: %d\n", interval)
+		writeQuotedLine(&b, "    path: ", "./ruleset/"+rp.Key+"."+ext)
+		writeIntLine(&b, "    interval: ", interval)
 	}
 
 	b.WriteString("\nrules:\n")
@@ -237,21 +280,25 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	}
 	for _, rp := range providers {
 		target := resolveRoleTarget(rp.Role, rp.CustomDest, groups)
-		var ruleLine string
+		b.WriteString("  - RULE-SET,")
+		b.WriteString(safeClashRuleScalar(rp.Key))
+		b.WriteByte(',')
+		b.WriteString(safeClashRuleScalar(target))
 		if rp.NoResolve {
-			ruleLine = fmt.Sprintf("RULE-SET,%s,%s,no-resolve", rp.Key, target)
+			b.WriteString(",no-resolve\n")
 		} else {
-			ruleLine = fmt.Sprintf("RULE-SET,%s,%s", rp.Key, target)
+			b.WriteByte('\n')
 		}
-		b.WriteString("  - " + safeClashRuleScalar(ruleLine) + "\n")
 	}
-	b.WriteString("  - " + safeClashRuleScalar("MATCH,"+primaryGroup) + "\n")
+	b.WriteString("  - MATCH,")
+	b.WriteString(safeClashRuleScalar(primaryGroup))
+	b.WriteByte('\n')
 
-	return []byte(b.String()), nil
+	return b.Bytes(), nil
 }
 
 // writeClashProxyYAML writes deterministic key-ordered Clash/Mihomo YAML for a single proxy endpoint.
-func writeClashProxyYAML(b *strings.Builder, n ProxyNodeIR, skipValidCAPin bool) {
+func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 	pType := strings.ToLower(n.Protocol)
 	if pType == "ss2022" || pType == "shadowsocks" {
 		pType = "ss"
@@ -259,31 +306,31 @@ func writeClashProxyYAML(b *strings.Builder, n ProxyNodeIR, skipValidCAPin bool)
 	if pType == "socks" {
 		pType = "socks5"
 	}
-	b.WriteString("  - name: " + yamlQuote(n.Name) + "\n")
-	b.WriteString("    type: " + pType + "\n")
-	b.WriteString("    server: " + yamlQuote(n.Server) + "\n")
-	fmt.Fprintf(b, "    port: %d\n", n.Port)
+	writeQuotedLine(b, "  - name: ", n.Name)
+	writeRawLine(b, "    type: ", pType)
+	writeQuotedLine(b, "    server: ", n.Server)
+	writeIntLine(b, "    port: ", n.Port)
 	if pType != "http" {
 		b.WriteString("    udp: true\n")
 	}
 	if n.DialerProxy != "" {
-		b.WriteString("    dialer-proxy: " + yamlQuote(n.DialerProxy) + "\n")
+		writeQuotedLine(b, "    dialer-proxy: ", n.DialerProxy)
 	}
 
 	// Domain-based dual-stack priority: emit Mihomo native ip-version preference.
 	if ipVer := clashIPVersion(n.EntryIPMode); ipVer != "" && n.Server != n.ServerIPv4 && n.Server != n.ServerIPv6 {
-		b.WriteString("    ip-version: " + ipVer + "\n")
+		writeRawLine(b, "    ip-version: ", ipVer)
 	}
 
 	switch pType {
 	case "anytls":
-		b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
-		b.WriteString("    client-fingerprint: " + yamlQuote(firstNonEmpty(n.Fingerprint, "chrome")) + "\n")
+		writeQuotedLine(b, "    password: ", n.Password)
+		writeQuotedLine(b, "    client-fingerprint: ", firstNonEmpty(n.Fingerprint, "chrome"))
 		b.WriteString("    idle-session-check-interval: 30\n")
 		b.WriteString("    idle-session-timeout: 30\n")
 		b.WriteString("    min-idle-session: 0\n")
 		if n.SNI != "" {
-			b.WriteString("    sni: " + yamlQuote(n.SNI) + "\n")
+			writeQuotedLine(b, "    sni: ", n.SNI)
 		}
 		alpn := n.ALPN
 		if len(alpn) == 0 {
@@ -291,37 +338,37 @@ func writeClashProxyYAML(b *strings.Builder, n ProxyNodeIR, skipValidCAPin bool)
 		}
 		b.WriteString("    alpn:\n")
 		for _, a := range alpn {
-			b.WriteString("      - " + yamlQuote(a) + "\n")
+			writeQuotedLine(b, "      - ", a)
 		}
 		if n.SkipCertVerify {
 			b.WriteString("    skip-cert-verify: true\n")
 		}
 
 	case "vless":
-		b.WriteString("    uuid: " + yamlQuote(n.UUID) + "\n")
+		writeQuotedLine(b, "    uuid: ", n.UUID)
 		if n.Flow != "" {
-			b.WriteString("    flow: " + yamlQuote(n.Flow) + "\n")
+			writeQuotedLine(b, "    flow: ", n.Flow)
 		}
 		netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
 		clashNet := netType
 		if netType == "httpupgrade" {
 			clashNet = "ws"
 		}
-		b.WriteString("    network: " + clashNet + "\n")
+		writeRawLine(b, "    network: ", clashNet)
 		if n.TLS {
 			b.WriteString("    tls: true\n")
 		}
 		if n.SNI != "" {
-			b.WriteString("    servername: " + yamlQuote(n.SNI) + "\n")
+			writeQuotedLine(b, "    servername: ", n.SNI)
 		}
 		if n.Fingerprint != "" {
-			b.WriteString("    client-fingerprint: " + yamlQuote(n.Fingerprint) + "\n")
+			writeQuotedLine(b, "    client-fingerprint: ", n.Fingerprint)
 		}
 		if n.RealityPubKey != "" {
 			b.WriteString("    reality-opts:\n")
-			b.WriteString("      public-key: " + yamlQuote(n.RealityPubKey) + "\n")
+			writeQuotedLine(b, "      public-key: ", n.RealityPubKey)
 			if n.RealityShortID != "" {
-				b.WriteString("      short-id: " + yamlQuote(n.RealityShortID) + "\n")
+				writeQuotedLine(b, "      short-id: ", n.RealityShortID)
 			}
 			// Critical Xray-core 25.5+/26.x REALITY post-quantum compatibility for Mihomo!
 			b.WriteString("      support-x25519mlkem768: true\n")
@@ -331,12 +378,12 @@ func writeClashProxyYAML(b *strings.Builder, n ProxyNodeIR, skipValidCAPin bool)
 		writeClashTransportOpts(b, netType, n)
 
 	case "trojan":
-		b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+		writeQuotedLine(b, "    password: ", n.Password)
 		if n.SNI != "" {
-			b.WriteString("    sni: " + yamlQuote(n.SNI) + "\n")
+			writeQuotedLine(b, "    sni: ", n.SNI)
 		}
 		if n.Fingerprint != "" {
-			b.WriteString("    client-fingerprint: " + yamlQuote(n.Fingerprint) + "\n")
+			writeQuotedLine(b, "    client-fingerprint: ", n.Fingerprint)
 		}
 		netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
 		if netType != "tcp" {
@@ -344,14 +391,14 @@ func writeClashProxyYAML(b *strings.Builder, n ProxyNodeIR, skipValidCAPin bool)
 			if netType == "httpupgrade" {
 				clashNet = "ws"
 			}
-			b.WriteString("    network: " + clashNet + "\n")
+			writeRawLine(b, "    network: ", clashNet)
 			writeClashTransportOpts(b, netType, n)
 		}
 		if n.RealityPubKey != "" {
 			b.WriteString("    reality-opts:\n")
-			b.WriteString("      public-key: " + yamlQuote(n.RealityPubKey) + "\n")
+			writeQuotedLine(b, "      public-key: ", n.RealityPubKey)
 			if n.RealityShortID != "" {
-				b.WriteString("      short-id: " + yamlQuote(n.RealityShortID) + "\n")
+				writeQuotedLine(b, "      short-id: ", n.RealityShortID)
 			}
 			b.WriteString("      support-x25519mlkem768: true\n")
 		} else if n.SkipCertVerify {
@@ -359,22 +406,22 @@ func writeClashProxyYAML(b *strings.Builder, n ProxyNodeIR, skipValidCAPin bool)
 		}
 
 	case "vmess":
-		b.WriteString("    uuid: " + yamlQuote(n.UUID) + "\n")
-		fmt.Fprintf(b, "    alterId: %d\n", n.AlterID)
-		b.WriteString("    cipher: " + yamlQuote(firstNonEmpty(n.Security, "auto")) + "\n")
+		writeQuotedLine(b, "    uuid: ", n.UUID)
+		writeIntLine(b, "    alterId: ", n.AlterID)
+		writeQuotedLine(b, "    cipher: ", firstNonEmpty(n.Security, "auto"))
 		netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
 		clashNet := netType
 		if netType == "httpupgrade" {
 			clashNet = "ws"
 		}
-		b.WriteString("    network: " + clashNet + "\n")
+		writeRawLine(b, "    network: ", clashNet)
 		if n.TLS {
 			b.WriteString("    tls: true\n")
 			if n.SNI != "" {
-				b.WriteString("    servername: " + yamlQuote(n.SNI) + "\n")
+				writeQuotedLine(b, "    servername: ", n.SNI)
 			}
 			if n.Fingerprint != "" {
-				b.WriteString("    client-fingerprint: " + yamlQuote(n.Fingerprint) + "\n")
+				writeQuotedLine(b, "    client-fingerprint: ", n.Fingerprint)
 			}
 			if n.SkipCertVerify {
 				b.WriteString("    skip-cert-verify: true\n")
@@ -383,40 +430,40 @@ func writeClashProxyYAML(b *strings.Builder, n ProxyNodeIR, skipValidCAPin bool)
 		writeClashTransportOpts(b, netType, n)
 
 	case "hysteria2":
-		b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+		writeQuotedLine(b, "    password: ", n.Password)
 		if n.PortHopRange != "" {
-			b.WriteString("    ports: " + yamlQuote(n.PortHopRange) + "\n")
+			writeQuotedLine(b, "    ports: ", n.PortHopRange)
 		}
 		if n.ObfsPassword != "" {
-			b.WriteString("    obfs: " + yamlQuote(firstNonEmpty(n.Obfs, "salamander")) + "\n")
-			b.WriteString("    obfs-password: " + yamlQuote(n.ObfsPassword) + "\n")
+			writeQuotedLine(b, "    obfs: ", firstNonEmpty(n.Obfs, "salamander"))
+			writeQuotedLine(b, "    obfs-password: ", n.ObfsPassword)
 		}
 		if n.UpMbps > 0 {
-			b.WriteString("    up: " + yamlQuote(fmt.Sprintf("%d Mbps", n.UpMbps)) + "\n")
+			writeMbpsQuotedLine(b, "    up: ", n.UpMbps)
 		}
 		if n.DownMbps > 0 {
-			b.WriteString("    down: " + yamlQuote(fmt.Sprintf("%d Mbps", n.DownMbps)) + "\n")
+			writeMbpsQuotedLine(b, "    down: ", n.DownMbps)
 		}
 		if n.SNI != "" {
-			b.WriteString("    sni: " + yamlQuote(n.SNI) + "\n")
+			writeQuotedLine(b, "    sni: ", n.SNI)
 		}
 		if n.PinSHA256 != "" && !(skipValidCAPin && n.IsValidCACert) {
-			b.WriteString("    fingerprint: " + yamlQuote(n.PinSHA256) + "\n")
+			writeQuotedLine(b, "    fingerprint: ", n.PinSHA256)
 		}
 		if n.SkipCertVerify {
 			b.WriteString("    skip-cert-verify: true\n")
 		}
 
 	case "ss":
-		b.WriteString("    cipher: " + yamlQuote(n.Method) + "\n")
-		b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+		writeQuotedLine(b, "    cipher: ", n.Method)
+		writeQuotedLine(b, "    password: ", n.Password)
 
 	case "socks5", "http":
 		if n.Username != "" {
-			b.WriteString("    username: " + yamlQuote(n.Username) + "\n")
+			writeQuotedLine(b, "    username: ", n.Username)
 		}
 		if n.Password != "" {
-			b.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+			writeQuotedLine(b, "    password: ", n.Password)
 		}
 		if n.TLS {
 			b.WriteString("    tls: true\n")
@@ -427,15 +474,15 @@ func writeClashProxyYAML(b *strings.Builder, n ProxyNodeIR, skipValidCAPin bool)
 	}
 }
 
-func writeClashTransportOpts(b *strings.Builder, netType string, n ProxyNodeIR) {
+func writeClashTransportOpts(b *bytes.Buffer, netType string, n ProxyNodeIR) {
 	switch netType {
 	case "ws", "httpupgrade":
 		if n.Path != "" || n.Host != "" || netType == "httpupgrade" {
 			b.WriteString("    ws-opts:\n")
-			b.WriteString("      path: " + yamlQuote(firstNonEmpty(n.Path, "/")) + "\n")
+			writeQuotedLine(b, "      path: ", firstNonEmpty(n.Path, "/"))
 			if n.Host != "" {
 				b.WriteString("      headers:\n")
-				b.WriteString("        Host: " + yamlQuote(n.Host) + "\n")
+				writeQuotedLine(b, "        Host: ", n.Host)
 			}
 			if netType == "httpupgrade" {
 				b.WriteString("      v2ray-http-upgrade: true\n")
@@ -445,17 +492,17 @@ func writeClashTransportOpts(b *strings.Builder, netType string, n ProxyNodeIR) 
 		if n.Path != "" || n.Host != "" {
 			b.WriteString("    xhttp-opts:\n")
 			if n.Path != "" {
-				b.WriteString("      path: " + yamlQuote(n.Path) + "\n")
+				writeQuotedLine(b, "      path: ", n.Path)
 			}
 			if n.Host != "" {
-				b.WriteString("      host: " + yamlQuote(n.Host) + "\n")
+				writeQuotedLine(b, "      host: ", n.Host)
 			}
 		}
 	case "grpc":
 		svc := firstNonEmpty(n.ServiceName, strings.TrimPrefix(n.Path, "/"))
 		if svc != "" {
 			b.WriteString("    grpc-opts:\n")
-			b.WriteString("      grpc-service-name: " + yamlQuote(svc) + "\n")
+			writeQuotedLine(b, "      grpc-service-name: ", svc)
 		}
 	}
 }

@@ -56,6 +56,11 @@ func GetTCPCongestion(fd int) (string, error) {
 // Uses the 20-byte packed v2 struct (<QIQ) and automatically falls back to 12-byte v1 (<QI) if
 // running against an older v1 tcp-brutal module.
 func SetBrutalParams(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID uint64) error {
+	_, err := setBrutalParamsAware(fd, rateBytesPerSec, cwndGain, groupID)
+	return err
+}
+
+func setBrutalParamsAware(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID uint64) (usedV2 bool, err error) {
 	if rateBytesPerSec < MinBrutalRateBytesPerSec {
 		rateBytesPerSec = MinBrutalRateBytesPerSec
 	}
@@ -80,12 +85,8 @@ func SetBrutalParams(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID ui
 		uintptr(len(buf20)),
 		0,
 	)
-	if errno == 0 {
-		return nil
-	}
-	if errno == syscall.EPERM {
-		// Locked destination rule governs this socket; keep sending cleanly.
-		return nil
+	if errno == 0 || errno == syscall.EPERM {
+		return true, nil
 	}
 	if errno == syscall.EINVAL {
 		// Fallback for legacy tcp-brutal v1 (12-byte struct without group_id).
@@ -99,11 +100,11 @@ func SetBrutalParams(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID ui
 			0,
 		)
 		if errno12 == 0 || errno12 == syscall.EPERM {
-			return nil
+			return false, nil
 		}
-		return errno12
+		return false, errno12
 	}
-	return errno
+	return false, errno
 }
 
 // GetBrutalVersion queries TCP_BRUTAL_VERSION (23302) on an established socket running brutal.

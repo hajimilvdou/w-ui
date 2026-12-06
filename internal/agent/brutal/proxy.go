@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	proxyproto "github.com/pires/go-proxyproto"
@@ -37,7 +38,7 @@ type ProxySpec struct {
 // or Skyline Speeder sockopts via Controller, dials TargetAddr, optionally emits a binary PROXY
 // protocol v2 header, and splices both *net.TCPConn legs using Linux zero-copy splice(2).
 type TransparentProxy struct {
-	spec       ProxySpec
+	spec       atomic.Pointer[ProxySpec]
 	controller *Controller
 	listener   net.Listener
 	ctx        context.Context
@@ -82,8 +83,8 @@ func StartTransparentProxy(parentCtx context.Context, ctrl *Controller, spec Pro
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
+	specCopy := spec
 	p := &TransparentProxy{
-		spec:       spec,
 		controller: ctrl,
 		listener:   ln,
 		ctx:        ctx,
@@ -91,11 +92,31 @@ func StartTransparentProxy(parentCtx context.Context, ctrl *Controller, spec Pro
 		dialer:     net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second},
 		conns:      make(map[net.Conn]struct{}),
 	}
+	p.spec.Store(&specCopy)
 	if ctrl != nil {
 		ctrl.RegisterPort(spec.Key, spec.Kind, spec.Name, spec.ListenPort, spec.TargetAddr, spec.Engine, spec.Strategy, spec.RateMbps, spec.CwndGain)
 	}
 	go p.acceptLoop()
 	return p, nil
+}
+
+// UpdatePolicy hot-updates mutable Brutal/Skyline parameters (name, engine, strategy, rate, gain)
+// for subsequent accepted connections without rebinding the listening socket.
+func (p *TransparentProxy) UpdatePolicy(name, engine, strategy string, rateMbps, cwndGain int) {
+	if p == nil {
+		return
+	}
+	cur := p.spec.Load()
+	if cur == nil {
+		return
+	}
+	next := *cur
+	next.Name = name
+	next.Engine = engine
+	next.Strategy = strategy
+	next.RateMbps = rateMbps
+	next.CwndGain = cwndGain
+	p.spec.Store(&next)
 }
 
 // ListenAddr returns the actual bound TCP address (useful in tests binding port 0).
@@ -132,7 +153,9 @@ func (p *TransparentProxy) Close() {
 		_ = c.Close()
 	}
 	if p.controller != nil {
-		p.controller.UnregisterPort(p.spec.Key)
+		if sp := p.spec.Load(); sp != nil {
+			p.controller.UnregisterPort(sp.Key)
+		}
 	}
 }
 
@@ -155,14 +178,29 @@ func (p *TransparentProxy) untrackConn(c net.Conn) {
 }
 
 func (p *TransparentProxy) acceptLoop() {
+	var tempDelay time.Duration
 	for {
 		conn, err := p.listener.Accept()
 		if err != nil {
 			if p.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			if tempDelay == 0 {
+				tempDelay = 5 * time.Millisecond
+			} else {
+				tempDelay *= 2
+				if tempDelay > time.Second {
+					tempDelay = time.Second
+				}
+			}
+			select {
+			case <-time.After(tempDelay):
+			case <-p.ctx.Done():
+				return
+			}
 			continue
 		}
+		tempDelay = 0
 		if !p.trackConn(conn) {
 			_ = conn.Close()
 			return
@@ -177,25 +215,29 @@ func (p *TransparentProxy) handleConn(clientConn net.Conn) {
 		_ = clientConn.Close()
 	}()
 
+	spec := *p.spec.Load()
+
 	var detach func()
 	if tcpClient, ok := clientConn.(*net.TCPConn); ok {
 		_ = tcpClient.SetNoDelay(true)
+		_ = tcpClient.SetKeepAlive(true)
+		_ = tcpClient.SetKeepAlivePeriod(30 * time.Second)
 		if p.controller != nil {
 			clientKey := ""
 			if ta, ok := tcpClient.RemoteAddr().(*net.TCPAddr); ok && ta != nil && ta.IP != nil {
 				clientKey = ta.IP.String()
 			}
 			detach = p.controller.AttachConn(tcpClient, AttachOptions{
-				PortKey:    p.spec.Key,
-				PortKind:   p.spec.Kind,
-				PortName:   p.spec.Name,
-				ListenPort: p.spec.ListenPort,
-				TargetAddr: p.spec.TargetAddr,
+				PortKey:    spec.Key,
+				PortKind:   spec.Kind,
+				PortName:   spec.Name,
+				ListenPort: spec.ListenPort,
+				TargetAddr: spec.TargetAddr,
 				ClientKey:  clientKey,
-				Engine:     p.spec.Engine,
-				Strategy:   p.spec.Strategy,
-				RateMbps:   p.spec.RateMbps,
-				CwndGain:   p.spec.CwndGain,
+				Engine:     spec.Engine,
+				Strategy:   spec.Strategy,
+				RateMbps:   spec.RateMbps,
+				CwndGain:   spec.CwndGain,
 			})
 		}
 	}
@@ -203,26 +245,38 @@ func (p *TransparentProxy) handleConn(clientConn net.Conn) {
 		defer detach()
 	}
 
-	backendConn, err := p.dialer.DialContext(p.ctx, "tcp", p.spec.TargetAddr)
+	backendConn, err := p.dialer.DialContext(p.ctx, "tcp", spec.TargetAddr)
 	if err != nil {
 		return
 	}
-	defer func() { _ = backendConn.Close() }()
+	if !p.trackConn(backendConn) {
+		_ = backendConn.Close()
+		return
+	}
+	defer func() {
+		p.untrackConn(backendConn)
+		_ = backendConn.Close()
+	}()
 	if tcpBack, ok := backendConn.(*net.TCPConn); ok {
 		_ = tcpBack.SetNoDelay(true)
 	}
 
-	if p.spec.ProxyProtocol {
+	if spec.ProxyProtocol {
 		hdr := proxyproto.HeaderProxyFromAddrs(2, clientConn.RemoteAddr(), clientConn.LocalAddr())
 		if hdr != nil {
+			_ = backendConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if _, err := hdr.WriteTo(backendConn); err != nil {
 				return
 			}
+			_ = backendConn.SetWriteDeadline(time.Time{})
 		}
 	}
 
 	// Bidirectional splice: when both legs are raw *net.TCPConn on Linux, io.Copy invokes
 	// *net.TCPConn.ReadFrom -> kernel splice(2) zero-copy!
+	// Apply a graceful 10s half-close drain deadline once either direction finishes so
+	// broken NAT peers cannot leak goroutines, FDs, or Controller tracked slots indefinitely.
+	const halfCloseDrain = 10 * time.Second
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -231,12 +285,14 @@ func (p *TransparentProxy) handleConn(clientConn net.Conn) {
 		if cw, ok := backendConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		_ = backendConn.SetReadDeadline(time.Now().Add(halfCloseDrain))
 	}()
 
 	_, _ = io.Copy(clientConn, backendConn)
 	if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()
 	}
+	_ = clientConn.SetReadDeadline(time.Now().Add(halfCloseDrain))
 	wg.Wait()
 }
 
@@ -257,7 +313,8 @@ func NewCustomPortManager(ctrl *Controller) *CustomPortManager {
 }
 
 // Sync reconciles running custom transparent port wrappers against cfg.CustomPorts.
-// Unchanged ports keep running with zero disconnects; rate/strategy changes take effect via Controller.
+// Unchanged ports keep running with zero disconnects; rate/strategy changes take effect immediately
+// on both existing and newly accepted connections via UpdatePolicy + Controller.UpdatePortPolicy.
 func (m *CustomPortManager) Sync(ctx context.Context, cfg *protocol.NodeBrutalConfig) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -288,19 +345,24 @@ func (m *CustomPortManager) Sync(ctx context.Context, cfg *protocol.NodeBrutalCo
 		}
 	}
 
-	// Start new proxies (and refresh metadata for unchanged ones).
+	// Start new proxies (and hot-update live policy on unchanged ones).
 	var firstErr error
 	for key, cp := range desired {
-		if existing, ok := m.proxies[key]; ok && existing != nil {
-			m.specs[key] = cp
-			if m.controller != nil {
-				m.controller.RegisterPort("custom:"+key, "custom", cp.Name, cp.ListenPort, cp.TargetAddr, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
-			}
-			continue
-		}
 		name := cp.Name
 		if name == "" {
 			name = fmt.Sprintf("外部端口 :%d", cp.ListenPort)
+		}
+		if existing, ok := m.proxies[key]; ok && existing != nil {
+			prev := m.specs[key]
+			m.specs[key] = cp
+			existing.UpdatePolicy(name, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
+			if m.controller != nil {
+				m.controller.RegisterPort("custom:"+key, "custom", name, cp.ListenPort, cp.TargetAddr, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
+				if prev.Engine != cp.Engine || prev.Strategy != cp.Strategy || prev.RateMbps != cp.RateMbps || prev.CwndGain != cp.CwndGain {
+					m.controller.UpdatePortPolicy("custom:"+key, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
+				}
+			}
+			continue
 		}
 		prx, err := StartTransparentProxy(ctx, m.controller, ProxySpec{
 			Key:           "custom:" + key,

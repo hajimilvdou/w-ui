@@ -192,6 +192,12 @@ func OpenFirewallPort(ctx context.Context, env EnvCheckResult, port int, proto s
 		// Create dedicated idempotent inet table & input chain (priority 0) accepting the requested port.
 		_, _ = runner(ctx, "nft", "add", "table", "inet", "w_ui_fw")
 		_, _ = runner(ctx, "nft", "add", "chain", "inet", "w_ui_fw", "input", "{ type filter hook input priority 0; policy accept; }")
+		if listed, lerr := runner(ctx, "nft", "list", "chain", "inet", "w_ui_fw", "input"); lerr == nil {
+			needle := fmt.Sprintf("%s dport %d accept", p, port)
+			if strings.Contains(listed, needle) {
+				return "nftables", "already allowed", nil
+			}
+		}
 		out, rerr := runner(ctx, "nft", "add", "rule", "inet", "w_ui_fw", "input", p, "dport", strconv.Itoa(port), "accept")
 		if rerr != nil {
 			return "nftables", out, fmt.Errorf("nft add rule %s failed: %w (%s)", rule, rerr, out)

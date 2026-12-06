@@ -56,11 +56,19 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
   const [ipCertModalOpen, setIpCertModalOpen] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
   const reqSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const loadIpCertStatus = async () => {
     try {
       const res = (await apiFetch('./api/sub-ip-cert/status')) as SubIPCertStatus
-      setIpCert(res)
+      if (mountedRef.current) setIpCert(res)
     } catch {
       // ignore transient network glitches
     }
@@ -72,13 +80,26 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
 
   useEffect(() => {
     if (ipCert?.status !== 'checking') return
-    const t = window.setInterval(() => {
-      loadIpCertStatus()
-    }, 3000)
-    return () => window.clearInterval(t)
+    let active = true
+    let timer: number | null = null
+    const schedule = () => {
+      if (!active) return
+      timer = window.setTimeout(async () => {
+        if (!active) return
+        if (document.visibilityState === 'visible') {
+          await loadIpCertStatus()
+        }
+        schedule()
+      }, 3000)
+    }
+    schedule()
+    return () => {
+      active = false
+      if (timer !== null) window.clearTimeout(timer)
+    }
   }, [ipCert?.status])
 
-  const load = async (tab = subTab, rng = range) => {
+  const load = async (tab = subTab, rng = range, silent = false) => {
     const url = analyticsURL(tab, rng)
     const cached = readSwrCache(url)
     if (cached !== undefined) {
@@ -92,28 +113,37 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
     const ctrl = new AbortController()
     abortRef.current = ctrl
     const seq = ++reqSeqRef.current
-    setLoading(true)
+    if (!silent) setLoading(true)
     try {
       const res = await fetchSwr(url, { signal: ctrl.signal })
-      if (seq === reqSeqRef.current) {
+      if (seq === reqSeqRef.current && mountedRef.current) {
         if (tab === 'dashboard') setDash(res)
         else if (tab === 'users') setUsersData(res)
         else if (tab === 'nodes') setNodesData(res)
         else setServersData(res)
       }
     } catch (err: any) {
-      if (err?.name === 'AbortError') return
-      notify(err.message || '加载流量统计失败', 'err')
+      if (err?.name === 'AbortError' || !mountedRef.current) return
+      if (!silent) {
+        notify(err.message || '加载流量统计失败', 'err')
+      }
     } finally {
-      if (seq === reqSeqRef.current) setLoading(false)
+      if (seq === reqSeqRef.current && mountedRef.current && !silent) setLoading(false)
     }
   }
 
   useEffect(() => {
-    load(subTab, range)
-    const timer = window.setInterval(() => load(subTab, range), 15000)
+    load(subTab, range, false)
+    const onTick = () => {
+      if (document.visibilityState === 'visible') {
+        load(subTab, range, true)
+      }
+    }
+    const timer = window.setInterval(onTick, 15000)
+    document.addEventListener('visibilitychange', onTick)
     return () => {
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onTick)
       abortRef.current?.abort()
     }
   }, [subTab, range])

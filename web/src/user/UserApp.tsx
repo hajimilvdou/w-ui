@@ -160,20 +160,40 @@ const UserPortalInner: React.FC = () => {
     return () => window.removeEventListener('wui:unauthorized', onUnauthorized)
   }, [])
 
+  const copyTimerRef = useRef<number | null>(null)
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [])
+
   // Refresh live traffic / speed / online status every 15s while logged in and tab is visible
   const isLoggedIn = Boolean(profile)
   useEffect(() => {
     if (!isLoggedIn) return
+    let active = true
+    let ctrl: AbortController | null = null
     const refresh = () => {
-      if (document.visibilityState === 'visible') {
-        apiFetch<UserProfile>('./api/me')
-          .then((data) => setProfile(data))
-          .catch(() => {})
-      }
+      if (!active || document.visibilityState !== 'visible') return
+      ctrl?.abort()
+      ctrl = new AbortController()
+      const signal = ctrl.signal
+      apiFetch<UserProfile>('./api/me', { signal })
+        .then((data) => {
+          if (active && !signal.aborted) {
+            setProfile(data)
+          }
+        })
+        .catch(() => {})
     }
     const timer = window.setInterval(refresh, 15000)
     document.addEventListener('visibilitychange', refresh)
     return () => {
+      active = false
+      ctrl?.abort()
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', refresh)
     }
@@ -224,7 +244,13 @@ const UserPortalInner: React.FC = () => {
       return
     }
     setCopiedFmt(label)
-    window.setTimeout(() => setCopiedFmt(''), 1500)
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null
+      setCopiedFmt('')
+    }, 1500)
   }
 
   const onSwitchTemplate = async (tplID: number) => {

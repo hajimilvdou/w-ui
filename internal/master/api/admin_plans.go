@@ -18,7 +18,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- Plans (套餐管理) ----
 	pr.Get("/api/plans", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.Plan
-		_ = st.DB().WithContext(r.Context()).Order("id asc").Find(&list).Error
+		_ = st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error
 		writeJSON(w, http.StatusOK, list)
 	})
 	pr.Post("/api/plans", func(w http.ResponseWriter, r *http.Request) {
@@ -95,7 +95,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Delete("/api/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var userCnt int64
-		_ = st.DB().WithContext(r.Context()).Model(&store.User{}).Where("plan_id = ?", id).Count(&userCnt).Error
+		_ = st.ReadDB().WithContext(r.Context()).Model(&store.User{}).Where("plan_id = ?", id).Count(&userCnt).Error
 		if userCnt > 0 {
 			writeErr(w, http.StatusConflict, fmt.Sprintf("该套餐下仍有 %d 名用户正在使用，请先将用户切换至其他套餐后再删除", userCnt))
 			return
@@ -111,7 +111,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	})
 	pr.Get("/api/templates", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.SubTemplate
-		_ = st.DB().WithContext(r.Context()).Order("id asc").Find(&list).Error
+		_ = st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error
 		writeJSON(w, http.StatusOK, list)
 	})
 	pr.Post("/api/templates", func(w http.ResponseWriter, r *http.Request) {

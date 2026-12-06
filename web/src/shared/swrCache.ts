@@ -5,11 +5,24 @@ interface CacheEntry<T = any> {
   ts: number
 }
 
+const MAX_CACHE_ENTRIES = 200
 const cacheStore = new Map<string, CacheEntry>()
 const inflightRequests = new Map<string, Promise<any>>()
 
+let cacheEpoch = 0
+let globalClearEpoch = 0
+const prefixClearEpochs = new Map<string, number>()
+
 function normalizeKey(url: string): string {
   return url.startsWith('./') || url.startsWith('/') ? url : `./${url}`
+}
+
+function isInvalidatedSince(key: string, startEpoch: number): boolean {
+  if (globalClearEpoch > startEpoch) return true
+  for (const [prefix, ep] of prefixClearEpochs) {
+    if (ep > startEpoch && key.startsWith(prefix)) return true
+  }
+  return false
 }
 
 /** Synchronously reads the last cached value for a GET endpoint (for zero-flash useState init). */
@@ -23,9 +36,18 @@ export function hasSwrCache(url: string): boolean {
   return cacheStore.has(normalizeKey(url))
 }
 
-/** Writes fresh or optimistically updated data into the SWR memory cache. */
+/** Writes fresh or optimistically updated data into the SWR memory cache with bounded size. */
 export function writeSwrCache<T>(url: string, data: T): T {
-  cacheStore.set(normalizeKey(url), { data, ts: Date.now() })
+  const key = normalizeKey(url)
+  if (cacheStore.has(key)) {
+    cacheStore.delete(key)
+  }
+  cacheStore.set(key, { data, ts: Date.now() })
+  while (cacheStore.size > MAX_CACHE_ENTRIES) {
+    const oldest = cacheStore.keys().next().value
+    if (oldest === undefined) break
+    cacheStore.delete(oldest)
+  }
   return data
 }
 
@@ -44,13 +66,16 @@ export function fetchSwr<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
 
+  const startEpoch = ++cacheEpoch
   const promise = apiFetch<T>(key, init)
     .then((res) => {
-      writeSwrCache(key, res)
+      if (!isInvalidatedSince(key, startEpoch)) {
+        writeSwrCache(key, res)
+      }
       return res
     })
     .finally(() => {
-      if (!hasCustomSignal) {
+      if (!hasCustomSignal && inflightRequests.get(key) === promise) {
         inflightRequests.delete(key)
       }
     })
@@ -80,15 +105,30 @@ export function prefetchSwr(urls: string[], freshMs = 5000): void {
 
 /** Invalidates matching key prefixes, or clears the entire SWR cache when omitted. */
 export function clearSwrCache(prefixes?: string[]): void {
+  const ep = ++cacheEpoch
   if (!prefixes || prefixes.length === 0) {
+    globalClearEpoch = ep
+    prefixClearEpochs.clear()
     cacheStore.clear()
     inflightRequests.clear()
     return
   }
   const normPrefixes = prefixes.map(normalizeKey)
+  for (const p of normPrefixes) {
+    prefixClearEpochs.set(p, ep)
+  }
+  if (prefixClearEpochs.size > 64) {
+    const oldest = prefixClearEpochs.keys().next().value
+    if (oldest !== undefined) prefixClearEpochs.delete(oldest)
+  }
   for (const key of Array.from(cacheStore.keys())) {
     if (normPrefixes.some((p) => key.startsWith(p))) {
       cacheStore.delete(key)
+    }
+  }
+  for (const key of Array.from(inflightRequests.keys())) {
+    if (normPrefixes.some((p) => key.startsWith(p))) {
+      inflightRequests.delete(key)
     }
   }
 }
