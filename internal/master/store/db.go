@@ -22,82 +22,89 @@ import (
 
 // Well-known SystemSetting keys.
 const (
-	SettingProbeEnabled          = "probe_enabled" // "false" by default (Pure Proxy Panel mode)
-	SettingProbeDomain           = "probe_domain"
-	SettingPanelDomain           = "panel_domain"
-	SettingAdminPath             = "admin_path"
-	SettingUserPath              = "user_path"
-	SettingIngressMode           = "ingress_mode" // mode_a | mode_c
-	SettingCFToken               = "cf_api_token"
-	SettingProbeSiteTitle        = "probe_site_title"
-	SettingProbeShowBilling      = "probe_show_billing"
-	SettingActiveProbeSkin       = "active_probe_skin" // "" = built-in default
-	SettingProbeTheme            = "probe_builtin_theme"
-	SettingProbeNight            = "probe_builtin_night"
-	SettingPanelTheme            = "panel_builtin_theme"
-	SettingPanelNight            = "panel_builtin_night"
-	SettingFXRatesJSON           = "fx_rates_json"
-	SettingSubGlobalEnabled      = "sub_global_enabled"
-	SettingSubBlockBrowser       = "sub_block_browser"
-	SettingSubSkipValidCAPin     = "sub_skip_valid_ca_pin"
-	SettingSubHardenedSecurity   = "sub_hardened_security"
-	SettingSubBlockQUIC          = "sub_block_quic"
-	SettingSubForceHTTPS         = "sub_force_https"
-	SettingSubIPCertEnabled      = "sub_ip_cert_enabled"
-	SettingSubIPCertIP           = "sub_ip_cert_ip"
-	SettingSubIPCertPEM          = "sub_ip_cert_pem"
-	SettingSubIPKeyPEM           = "sub_ip_key_pem"
-	SettingSubIPCertIssuer       = "sub_ip_cert_issuer"
-	SettingSubIPCertNotAfter     = "sub_ip_cert_not_after"
-	SettingExternalNodeFilter    = "external_node_filter_regex"
-	SettingNeverBanLocalIP       = "security_never_ban_local_ip"
-	SettingLoginMaxAttempts      = "security_login_max_attempts"
-	SettingLoginLockMinutes      = "security_login_lock_minutes"
-	SettingSubRateLimitPerMin    = "security_sub_rate_limit_per_min"
-	SettingLatencyRetentionDays  = "probe_latency_retention_days"
-	SettingTrafficRetentionDays  = "probe_traffic_retention_days"
-	SettingUpdateRepo            = "system_update_repo"
-	SettingUpdateManifestURL     = "system_update_manifest_url"
-	SettingExternalHTTPS         = "cert_external_https_proxy"
-	SettingCertAPIToken          = "cert_api_upload_token"
-	SettingHTTPSAutoStart        = "https_auto_start"
-	SettingHTTPSListenAddr       = "https_listen_addr"
-	SettingProbeDefaultView      = "probe_default_view"
-	SettingProbeDefaultLang      = "probe_default_lang"
-	SettingProbeDefaultSort      = "probe_default_sort"
-	SettingProbeSubtitle         = "probe_subtitle"
-	SettingProbeFaviconURL       = "probe_favicon_url"
-	SettingProbeFooterText       = "probe_footer_text"
-	SettingProbeWSIntervalSec    = "probe_ws_interval_sec"
-	SettingProbeShowSpecs        = "probe_show_specs"
-	SettingProbeShowIPFlags      = "probe_show_ip_flags"
-	SettingProbeShowTraffic      = "probe_show_traffic"
-	SettingProbeShowExpire       = "probe_show_expire"
-	SettingProbeShowCarriers     = "probe_show_carriers"
-	SettingProbeAssetCurrency    = "probe_asset_currency"       // CNY | USD | EUR | HKD
-	SettingProbeAssetPeriod      = "probe_asset_period"         // monthly | yearly | remaining
-	SettingProbeShowRemaining    = "probe_show_remaining_value" // true | false
-	SettingProbeAnnouncement     = "probe_announcement"
-	SettingProbeAccessPassword   = "probe_access_password"
-	SettingMetricsRetentionDays  = "probe_metrics_retention_days"
-	SettingAlertConfigJSON       = "alert_config_json"
-	SettingAdminSessionEpoch     = "security_admin_session_epoch"
-	SettingJWTSecret             = "internal_jwt_secret"
-	SettingLastTrafficResetDate  = "scheduler_last_reset_date"
+	SettingProbeEnabled         = "probe_enabled" // "false" by default (Pure Proxy Panel mode)
+	SettingProbeDomain          = "probe_domain"
+	SettingPanelDomain          = "panel_domain"
+	SettingAdminPath            = "admin_path"
+	SettingUserPath             = "user_path"
+	SettingIngressMode          = "ingress_mode" // mode_a | mode_c
+	SettingCFToken              = "cf_api_token"
+	SettingProbeSiteTitle       = "probe_site_title"
+	SettingProbeShowBilling     = "probe_show_billing"
+	SettingActiveProbeSkin      = "active_probe_skin" // "" = built-in default
+	SettingProbeTheme           = "probe_builtin_theme"
+	SettingProbeNight           = "probe_builtin_night"
+	SettingPanelTheme           = "panel_builtin_theme"
+	SettingPanelNight           = "panel_builtin_night"
+	SettingFXRatesJSON          = "fx_rates_json"
+	SettingSubGlobalEnabled     = "sub_global_enabled"
+	SettingSubBlockBrowser      = "sub_block_browser"
+	SettingSubSkipValidCAPin    = "sub_skip_valid_ca_pin"
+	SettingSubHardenedSecurity  = "sub_hardened_security"
+	SettingSubBlockQUIC         = "sub_block_quic"
+	SettingSubForceHTTPS        = "sub_force_https"
+	SettingSubIPCertEnabled     = "sub_ip_cert_enabled"
+	SettingSubIPCertIP          = "sub_ip_cert_ip"
+	SettingSubIPCertPEM         = "sub_ip_cert_pem"
+	SettingSubIPKeyPEM          = "sub_ip_key_pem"
+	SettingSubIPCertIssuer      = "sub_ip_cert_issuer"
+	SettingSubIPCertNotAfter    = "sub_ip_cert_not_after"
+	SettingExternalNodeFilter   = "external_node_filter_regex"
+	SettingNeverBanLocalIP      = "security_never_ban_local_ip"
+	SettingLoginMaxAttempts     = "security_login_max_attempts"
+	SettingLoginLockMinutes     = "security_login_lock_minutes"
+	SettingSubRateLimitPerMin   = "security_sub_rate_limit_per_min"
+	SettingLatencyRetentionDays = "probe_latency_retention_days"
+	SettingTrafficRetentionDays = "probe_traffic_retention_days"
+	SettingUpdateRepo           = "system_update_repo"
+	SettingUpdateManifestURL    = "system_update_manifest_url"
+	SettingExternalHTTPS        = "cert_external_https_proxy"
+	SettingCertAPIToken         = "cert_api_upload_token"
+	SettingHTTPSAutoStart       = "https_auto_start"
+	SettingHTTPSListenAddr      = "https_listen_addr"
+	SettingProbeDefaultView     = "probe_default_view"
+	SettingProbeDefaultLang     = "probe_default_lang"
+	SettingProbeDefaultSort     = "probe_default_sort"
+	SettingProbeSubtitle        = "probe_subtitle"
+	SettingProbeFaviconURL      = "probe_favicon_url"
+	SettingProbeFooterText      = "probe_footer_text"
+	SettingProbeWSIntervalSec   = "probe_ws_interval_sec"
+	SettingProbeShowSpecs       = "probe_show_specs"
+	SettingProbeShowIPFlags     = "probe_show_ip_flags"
+	SettingProbeShowTraffic     = "probe_show_traffic"
+	SettingProbeShowExpire      = "probe_show_expire"
+	SettingProbeShowCarriers    = "probe_show_carriers"
+	SettingProbeAssetCurrency   = "probe_asset_currency"       // CNY | USD | EUR | HKD
+	SettingProbeAssetPeriod     = "probe_asset_period"         // monthly | yearly | remaining
+	SettingProbeShowRemaining   = "probe_show_remaining_value" // true | false
+	SettingProbeAnnouncement    = "probe_announcement"
+	SettingProbeAccessPassword  = "probe_access_password"
+	SettingMetricsRetentionDays = "probe_metrics_retention_days"
+	SettingAlertConfigJSON      = "alert_config_json"
+	SettingAdminSessionEpoch    = "security_admin_session_epoch"
+	SettingJWTSecret            = "internal_jwt_secret"
+	SettingLastTrafficResetDate = "scheduler_last_reset_date"
 )
 
 // Store wraps the pure-Go SQLite WAL database with separated writer (1 conn) and concurrent read-only pools.
 type Store struct {
-	restoreMu sync.Mutex
-	dbMu      sync.RWMutex
-	db        *gorm.DB
-	readDB    *gorm.DB
-	dbPath    string
+	restoreMu    sync.Mutex
+	userPortalMu sync.RWMutex
+	dbMu         sync.RWMutex
+	db           *gorm.DB
+	readDB       *gorm.DB
+	dbPath       string
 
 	settingsWriteMu sync.Mutex
 	settingsMu      sync.RWMutex
 	settingsCache   map[string]string
 	settingsLoaded  bool
+}
+
+// HoldUserPortalState 保持当前库及其用户认证状态，直到本次业务读写结束。
+func (s *Store) HoldUserPortalState() func() {
+	s.userPortalMu.RLock()
+	return sync.OnceFunc(s.userPortalMu.RUnlock)
 }
 
 func openSQLiteHandles(dbPath string) (writeDB, readDB *gorm.DB, err error) {
@@ -436,6 +443,9 @@ func (s *Store) RestoreFromFileWithCutover(
 		return "", fmt.Errorf("建立恢复前快照目录: %w", err)
 	}
 
+	s.userPortalMu.Lock()
+	defer s.userPortalMu.Unlock()
+
 	if pause != nil {
 		resume := pause()
 		defer resume()
@@ -499,6 +509,37 @@ func (s *Store) RestoreFromFileWithCutover(
 	s.settingsLoaded = true
 	s.settingsMu.Unlock()
 	return preBackup, nil
+}
+
+// ProbePurgeCounts records the number of history rows removed during an atomic probe purge.
+type ProbePurgeCounts struct {
+	Latency int64
+	Metrics int64
+}
+
+// PurgeProbeHistory atomically disables the probe module, clears active skin pointer,
+// and wipes both latency and hardware metrics history tables in a single SQLite transaction.
+func (s *Store) PurgeProbeHistory(ctx context.Context) (ProbePurgeCounts, error) {
+	var counts ProbePurgeCounts
+	err := s.UpdateWithSettings(ctx, map[string]string{
+		SettingProbeEnabled:    "false",
+		SettingActiveProbeSkin: "",
+	}, func(tx *gorm.DB) error {
+		latency := tx.Where("1=1").Delete(&NodeLatencyLog{})
+		if latency.Error != nil {
+			return latency.Error
+		}
+		metrics := tx.Where("1=1").Delete(&NodeMetricsHistory{})
+		if metrics.Error != nil {
+			return metrics.Error
+		}
+		counts = ProbePurgeCounts{Latency: latency.RowsAffected, Metrics: metrics.RowsAffected}
+		return nil
+	})
+	if err != nil {
+		return ProbePurgeCounts{}, err
+	}
+	return counts, nil
 }
 
 // ResetUserSubscriptionToken rotates a user's subscription token and returns it only after SQLite confirms the update.
@@ -767,9 +808,9 @@ func (s *Store) migrateAndSeedLocked() error {
 		SettingPanelNight:           "false",
 		SettingSubGlobalEnabled:     "true",
 		SettingSubBlockBrowser:      "false",
-		SettingSubSkipValidCAPin:    "true", // Prevent Let's Encrypt 90-day renewal breakage
-		SettingSubHardenedSecurity:  "true", // Zero-DNS-leak encrypted DoH + sniffer + proxy-tunneled rulesets
-		SettingSubBlockQUIC:         "true", // Block UDP/443 QUIC to prevent plaintext SNI leak & force TCP proxy tunnel
+		SettingSubSkipValidCAPin:    "true",  // Prevent Let's Encrypt 90-day renewal breakage
+		SettingSubHardenedSecurity:  "true",  // Zero-DNS-leak encrypted DoH + sniffer + proxy-tunneled rulesets
+		SettingSubBlockQUIC:         "true",  // Block UDP/443 QUIC to prevent plaintext SNI leak & force TCP proxy tunnel
 		SettingSubForceHTTPS:        "false", // Opt-in strict HTTPS-only subscription delivery once panel TLS is enabled
 		SettingExternalNodeFilter:   "剩余|流量|到期|订阅|时间|重置",
 		SettingNeverBanLocalIP:      "true", // Prevent proxy/docker lockout

@@ -49,11 +49,18 @@ type NodeLiveState struct {
 	UserSpeeds       map[uint]protocol.UserLiveSpeed
 }
 
+var errAgentRetired = errors.New("Agent 连接已结束")
+
 type agentConn struct {
-	nodeID uint
-	conn   *websocket.Conn
-	done   chan struct{}
-	writeM sync.Mutex
+	nodeID    uint
+	conn      *websocket.Conn
+	done      chan struct{}
+	writeGate chan struct{}
+}
+
+type pendingAgentCommand struct {
+	owner  *agentConn
+	result chan protocol.CmdResultPayload
 }
 
 // 调用方持有 h.mu，ac 仍是这个节点的当前连接。
@@ -70,18 +77,54 @@ func (a *agentConn) send(ctx context.Context, env *protocol.Envelope) error {
 }
 
 func (a *agentConn) sendBuilt(ctx context.Context, build func(context.Context) (*protocol.Envelope, error)) error {
-	a.writeM.Lock()
-	defer a.writeM.Unlock()
+	return a.sendFramesBuilt(ctx, func(ctx context.Context) ([]*protocol.Envelope, error) {
+		frame, err := build(ctx)
+		if err != nil || frame == nil {
+			return nil, err
+		}
+		return []*protocol.Envelope{frame}, nil
+	})
+}
+
+func (a *agentConn) sendFramesBuilt(ctx context.Context, build func(context.Context) ([]*protocol.Envelope, error)) error {
+	select {
+	case a.writeGate <- struct{}{}:
+		defer func() { <-a.writeGate }()
+	case <-a.done:
+		return errAgentRetired
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	env, err := build(ctx)
-	if err != nil || env == nil {
+	select {
+	case <-a.done:
+		return errAgentRetired
+	default:
+	}
+	frames, err := build(ctx)
+	if err != nil || len(frames) == 0 {
 		return err
+	}
+	select {
+	case <-a.done:
+		return errAgentRetired
+	default:
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return wsjson.Write(writeCtx, a.conn, env)
+	for _, frame := range frames {
+		if err := wsjson.Write(writeCtx, a.conn, frame); err != nil {
+			select {
+			case <-a.done:
+				return errAgentRetired
+			default:
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type probeViewer struct {
@@ -126,7 +169,7 @@ type Hub struct {
 	nodeSpecSynced   map[uint]bool
 	lastObservedMeta map[uint]observedNodeMeta
 	globalSpeedBuf   []LiveSpeedPoint
-	pendingCmds      map[string]chan protocol.CmdResultPayload
+	pendingCmds      map[string]pendingAgentCommand
 	probeViewers     map[*probeViewer]struct{}
 
 	broadcastMu        sync.Mutex
@@ -153,7 +196,7 @@ func NewHub(st *store.Store) *Hub {
 		metricsBuckets:   make(map[uint]*minuteMetricsBucket),
 		nodeSpecSynced:   make(map[uint]bool),
 		lastObservedMeta: make(map[uint]observedNodeMeta),
-		pendingCmds:      make(map[string]chan protocol.CmdResultPayload),
+		pendingCmds:      make(map[string]pendingAgentCommand),
 		probeViewers:     make(map[*probeViewer]struct{}),
 		probeAuthFails:   make(map[string][]time.Time),
 		probeAuthLocked:  make(map[string]time.Time),
@@ -286,7 +329,12 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 	}
 	wsConn.SetReadLimit(4 << 20) // 4 MiB ceiling for config/telemetry frames
 
-	ac := &agentConn{nodeID: nodeID, conn: wsConn, done: make(chan struct{})}
+	ac := &agentConn{
+		nodeID:    nodeID,
+		conn:      wsConn,
+		done:      make(chan struct{}),
+		writeGate: make(chan struct{}, 1),
+	}
 	h.registerAgent(ac, node)
 	return ac
 }
@@ -616,22 +664,18 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 			return nil
 		}
 		h.mu.Lock()
-		ch, ok := h.pendingCmds[cr.CmdID]
-		if ok {
+		want, ok := h.pendingCmds[cr.CmdID]
+		if ok && want.owner == ac && h.agents[ac.nodeID] == ac {
 			delete(h.pendingCmds, cr.CmdID)
+			want.result <- cr
 		}
 		h.mu.Unlock()
-		if ok {
-			select {
-			case ch <- cr:
-			default:
-			}
-		}
 	}
 	return nil
 }
 
 func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayload) {
+	probeEnabled := h.IsProbeEnabled(ctx)
 	now := time.Now().UTC()
 	nowUnix := now.Unix()
 	obsMeta := observedNodeMeta{
@@ -699,27 +743,29 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 	}
 	st.UserSpeeds = next
 
-	for _, c := range tp.Carriers {
-		id := c.TargetID
-		if id == 0 {
-			continue
-		}
-		hist := appendBounded(st.CarrierHistory[id], maxCarrierHistoryPoints, c.RTTMs)
-		tsHist := appendBounded(st.CarrierHistoryTS[id], maxCarrierHistoryPoints, nowUnix)
-		// Keep timestamps aligned 1:1 with RTT history even if pre-existing slices differed.
-		if len(tsHist) < len(hist) {
-			pad := len(hist) - len(tsHist)
-			aligned := make([]int64, len(hist), maxCarrierHistoryPoints)
-			for i := 0; i < pad; i++ {
-				aligned[i] = nowUnix - int64(len(hist)-i)*30
+	if probeEnabled {
+		for _, c := range tp.Carriers {
+			id := c.TargetID
+			if id == 0 {
+				continue
 			}
-			copy(aligned[pad:], tsHist)
-			tsHist = aligned
-		} else if len(tsHist) > len(hist) {
-			copy(tsHist, tsHist[len(tsHist)-len(hist):])
-			tsHist = tsHist[:len(hist)]
+			hist := appendBounded(st.CarrierHistory[id], maxCarrierHistoryPoints, c.RTTMs)
+			tsHist := appendBounded(st.CarrierHistoryTS[id], maxCarrierHistoryPoints, nowUnix)
+			// Keep timestamps aligned 1:1 with RTT history even if pre-existing slices differed.
+			if len(tsHist) < len(hist) {
+				pad := len(hist) - len(tsHist)
+				aligned := make([]int64, len(hist), maxCarrierHistoryPoints)
+				for i := 0; i < pad; i++ {
+					aligned[i] = nowUnix - int64(len(hist)-i)*30
+				}
+				copy(aligned[pad:], tsHist)
+				tsHist = aligned
+			} else if len(tsHist) > len(hist) {
+				copy(tsHist, tsHist[len(tsHist)-len(hist):])
+				tsHist = tsHist[:len(hist)]
+			}
+			st.CarrierHistory[id], st.CarrierHistoryTS[id] = hist, tsHist
 		}
-		st.CarrierHistory[id], st.CarrierHistoryTS[id] = hist, tsHist
 	}
 
 	// Recompute aggregate global speed point across all online nodes, coalescing sub-2s multi-node bursts.
@@ -737,8 +783,6 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 		h.globalSpeedBuf = appendBounded(h.globalSpeedBuf, maxSpeedHistoryPoints, gPt)
 	}
 	h.mu.Unlock()
-
-	probeEnabled := h.IsProbeEnabled(ctx)
 
 	// Fold 2s telemetry into 1-minute aggregated NodeMetricsHistory rows only when probe module is enabled.
 	if probeEnabled {
@@ -826,6 +870,9 @@ func (h *Hub) PushConfigSync(ctx context.Context, nodeID uint) error {
 		return nil // Agent offline; will auto-sync on next reconnect.
 	}
 	return ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
+		if !h.isCurrentAgent(ac) {
+			return nil, nil
+		}
 		cfg, err := BuildNodeConfig(sendCtx, h.store, nodeID)
 		if err != nil {
 			return nil, err
@@ -873,10 +920,30 @@ func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction
 	if err != nil {
 		return
 	}
-	h.fanOutAgentFrame(ctx, func(context.Context) (*protocol.Envelope, error) { return env, nil })
+	h.agentStoreMu.RLock()
+	defer h.agentStoreMu.RUnlock()
+	h.forEachAgent(ctx, func(ac *agentConn) error {
+		return ac.sendBuilt(ctx, func(context.Context) (*protocol.Envelope, error) {
+			if !h.isCurrentAgent(ac) {
+				return nil, nil
+			}
+			return env, nil
+		})
+	})
 }
 
 func (h *Hub) fanOutAgentFrame(ctx context.Context, build func(context.Context) (*protocol.Envelope, error)) {
+	h.forEachAgent(ctx, func(ac *agentConn) error {
+		return ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
+			if !h.isCurrentAgent(ac) {
+				return nil, nil
+			}
+			return build(sendCtx)
+		})
+	})
+}
+
+func (h *Hub) forEachAgent(ctx context.Context, send func(*agentConn) error) {
 	h.mu.RLock()
 	conns := make([]*agentConn, 0, len(h.agents))
 	for _, ac := range h.agents {
@@ -887,13 +954,13 @@ func (h *Hub) fanOutAgentFrame(ctx context.Context, build func(context.Context) 
 		return
 	}
 
-	send := func(ac *agentConn) {
-		if err := ac.sendBuilt(ctx, build); err != nil && ctx.Err() == nil {
+	run := func(ac *agentConn) {
+		if err := send(ac); err != nil && ctx.Err() == nil && !errors.Is(err, errAgentRetired) {
 			log.Printf("[hub] 向节点 %d 下发策略失败: %v", ac.nodeID, err)
 		}
 	}
 	if len(conns) == 1 {
-		send(conns[0])
+		run(conns[0])
 		return
 	}
 	sem := make(chan struct{}, 16)
@@ -902,7 +969,7 @@ func (h *Hub) fanOutAgentFrame(ctx context.Context, build func(context.Context) 
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			send(ac)
+			run(ac)
 		})
 	}
 	wg.Wait()
@@ -947,15 +1014,43 @@ func (h *Hub) pushCurrentQuotaBlocks(ledgerDB *gorm.DB, users []store.User) {
 	}
 }
 
-// PushPlanScopedUserDelta computes per-node authorized vs unauthorized inbound tags according to user.Plan
-// and pushes exact hot deltas concurrently to every connected Agent so Plan node restrictions are never bypassed.
+// PushPlanScopedUserDelta re-reads the user's current DB authorization policy inside each connected Agent's
+// write gate and sends any paired remove/upsert deltas atomically within one write window.
 func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User) {
 	if user == nil || h.store == nil {
 		return
 	}
+	id, key := user.ID, user.UUID
+	h.agentStoreMu.RLock()
+	defer h.agentStoreMu.RUnlock()
+	h.forEachAgent(ctx, func(ac *agentConn) error {
+		return ac.sendFramesBuilt(ctx, func(sendCtx context.Context) ([]*protocol.Envelope, error) {
+			if !h.isCurrentAgent(ac) {
+				return nil, nil
+			}
+			return h.buildCurrentUserDelta(sendCtx, ac.nodeID, id, key)
+		})
+	})
+}
+
+func (h *Hub) buildCurrentUserDelta(ctx context.Context, nodeID, userID uint, key string) ([]*protocol.Envelope, error) {
+	rawReadDB := h.store.ReadDB()
+	if rawReadDB == nil {
+		return nil, errors.New("database unavailable")
+	}
+	db := rawReadDB.WithContext(ctx)
+	var user store.User
+	err := queryAuthorizedUsers(db).Where("id = ? AND uuid = ?", userID, key).Take(&user).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	blocked := user.IsBlockedAt(now)
-	pol := protocol.UserPolicy{
+	policy := protocol.UserPolicy{
 		UserID:          user.ID,
 		Username:        user.Username,
 		UUID:            user.UUID,
@@ -966,90 +1061,66 @@ func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User) {
 		OverLimitAction: user.Plan.OverLimitAction,
 		Enabled:         !blocked,
 	}
+
+	frames := make([]*protocol.Envelope, 0, 2)
+	add := func(action protocol.UserDeltaAction, tags []string) error {
+		frame, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
+			Action: action, InboundTags: tags, User: policy,
+		})
+		if err == nil {
+			frames = append(frames, frame)
+		}
+		return err
+	}
 	if blocked {
-		h.PushUserDelta(ctx, protocol.UserDeltaBlock, pol, nil)
-		return
+		err := add(protocol.UserDeltaBlock, nil)
+		return frames, err
 	}
 
-	h.mu.RLock()
-	conns := make([]*agentConn, 0, len(h.agents))
-	for _, ac := range h.agents {
-		conns = append(conns, ac)
+	var node store.Node
+	err = db.Select("id", "name", "monitor_only", "traffic_multiplier").First(&node, nodeID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
 	}
-	h.mu.RUnlock()
-	if len(conns) == 0 {
-		return
+	if err != nil {
+		return nil, err
 	}
+	if node.MonitorOnly {
+		return nil, nil
+	}
+	policy.QuotaRemainingBytes = store.ComputeQuotaRemainingBytes(&user, node.TrafficMultiplier, now)
 
-	rdb := h.store.ReadDB().WithContext(ctx)
-	var nodes []store.Node
-	_ = rdb.Find(&nodes).Error
-	nodeByID := make(map[uint]store.Node, len(nodes))
-	for _, n := range nodes {
-		nodeByID[n.ID] = n
-	}
 	var inbounds []store.Inbound
-	_ = rdb.Where("enabled = ?", true).Find(&inbounds).Error
-	inbByNode := make(map[uint][]store.Inbound)
-	for _, inb := range inbounds {
-		inbByNode[inb.NodeID] = append(inbByNode[inb.NodeID], inb)
+	if err := db.Select("id", "tag", "tags_json").
+		Where("node_id = ? AND enabled = ?", nodeID, true).
+		Order("id asc").Find(&inbounds).Error; err != nil {
+		return nil, err
 	}
 	acl := compilePlanACL(user.Plan)
-
-	sem := make(chan struct{}, 16)
-	var wg sync.WaitGroup
-	for _, ac := range conns {
-		n, ok := nodeByID[ac.nodeID]
-		if !ok || n.MonitorOnly {
-			continue
+	nodeName := strings.ToLower(node.Name)
+	var allow, deny []string
+	for _, inb := range inbounds {
+		if acl.allows(inb.ID, parseLowerTags(inb.TagsJSON), nodeName) {
+			allow = append(allow, inb.Tag)
+		} else {
+			deny = append(deny, inb.Tag)
 		}
-		nodePol := pol
-		nodePol.QuotaRemainingBytes = store.ComputeQuotaRemainingBytes(user, n.TrafficMultiplier, now)
-		nodeNameLower := strings.ToLower(n.Name)
-		var allowedTags, deniedTags []string
-		for _, inb := range inbByNode[ac.nodeID] {
-			if acl.allows(inb.ID, parseLowerTags(inb.TagsJSON), nodeNameLower) {
-				allowedTags = append(allowedTags, inb.Tag)
-			} else {
-				deniedTags = append(deniedTags, inb.Tag)
-			}
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(c *agentConn, np protocol.UserPolicy, allow, deny []string) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			if len(deny) > 0 {
-				if env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-					Action:      protocol.UserDeltaRemove,
-					InboundTags: deny,
-					User:        np,
-				}); err == nil {
-					_ = c.send(ctx, env)
-				}
-			}
-			if len(allow) > 0 {
-				if env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-					Action:      protocol.UserDeltaUpsert,
-					InboundTags: allow,
-					User:        np,
-				}); err == nil {
-					_ = c.send(ctx, env)
-				}
-			} else if len(deny) == 0 {
-				// Node has no enabled inbounds; ensure user is not lingering.
-				if env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-					Action: protocol.UserDeltaRemove,
-					User:   np,
-				}); err == nil {
-					_ = c.send(ctx, env)
-				}
-			}
-		}(ac, nodePol, allowedTags, deniedTags)
 	}
-	wg.Wait()
+	if len(deny) > 0 {
+		if err := add(protocol.UserDeltaRemove, deny); err != nil {
+			return nil, err
+		}
+	}
+	if len(allow) > 0 {
+		if err := add(protocol.UserDeltaUpsert, allow); err != nil {
+			return nil, err
+		}
+	} else if len(deny) == 0 {
+		if err := add(protocol.UserDeltaRemove, nil); err != nil {
+			return nil, err
+		}
+	}
+	return frames, nil
 }
 
 // SendCommand executes a structured maintenance action on an online Agent and awaits its result.
@@ -1089,7 +1160,11 @@ func (h *Hub) SendCommand(ctx context.Context, nodeID uint, action string, paylo
 	resCh := make(chan protocol.CmdResultPayload, 1)
 
 	h.mu.Lock()
-	h.pendingCmds[cmdID] = resCh
+	if h.agents[nodeID] != ac {
+		h.mu.Unlock()
+		return nil, errAgentRetired
+	}
+	h.pendingCmds[cmdID] = pendingAgentCommand{owner: ac, result: resCh}
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
@@ -1155,33 +1230,9 @@ func (h *Hub) broadcastWatchLive(ctx context.Context, enabled bool) {
 	if err != nil {
 		return
 	}
-	h.mu.RLock()
-	conns := make([]*agentConn, 0, len(h.agents))
-	for _, ac := range h.agents {
-		conns = append(conns, ac)
-	}
-	h.mu.RUnlock()
-	if len(conns) == 0 {
-		return
-	}
-	if len(conns) == 1 {
-		_ = conns[0].send(ctx, env)
-		return
-	}
-	sem := make(chan struct{}, 16)
-	var wg sync.WaitGroup
-	for _, ac := range conns {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(c *agentConn) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			_ = c.send(ctx, env)
-		}(ac)
-	}
-	wg.Wait()
+	h.forEachAgent(ctx, func(ac *agentConn) error {
+		return ac.send(ctx, env)
+	})
 }
 
 // LiveSnapshot returns a deep-copied read-only snapshot of all nodes' in-memory live telemetry.
@@ -1771,6 +1822,18 @@ func (h *Hub) IsProbeEnabled(ctx context.Context) bool {
 		return false
 	}
 	return h.store.IsProbeEnabled(ctx)
+}
+
+// PurgeProbeHistory atomically disables the probe module and clears both SQLite history tables
+// inside the Agent store fence, then wipes in-memory probe ring buffers and SLA caches.
+func (h *Hub) PurgeProbeHistory(ctx context.Context) (store.ProbePurgeCounts, error) {
+	h.agentStoreMu.Lock()
+	defer h.agentStoreMu.Unlock()
+	counts, err := h.store.PurgeProbeHistory(ctx)
+	if err == nil {
+		h.ClearProbeCaches()
+	}
+	return counts, err
 }
 
 // ClearProbeCaches clears all in-memory carrier latency ring buffers, minute metrics buckets, and 24h SLA caches.

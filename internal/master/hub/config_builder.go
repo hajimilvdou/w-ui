@@ -12,9 +12,24 @@ import (
 	"strings"
 	"time"
 
+	"gorm.io/gorm"
+
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 )
+
+func queryAuthorizedUsers(db *gorm.DB) *gorm.DB {
+	return db.Select(
+		"id", "username", "uuid", "enabled", "expire_at", "plan_id",
+		"traffic_used_bytes", "traffic_limit_override", "speed_limit_override",
+	).Preload("Plan", func(tx *gorm.DB) *gorm.DB {
+		return tx.Select(
+			"id", "traffic_limit_bytes", "traffic_calc_mode",
+			"speed_limit_kbps", "max_connections", "max_online_ips", "over_limit_action",
+			"node_tags_json", "node_overrides_json",
+		)
+	})
+}
 
 // RealityKeyPair holds X25519 keys encoded in Xray-core's raw URL-safe base64 format plus a random ShortID.
 type RealityKeyPair struct {
@@ -124,7 +139,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	}
 
 	var users []store.User
-	if err := rdb.Preload("Plan").Find(&users).Error; err != nil {
+	if err := queryAuthorizedUsers(rdb).Find(&users).Error; err != nil {
 		return nil, err
 	}
 
@@ -361,10 +376,78 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 
 // NodeCustomTarget defines an optional per-node latency target override stored in Node.CustomTargetsJSON.
 type NodeCustomTarget struct {
+	TargetID    uint   `json:"target_id,omitempty"`
 	Name        string `json:"name"`
 	HostPort    string `json:"host_port"`
 	ProbeType   string `json:"probe_type,omitempty"` // "" | tcping | icmp
 	IntervalSec int    `json:"interval_sec,omitempty"`
+}
+
+const firstAllocatedCustomTargetID uint = 1 << 31
+
+func customTargetKey(t NodeCustomTarget) [3]string {
+	method := "tcping"
+	if strings.EqualFold(strings.TrimSpace(t.ProbeType), "icmp") {
+		method = "icmp"
+	}
+	return [3]string{strings.TrimSpace(t.Name), strings.TrimSpace(t.HostPort), method}
+}
+
+func customTargetID(node store.Node, index int, target NodeCustomTarget) uint {
+	if node.CustomTargetNextID != 0 && target.TargetID != 0 {
+		return target.TargetID
+	}
+	return uint(100000 + index + 1)
+}
+
+// NormalizeNodeCustomTargets preserves stable TargetIDs for existing custom targets across reordering/edits
+// and allocates monotonically increasing high-bit IDs for new targets.
+func NormalizeNodeCustomTargets(node store.Node, raw string) (string, uint, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", node.CustomTargetNextID, nil
+	}
+	var requested []NodeCustomTarget
+	if err := json.Unmarshal([]byte(raw), &requested); err != nil {
+		return "", 0, fmt.Errorf("自定义测点列表格式无效: %w", err)
+	}
+
+	var old []NodeCustomTarget
+	if err := json.Unmarshal([]byte(node.CustomTargetsJSON), &old); err != nil {
+		old = nil
+	}
+	oldIDs := make(map[[3]string][]uint, len(old))
+	nextID := max(node.CustomTargetNextID, firstAllocatedCustomTargetID)
+	for i, target := range old {
+		key := customTargetKey(target)
+		if key[0] == "" || key[1] == "" {
+			continue
+		}
+		id := customTargetID(node, i, target)
+		if id >= nextID {
+			nextID = id + 1
+		}
+		oldIDs[key] = append(oldIDs[key], id)
+	}
+
+	targets := make([]NodeCustomTarget, 0, len(requested))
+	for _, target := range requested {
+		key := customTargetKey(target)
+		if key[0] == "" || key[1] == "" {
+			continue
+		}
+		target.Name, target.HostPort, target.ProbeType = key[0], key[1], key[2]
+		if ids := oldIDs[key]; len(ids) > 0 {
+			target.TargetID = ids[0]
+			oldIDs[key] = ids[1:]
+		} else {
+			target.TargetID = nextID
+			nextID++
+		}
+		targets = append(targets, target)
+	}
+	encoded, err := json.Marshal(targets)
+	return string(encoded), nextID, err
 }
 
 // ResolveNodeProbeTargets returns the single authoritative ordered list of latency targets
@@ -398,7 +481,7 @@ func ResolveNodeProbeTargets(node store.Node, globalEnabled []store.ProbeTarget)
 					iv = 30
 				}
 				out = append(out, protocol.ProbeTargetSpec{
-					TargetID:    uint(100000 + idx + 1),
+					TargetID:    customTargetID(node, idx, c),
 					Name:        name,
 					HostPort:    hp,
 					ProbeType:   pt,
@@ -916,4 +999,3 @@ func buildClientStreamSettings(landing store.Inbound, extra map[string]any, cert
 	}
 	return clientSS
 }
-

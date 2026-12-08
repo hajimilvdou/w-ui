@@ -22,13 +22,13 @@ type SystemSetting struct {
 
 // ProbeSkin tracks user-uploaded custom public probe skins (static .zip pack or .css override).
 type ProbeSkin struct {
-	ID          string    `gorm:"primaryKey;size:64"`
-	Name        string    `gorm:"size:128;not null"`
-	Kind        string    `gorm:"size:16;not null"` // zip | css
-	DirPath     string    `gorm:"size:512;not null"`
-	SizeBytes   int64     `gorm:"not null"`
-	Active      bool      `gorm:"index;not null;default:false"`
-	CreatedAt   time.Time `gorm:"autoCreateTime"`
+	ID        string    `gorm:"primaryKey;size:64"`
+	Name      string    `gorm:"size:128;not null"`
+	Kind      string    `gorm:"size:16;not null"` // zip | css
+	DirPath   string    `gorm:"size:512;not null"`
+	SizeBytes int64     `gorm:"not null"`
+	Active    bool      `gorm:"index;not null;default:false"`
+	CreatedAt time.Time `gorm:"autoCreateTime"`
 }
 
 // SubTemplate stores built-in and custom visual proxy-group subscription templates backed by upstream GitHub rule-sets.
@@ -89,8 +89,8 @@ type User struct {
 	PreferredTemplateID  uint       `gorm:"not null;default:0"`
 	TrafficUsedBytes     int64      `gorm:"not null;default:0"`
 	QuotaResetUTCDate    string     `gorm:"size:10;not null;default:''" json:"-"`
-	TrafficLimitOverride *int64     `gorm:""` // nil = inherit from Plan
-	SpeedLimitOverride   *int       `gorm:""` // nil = inherit from Plan
+	TrafficLimitOverride *int64     `gorm:""`                   // nil = inherit from Plan
+	SpeedLimitOverride   *int       `gorm:""`                   // nil = inherit from Plan
 	CustomResetDay       int        `gorm:"not null;default:0"` // 0 = follow Plan.ResetDay
 	ExpireAt             *time.Time `gorm:"index"`
 	Enabled              bool       `gorm:"index;not null;default:true"`
@@ -154,50 +154,51 @@ func TrafficResetDate(month time.Time, day int) time.Time {
 
 // Node represents a managed VPS running w-ui-agent (or local standalone agent).
 type Node struct {
-	ID                uint       `gorm:"primaryKey"`
-	Name              string     `gorm:"size:128;uniqueIndex;not null"`
-	GroupName         string     `gorm:"size:64;index;not null;default:'Default'"`
-	RegionCode        string     `gorm:"size:8;not null;default:'US'"`
-	SortOrder         int        `gorm:"index;not null;default:0"`
-	Secret            string     `gorm:"size:128;not null;default:''" json:"-"` // Shared HMAC secret for Agent WSS auth
-	SecretHash        string     `gorm:"size:128;not null;default:''" json:"-"`
-	InstallTokenHash  string     `gorm:"size:128;index;not null;default:''" json:"-"`
-	PublicHost        string     `gorm:"size:255;not null;default:''"` // Optional domain or primary address
-	PublicIPv4        string     `gorm:"size:64;not null;default:''"`  // Dedicated IPv4 endpoint for dual-stack entry
-	PublicIPv6        string     `gorm:"size:64;not null;default:''"`  // Dedicated IPv6 endpoint for dual-stack entry
-	HasIPv4           bool       `gorm:"not null;default:true"`
-	HasIPv6           bool       `gorm:"not null;default:false"`
-	NICInterface      string     `gorm:"size:64;not null;default:''"`       // Optional NIC filter for probe accounting (e.g. eth0)
-	TrafficMultiplier float64    `gorm:"not null;default:1.0"`
-	MonthlyQuotaBytes int64      `gorm:"not null;default:0"`                // 0 = unlimited
-	TrafficCalcMode   string     `gorm:"size:16;not null;default:'both'"`   // both | up_only | down_only | max
-	TrafficOffsetRx   int64      `gorm:"not null;default:0"`                // Manual monthly RX calibration offset in bytes
-	TrafficOffsetTx   int64      `gorm:"not null;default:0"`                // Manual monthly TX calibration offset in bytes
-	QuotaResetDay     int        `gorm:"not null;default:1"`
-	BillingCurrency   string     `gorm:"size:16;not null;default:'USD'"`
-	BillingAmount     float64    `gorm:"not null;default:0"`
-	BillingCycle      string     `gorm:"size:16;not null;default:'monthly'"` // monthly | quarterly | semiannual | yearly | biennial | triennial | onetime | free
-	BillingExpireAt   *time.Time `gorm:""`
-	BillingAutoRenew  bool       `gorm:"not null;default:false"` // Auto-rollover expiry when due (CF auto_renewal)
-	TagsJSON          string     `gorm:"type:text;not null;default:'[]'"` // Public probe badges e.g. ["CN2 GIA","BGP"]
-	Remark            string     `gorm:"type:text;not null;default:''"`   // Internal admin remark ONLY (never exposed on public probe)
-	MonitorOnly       bool       `gorm:"not null;default:false"`          // Pure monitoring agent mode (skips proxy core)
-	TelemetrySec      int        `gorm:"not null;default:0"`              // 0 = inherit global WSS telemetry push interval
-	ReportSec         int        `gorm:"not null;default:0"`              // 0 = inherit default 30s traffic accounting interval
-	PingMode          string     `gorm:"size:16;not null;default:''"`     // "" = inherit target mode | tcping | icmp
-	CustomTargetsJSON string     `gorm:"type:text;not null;default:''"`   // Optional per-node override JSON [{name,host_port,probe_type,interval_sec}]
-	BrutalConfigJSON  string     `gorm:"type:text;not null;default:'{}'"` // Server-wide TCP Brutal / Skyline config & custom port takeover rules
-	OSInfo            string     `gorm:"size:128;not null;default:''"`
-	Arch              string     `gorm:"size:32;not null;default:''"`
-	KernelVersion     string     `gorm:"size:64;not null;default:''"`
-	CPUModel          string     `gorm:"size:160;not null;default:''"`
-	Virtualization    string     `gorm:"size:32;not null;default:''"`
-	PublicVisible     bool       `gorm:"not null;default:true"`
-	IsStandalone      bool       `gorm:"not null;default:false"`
-	ConfigVersion     int64      `gorm:"not null;default:1"`
-	LastSeenAt        *time.Time `gorm:"index"`
-	CreatedAt         time.Time  `gorm:"autoCreateTime"`
-	UpdatedAt         time.Time  `gorm:"autoUpdateTime"`
+	ID                 uint       `gorm:"primaryKey"`
+	Name               string     `gorm:"size:128;uniqueIndex;not null"`
+	GroupName          string     `gorm:"size:64;index;not null;default:'Default'"`
+	RegionCode         string     `gorm:"size:8;not null;default:'US'"`
+	SortOrder          int        `gorm:"index;not null;default:0"`
+	Secret             string     `gorm:"size:128;not null;default:''" json:"-"` // Shared HMAC secret for Agent WSS auth
+	SecretHash         string     `gorm:"size:128;not null;default:''" json:"-"`
+	InstallTokenHash   string     `gorm:"size:128;index;not null;default:''" json:"-"`
+	PublicHost         string     `gorm:"size:255;not null;default:''"` // Optional domain or primary address
+	PublicIPv4         string     `gorm:"size:64;not null;default:''"`  // Dedicated IPv4 endpoint for dual-stack entry
+	PublicIPv6         string     `gorm:"size:64;not null;default:''"`  // Dedicated IPv6 endpoint for dual-stack entry
+	HasIPv4            bool       `gorm:"not null;default:true"`
+	HasIPv6            bool       `gorm:"not null;default:false"`
+	NICInterface       string     `gorm:"size:64;not null;default:''"` // Optional NIC filter for probe accounting (e.g. eth0)
+	TrafficMultiplier  float64    `gorm:"not null;default:1.0"`
+	MonthlyQuotaBytes  int64      `gorm:"not null;default:0"`              // 0 = unlimited
+	TrafficCalcMode    string     `gorm:"size:16;not null;default:'both'"` // both | up_only | down_only | max
+	TrafficOffsetRx    int64      `gorm:"not null;default:0"`              // Manual monthly RX calibration offset in bytes
+	TrafficOffsetTx    int64      `gorm:"not null;default:0"`              // Manual monthly TX calibration offset in bytes
+	QuotaResetDay      int        `gorm:"not null;default:1"`
+	BillingCurrency    string     `gorm:"size:16;not null;default:'USD'"`
+	BillingAmount      float64    `gorm:"not null;default:0"`
+	BillingCycle       string     `gorm:"size:16;not null;default:'monthly'"` // monthly | quarterly | semiannual | yearly | biennial | triennial | onetime | free
+	BillingExpireAt    *time.Time `gorm:""`
+	BillingAutoRenew   bool       `gorm:"not null;default:false"`          // Auto-rollover expiry when due (CF auto_renewal)
+	TagsJSON           string     `gorm:"type:text;not null;default:'[]'"` // Public probe badges e.g. ["CN2 GIA","BGP"]
+	Remark             string     `gorm:"type:text;not null;default:''"`   // Internal admin remark ONLY (never exposed on public probe)
+	MonitorOnly        bool       `gorm:"not null;default:false"`          // Pure monitoring agent mode (skips proxy core)
+	TelemetrySec       int        `gorm:"not null;default:0"`              // 0 = inherit global WSS telemetry push interval
+	ReportSec          int        `gorm:"not null;default:0"`              // 0 = inherit default 30s traffic accounting interval
+	PingMode           string     `gorm:"size:16;not null;default:''"`     // "" = inherit target mode | tcping | icmp
+	CustomTargetsJSON  string     `gorm:"type:text;not null;default:''"`   // Optional per-node override JSON [{target_id,name,host_port,probe_type,interval_sec}]
+	CustomTargetNextID uint       `gorm:"not null;default:0"`
+	BrutalConfigJSON   string     `gorm:"type:text;not null;default:'{}'"` // Server-wide TCP Brutal / Skyline config & custom port takeover rules
+	OSInfo             string     `gorm:"size:128;not null;default:''"`
+	Arch               string     `gorm:"size:32;not null;default:''"`
+	KernelVersion      string     `gorm:"size:64;not null;default:''"`
+	CPUModel           string     `gorm:"size:160;not null;default:''"`
+	Virtualization     string     `gorm:"size:32;not null;default:''"`
+	PublicVisible      bool       `gorm:"not null;default:true"`
+	IsStandalone       bool       `gorm:"not null;default:false"`
+	ConfigVersion      int64      `gorm:"not null;default:1"`
+	LastSeenAt         *time.Time `gorm:"index"`
+	CreatedAt          time.Time  `gorm:"autoCreateTime"`
+	UpdatedAt          time.Time  `gorm:"autoUpdateTime"`
 }
 
 // Inbound represents one Xray inbound listener hosted on a Node.
@@ -298,10 +299,10 @@ type AgentReportState struct {
 // AgentReportBootState retains the last ingested billing watermark per (node_id, xray_boot_id)
 // so replayed batches across multiple Xray restarts cannot double-bill traffic.
 type AgentReportBootState struct {
-	NodeID      uint      `gorm:"primaryKey;autoIncrement:false"`
-	XrayBootID  string    `gorm:"primaryKey;size:64"`
-	LastSeq     int64     `gorm:"not null"`
-	LastBatchID string    `gorm:"size:64;not null"`
+	NodeID      uint   `gorm:"primaryKey;autoIncrement:false"`
+	XrayBootID  string `gorm:"primaryKey;size:64"`
+	LastSeq     int64  `gorm:"not null"`
+	LastBatchID string `gorm:"size:64;not null"`
 	UpdatedAt   time.Time
 }
 
@@ -353,11 +354,11 @@ type AlertEvent struct {
 	ID        uint      `gorm:"primaryKey"`
 	NodeID    uint      `gorm:"index;not null;default:0"`
 	NodeName  string    `gorm:"size:128;not null;default:''"`
-	RuleType  string    `gorm:"size:32;index;not null"` // offline | recovery | resource | traffic | expiry | sub_expiry | sub_quota | test
+	RuleType  string    `gorm:"size:32;index;not null"`             // offline | recovery | resource | traffic | expiry | sub_expiry | sub_quota | test
 	Severity  string    `gorm:"size:16;not null;default:'warning'"` // info | warning | critical | resolved
 	Title     string    `gorm:"size:255;not null"`
 	Message   string    `gorm:"type:text;not null"`
-	Channel   string    `gorm:"size:32;not null"` // telegram | webhook | smtp | bark | wecom | feishu | dingtalk
+	Channel   string    `gorm:"size:32;not null"`                // telegram | webhook | smtp | bark | wecom | feishu | dingtalk
 	Status    string    `gorm:"size:16;not null;default:'sent'"` // sent | failed
 	Error     string    `gorm:"type:text;not null;default:''"`
 	CreatedAt time.Time `gorm:"index;autoCreateTime"`
@@ -409,4 +410,3 @@ type ManagedCertificate struct {
 	CreatedAt       time.Time  `gorm:"autoCreateTime"`
 	UpdatedAt       time.Time  `gorm:"autoUpdateTime"`
 }
-

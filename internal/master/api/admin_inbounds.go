@@ -2,12 +2,14 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"gorm.io/gorm"
 
 	"w-ui/internal/agent/checker"
 	"w-ui/internal/master/hub"
@@ -173,27 +175,48 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Delete("/api/inbounds/{id}", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
 		id := parseID(chi.URLParam(r, "id"))
-		var existing store.Inbound
-		if err := st.DB().WithContext(r.Context()).First(&existing, id).Error; err == nil {
-			var relatedChains []store.ChainRoute
-			_ = st.DB().WithContext(r.Context()).Where("transit_inbound_id = ? OR landing_inbound_id = ?", id, id).Find(&relatedChains).Error
-			_ = st.DB().WithContext(r.Context()).Where("transit_inbound_id = ? OR landing_inbound_id = ?", id, id).Delete(&store.ChainRoute{}).Error
-			_ = st.DB().WithContext(r.Context()).Delete(&store.Inbound{}, id).Error
-			synced := map[uint]bool{existing.NodeID: true}
-			bumpNodeVersionAndSync(r.Context(), st, h, existing.NodeID)
-			for _, ch := range relatedChains {
-				if ch.TransitNodeID > 0 && !synced[ch.TransitNodeID] {
-					synced[ch.TransitNodeID] = true
-					bumpNodeVersionAndSync(r.Context(), st, h, ch.TransitNodeID)
-				}
-				if ch.LandingNodeID > 0 && !synced[ch.LandingNodeID] {
-					synced[ch.LandingNodeID] = true
-					bumpNodeVersionAndSync(r.Context(), st, h, ch.LandingNodeID)
-				}
-			}
-			auditAdmin(r, st, "inbound.delete", existing.Name, fmt.Sprintf("删除节点 id=%d proto=%s port=%d", existing.ID, existing.Protocol, existing.ListenPort))
+		if id == 0 {
+			writeErr(w, http.StatusNotFound, "入站不存在")
+			return
 		}
+
+		var entry store.Inbound
+		var chains []store.ChainRoute
+		err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Select("id", "node_id", "name", "protocol", "listen_port").First(&entry, id).Error; err != nil {
+				return err
+			}
+			const related = "transit_inbound_id = ? OR landing_inbound_id = ?"
+			if err := tx.Select("transit_node_id", "landing_node_id").Where(related, id, id).Find(&chains).Error; err != nil {
+				return err
+			}
+			if err := tx.Where(related, id, id).Delete(&store.ChainRoute{}).Error; err != nil {
+				return err
+			}
+			return tx.Delete(&store.Inbound{}, id).Error
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "删除入站失败")
+			return
+		}
+
+		affected := map[uint]struct{}{entry.NodeID: {}}
+		for _, ch := range chains {
+			affected[ch.TransitNodeID] = struct{}{}
+			affected[ch.LandingNodeID] = struct{}{}
+		}
+		delete(affected, 0)
+		for nodeID := range affected {
+			bumpNodeVersionAndSync(ctx, st, h, nodeID)
+		}
+		auditAdmin(r, st, "inbound.delete", entry.Name,
+			fmt.Sprintf("删除入站 id=%d proto=%s port=%d", entry.ID, entry.Protocol, entry.ListenPort))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -294,14 +317,32 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	pr.Delete("/api/chains/{id}", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
 		id := parseID(chi.URLParam(r, "id"))
+		if id == 0 {
+			writeErr(w, http.StatusNotFound, "链式路由不存在")
+			return
+		}
 		var ch store.ChainRoute
-		if err := st.DB().WithContext(r.Context()).First(&ch, id).Error; err == nil {
-			_ = st.DB().WithContext(r.Context()).Delete(&store.ChainRoute{}, id).Error
-			bumpNodeVersionAndSync(r.Context(), st, h, ch.TransitNodeID)
-			if ch.LandingNodeID > 0 && ch.LandingNodeID != ch.TransitNodeID {
-				bumpNodeVersionAndSync(r.Context(), st, h, ch.LandingNodeID)
+		err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Select("id", "transit_node_id", "landing_node_id").First(&ch, id).Error; err != nil {
+				return err
 			}
+			return tx.Delete(&store.ChainRoute{}, id).Error
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "删除链式路由失败")
+			return
+		}
+		if ch.TransitNodeID > 0 {
+			bumpNodeVersionAndSync(ctx, st, h, ch.TransitNodeID)
+		}
+		if ch.LandingNodeID > 0 && ch.LandingNodeID != ch.TransitNodeID {
+			bumpNodeVersionAndSync(ctx, st, h, ch.LandingNodeID)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})

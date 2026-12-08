@@ -99,23 +99,16 @@ func main() {
 	}
 
 	if *purgeProbe {
-		var skins []store.ProbeSkin
-		_ = st.DB().WithContext(ctx).Find(&skins).Error
-		removedSkins := 0
-		for _, sk := range skins {
-			if err := skinMgr.Remove(sk.ID, sk.Kind); err != nil {
-				log.Printf("[probe-purge] skip deleting skin record %s: %v", sk.ID, err)
-				continue
-			}
-			if err := st.DB().WithContext(ctx).Delete(&store.ProbeSkin{}, "id = ?", sk.ID).Error; err == nil {
-				removedSkins++
-			}
+		counts, err := st.PurgeProbeHistory(ctx)
+		if err != nil {
+			log.Fatalf("关闭探针和清理历史失败: %v", err)
 		}
-		latRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeLatencyLog{})
-		metRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeMetricsHistory{})
-		_ = st.SetSetting(ctx, store.SettingActiveProbeSkin, "")
-		_ = st.SetSetting(ctx, store.SettingProbeEnabled, "false")
-		fmt.Printf("Probe module disabled and purged (latency_rows=%d, metrics_rows=%d, skins=%d/%d)\n", latRes.RowsAffected, metRes.RowsAffected, removedSkins, len(skins))
+		removed, skinErr := api.PurgeProbeSkins(ctx, st, skinMgr)
+		if skinErr != nil {
+			log.Fatalf("探针已关闭，历史已清理，已清理 %d 套皮肤，部分皮肤清理失败: %v", removed, skinErr)
+		}
+		fmt.Printf("探针已关闭并清理 (latency_rows=%d, metrics_rows=%d, skins=%d)\n",
+			counts.Latency, counts.Metrics, removed)
 		return
 	}
 	if mode := strings.ToLower(strings.TrimSpace(*setProbe)); mode != "" {

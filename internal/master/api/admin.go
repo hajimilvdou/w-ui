@@ -195,9 +195,11 @@ func parseID(s string) uint {
 
 func bumpNodeVersionAndSync(ctx context.Context, st *store.Store, h *hub.Hub, nodeID uint) {
 	_ = st.DB().WithContext(ctx).Exec("UPDATE nodes SET config_version = config_version + 1 WHERE id = ?", nodeID).Error
-	go func() {
-		_ = h.PushConfigSync(context.Background(), nodeID)
-	}()
+	if h != nil {
+		go func() {
+			_ = h.PushConfigSync(context.Background(), nodeID)
+		}()
+	}
 }
 
 // syncNodesWithStaticAuthInbounds triggers a config sync ONLY on nodes hosting SOCKS5 or HTTP

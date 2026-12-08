@@ -89,8 +89,8 @@ func TestY02QuotaBlockRevalidatedUnderLockAndDroppedAcrossRestoreAndSerialized(t
 		t.Fatal("missing peer agentConn")
 	}
 
-	// Hold peerAC.writeM to deterministically pause pushCurrentQuotaBlocks before sending to peer!
-	peerAC.writeM.Lock()
+	// Hold peerAC.writeGate to deterministically pause pushCurrentQuotaBlocks before sending to peer!
+	peerAC.writeGate <- struct{}{}
 
 	// Ingest over-quota report directly so user crosses quota (900 + 200 = 1100 >= 1000).
 	resOver, err := st.IngestTrafficReport(ctx, protocol.TrafficReportPayload{
@@ -102,28 +102,28 @@ func TestY02QuotaBlockRevalidatedUnderLockAndDroppedAcrossRestoreAndSerialized(t
 		UserDeltas: []protocol.UserTrafficDelta{{UserID: user.ID, UpBytes: 100, DownBytes: 100}},
 	}, time.Now().UTC())
 	if err != nil || len(resOver.NewlyBlockedUsers) != 1 {
-		peerAC.writeM.Unlock()
+		<-peerAC.writeGate
 		t.Fatalf("expected 1 newly blocked user, got res=%+v err=%v", resOver, err)
 	}
 
-	// Launch pushCurrentQuotaBlocks; it will grab agentStoreMu.RLock() and block on peerAC.writeM.Lock().
+	// Launch pushCurrentQuotaBlocks; it will grab agentStoreMu.RLock() and block on peerAC.writeGate.
 	blockDone := make(chan struct{})
 	ledgerDB := st.DB()
 	go func() {
 		defer close(blockDone)
 		h.pushCurrentQuotaBlocks(ledgerDB, resOver.NewlyBlockedUsers)
 	}()
-	// Give the goroutine a moment to queue on peerAC.writeM.
+	// Give the goroutine a moment to queue on peerAC.writeGate.
 	time.Sleep(40 * time.Millisecond)
 
 	// Reset user's traffic while the stale block notification is paused!
 	if err := st.DB().Model(&store.User{}).Where("id = ?", user.ID).Update("traffic_used_bytes", 0).Error; err != nil {
-		peerAC.writeM.Unlock()
+		<-peerAC.writeGate
 		t.Fatal(err)
 	}
 
 	// Release barrier: pushCurrentQuotaBlocks MUST re-check IsBlockedAt -> false -> SKIP sending block!
-	peerAC.writeM.Unlock()
+	<-peerAC.writeGate
 	select {
 	case <-blockDone:
 	case <-time.After(3 * time.Second):
@@ -151,11 +151,11 @@ func TestY02QuotaBlockRevalidatedUnderLockAndDroppedAcrossRestoreAndSerialized(t
 		t.Fatal("timed out waiting for marker MsgConfigSync")
 	}
 
-	// ---- Sub-case B: Interleaved PushConfigSync & MsgTrafficReport serialize via ac.writeM ----
-	// Put user back near quota, hold peerAC.writeM, launch PushConfigSync AND an over-quota MsgTrafficReport
+	// ---- Sub-case B: Interleaved PushConfigSync & MsgTrafficReport serialize via ac.writeGate ----
+	// Put user back near quota, hold peerAC.writeGate, launch PushConfigSync AND an over-quota MsgTrafficReport
 	// concurrently on peerAC, mutate user state before unlocking, and verify final frame reflects latest DB state!
 	st.DB().Model(&store.User{}).Where("id = ?", user.ID).Update("traffic_used_bytes", 950)
-	peerAC.writeM.Lock()
+	peerAC.writeGate <- struct{}{}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -176,7 +176,7 @@ func TestY02QuotaBlockRevalidatedUnderLockAndDroppedAcrossRestoreAndSerialized(t
 		_ = h.handleCurrentAgentFrame(ctx, peerAC, trEnv)
 	}()
 	time.Sleep(40 * time.Millisecond)
-	peerAC.writeM.Unlock()
+	<-peerAC.writeGate
 	wg.Wait()
 
 	// Collect both ConfigSync and TrafficAck (plus async UserDeltaBlock) on peer; verify last authoritative view blocks user.
@@ -276,13 +276,21 @@ func TestY02QuotaBlockRevalidatedUnderLockAndDroppedAcrossRestoreAndSerialized(t
 	st.DB().Model(&store.User{}).Where("id = ?", user.ID).Update("traffic_used_bytes", 950)
 	repConn := dialTestAgent(t, ctx, wsURL, node1.ID, node1.Secret)
 	waitNodeOnline(t, h, node1.ID)
-	// Drain initial config sync on reporter, then close its WS connection immediately BEFORE handleAgentFrame writes ack!
 	h.mu.RLock()
 	repAC := h.agents[node1.ID]
 	h.mu.RUnlock()
+	// Simulate the real in-flight state inside handleAgentWS: the underlying WS is closed right before
+	// writing MsgTrafficAck, while the session is still executing handleAgentFrame (done not closed yet).
 	_ = repConn.CloseNow()
+	_ = repAC.conn.CloseNow()
+	inFlightRepAC := &agentConn{
+		nodeID:    repAC.nodeID,
+		conn:      repAC.conn,
+		done:      make(chan struct{}),
+		writeGate: make(chan struct{}, 1),
+	}
 
-	// Drive handleAgentFrame directly on the closed reporter connection so IngestTrafficReport commits
+	// Drive handleAgentFrame directly on the closed WS so IngestTrafficReport commits
 	// while ac.sendBuilt fails on wsjson.Write (ackErr != nil). Peer MUST STILL receive UserDeltaBlock!
 	overEnv, _ := protocol.NewEnvelope(protocol.MsgTrafficReport, "req-y02-d", protocol.TrafficReportPayload{
 		NodeID:     node1.ID,
@@ -292,9 +300,9 @@ func TestY02QuotaBlockRevalidatedUnderLockAndDroppedAcrossRestoreAndSerialized(t
 		StatDate:   time.Now().UTC().Format(time.DateOnly),
 		UserDeltas: []protocol.UserTrafficDelta{{UserID: user.ID, UpBytes: 100, DownBytes: 0}},
 	})
-	ackWriteErr := h.handleAgentFrame(ctx, repAC, overEnv)
+	ackWriteErr := h.handleAgentFrame(ctx, inFlightRepAC, overEnv)
 	if ackWriteErr == nil {
-		t.Log("reporter ack write succeeded before close propagated; peer still checked")
+		t.Fatal("expected ack write error on closed reporter WS")
 	}
 	select {
 	case env := <-peer2Frames:

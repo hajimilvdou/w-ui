@@ -419,13 +419,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     if (!ok) return
     setPurgingProbe(true)
     try {
-      const res = await apiFetch<{ deleted_latency: number; deleted_metrics: number; deleted_skins: number }>('./api/probe/purge', {
+      const res = await apiFetch<{
+        deleted_latency: number
+        deleted_metrics: number
+        deleted_skins: number
+        skin_cleanup_incomplete?: boolean
+      }>('./api/probe/purge', {
         method: 'POST',
       })
       publishSavedSettings({ probe_enabled: 'false', active_probe_skin: '' })
-      notify(
-        `已关闭探针并清理：延迟记录 ${res.deleted_latency || 0} 条、趋势记录 ${res.deleted_metrics || 0} 条、自定义皮肤 ${res.deleted_skins || 0} 套`,
-      )
+      if (res.skin_cleanup_incomplete) {
+        notify('探针已关闭，历史已清理，部分皮肤未清理完成', 'err')
+      } else {
+        notify(
+          `已关闭探针并清理：延迟记录 ${res.deleted_latency || 0} 条、趋势记录 ${res.deleted_metrics || 0} 条、自定义皮肤 ${res.deleted_skins || 0} 套`,
+        )
+      }
       loadAll()
     } catch (err: any) {
       notify(err.message, 'err')

@@ -74,7 +74,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 
 	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var node Node
-		if err := tx.First(&node, report.NodeID).Error; err != nil {
+		if err := tx.Select("id", "traffic_multiplier").First(&node, report.NodeID).Error; err != nil {
 			return fmt.Errorf("load node %d: %w", report.NodeID, err)
 		}
 		nodeMult = node.TrafficMultiplier
@@ -150,7 +150,11 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 					uids = append(uids, uid)
 				}
 				var urows []User
-				if err := tx.Preload("Plan").Where("id IN ?", uids).Find(&urows).Error; err != nil {
+				if err := tx.Select("id", "plan_id", "quota_reset_utc_date", "enabled", "expire_at",
+					"traffic_used_bytes", "traffic_limit_override").
+					Preload("Plan", func(plan *gorm.DB) *gorm.DB {
+						return plan.Select("id", "traffic_calc_mode", "traffic_limit_bytes", "node_overrides_json")
+					}).Where("id IN ?", uids).Find(&urows).Error; err != nil {
 					return fmt.Errorf("读取计费用户和套餐: %w", err)
 				}
 				for i := range urows {

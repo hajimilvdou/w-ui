@@ -221,23 +221,19 @@ func NewPolicyEnforcer(tracker *TrafficTracker) *PolicyEnforcer {
 	}
 }
 
-// UpdateQuotaRemaining refreshes per-user remaining byte thresholds from Master TrafficAck.
+// UpdateQuotaRemaining 应用完整回执中的动态额度，缺省条目归零，不改写用户长期启用配置。
 func (e *PolicyEnforcer) UpdateQuotaRemaining(rem map[uint]int64) {
-	if len(rem) == 0 {
-		return
-	}
 	var toClose []*SessionHandle
 	e.mu.Lock()
-	for uid, val := range rem {
-		st, ok := e.usersByID[uid]
-		if !ok || st == nil {
+	for uid, st := range e.usersByID {
+		if st == nil {
 			continue
 		}
+		val := rem[uid]
 		st.mu.Lock()
 		st.policy.QuotaRemainingBytes = val
 		st.quotaRem.Store(val)
 		if val < 0 {
-			st.policy.Enabled = false
 			if st.policy.UUID != "" {
 				e.blockedUUIDs[st.policy.UUID] = struct{}{}
 			}

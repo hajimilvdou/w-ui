@@ -80,6 +80,19 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		return func() { once.Do(updateOpMu.Unlock) }, true
 	}
 
+	finishMasterSwap := func(execPath string, unlock func()) bool {
+		restarting := deps.RequestHotRestart != nil
+		restartPending = restarting
+		unlock()
+
+		if restarting {
+			time.AfterFunc(350*time.Millisecond, func() {
+				deps.RequestHotRestart(execPath)
+			})
+		}
+		return restarting
+	}
+
 	// ---- Plan Node & Chain Catalog (for 6-section Plan Editor) ----
 	pr.Get("/api/plans/catalog", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -329,24 +342,17 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		sysenv.RestoreSELinuxContext(execPath)
-		restartPending = deps.RequestHotRestart != nil
-		finishUpdate()
+		restarting := finishMasterSwap(execPath, finishUpdate)
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                   true,
 			"old_version":          version.Version,
 			"new_version":          newVerStr,
-			"restarting":           deps.RequestHotRestart != nil,
+			"restarting":           restarting,
 			"previous_instance_id": instanceID,
 		})
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
-		}
-		if deps.RequestHotRestart != nil {
-			go func() {
-				time.Sleep(350 * time.Millisecond)
-				deps.RequestHotRestart(execPath)
-			}()
 		}
 	})
 
@@ -383,22 +389,15 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		sysenv.RestoreSELinuxContext(execPath)
-		restartPending = deps.RequestHotRestart != nil
-		finishUpdate()
+		restarting := finishMasterSwap(execPath, finishUpdate)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                   true,
 			"restored_version":     bakVer,
-			"restarting":           deps.RequestHotRestart != nil,
+			"restarting":           restarting,
 			"previous_instance_id": instanceID,
 		})
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
-		}
-		if deps.RequestHotRestart != nil {
-			go func() {
-				time.Sleep(350 * time.Millisecond)
-				deps.RequestHotRestart(execPath)
-			}()
 		}
 	})
 

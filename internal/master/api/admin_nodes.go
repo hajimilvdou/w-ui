@@ -242,42 +242,48 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			pubVis = *req.PublicVisible
 		}
 
+		targetsJSON, nextTargetID, err := hub.NormalizeNodeCustomTargets(store.Node{}, req.CustomTargetsJSON)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		installTok, err := protocol.GenerateSecureToken(16)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "token gen failed")
 			return
 		}
 		node := store.Node{
-			Name:              strings.TrimSpace(req.Name),
-			GroupName:         req.GroupName,
-			RegionCode:        req.RegionCode,
-			SortOrder:         req.SortOrder,
-			PublicHost:        strings.TrimSpace(req.PublicHost),
-			PublicIPv4:        strings.TrimSpace(req.PublicIPv4),
-			PublicIPv6:        strings.TrimSpace(req.PublicIPv6),
-			HasIPv4:           req.PublicIPv4 != "" || req.PublicIPv6 == "",
-			HasIPv6:           req.PublicIPv6 != "",
-			NICInterface:      strings.TrimSpace(req.NICInterface),
-			TrafficMultiplier: trafficMult,
-			MonthlyQuotaBytes: req.MonthlyQuotaBytes,
-			TrafficCalcMode:   req.TrafficCalcMode,
-			TrafficOffsetRx:   req.TrafficOffsetRx,
-			TrafficOffsetTx:   req.TrafficOffsetTx,
-			QuotaResetDay:     req.QuotaResetDay,
-			BillingCurrency:   req.BillingCurrency,
-			BillingAmount:     req.BillingAmount,
-			BillingCycle:      req.BillingCycle,
-			BillingExpireAt:   billingExpireAt,
-			BillingAutoRenew:  req.BillingAutoRenew,
-			TagsJSON:          req.TagsJSON,
-			Remark:            strings.TrimSpace(req.Remark),
-			MonitorOnly:       req.MonitorOnly,
-			TelemetrySec:      req.TelemetrySec,
-			ReportSec:         req.ReportSec,
-			PingMode:          strings.ToLower(strings.TrimSpace(req.PingMode)),
-			CustomTargetsJSON: strings.TrimSpace(req.CustomTargetsJSON),
-			PublicVisible:     pubVis,
-			InstallTokenHash:  protocol.HashToken(installTok),
+			Name:               strings.TrimSpace(req.Name),
+			GroupName:          req.GroupName,
+			RegionCode:         req.RegionCode,
+			SortOrder:          req.SortOrder,
+			PublicHost:         strings.TrimSpace(req.PublicHost),
+			PublicIPv4:         strings.TrimSpace(req.PublicIPv4),
+			PublicIPv6:         strings.TrimSpace(req.PublicIPv6),
+			HasIPv4:            req.PublicIPv4 != "" || req.PublicIPv6 == "",
+			HasIPv6:            req.PublicIPv6 != "",
+			NICInterface:       strings.TrimSpace(req.NICInterface),
+			TrafficMultiplier:  trafficMult,
+			MonthlyQuotaBytes:  req.MonthlyQuotaBytes,
+			TrafficCalcMode:    req.TrafficCalcMode,
+			TrafficOffsetRx:    req.TrafficOffsetRx,
+			TrafficOffsetTx:    req.TrafficOffsetTx,
+			QuotaResetDay:      req.QuotaResetDay,
+			BillingCurrency:    req.BillingCurrency,
+			BillingAmount:      req.BillingAmount,
+			BillingCycle:       req.BillingCycle,
+			BillingExpireAt:    billingExpireAt,
+			BillingAutoRenew:   req.BillingAutoRenew,
+			TagsJSON:           req.TagsJSON,
+			Remark:             strings.TrimSpace(req.Remark),
+			MonitorOnly:        req.MonitorOnly,
+			TelemetrySec:       req.TelemetrySec,
+			ReportSec:          req.ReportSec,
+			PingMode:           strings.ToLower(strings.TrimSpace(req.PingMode)),
+			CustomTargetsJSON:  targetsJSON,
+			CustomTargetNextID: nextTargetID,
+			PublicVisible:      pubVis,
+			InstallTokenHash:   protocol.HashToken(installTok),
 		}
 		wantHasIPv4 := node.HasIPv4
 		overrides := map[string]any{}
@@ -319,7 +325,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		stripProtectedKeys(patch, "id", "secret", "secret_hash", "install_token_hash", "is_standalone", "created_at", "updated_at")
+		stripProtectedKeys(patch, "id", "secret", "secret_hash", "install_token_hash", "is_standalone", "custom_target_next_id", "created_at", "updated_at")
 		// Normalize billing_expire_at so empty strings cleanly NULL the column instead of storing invalid text.
 		if rawExp, exists := patch["billing_expire_at"]; exists {
 			switch v := rawExp.(type) {
@@ -360,6 +366,22 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			normBytes, _ := json.Marshal(parsedCfg)
 			patch["brutal_config_json"] = string(normBytes)
 		}
+		var targetValue any
+		targetKeySeen := false
+		for key, value := range patch {
+			if strings.ToLower(strings.ReplaceAll(key, "_", "")) != "customtargetsjson" {
+				continue
+			}
+			if targetKeySeen {
+				writeErr(w, http.StatusBadRequest, "自定义测点列表重复提交")
+				return
+			}
+			targetValue, targetKeySeen = value, true
+			delete(patch, key)
+		}
+		if targetKeySeen {
+			patch["custom_targets_json"] = targetValue
+		}
 		syncKeys := []string{"nic_interface", "monitor_only", "telemetry_sec", "report_sec", "ping_mode", "custom_targets_json", "brutal_config_json"}
 		needsConfigSync := false
 		for _, k := range syncKeys {
@@ -369,8 +391,36 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			}
 		}
 		_, targetsChanged := patch["custom_targets_json"]
-		if err := st.DB().WithContext(r.Context()).Model(&node).Updates(patch).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		db := st.DB().WithContext(r.Context())
+		var updateErr error
+		if raw, changed := patch["custom_targets_json"]; changed {
+			requested, ok := raw.(string)
+			if !ok {
+				writeErr(w, http.StatusBadRequest, "自定义测点必须是 JSON 字符串")
+				return
+			}
+			updateErr = db.Transaction(func(tx *gorm.DB) error {
+				var current store.Node
+				if err := tx.Select("id", "custom_targets_json", "custom_target_next_id").
+					First(&current, node.ID).Error; err != nil {
+					return err
+				}
+				encoded, next, err := hub.NormalizeNodeCustomTargets(current, requested)
+				if err != nil {
+					return err
+				}
+				patch["custom_targets_json"], patch["custom_target_next_id"] = encoded, next
+				return tx.Model(&current).Updates(patch).Error
+			})
+		} else {
+			updateErr = db.Model(&node).Updates(patch).Error
+		}
+		if errors.Is(updateErr, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "node not found")
+			return
+		}
+		if updateErr != nil {
+			writeErr(w, http.StatusBadRequest, updateErr.Error())
 			return
 		}
 		if h != nil {
@@ -512,9 +562,9 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		var req struct {
-			Config           *protocol.NodeBrutalConfig         `json:"config"`
+			Config           *protocol.NodeBrutalConfig          `json:"config"`
 			InboundOverrides map[uint]protocol.InboundBrutalSpec `json:"inbound_overrides,omitempty"`
-			ToggleAllTCP     *bool                              `json:"toggle_all_tcp,omitempty"`
+			ToggleAllTCP     *bool                               `json:"toggle_all_tcp,omitempty"`
 		}
 		if err := readJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid brutal config payload")
@@ -929,4 +979,3 @@ func validateNodeBrutalCustomPorts(ctx context.Context, st *store.Store, nodeID 
 	}
 	return nil
 }
-

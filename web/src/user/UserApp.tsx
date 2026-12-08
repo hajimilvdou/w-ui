@@ -129,6 +129,7 @@ const UserPortalInner: React.FC = () => {
 
   const profileRequestRef = useRef<AbortController | null>(null)
   const allowProfileReads = useRef(true)
+  const passwordSessionChangingRef = useRef(false)
   const authBusyRef = useRef(false)
 
   const cancelProfileRead = useCallback(() => {
@@ -137,7 +138,7 @@ const UserPortalInner: React.FC = () => {
   }, [])
 
   const loadMe = useCallback(async (checkAuth = true) => {
-    if (!allowProfileReads.current) return
+    if (!allowProfileReads.current || passwordSessionChangingRef.current) return
     cancelProfileRead()
     const controller = new AbortController()
     profileRequestRef.current = controller
@@ -181,6 +182,7 @@ const UserPortalInner: React.FC = () => {
       allowProfileReads.current = false
       cancelProfileRead()
       setLoading(false)
+      setPwdModalOpen(false)
       setProfile(null)
       setNotice('')
     }
@@ -221,6 +223,7 @@ const UserPortalInner: React.FC = () => {
     authBusyRef.current = true
     allowProfileReads.current = false
     cancelProfileRead()
+    setPwdModalOpen(false)
     setErr('')
     setNotice('')
     try {
@@ -242,6 +245,7 @@ const UserPortalInner: React.FC = () => {
     authBusyRef.current = true
     allowProfileReads.current = false
     cancelProfileRead()
+    setPwdModalOpen(false)
     setErr('')
     setNotice('')
     try {
@@ -327,6 +331,10 @@ const UserPortalInner: React.FC = () => {
       setErr('两次输入的新密码不一致')
       return
     }
+    if (authBusyRef.current) return
+    authBusyRef.current = true
+    passwordSessionChangingRef.current = true
+    cancelProfileRead()
     setChangingPwd(true)
     try {
       await apiFetch('./api/me/password', {
@@ -341,7 +349,10 @@ const UserPortalInner: React.FC = () => {
     } catch (ex: any) {
       setErr(ex.message || '修改密码失败')
     } finally {
+      passwordSessionChangingRef.current = false
+      authBusyRef.current = false
       setChangingPwd(false)
+      if (allowProfileReads.current) void loadMe(false)
     }
   }
 

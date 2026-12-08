@@ -324,13 +324,16 @@ func TestY03AdminSetupAtomicStatusErrorAndUserSigningAcrossRestore(t *testing.T)
 
 	var pwHookArmed atomic.Bool
 	pwHookArmed.Store(true)
+	restoreDone := make(chan error, 1)
 	if err := st.DB().Callback().Update().After("gorm:update").Register("test:y03_swap_mid_pw", func(tx *gorm.DB) {
 		if pwHookArmed.CompareAndSwap(true, false) && tx.Statement != nil && tx.Statement.Table == "users" {
-			if _, rerr := st.RestoreFromFileWithCutover(context.Background(), bakPath2, bakDir, func() func() {
-				return h.PauseAgentsForRestore()
-			}); rerr != nil {
-				t.Errorf("mid-password restore failed: %v", rerr)
-			}
+			go func() {
+				_, rerr := st.RestoreFromFileWithCutover(context.Background(), bakPath2, bakDir, func() func() {
+					return h.PauseAgentsForRestore()
+				})
+				restoreDone <- rerr
+			}()
+			time.Sleep(40 * time.Millisecond)
 		}
 	}); err != nil {
 		t.Fatal(err)
@@ -351,6 +354,14 @@ func TestY03AdminSetupAtomicStatusErrorAndUserSigningAcrossRestore(t *testing.T)
 		}
 	}
 	_ = resPW2.Body.Close()
+	select {
+	case rerr := <-restoreDone:
+		if rerr != nil {
+			t.Fatalf("mid-password restore failed: %v", rerr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for restore after password change released userPortalMu")
+	}
 	if stalePWCookie != nil {
 		reqCheck, _ := http.NewRequest(http.MethodGet, srv.URL+userPath+"/api/me", nil)
 		reqCheck.AddCookie(stalePWCookie)

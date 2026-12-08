@@ -17,8 +17,6 @@ import (
 	"w-ui/internal/master/store"
 )
 
-type userCtxKey struct{}
-
 // NewUserRouter builds the isolated friend self-service API mounted exclusively under /{UserPath}/api/*.
 func NewUserRouter(st *store.Store, h *hub.Hub, auth *AuthService) http.Handler {
 	return NewUserRouterWithSubIP(st, h, auth, nil, nil)
@@ -38,9 +36,11 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 	r.Get("/api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		authed := false
 		if ck, err := r.Cookie(UserCookieName); err == nil && ck.Value != "" {
+			release := st.HoldUserPortalState()
 			if claims, err := auth.ParseToken(ck.Value, "user"); err == nil && userSessionIsCurrent(r.Context(), st, claims) {
 				authed = true
 			}
+			release()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authed":      authed,
@@ -95,34 +95,47 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
+	readUserCookie := func(w http.ResponseWriter, r *http.Request) (string, bool) {
+		ck, err := r.Cookie(UserCookieName)
+		if err != nil || ck.Value == "" {
+			writeErr(w, http.StatusUnauthorized, "unauthorized")
+			return "", false
+		}
+		return ck.Value, true
+	}
+
+	requireUserToken := func(w http.ResponseWriter, r *http.Request, token string) (uint, func(), bool) {
+		release := st.HoldUserPortalState()
+		claims, err := auth.ParseToken(token, "user")
+		if err != nil || !userSessionIsCurrent(r.Context(), st, claims) {
+			release()
+			writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
+			return 0, nil, false
+		}
+		return claims.SubjectID, release, true
+	}
+
+	requireUser := func(w http.ResponseWriter, r *http.Request) (uint, func(), bool) {
+		token, ok := readUserCookie(w, r)
+		if !ok {
+			return 0, nil, false
+		}
+		return requireUserToken(w, r, token)
+	}
+
 	// Protected Friend Self-Service routes.
 	r.Group(func(pr chi.Router) {
-		pr.Use(func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				ck, err := r.Cookie(UserCookieName)
-				if err != nil || ck.Value == "" {
-					writeErr(w, http.StatusUnauthorized, "unauthorized")
-					return
-				}
-				claims, err := auth.ParseToken(ck.Value, "user")
-				if err != nil {
-					writeErr(w, http.StatusUnauthorized, "unauthorized")
-					return
-				}
-				if !userSessionIsCurrent(r.Context(), st, claims) {
-					writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
-					return
-				}
-				ctx := context.WithValue(r.Context(), userCtxKey{}, claims.SubjectID)
-				next.ServeHTTP(w, r.WithContext(ctx))
-			})
-		})
-
 		pr.Get("/api/me", func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
-			uid := ctx.Value(userCtxKey{}).(uint)
+			uid, release, ok := requireUser(w, r)
+			if !ok {
+				return
+			}
+			defer release()
+
 			var user store.User
 			if err := st.ReadDB().WithContext(ctx).Preload("Plan").First(&user, uid).Error; err != nil {
+				release()
 				writeErr(w, http.StatusNotFound, "user not found")
 				return
 			}
@@ -160,8 +173,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 			limitBytes := user.EffectiveTrafficLimit()
 			alerts := buildUserPortalAlerts(&user, limitBytes, now)
-
-			writeJSON(w, http.StatusOK, map[string]any{
+			respBody := map[string]any{
 				"username":              user.Username,
 				"nickname":              user.Nickname,
 				"plan_name":             user.Plan.Name,
@@ -185,69 +197,104 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				"preferred_template_id": user.PreferredTemplateID,
 				"available_templates":   tplItems,
 				"alerts":                alerts,
-			})
+			}
+			release()
+			writeJSON(w, http.StatusOK, respBody)
 		})
 
 		pr.Put("/api/me/template", func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
-			uid := ctx.Value(userCtxKey{}).(uint)
+			token, ok := readUserCookie(w, r)
+			if !ok {
+				return
+			}
 			var req struct {
 				TemplateID uint `json:"template_id"`
 			}
-			if err := readJSON(r, &req); err != nil {
+			bodyErr := readJSON(r, &req)
+
+			uid, release, ok := requireUserToken(w, r, token)
+			if !ok {
+				return
+			}
+			defer release()
+
+			if bodyErr != nil {
+				release()
 				writeErr(w, http.StatusBadRequest, "invalid payload")
 				return
 			}
 			if req.TemplateID > 0 {
 				var tpl store.SubTemplate
 				if err := st.ReadDB().WithContext(ctx).First(&tpl, "id = ? AND user_visible = ?", req.TemplateID, true).Error; err != nil {
+					release()
 					writeErr(w, http.StatusForbidden, "template not available")
 					return
 				}
 			}
 			if err := st.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", uid).Update("preferred_template_id", req.TemplateID).Error; err != nil {
+				release()
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
+			release()
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "preferred_template_id": req.TemplateID})
 		})
 
 		pr.Post("/api/me/password", func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
-			uid := ctx.Value(userCtxKey{}).(uint)
+			token, ok := readUserCookie(w, r)
+			if !ok {
+				return
+			}
 			var req struct {
 				CurrentPassword string `json:"current_password"`
 				NewPassword     string `json:"new_password"`
 			}
-			if err := readJSON(r, &req); err != nil {
+			bodyErr := readJSON(r, &req)
+
+			uid, release, ok := requireUserToken(w, r, token)
+			if !ok {
+				return
+			}
+			defer release()
+
+			if bodyErr != nil {
+				release()
 				writeErr(w, http.StatusBadRequest, "无效的请求体")
 				return
 			}
 			if len(req.NewPassword) < 4 {
+				release()
 				writeErr(w, http.StatusBadRequest, "新密码长度至少需要 4 位")
 				return
 			}
 			if len(req.NewPassword) > 72 {
+				release()
 				writeErr(w, http.StatusBadRequest, "新密码长度不能超过 72 字节")
 				return
 			}
 			key, err := auth.getSecret()
 			if err != nil {
+				release()
 				writeErr(w, http.StatusServiceUnavailable, "读取用户会话配置失败")
 				return
 			}
 			var user store.User
 			if err := st.ReadDB().WithContext(ctx).First(&user, uid).Error; err != nil {
+				release()
 				writeErr(w, http.StatusNotFound, "用户不存在")
 				return
 			}
 			if !CheckPassword(user.PasswordHash, req.CurrentPassword) {
 				st.RecordAudit(ctx, user.Username, "user", "user.change_password", user.Username, "旧密码验证失败", ClientIP(r), "fail")
+				release()
 				writeErr(w, http.StatusBadRequest, "当前密码不正确")
 				return
 			}
 			hash, err := HashPassword(req.NewPassword)
 			if err != nil {
+				release()
 				writeErr(w, http.StatusInternalServerError, "密码加密失败")
 				return
 			}
@@ -259,10 +306,12 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 					"session_epoch": gorm.Expr("session_epoch + 1"),
 				})
 			if result.Error != nil {
+				release()
 				writeErr(w, http.StatusInternalServerError, "密码保存失败")
 				return
 			}
 			if result.RowsAffected == 0 {
+				release()
 				writeErr(w, http.StatusConflict, "账号或密码已变化，请重新登录")
 				return
 			}
@@ -273,14 +322,21 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				auth.SetSessionCookie(w, r, UserCookieName, tok, userPath, 7*86400)
 			}
 			st.RecordAudit(ctx, user.Username, "user", "user.change_password", user.Username, "用户自助修改密码", ClientIP(r), "ok")
+			release()
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		})
 
 		pr.Post("/api/me/reset-token", func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
-			uid := ctx.Value(userCtxKey{}).(uint)
+			uid, release, ok := requireUser(w, r)
+			if !ok {
+				return
+			}
+			defer release()
+
 			var user store.User
 			if err := st.ReadDB().WithContext(ctx).Select("id, username").First(&user, uid).Error; err != nil {
+				release()
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					writeErr(w, http.StatusNotFound, "用户不存在")
 					return
@@ -290,17 +346,21 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 			nextTok, err := st.ResetUserSubscriptionToken(ctx, uid)
 			if errors.Is(err, gorm.ErrRecordNotFound) {
+				release()
 				writeErr(w, http.StatusNotFound, "用户不存在")
 				return
 			}
 			if err != nil {
+				release()
 				writeErr(w, http.StatusInternalServerError, "重置订阅令牌失败")
 				return
 			}
 			st.RecordAudit(ctx, user.Username, "user", "user.reset_sub_token", user.Username, "用户自助重置订阅链接", ClientIP(r), "ok")
+			subURL := ResolveSubscriptionOrigin(ctx, st, httpsRT, subIPMgr, r) + "/s/" + nextTok
+			release()
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":      true,
-				"sub_url": ResolveSubscriptionOrigin(ctx, st, httpsRT, subIPMgr, r) + "/s/" + nextTok,
+				"sub_url": subURL,
 			})
 		})
 	})

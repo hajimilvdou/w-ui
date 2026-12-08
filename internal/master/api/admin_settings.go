@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +20,34 @@ import (
 	"w-ui/internal/master/skin"
 	"w-ui/internal/master/store"
 )
+
+// PurgeProbeSkins removes all recorded custom probe skins from disk and SQLite,
+// keeping DB records intact when file removal fails so operators can safely retry.
+func PurgeProbeSkins(ctx context.Context, st *store.Store, manager *skin.Manager) (int, error) {
+	if manager != nil {
+		manager.Activate(nil)
+	}
+	var skins []store.ProbeSkin
+	if err := st.ReadDB().WithContext(ctx).Find(&skins).Error; err != nil {
+		return 0, err
+	}
+	removed := 0
+	var failures []error
+	for _, sk := range skins {
+		if manager != nil {
+			if err := manager.Remove(sk.ID, sk.Kind); err != nil {
+				failures = append(failures, fmt.Errorf("删除皮肤 %s 文件: %w", sk.ID, err))
+				continue
+			}
+		}
+		if err := st.DB().WithContext(ctx).Delete(&store.ProbeSkin{}, "id = ?", sk.ID).Error; err != nil {
+			failures = append(failures, fmt.Errorf("删除皮肤 %s 记录: %w", sk.ID, err))
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(failures...)
+}
 
 func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
@@ -308,29 +337,22 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 	// One-click uninstall/purge of optional probe module data (disables probe + wipes latency/metrics history & custom skins).
 	pr.Post("/api/probe/purge", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		var skins []store.ProbeSkin
-		_ = st.ReadDB().WithContext(ctx).Find(&skins).Error
-		if deps.Skins != nil {
-			deps.Skins.Activate(nil)
+		var counts store.ProbePurgeCounts
+		var err error
+		if h != nil {
+			counts, err = h.PurgeProbeHistory(ctx)
+		} else {
+			counts, err = st.PurgeProbeHistory(ctx)
 		}
-		removedSkins := 0
-		for _, sk := range skins {
-			if deps.Skins != nil {
-				if err := deps.Skins.Remove(sk.ID, sk.Kind); err != nil {
-					log.Printf("[probe.purge] skip deleting skin record %s: %v", sk.ID, err)
-					continue
-				}
-			}
-			if err := st.DB().WithContext(ctx).Delete(&store.ProbeSkin{}, "id = ?", sk.ID).Error; err == nil {
-				removedSkins++
-			}
+		if err != nil {
+			log.Printf("[probe.purge] 清理历史失败: %v", err)
+			writeErr(w, http.StatusInternalServerError, "探针关闭和历史清理失败")
+			return
 		}
-		latRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeLatencyLog{})
-		metRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeMetricsHistory{})
-		_ = st.SetSettings(ctx, map[string]string{
-			store.SettingActiveProbeSkin: "",
-			store.SettingProbeEnabled:    "false",
-		})
+		removedSkins, skinErr := PurgeProbeSkins(ctx, st, deps.Skins)
+		if skinErr != nil {
+			log.Printf("[probe.purge] 皮肤清理未完成: %v", skinErr)
+		}
 
 		if deps.Gateway != nil {
 			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
@@ -343,17 +365,21 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		if h != nil {
 			h.DisconnectProbeViewers()
-			h.ClearProbeCaches()
 			go h.BroadcastConfigSync(context.Background())
 		}
 
-		auditAdmin(r, st, "probe.purge", "probe_module", fmt.Sprintf("已关闭探针并清理延迟记录 %d 条、趋势记录 %d 条、自定义皮肤 %d 套", latRes.RowsAffected, metRes.RowsAffected, removedSkins))
+		auditDetail := fmt.Sprintf("已关闭探针并清理延迟记录 %d 条、趋势记录 %d 条、自定义皮肤 %d 套", counts.Latency, counts.Metrics, removedSkins)
+		if skinErr != nil {
+			auditDetail += "（部分皮肤未清理完成）"
+		}
+		auditAdmin(r, st, "probe.purge", "probe_module", auditDetail)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":              true,
-			"probe_enabled":   false,
-			"deleted_latency": latRes.RowsAffected,
-			"deleted_metrics": metRes.RowsAffected,
-			"deleted_skins":   removedSkins,
+			"ok":                      true,
+			"probe_enabled":           false,
+			"deleted_latency":         counts.Latency,
+			"deleted_metrics":         counts.Metrics,
+			"deleted_skins":           removedSkins,
+			"skin_cleanup_incomplete": skinErr != nil,
 		})
 	})
 
