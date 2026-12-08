@@ -66,17 +66,18 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	var updateOpMu sync.Mutex
 	restartPending := false // 由 updateOpMu 保护。
 
-	beginUpdate := func(w http.ResponseWriter) bool {
+	beginUpdate := func(w http.ResponseWriter) (func(), bool) {
 		if !updateOpMu.TryLock() {
 			writeErr(w, http.StatusConflict, "已有升级或回滚任务正在进行中")
-			return false
+			return nil, false
 		}
 		if restartPending {
 			updateOpMu.Unlock()
 			writeErr(w, http.StatusConflict, "Master 正在重启，请稍后再试")
-			return false
+			return nil, false
 		}
-		return true
+		var once sync.Once
+		return func() { once.Do(updateOpMu.Unlock) }, true
 	}
 
 	// ---- Plan Node & Chain Catalog (for 6-section Plan Editor) ----
@@ -251,10 +252,11 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Post("/api/system/update/apply", func(w http.ResponseWriter, r *http.Request) {
-		if !beginUpdate(w) {
+		finishUpdate, ok := beginUpdate(w)
+		if !ok {
 			return
 		}
-		defer updateOpMu.Unlock()
+		defer finishUpdate()
 
 		execPath, err := resolveExecutablePathFn()
 		if err != nil {
@@ -328,6 +330,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		sysenv.RestoreSELinuxContext(execPath)
 		restartPending = deps.RequestHotRestart != nil
+		finishUpdate()
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                   true,
@@ -348,10 +351,11 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Post("/api/system/update/rollback", func(w http.ResponseWriter, r *http.Request) {
-		if !beginUpdate(w) {
+		finishUpdate, ok := beginUpdate(w)
+		if !ok {
 			return
 		}
-		defer updateOpMu.Unlock()
+		defer finishUpdate()
 
 		execPath, err := resolveExecutablePathFn()
 		if err != nil {
@@ -380,6 +384,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		sysenv.RestoreSELinuxContext(execPath)
 		restartPending = deps.RequestHotRestart != nil
+		finishUpdate()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                   true,
 			"restored_version":     bakVer,
@@ -398,10 +403,11 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Post("/api/system/update/agents", func(w http.ResponseWriter, r *http.Request) {
-		if !beginUpdate(w) {
+		finishUpdate, ok := beginUpdate(w)
+		if !ok {
 			return
 		}
-		defer updateOpMu.Unlock()
+		defer finishUpdate()
 
 		ctx := r.Context()
 		var downloadURL, shaHex string
@@ -535,6 +541,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": res.OK, "error": res.Error, "output": json.RawMessage(res.Output)})
 				}
 			}
+			finishUpdate()
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":      true,
 				"results": results,
@@ -568,6 +575,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": res.OK, "error": res.Error, "output": json.RawMessage(res.Output)})
 			}
 		}
+		finishUpdate()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"results": results,
