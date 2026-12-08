@@ -78,20 +78,15 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 		}
 		nodeMult = node.TrafficMultiplier
 
-		// 1. Idempotency & monotonicity guard against stale/duplicate/replayed reports.
-		var state AgentReportState
-		err := tx.First(&state, "node_id = ?", report.NodeID).Error
+		// 1. Idempotency & monotonicity guard per (node_id, xray_boot_id) against stale/duplicate/replayed reports.
+		var state AgentReportBootState
+		err := tx.Where("node_id = ? AND xray_boot_id = ?", report.NodeID, report.XrayBootID).
+			Take(&state).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
+			return fmt.Errorf("读取 Agent 计费水位: %w", err)
 		}
-		if err == nil {
-			if state.LastBatchID == report.BatchID {
-				result.Duplicate = true
-			} else if state.XrayBootID == report.XrayBootID && report.Seq <= state.LastSeq {
-				// Older/out-of-order frame from the same Xray boot instance: ignore safely.
-				result.Duplicate = true
-			}
-		}
+		result.Duplicate = err == nil &&
+			(state.LastBatchID == report.BatchID || report.Seq <= state.LastSeq)
 
 		if !result.Duplicate {
 			mult := node.TrafficMultiplier
@@ -153,11 +148,12 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 					uids = append(uids, uid)
 				}
 				var urows []User
-				if err := tx.Preload("Plan").Where("id IN ?", uids).Find(&urows).Error; err == nil {
-					for i := range urows {
-						userPlanMap[urows[i].ID] = urows[i].Plan
-						wasBlocked[urows[i].ID] = urows[i].IsBlockedAt(now)
-					}
+				if err := tx.Preload("Plan").Where("id IN ?", uids).Find(&urows).Error; err != nil {
+					return fmt.Errorf("读取计费用户和套餐: %w", err)
+				}
+				for i := range urows {
+					userPlanMap[urows[i].ID] = urows[i].Plan
+					wasBlocked[urows[i].ID] = urows[i].IsBlockedAt(now)
 				}
 			}
 			type nodeOverrideItem struct {
@@ -168,7 +164,13 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 			}
 			planOverrides := make(map[uint]nodeOverridesDoc)
 
+			type trafficDailyKey struct {
+				userID    uint
+				inboundID uint
+			}
 			userBilledTotals := make(map[uint]int64, len(report.UserDeltas))
+			trafficRows := make([]TrafficDaily, 0, len(report.UserDeltas))
+			trafficRowIdx := make(map[trafficDailyKey]int, len(report.UserDeltas))
 			for _, d := range report.UserDeltas {
 				up := maxInt64(0, d.UpBytes)
 				down := maxInt64(0, d.DownBytes)
@@ -204,15 +206,28 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				billed := int64(math.Round(float64(baseBytes) * effMult))
 				userBilledTotals[d.UserID] += billed
 
-				td := TrafficDaily{
-					StatDate:     statDate,
-					UserID:       d.UserID,
-					NodeID:       report.NodeID,
-					InboundID:    d.InboundID,
-					RawUpBytes:   up,
-					RawDownBytes: down,
-					BilledBytes:  billed,
+				key := trafficDailyKey{userID: d.UserID, inboundID: d.InboundID}
+				if idx, exists := trafficRowIdx[key]; exists {
+					trafficRows[idx].RawUpBytes += up
+					trafficRows[idx].RawDownBytes += down
+					trafficRows[idx].BilledBytes += billed
+				} else {
+					trafficRowIdx[key] = len(trafficRows)
+					trafficRows = append(trafficRows, TrafficDaily{
+						StatDate:     statDate,
+						UserID:       d.UserID,
+						NodeID:       report.NodeID,
+						InboundID:    d.InboundID,
+						RawUpBytes:   up,
+						RawDownBytes: down,
+						BilledBytes:  billed,
+					})
 				}
+			}
+
+			// Bounded 100-row batch upsert for TrafficDaily (unique per stat_date, user_id, node_id, inbound_id).
+			if len(trafficRows) > 0 {
+				const trafficWriteBatchSize = 100
 				if err := tx.Clauses(clause.OnConflict{
 					Columns: []clause.Column{
 						{Name: "stat_date"},
@@ -221,12 +236,12 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 						{Name: "inbound_id"},
 					},
 					DoUpdates: clause.Assignments(map[string]any{
-						"raw_up_bytes":   gorm.Expr("raw_up_bytes + ?", up),
-						"raw_down_bytes": gorm.Expr("raw_down_bytes + ?", down),
-						"billed_bytes":   gorm.Expr("billed_bytes + ?", billed),
+						"raw_up_bytes":   gorm.Expr("raw_up_bytes + excluded.raw_up_bytes"),
+						"raw_down_bytes": gorm.Expr("raw_down_bytes + excluded.raw_down_bytes"),
+						"billed_bytes":   gorm.Expr("billed_bytes + excluded.billed_bytes"),
 					}),
-				}).Create(&td).Error; err != nil {
-					return fmt.Errorf("upsert traffic_daily: %w", err)
+				}).CreateInBatches(&trafficRows, trafficWriteBatchSize).Error; err != nil {
+					return fmt.Errorf("批量写入流量日明细: %w", err)
 				}
 			}
 
@@ -241,16 +256,19 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				}
 			}
 
-			// 4. Persist watermark inside the same transaction so restarts cannot double-count.
-			watermark := AgentReportState{
+			// 4. Persist per-(node_id, xray_boot_id) watermark inside the same transaction so restarts/replays cannot double-count.
+			watermark := AgentReportBootState{
 				NodeID:      report.NodeID,
 				XrayBootID:  report.XrayBootID,
 				LastSeq:     report.Seq,
 				LastBatchID: report.BatchID,
 				UpdatedAt:   now.UTC(),
 			}
-			if err := tx.Save(&watermark).Error; err != nil {
-				return fmt.Errorf("save agent_report_state: %w", err)
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "node_id"}, {Name: "xray_boot_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"last_seq", "last_batch_id", "updated_at"}),
+			}).Create(&watermark).Error; err != nil {
+				return fmt.Errorf("保存 Agent 计费水位: %w", err)
 			}
 		}
 

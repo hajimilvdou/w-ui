@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -44,10 +44,14 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
   const [subTab, setSubTab] = useState<SubTab>('dashboard')
   const [range, setRange] = useState<RangeOpt>('month')
   const [loading, setLoading] = useState(false)
-  const [dash, setDash] = useState<any>(() => readSwrCache(analyticsURL('dashboard', 'month')) ?? null)
-  const [usersData, setUsersData] = useState<any>(() => readSwrCache(analyticsURL('users', 'month')) ?? null)
-  const [nodesData, setNodesData] = useState<any>(() => readSwrCache(analyticsURL('nodes', 'month')) ?? null)
-  const [serversData, setServersData] = useState<any>(() => readSwrCache(analyticsURL('servers', 'month')) ?? null)
+  const url = analyticsURL(subTab, range)
+  const [result, setResult] = useState<{ url: string; data: any } | null>(null)
+  const [failedURL, setFailedURL] = useState<string | null>(null)
+  const data = result?.url === url ? result.data : readSwrCache(url) ?? null
+  const dash = subTab === 'dashboard' ? data : null
+  const usersData = subTab === 'users' ? data : null
+  const nodesData = subTab === 'nodes' ? data : null
+  const serversData = subTab === 'servers' ? data : null
   const [onlyOnline, setOnlyOnline] = useState(false)
   const [donutMode, setDonutMode] = useState<'composition' | 'servers'>('composition')
   const [planDonutMode, setPlanDonutMode] = useState<'auto' | 'bytes' | 'users'>('auto')
@@ -55,7 +59,6 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
   const [ipCert, setIpCert] = useState<SubIPCertStatus | null>(null)
   const [ipCertModalOpen, setIpCertModalOpen] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
-  const reqSeqRef = useRef(0)
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -99,44 +102,40 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
     }
   }, [ipCert?.status])
 
-  const load = async (tab = subTab, rng = range, silent = false) => {
-    const url = analyticsURL(tab, rng)
-    const cached = readSwrCache(url)
-    if (cached !== undefined) {
-      if (tab === 'dashboard') setDash(cached)
-      else if (tab === 'users') setUsersData(cached)
-      else if (tab === 'nodes') setNodesData(cached)
-      else setServersData(cached)
-    }
-
+  const load = useCallback(async (targetURL: string, silent = false) => {
+    if (silent && abortRef.current) return
     abortRef.current?.abort()
     const ctrl = new AbortController()
     abortRef.current = ctrl
-    const seq = ++reqSeqRef.current
-    if (!silent) setLoading(true)
+    if (!silent) {
+      setLoading(true)
+      setFailedURL(null)
+    }
     try {
-      const res = await fetchSwr(url, { signal: ctrl.signal })
-      if (seq === reqSeqRef.current && mountedRef.current) {
-        if (tab === 'dashboard') setDash(res)
-        else if (tab === 'users') setUsersData(res)
-        else if (tab === 'nodes') setNodesData(res)
-        else setServersData(res)
+      const payload = await fetchSwr(targetURL, { signal: ctrl.signal })
+      if (abortRef.current === ctrl && mountedRef.current && !ctrl.signal.aborted) {
+        setResult({ url: targetURL, data: payload })
+        setFailedURL(null)
       }
-    } catch (err: any) {
-      if (err?.name === 'AbortError' || !mountedRef.current) return
+    } catch (err) {
+      if (abortRef.current !== ctrl || ctrl.signal.aborted || !mountedRef.current) return
+      setFailedURL(targetURL)
       if (!silent) {
-        notify(err.message || '加载流量统计失败', 'err')
+        notify(err instanceof Error ? err.message : '加载流量统计失败', 'err')
       }
     } finally {
-      if (seq === reqSeqRef.current && mountedRef.current && !silent) setLoading(false)
+      if (abortRef.current === ctrl) {
+        abortRef.current = null
+        if (mountedRef.current) setLoading(false)
+      }
     }
-  }
+  }, [notify])
 
   useEffect(() => {
-    load(subTab, range, false)
+    void load(url)
     const onTick = () => {
       if (document.visibilityState === 'visible') {
-        load(subTab, range, true)
+        void load(url, true)
       }
     }
     const timer = window.setInterval(onTick, 15000)
@@ -145,8 +144,9 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onTick)
       abortRef.current?.abort()
+      abortRef.current = null
     }
-  }, [subTab, range])
+  }, [url, load])
 
   const subTabs: { id: SubTab; label: string }[] = [
     { id: 'dashboard', label: '仪表盘' },
@@ -154,12 +154,6 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
     { id: 'nodes', label: '节点' },
     { id: 'servers', label: '服务器' },
   ]
-
-  const currentTabReady =
-    (subTab === 'dashboard' && Boolean(dash)) ||
-    (subTab === 'users' && Boolean(usersData)) ||
-    (subTab === 'nodes' && Boolean(nodesData)) ||
-    (subTab === 'servers' && Boolean(serversData))
 
   return (
     <div className="space-y-4">
@@ -223,7 +217,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           )}
           <button
             onClick={() => {
-              load(subTab, range)
+              void load(url)
               loadIpCertStatus()
             }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full m-card text-xs font-medium hover:opacity-80 cursor-pointer"
@@ -243,7 +237,9 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
         notify={notify}
       />
 
-      {!currentTabReady && <DashboardSkeleton />}
+      {!data && (failedURL === url
+        ? <div className="m-card m-muted p-4 text-xs" role="status">加载流量统计失败，请点击刷新重试。</div>
+        : <DashboardSkeleton />)}
 
       {/* ==================== TAB 1: DASHBOARD ==================== */}
       {subTab === 'dashboard' && dash && (

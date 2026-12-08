@@ -147,7 +147,7 @@ func (d *SubIPHTTPSDemux) matchTrustedRedirectIP(r *http.Request) (net.IP, int, 
 	if d == nil || r == nil || !d.hasValidCert() {
 		return nil, 0, false
 	}
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if RequestIsHTTPS(r) {
 		return nil, 0, false
 	}
 	p := r.URL.Path

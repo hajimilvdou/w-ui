@@ -426,7 +426,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			}
 
 			scheme := "https"
-			if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			if !gateway.RequestIsHTTPS(r) {
 				scheme = "http"
 			}
 			downloadURL = fmt.Sprintf("%s://%s/ws/agent/update-bin?token=%s", scheme, r.Host, tok)

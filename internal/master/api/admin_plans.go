@@ -66,14 +66,15 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		if p.NodeOverridesJSON == "" {
 			p.NodeOverridesJSON = "{}"
 		}
-		if err := st.DB().WithContext(r.Context()).Create(&p).Error; err != nil {
+		var overrides map[string]any
+		if !wantReset {
+			overrides = map[string]any{"monthly_reset_enabled": false}
+		}
+		if err := createWithOverrides(st.DB().WithContext(r.Context()), &p, overrides); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if !wantReset {
-			_ = st.DB().WithContext(r.Context()).Model(&p).Update("monthly_reset_enabled", false).Error
-			p.MonthlyResetEnabled = false
-		}
+		p.MonthlyResetEnabled = wantReset
 		auditAdmin(r, st, "plan.create", p.Name, fmt.Sprintf("创建套餐 id=%d", p.ID))
 		writeJSON(w, http.StatusCreated, p)
 	})
@@ -145,14 +146,15 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		if tpl.CustomRulesJSON == "" {
 			tpl.CustomRulesJSON = "[]"
 		}
-		if err := st.DB().WithContext(r.Context()).Create(&tpl).Error; err != nil {
+		var overrides map[string]any
+		if !wantVisible {
+			overrides = map[string]any{"user_visible": false}
+		}
+		if err := createWithOverrides(st.DB().WithContext(r.Context()), &tpl, overrides); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if !wantVisible {
-			_ = st.DB().WithContext(r.Context()).Model(&tpl).Update("user_visible", false).Error
-			tpl.UserVisible = false
-		}
+		tpl.UserVisible = wantVisible
 		writeJSON(w, http.StatusCreated, tpl)
 	})
 	pr.Put("/api/templates/{id}", func(w http.ResponseWriter, r *http.Request) {

@@ -664,7 +664,7 @@ func ResolveSubscriptionOrigin(
 	subIPMgr *SubIPCertManager,
 	r *http.Request,
 ) string {
-	reqHTTPS := r != nil && (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
+	reqHTTPS := gateway.RequestIsHTTPS(r)
 	if reqHTTPS && r.Host != "" {
 		hostOnly := extractHostNoPort(r.Host)
 		if hostOnly != "" && net.ParseIP(hostOnly) == nil && !strings.EqualFold(hostOnly, "localhost") {

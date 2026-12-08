@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -278,26 +279,21 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			InstallTokenHash:  protocol.HashToken(installTok),
 		}
 		wantHasIPv4 := node.HasIPv4
-		if err := st.DB().WithContext(r.Context()).Create(&node).Error; err != nil {
+		overrides := map[string]any{}
+		if !pubVis {
+			overrides["public_visible"] = false
+		}
+		if !wantHasIPv4 {
+			overrides["has_ipv4"] = false
+		}
+		if trafficMult == 0 {
+			overrides["traffic_multiplier"] = float64(0)
+		}
+		if err := createWithOverrides(st.DB().WithContext(r.Context()), &node, overrides); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		zeroOverrides := map[string]any{}
-		if !pubVis {
-			zeroOverrides["public_visible"] = false
-			node.PublicVisible = false
-		}
-		if !wantHasIPv4 {
-			zeroOverrides["has_ipv4"] = false
-			node.HasIPv4 = false
-		}
-		if trafficMult == 0 {
-			zeroOverrides["traffic_multiplier"] = 0.0
-			node.TrafficMultiplier = 0.0
-		}
-		if len(zeroOverrides) > 0 {
-			_ = st.DB().WithContext(r.Context()).Model(&node).Updates(zeroOverrides).Error
-		}
+		node.PublicVisible, node.HasIPv4, node.TrafficMultiplier = pubVis, wantHasIPv4, trafficMult
 		if h != nil {
 			go h.BroadcastProbeRefresh(context.Background())
 		}
@@ -400,7 +396,14 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		_ = st.DB().WithContext(r.Context()).Where("node_id = ?", id).Delete(&store.AgentReportState{}).Error
 		_ = st.DB().WithContext(r.Context()).Where("node_id = ?", id).Delete(&store.NodeMetricsHistory{}).Error
 		_ = st.DB().WithContext(r.Context()).Where("node_id = ?", id).Delete(&store.NodeLatencyLog{}).Error
-		_ = st.DB().WithContext(r.Context()).Delete(&store.Node{}, id).Error
+		if err := st.DB().WithContext(r.Context()).Delete(&store.Node{}, id).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "删除服务器失败")
+			return
+		}
+		if err := st.DB().WithContext(r.Context()).
+			Where("node_id = ?", id).Delete(&store.AgentReportBootState{}).Error; err != nil {
+			log.Printf("[nodes] 清理服务器 %d 计费水位: %v", id, err)
+		}
 		if h != nil {
 			h.RemoveNode(id)
 			synced := map[uint]bool{id: true}

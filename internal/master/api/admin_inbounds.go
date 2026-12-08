@@ -96,14 +96,15 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			inb.SettingsJSON = "{}"
 		}
 		hub.EnsureInboundAutoTLS(&inb, false)
-		if err := st.DB().WithContext(r.Context()).Create(&inb).Error; err != nil {
+		var overrides map[string]any
+		if !wantEnabled {
+			overrides = map[string]any{"enabled": false}
+		}
+		if err := createWithOverrides(st.DB().WithContext(r.Context()), &inb, overrides); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if !wantEnabled {
-			_ = st.DB().WithContext(r.Context()).Model(&inb).Update("enabled", false).Error
-			inb.Enabled = false
-		}
+		inb.Enabled = wantEnabled
 		bumpNodeVersionAndSync(r.Context(), st, h, inb.NodeID)
 		auditAdmin(r, st, "inbound.create", inb.Name, fmt.Sprintf("创建节点 id=%d proto=%s port=%d node_id=%d", inb.ID, inb.Protocol, inb.ListenPort, inb.NodeID))
 		writeJSON(w, http.StatusCreated, inb)
@@ -248,14 +249,15 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "unsupported chain_type: "+ch.ChainType)
 			return
 		}
-		if err := st.DB().WithContext(r.Context()).Create(&ch).Error; err != nil {
+		var overrides map[string]any
+		if !wantEnabled {
+			overrides = map[string]any{"enabled": false}
+		}
+		if err := createWithOverrides(st.DB().WithContext(r.Context()), &ch, overrides); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if !wantEnabled {
-			_ = st.DB().WithContext(r.Context()).Model(&ch).Update("enabled", false).Error
-			ch.Enabled = false
-		}
+		ch.Enabled = wantEnabled
 		bumpNodeVersionAndSync(r.Context(), st, h, ch.TransitNodeID)
 		if ch.LandingNodeID > 0 && ch.LandingNodeID != ch.TransitNodeID {
 			bumpNodeVersionAndSync(r.Context(), st, h, ch.LandingNodeID)

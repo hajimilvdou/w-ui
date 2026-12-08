@@ -474,6 +474,11 @@ func (e *Engine) SetBlockedUsers(blockedKeys []string) {
 	e.enforcer.SetBlockedUUIDs(blockedKeys)
 }
 
+// IsUserBlocked reports whether key is currently in the authoritative blocked_clients set.
+func (e *Engine) IsUserBlocked(key string) bool {
+	return e.enforcer.IsBlockedUUID(key)
+}
+
 // UpdateQuotaRemaining refreshes per-user remaining byte thresholds from Master TrafficAck.
 func (e *Engine) UpdateQuotaRemaining(rem map[uint]int64) {
 	e.enforcer.UpdateQuotaRemaining(rem)

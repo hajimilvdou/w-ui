@@ -248,31 +248,27 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 		}
 	}
 
-	anyReset := false
-	if len(toRenew) > 0 || len(toResetIDs) > 0 {
-		if err := s.store.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			for _, item := range toRenew {
-				exp := item.nextExp
-				if err := tx.Model(&store.User{}).Where("id = ?", item.id).Updates(map[string]any{
-					"expire_at":          &exp,
-					"traffic_used_bytes": 0,
-				}).Error; err != nil {
-					return err
-				}
+	marker := map[string]string{"scheduler_last_reset_date": today}
+	err := s.store.UpdateWithSettings(ctx, marker, func(tx *gorm.DB) error {
+		for _, item := range toRenew {
+			exp := item.nextExp
+			if err := tx.Model(&store.User{}).Where("id = ?", item.id).Updates(map[string]any{
+				"expire_at":          &exp,
+				"traffic_used_bytes": 0,
+			}).Error; err != nil {
+				return err
 			}
-			if len(toResetIDs) > 0 {
-				if err := tx.Model(&store.User{}).Where("id IN ?", toResetIDs).Update("traffic_used_bytes", 0).Error; err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err == nil {
-			anyReset = true
 		}
+		if len(toResetIDs) > 0 {
+			return tx.Model(&store.User{}).Where("id IN ?", toResetIDs).Update("traffic_used_bytes", 0).Error
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("[scheduler] %s 配额重置失败: %v", today, err)
+		return
 	}
-
-	_ = s.store.SetSetting(ctx, "scheduler_last_reset_date", today)
-	if anyReset && s.hub != nil {
+	if s.hub != nil && (len(toRenew) > 0 || len(toResetIDs) > 0) {
 		s.hub.BroadcastConfigSync(ctx)
 	}
 }

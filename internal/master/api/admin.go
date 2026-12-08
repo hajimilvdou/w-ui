@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"gorm.io/gorm"
 
 	"w-ui/internal/agent/checker"
 	"w-ui/internal/master/alert"
@@ -227,9 +228,23 @@ func userToPolicy(u *store.User) protocol.UserPolicy {
 	}
 }
 
+// createWithOverrides commits explicit zero-value overrides inside the same transaction as Create
+// so concurrent readers never observe temporary GORM non-zero defaults.
+func createWithOverrides(db *gorm.DB, model any, overrides map[string]any) error {
+	if len(overrides) == 0 {
+		return db.Create(model).Error
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(model).Error; err != nil {
+			return err
+		}
+		return tx.Model(model).Updates(overrides).Error
+	})
+}
+
 func buildAgentInstallCommand(r *http.Request, installToken string, monitorOnly bool) string {
 	wsScheme, httpScheme := "wss", "https"
-	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if !gateway.RequestIsHTTPS(r) {
 		wsScheme, httpScheme = "ws", "http"
 	}
 	wsEndpoint := fmt.Sprintf("%s://%s/ws/agent", wsScheme, r.Host)
@@ -242,7 +257,7 @@ func buildAgentInstallCommand(r *http.Request, installToken string, monitorOnly 
 
 func buildAgentDockerCommand(r *http.Request, installToken string, monitorOnly bool) string {
 	wsScheme := "wss"
-	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if !gateway.RequestIsHTTPS(r) {
 		wsScheme = "ws"
 	}
 	wsEndpoint := fmt.Sprintf("%s://%s/ws/agent", wsScheme, r.Host)

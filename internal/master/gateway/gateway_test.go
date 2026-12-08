@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -103,23 +104,57 @@ func TestGatewayHSTSAndFeaturelessSilent404(t *testing.T) {
 		AdminStatic: okHandler("ADMIN"),
 	})
 
-	// 1. HTTPS request receives HSTS + X-Frame-Options + nosniff + no-referrer.
+	// 1. Native TLS request receives HSTS + X-Frame-Options + nosniff + no-referrer.
 	rHTTPS := httptest.NewRequest(http.MethodGet, "https://panel.example.com/w-secret/", nil)
 	rHTTPS.Host = "panel.example.com"
-	rHTTPS.Header.Set("X-Forwarded-Proto", "https")
 	rrHTTPS := httptest.NewRecorder()
 	gw.ServeHTTP(rrHTTPS, rHTTPS)
 	if rrHTTPS.Code != 200 {
 		t.Fatalf("expected 200, got %d", rrHTTPS.Code)
 	}
 	if got := rrHTTPS.Header().Get("Strict-Transport-Security"); got == "" {
-		t.Fatal("expected HSTS header on HTTPS request")
+		t.Fatal("expected HSTS header on native TLS request")
 	}
 	if got := rrHTTPS.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
 		t.Fatalf("expected X-Frame-Options=SAMEORIGIN, got %q", got)
 	}
 
-	// 2. Plaintext HTTP request must NOT receive HSTS.
+	// 2. Plaintext HTTP request with spoofed X-Forwarded-Proto from untrusted peer must NOT receive HSTS.
+	rSpoof := httptest.NewRequest(http.MethodGet, "http://panel.example.com/w-secret/", nil)
+	rSpoof.Host = "panel.example.com"
+	rSpoof.RemoteAddr = "203.0.113.99:54321"
+	rSpoof.Header.Set("X-Forwarded-Proto", "https")
+	rrSpoof := httptest.NewRecorder()
+	gw.ServeHTTP(rrSpoof, rSpoof)
+	if got := rrSpoof.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("expected no HSTS on spoofed X-Forwarded-Proto, got %q", got)
+	}
+
+	// 3. Trusted reverse proxy peer with single X-Forwarded-Proto: https receives HSTS; duplicate header rejected.
+	trustedPeers := map[netip.Addr]struct{}{netip.MustParseAddr("10.0.0.5"): {}}
+	wrapped := WithTrustedHTTPSProxies(gw, trustedPeers)
+	rTrusted := httptest.NewRequest(http.MethodGet, "http://panel.example.com/w-secret/", nil)
+	rTrusted.Host = "panel.example.com"
+	rTrusted.RemoteAddr = "10.0.0.5:41234"
+	rTrusted.Header.Set("X-Forwarded-Proto", "https")
+	rrTrusted := httptest.NewRecorder()
+	wrapped.ServeHTTP(rrTrusted, rTrusted)
+	if got := rrTrusted.Header().Get("Strict-Transport-Security"); got == "" {
+		t.Fatal("expected HSTS header when arriving via registered trusted HTTPS proxy")
+	}
+
+	rMulti := httptest.NewRequest(http.MethodGet, "http://panel.example.com/w-secret/", nil)
+	rMulti.Host = "panel.example.com"
+	rMulti.RemoteAddr = "10.0.0.5:41235"
+	rMulti.Header.Add("X-Forwarded-Proto", "https")
+	rMulti.Header.Add("X-Forwarded-Proto", "http")
+	rrMulti := httptest.NewRecorder()
+	wrapped.ServeHTTP(rrMulti, rMulti)
+	if got := rrMulti.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("expected no HSTS on ambiguous multi-value X-Forwarded-Proto, got %q", got)
+	}
+
+	// 4. Plaintext HTTP request must NOT receive HSTS.
 	rHTTP := httptest.NewRequest(http.MethodGet, "http://status.example.com/", nil)
 	rHTTP.Host = "status.example.com"
 	rrHTTP := httptest.NewRecorder()
@@ -128,10 +163,9 @@ func TestGatewayHSTSAndFeaturelessSilent404(t *testing.T) {
 		t.Fatalf("expected no HSTS on plaintext HTTP, got %q", got)
 	}
 
-	// 3. Silent404 on unknown panel route must strip all headers (zero fingerprint).
+	// 5. Silent404 on unknown panel route must strip all headers (zero fingerprint).
 	r404 := httptest.NewRequest(http.MethodGet, "https://panel.example.com/nonexistent", nil)
 	r404.Host = "panel.example.com"
-	r404.Header.Set("X-Forwarded-Proto", "https")
 	rr404 := httptest.NewRecorder()
 	gw.ServeHTTP(rr404, r404)
 	if rr404.Code != 404 {

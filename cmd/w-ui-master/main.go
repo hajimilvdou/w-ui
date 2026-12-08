@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -47,6 +48,7 @@ func main() {
 	standalone := flag.Bool("standalone", false, "enable single-machine all-in-one mode (Mode C: Master + local embedded Xray Agent)")
 	telemetrySec := flag.Int("telemetry-sec", 2, "standalone local agent telemetry interval in seconds")
 	billingSec := flag.Int("billing-sec", 30, "standalone local agent billing report interval in seconds")
+	trustedHTTPSProxyList := flag.String("trusted-https-proxies", "", "comma-separated direct HTTPS reverse proxy peer IPs")
 	setProbe := flag.String("set-probe", "", "one-shot: set optional public probe module 'on' or 'off' in SQLite and exit")
 	purgeProbe := flag.Bool("purge-probe", false, "one-shot: disable probe module and purge all probe latency/metrics history & custom skins, then exit")
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -55,6 +57,17 @@ func main() {
 	if *showVersion {
 		fmt.Printf("w-ui-master %s (%s)\n", version.Version, version.BuildTime)
 		return
+	}
+
+	trustedHTTPSProxies := make(map[netip.Addr]struct{})
+	if raw := strings.TrimSpace(*trustedHTTPSProxyList); raw != "" {
+		for _, item := range strings.Split(raw, ",") {
+			addr, err := netip.ParseAddr(strings.TrimSpace(item))
+			if err != nil {
+				log.Fatalf("无效的 HTTPS 反代 IP %q: %v", item, err)
+			}
+			trustedHTTPSProxies[addr.Unmap()] = struct{}{}
+		}
 	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -224,11 +237,14 @@ func main() {
 	go alertEng.Run(ctx)
 
 	httpSrv := &http.Server{
-		Handler: subIPDemux.WrapHTTPWithRedirect(gw, func(r *http.Request) bool {
-			// When sub_force_https is enabled, let SubHandler hard-reject plaintext /s/* with Silent404 instead of redirecting.
-			return strings.HasPrefix(r.URL.Path, "/s/") &&
-				strings.EqualFold(st.GetSetting(r.Context(), store.SettingSubForceHTTPS, "false"), "true")
-		}),
+		Handler: gateway.WithTrustedHTTPSProxies(
+			subIPDemux.WrapHTTPWithRedirect(gw, func(r *http.Request) bool {
+				// When sub_force_https is enabled, let SubHandler hard-reject plaintext /s/* with Silent404 instead of redirecting.
+				return strings.HasPrefix(r.URL.Path, "/s/") &&
+					strings.EqualFold(st.GetSetting(r.Context(), store.SettingSubForceHTTPS, "false"), "true")
+			}),
+			trustedHTTPSProxies,
+		),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

@@ -86,10 +86,11 @@ const (
 
 // Store wraps the pure-Go SQLite WAL database with separated writer (1 conn) and concurrent read-only pools.
 type Store struct {
-	dbMu   sync.RWMutex
-	db     *gorm.DB
-	readDB *gorm.DB
-	dbPath string
+	restoreMu sync.Mutex
+	dbMu      sync.RWMutex
+	db        *gorm.DB
+	readDB    *gorm.DB
+	dbPath    string
 
 	settingsMu     sync.RWMutex
 	settingsCache  map[string]string
@@ -352,75 +353,129 @@ func copyFileStreaming(srcPath, dstPath string, perm os.FileMode) error {
 	return dst.Close()
 }
 
-// RestoreFromFile validates uploadedPath, creates an automatic pre-restore backup snapshot,
-// atomically replaces the active SQLite database file, reopens pools, migrates schema, and refreshes caches.
+// prepareRestoreCandidate migrates the staged SQLite candidate in isolation, checkpoints WAL,
+// and loads its settings map before touching the active database handles.
+func prepareRestoreCandidate(ctx context.Context, path string) (map[string]string, error) {
+	staged, err := Open(path)
+	if err != nil {
+		return nil, err
+	}
+	var rows []SystemSetting
+	prepareErr := staged.ReadDB().WithContext(ctx).Find(&rows).Error
+	if prepareErr == nil {
+		var busy, pages, flushed int
+		prepareErr = staged.DB().WithContext(ctx).
+			Raw("PRAGMA wal_checkpoint(TRUNCATE)").
+			Row().Scan(&busy, &pages, &flushed)
+		if prepareErr == nil && busy != 0 {
+			prepareErr = errors.New("暂存数据库 WAL 未完成检查点")
+		}
+	}
+	if err := errors.Join(prepareErr, staged.Close()); err != nil {
+		return nil, err
+	}
+	settings := make(map[string]string, len(rows))
+	for _, row := range rows {
+		settings[row.Key] = row.Value
+	}
+	return settings, nil
+}
+
+// RestoreFromFile validates uploadedPath, stages and migrates the candidate DB in an isolated temp
+// directory on the same filesystem, snapshots the checkpointed active DB, and atomically swaps handles.
 func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir string) (string, error) {
 	if s.dbPath == ":memory:" {
 		return "", errors.New("in-memory database cannot be restored from file")
 	}
+	s.restoreMu.Lock()
+	defer s.restoreMu.Unlock()
+
 	if err := ValidateBackupFile(ctx, uploadedPath); err != nil {
 		return "", err
 	}
 	if backupDir == "" {
 		backupDir = filepath.Join(filepath.Dir(s.dbPath), "backups")
 	}
-	preBackup := filepath.Join(backupDir, fmt.Sprintf("pre-restore-%s.db", time.Now().UTC().Format("20060102-150405")))
-	if err := s.BackupTo(ctx, preBackup); err != nil {
-		return "", fmt.Errorf("恢复前自动快照失败: %w", err)
-	}
 
-	// Stream copy uploaded file into a sibling staging path on the same filesystem for atomic rename
-	// (avoids loading large SQLite backups completely into heap RAM on 1C1G VPS).
-	stagedPath := s.dbPath + ".restoring"
+	// Stage, migrate, and WAL-checkpoint the candidate database before closing the active store.
+	stageDir, err := os.MkdirTemp(filepath.Dir(s.dbPath), ".wui-restore-")
+	if err != nil {
+		return "", fmt.Errorf("建立恢复暂存目录: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stageDir) }()
+	stagedPath := filepath.Join(stageDir, "candidate.db")
 	if err := copyFileStreaming(uploadedPath, stagedPath, 0o600); err != nil {
-		return preBackup, fmt.Errorf("写入暂存数据库失败: %w", err)
+		return "", fmt.Errorf("写入候选库: %w", err)
+	}
+	fresh, err := prepareRestoreCandidate(ctx, stagedPath)
+	if err != nil {
+		return "", fmt.Errorf("准备候选库失败: %w", err)
 	}
 
+	suffix := strings.TrimPrefix(filepath.Base(stageDir), ".wui-restore-")
+	backupPath := filepath.Join(backupDir, fmt.Sprintf("pre-restore-%s-%s.db",
+		time.Now().UTC().Format("20060102-150405"), suffix))
+	if err := os.MkdirAll(backupDir, 0o750); err != nil {
+		return "", fmt.Errorf("建立恢复前快照目录: %w", err)
+	}
+
+	// Atomically close active DB, snapshot it, swap candidate in, and reopen handles.
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
-
-	_ = s.closeLocked()
-	_ = os.Remove(s.dbPath + "-wal")
-	_ = os.Remove(s.dbPath + "-shm")
-
-	if err := os.Rename(stagedPath, s.dbPath); err != nil {
-		_ = os.Remove(stagedPath)
-		// Roll back by reopening original file
-		if wdb, rdb, oerr := openSQLiteHandles(s.dbPath); oerr == nil {
-			s.db = wdb
-			s.readDB = rdb
+	var preBackup string
+	reopen := func(cause error) (string, error) {
+		writeDB, readDB, err := openSQLiteHandles(s.dbPath)
+		if err != nil {
+			return preBackup, errors.Join(cause, fmt.Errorf("重新打开活动库: %w", err))
 		}
-		return preBackup, fmt.Errorf("替换数据库文件失败: %w", err)
+		s.db, s.readDB = writeDB, readDB
+		return preBackup, cause
 	}
-
-	wdb, rdb, err := openSQLiteHandles(s.dbPath)
+	if err := s.closeLocked(); err != nil {
+		return reopen(fmt.Errorf("关闭活动库失败: %w", err))
+	}
+	for _, walSuffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(s.dbPath + walSuffix); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return reopen(fmt.Errorf("检查活动库 %s: %w", walSuffix, err))
+			}
+			return reopen(fmt.Errorf("活动库仍有 %s 文件，请结束其他连接后重试", walSuffix))
+		}
+	}
+	backupTemp := backupPath + ".tmp"
+	defer func() { _ = os.Remove(backupTemp) }()
+	if err := copyFileStreaming(s.dbPath, backupTemp, 0o600); err != nil {
+		return reopen(fmt.Errorf("生成恢复前快照: %w", err))
+	}
+	if err := os.Rename(backupTemp, backupPath); err != nil {
+		return reopen(fmt.Errorf("提交恢复前快照: %w", err))
+	}
+	preBackup = backupPath
+	if err := os.Rename(stagedPath, s.dbPath); err != nil {
+		return reopen(fmt.Errorf("替换数据库文件: %w", err))
+	}
+	writeDB, readDB, err := openSQLiteHandles(s.dbPath)
 	if err != nil {
-		// Roll back to pre-restore snapshot!
-		if cerr := copyFileStreaming(preBackup, s.dbPath, 0o600); cerr == nil {
-			if rwdb, rrdb, oerr := openSQLiteHandles(s.dbPath); oerr == nil {
-				s.db = rwdb
-				s.readDB = rrdb
+		cause := fmt.Errorf("打开候选库失败: %w", err)
+		rollbackPath := filepath.Join(stageDir, "rollback.db")
+		if copyErr := copyFileStreaming(preBackup, rollbackPath, 0o600); copyErr != nil {
+			return preBackup, errors.Join(cause, fmt.Errorf("准备回滚文件: %w", copyErr))
+		}
+		for _, walSuffix := range []string{"-wal", "-shm"} {
+			if rmErr := os.Remove(s.dbPath + walSuffix); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return preBackup, errors.Join(cause, fmt.Errorf("清理候选库 %s: %w", walSuffix, rmErr))
 			}
 		}
-		return preBackup, fmt.Errorf("重新加载备份数据库失败（已自动回滚到恢复前快照）: %w", err)
-	}
-	s.db = wdb
-	s.readDB = rdb
-
-	if err := s.migrateAndSeedLocked(); err != nil {
-		return preBackup, fmt.Errorf("数据库架构迁移失败: %w", err)
-	}
-	var rows []SystemSetting
-	if err := s.db.Find(&rows).Error; err == nil {
-		fresh := make(map[string]string, len(rows))
-		for _, r := range rows {
-			fresh[r.Key] = r.Value
+		if swapErr := os.Rename(rollbackPath, s.dbPath); swapErr != nil {
+			return preBackup, errors.Join(cause, fmt.Errorf("还原恢复前快照: %w", swapErr))
 		}
-		s.settingsMu.Lock()
-		s.settingsCache = fresh
-		s.settingsLoaded = true
-		s.settingsMu.Unlock()
+		return reopen(cause)
 	}
+	s.db, s.readDB = writeDB, readDB
+	s.settingsMu.Lock()
+	s.settingsCache = fresh
+	s.settingsLoaded = true
+	s.settingsMu.Unlock()
 	return preBackup, nil
 }
 
@@ -460,8 +515,13 @@ func (s *Store) GetSetting(ctx context.Context, key, fallback string) string {
 
 // SetSetting upserts a SystemSetting key-value pair and updates the in-memory cache atomically.
 func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	if s.db == nil {
+		return errors.New("active database unavailable")
+	}
 	row := SystemSetting{Key: key, Value: value, UpdatedAt: time.Now().UTC()}
-	if err := s.DB().WithContext(ctx).Save(&row).Error; err != nil {
+	if err := s.db.WithContext(ctx).Save(&row).Error; err != nil {
 		return err
 	}
 	s.settingsMu.Lock()
@@ -473,13 +533,29 @@ func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 // SetSettings atomically upserts multiple SystemSetting pairs in a single SQLite transaction
 // and refreshes the in-memory cache once committed.
 func (s *Store) SetSettings(ctx context.Context, kv map[string]string) error {
-	if len(kv) == 0 {
+	return s.UpdateWithSettings(ctx, kv, nil)
+}
+
+// UpdateWithSettings commits an optional business DB mutation together with SystemSetting updates
+// inside one SQLite transaction and refreshes the settings cache under dbMu.RLock once committed.
+func (s *Store) UpdateWithSettings(ctx context.Context, kv map[string]string, update func(*gorm.DB) error) error {
+	if len(kv) == 0 && update == nil {
 		return nil
 	}
+	s.dbMu.RLock()
+	defer s.dbMu.RUnlock()
+	if s.db == nil {
+		return errors.New("active database unavailable")
+	}
 	now := time.Now().UTC()
-	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		for k, v := range kv {
-			row := SystemSetting{Key: k, Value: v, UpdatedAt: now}
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if update != nil {
+			if err := update(tx); err != nil {
+				return err
+			}
+		}
+		for key, value := range kv {
+			row := SystemSetting{Key: key, Value: value, UpdatedAt: now}
 			if err := tx.Save(&row).Error; err != nil {
 				return err
 			}
@@ -490,8 +566,8 @@ func (s *Store) SetSettings(ctx context.Context, kv map[string]string) error {
 		return err
 	}
 	s.settingsMu.Lock()
-	for k, v := range kv {
-		s.settingsCache[k] = v
+	for key, value := range kv {
+		s.settingsCache[key] = value
 	}
 	s.settingsMu.Unlock()
 	return nil
@@ -564,6 +640,7 @@ func (s *Store) migrateAndSeedLocked() error {
 		&TrafficDaily{},
 		&NodeTrafficDaily{},
 		&AgentReportState{},
+		&AgentReportBootState{},
 		&ProbeTarget{},
 		&NodeLatencyLog{},
 		&NodeMetricsHistory{},
@@ -574,6 +651,16 @@ func (s *Store) migrateAndSeedLocked() error {
 	}
 	if err := s.db.AutoMigrate(models...); err != nil {
 		return fmt.Errorf("auto-migrate schema: %w", err)
+	}
+	if err := s.db.Exec(`
+		INSERT OR IGNORE INTO agent_report_boot_states
+		    (node_id, xray_boot_id, last_seq, last_batch_id, updated_at)
+		SELECT legacy.node_id, legacy.xray_boot_id, legacy.last_seq, legacy.last_batch_id, legacy.updated_at
+		FROM agent_report_states AS legacy
+		JOIN nodes ON nodes.id = legacy.node_id
+		WHERE legacy.xray_boot_id <> '' AND legacy.last_seq > 0
+	`).Error; err != nil {
+		return fmt.Errorf("迁移 Agent 计费水位: %w", err)
 	}
 
 	// Clean up superseded non-covering latency indexes replaced by covering composite indexes.

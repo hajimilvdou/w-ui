@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 )
@@ -773,7 +774,7 @@ func (h *Hub) HandleProbeAuth(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   gateway.RequestIsHTTPS(r),
 		MaxAge:   7 * 86400,
 	})
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

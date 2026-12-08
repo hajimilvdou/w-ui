@@ -226,3 +226,119 @@ func TestConcurrentIngestAndHotBackup(t *testing.T) {
 		t.Fatalf("expected non-empty backup file, err=%v", err)
 	}
 }
+
+func TestCrossBootReplayDedupAndBatchedTrafficUpsert(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	plan := Plan{Name: "BatchPlan", TrafficLimitBytes: 0, TrafficCalcMode: "both"}
+	if err := st.DB().Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	node := Node{Name: "batch-node", TrafficMultiplier: 1.5, PublicVisible: true}
+	if err := st.DB().Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	user := User{Username: "u1", PasswordHash: "x", UUID: "uuid-batch-1", SubToken: "tok-batch-1", PlanID: plan.ID, Enabled: true}
+	if err := st.DB().Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cross-boot replay test (B03): boot-A seq 1 -> boot-B seq 1 -> replay boot-A seq 1 must be duplicate!
+	rA := protocol.TrafficReportPayload{
+		NodeID: node.ID, XrayBootID: "boot-A", Seq: 1, BatchID: "batch-A-1", StatDate: "2026-12-07",
+		NICDeltaBytes: 1000, ProxyBytes: 1000,
+		UserDeltas: []protocol.UserTrafficDelta{{UserID: user.ID, InboundID: 1, UpBytes: 400, DownBytes: 600}},
+	}
+	rB := protocol.TrafficReportPayload{
+		NodeID: node.ID, XrayBootID: "boot-B", Seq: 1, BatchID: "batch-B-1", StatDate: "2026-12-07",
+		NICDeltaBytes: 2000, ProxyBytes: 2000,
+		UserDeltas: []protocol.UserTrafficDelta{{UserID: user.ID, InboundID: 1, UpBytes: 1000, DownBytes: 1000}},
+	}
+	if res, err := st.IngestTrafficReport(ctx, rA, now); err != nil || res.Duplicate {
+		t.Fatalf("boot-A ingest failed: res=%+v err=%v", res, err)
+	}
+	if res, err := st.IngestTrafficReport(ctx, rB, now); err != nil || res.Duplicate {
+		t.Fatalf("boot-B ingest failed: res=%+v err=%v", res, err)
+	}
+	if res, err := st.IngestTrafficReport(ctx, rA, now); err != nil || !res.Duplicate {
+		t.Fatalf("expected boot-A replay after boot-B to be duplicate, got res=%+v err=%v", res, err)
+	}
+	rAStale := rA
+	rAStale.BatchID = "batch-A-stale-new-id"
+	if res, err := st.IngestTrafficReport(ctx, rAStale, now); err != nil || !res.Duplicate {
+		t.Fatalf("expected boot-A seq<=LastSeq after boot-B to be duplicate, got res=%+v err=%v", res, err)
+	}
+
+	var u User
+	st.DB().First(&u, user.ID)
+	// Expected billed: 1000*1.5 + 2000*1.5 = 4500.
+	if u.TrafficUsedBytes != 4500 {
+		t.Fatalf("expected 4500 billed bytes after cross-boot replay, got %d", u.TrafficUsedBytes)
+	}
+
+	// 2. O02: >100 deltas across 100-row batch boundary + duplicate (user_id, inbound_id) keys with fractional rounding.
+	deltas := make([]protocol.UserTrafficDelta, 0, 135)
+	var expectedBilled int64
+	// 125 distinct inbound IDs (crosses 100-row boundary)
+	for i := uint(10); i < 135; i++ {
+		deltas = append(deltas, protocol.UserTrafficDelta{
+			UserID: user.ID, InboundID: i, UpBytes: 1, DownBytes: 0, // round(1 * 1.5) = 2 each
+		})
+		expectedBilled += 2
+	}
+	// Plus 10 duplicate entries for InboundID=10 (each round(1 * 1.5) = 2 => +20 billed, +10 raw_up)
+	for i := 0; i < 10; i++ {
+		deltas = append(deltas, protocol.UserTrafficDelta{
+			UserID: user.ID, InboundID: 10, UpBytes: 1, DownBytes: 0,
+		})
+		expectedBilled += 2
+	}
+	rBig := protocol.TrafficReportPayload{
+		NodeID: node.ID, XrayBootID: "boot-C", Seq: 1, BatchID: "batch-C-big", StatDate: "2026-12-07",
+		NICDeltaBytes: 135, ProxyBytes: 135, UserDeltas: deltas,
+	}
+	if res, err := st.IngestTrafficReport(ctx, rBig, now); err != nil || res.Duplicate {
+		t.Fatalf("big batch ingest failed: res=%+v err=%v", res, err)
+	}
+	st.DB().First(&u, user.ID)
+	if u.TrafficUsedBytes != 4500+expectedBilled {
+		t.Fatalf("expected %d billed bytes after 135-delta batch, got %d", 4500+expectedBilled, u.TrafficUsedBytes)
+	}
+	var td10 TrafficDaily
+	if err := st.DB().Where("stat_date = ? AND user_id = ? AND node_id = ? AND inbound_id = ?", "2026-12-07", user.ID, node.ID, 10).First(&td10).Error; err != nil {
+		t.Fatalf("load merged TrafficDaily inbound 10: %v", err)
+	}
+	if td10.RawUpBytes != 11 || td10.BilledBytes != 22 {
+		t.Fatalf("expected merged inbound 10 raw_up=11 billed=22, got %+v", td10)
+	}
+
+	// 3. Plan/user lookup failure inside transaction must roll back all writes (B03).
+	// Drop plans table temporarily in a dedicated temp store to simulate query error.
+	errSt := openTestStore(t)
+	errPlan := Plan{Name: "P", TrafficLimitBytes: 0}
+	errSt.DB().Create(&errPlan)
+	errNode := Node{Name: "N", TrafficMultiplier: 1.0}
+	errSt.DB().Create(&errNode)
+	errUser := User{Username: "uerr", PasswordHash: "x", UUID: "uuid-err", SubToken: "tok-err", PlanID: errPlan.ID, Enabled: true}
+	errSt.DB().Create(&errUser)
+	if err := errSt.DB().Exec("PRAGMA foreign_keys = OFF; DROP TABLE plans; PRAGMA foreign_keys = ON;").Error; err != nil {
+		t.Fatal(err)
+	}
+	_, err := errSt.IngestTrafficReport(ctx, protocol.TrafficReportPayload{
+		NodeID: errNode.ID, XrayBootID: "boot-err", Seq: 1, BatchID: "batch-err-1", StatDate: "2026-12-07",
+		NICDeltaBytes: 500, ProxyBytes: 500,
+		UserDeltas: []protocol.UserTrafficDelta{{UserID: errUser.ID, InboundID: 1, UpBytes: 500}},
+	}, now)
+	if err == nil {
+		t.Fatal("expected IngestTrafficReport error when plans table query fails")
+	}
+	var ndCnt, bootCnt int64
+	errSt.DB().Model(&NodeTrafficDaily{}).Count(&ndCnt)
+	errSt.DB().Model(&AgentReportBootState{}).Count(&bootCnt)
+	if ndCnt != 0 || bootCnt != 0 {
+		t.Fatalf("expected full rollback on plan lookup failure, got ndCnt=%d bootCnt=%d", ndCnt, bootCnt)
+	}
+}
+

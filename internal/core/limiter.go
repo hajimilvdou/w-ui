@@ -462,6 +462,14 @@ func (e *PolicyEnforcer) SetBlockedUUIDs(blockedUUIDs []string) {
 	}
 }
 
+// IsBlockedUUID reports whether uuid is currently in the authoritative fallback blocklist.
+func (e *PolicyEnforcer) IsBlockedUUID(uuid string) bool {
+	e.mu.RLock()
+	_, blocked := e.blockedUUIDs[uuid]
+	e.mu.RUnlock()
+	return blocked
+}
+
 // AcquireSession validates user policy (blocklist, max connections, 60s online IP sliding window)
 // and registers a SessionHandle whose onClose callback is invoked immediately if the user is kicked.
 func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientAddr string, isChain bool, onClose func()) (*SessionHandle, error) {

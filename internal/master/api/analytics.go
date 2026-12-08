@@ -474,24 +474,7 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 		dau30 = append(dau30, map[string]any{"date": dt, "count": len(dauSets[dt])})
 	}
 
-	liveMap, _ := a.hub.LiveSummarySnapshot(false)
-	liveByUser := map[uint]struct {
-		up, down   int64
-		conns, ips int
-	}{}
-	for _, st := range liveMap {
-		if !st.Online {
-			continue
-		}
-		for uid, us := range st.UserSpeeds {
-			cur := liveByUser[uid]
-			cur.up += us.UpBps
-			cur.down += us.DownBps
-			cur.conns += us.ActiveConns
-			cur.ips += us.OnlineIPs
-			liveByUser[uid] = cur
-		}
-	}
+	liveByUser := a.hub.LiveUserTotals()
 
 	buckets := map[string]int{"0-20%": 0, "20-50%": 0, "50-80%": 0, "80-100%": 0, "超额": 0, "不限流量": 0}
 	planCounts := map[string]int{}
@@ -547,11 +530,11 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 			"down_bytes":    userDown[u.ID],
 			"used_bytes":    u.TrafficUsedBytes,
 			"limit_bytes":   limit,
-			"live_up_bps":   lv.up,
-			"live_down_bps": lv.down,
-			"conns":         lv.conns,
-			"online_ips":    lv.ips,
-			"online":        lv.conns > 0,
+			"live_up_bps":   lv.UpBps,
+			"live_down_bps": lv.DownBps,
+			"conns":         lv.ActiveConns,
+			"online_ips":    lv.OnlineIPs,
+			"online":        lv.ActiveConns > 0,
 			"expire_at":     u.ExpireAt,
 			"enabled":       u.Enabled,
 		})

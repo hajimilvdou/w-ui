@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -424,25 +425,141 @@ func TestSubForceHTTPSRejectsPlaintextHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Plaintext HTTP must return featureless 404.
+	// Plaintext HTTP must return featureless 404 even with a spoofed X-Forwarded-Proto header.
 	rPlain := httptest.NewRequest(http.MethodGet, "http://panel.example.com/s/"+user.SubToken+"?t=clash", nil)
+	rPlain.RemoteAddr = "203.0.113.55:44321"
+	rPlain.Header.Set("X-Forwarded-Proto", "https")
 	rrPlain := httptest.NewRecorder()
 	subH.ServeHTTP(rrPlain, rPlain)
 	if rrPlain.Code != http.StatusNotFound || rrPlain.Body.Len() != 0 {
-		t.Fatalf("expected empty 404 on plaintext HTTP when sub_force_https=true, got %d %q", rrPlain.Code, rrPlain.Body.String())
+		t.Fatalf("expected empty 404 on spoofed plaintext HTTP when sub_force_https=true, got %d %q", rrPlain.Code, rrPlain.Body.String())
 	}
 
-	// HTTPS request succeeds with hardened Clash output.
+	// Plaintext HTTP via explicitly registered trusted HTTPS proxy succeeds.
+	trustedSubH := gateway.WithTrustedHTTPSProxies(subH, map[netip.Addr]struct{}{netip.MustParseAddr("10.0.0.9"): {}})
+	rProxy := httptest.NewRequest(http.MethodGet, "http://panel.example.com/s/"+user.SubToken+"?t=clash", nil)
+	rProxy.RemoteAddr = "10.0.0.9:51234"
+	rProxy.Header.Set("X-Forwarded-Proto", "https")
+	rrProxy := httptest.NewRecorder()
+	trustedSubH.ServeHTTP(rrProxy, rProxy)
+	if rrProxy.Code != http.StatusOK {
+		t.Fatalf("expected 200 via trusted HTTPS proxy, got %d %q", rrProxy.Code, rrProxy.Body.String())
+	}
+
+	// Native TLS request succeeds with hardened Clash output.
 	rTLS := httptest.NewRequest(http.MethodGet, "https://panel.example.com/s/"+user.SubToken+"?t=clash", nil)
-	rTLS.Header.Set("X-Forwarded-Proto", "https")
 	rrTLS := httptest.NewRecorder()
 	subH.ServeHTTP(rrTLS, rTLS)
 	if rrTLS.Code != http.StatusOK {
-		t.Fatalf("expected 200 on HTTPS request, got %d %q", rrTLS.Code, rrTLS.Body.String())
+		t.Fatalf("expected 200 on native TLS request, got %d %q", rrTLS.Code, rrTLS.Body.String())
 	}
 	body := rrTLS.Body.String()
 	if !strings.Contains(body, "respect-rules: true") || !strings.Contains(body, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT") {
 		t.Fatalf("expected hardened anti-leak Clash subscription on HTTPS, got:\n%s", body)
 	}
 }
+
+func TestCreateExplicitZeroOverridesAtomic(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := store.Open(filepath.Join(tmpDir, "zero_overrides.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	h := hub.NewHub(st)
+	authSvc, _ := api.NewAuthService(st)
+	gw := gateway.NewGateway(&gateway.DomainConfig{AdminPath: "/w-admin", UserPath: "/u-box"}, gateway.Handlers{})
+	adminSrv := httptest.NewServer(api.NewAdminRouter(api.AdminDeps{
+		Store: st, Hub: h, Auth: authSvc, Gateway: gw, DataDir: tmpDir,
+	}))
+	defer adminSrv.Close()
+
+	resp, err := http.Post(adminSrv.URL+"/api/auth/setup", "application/json", strings.NewReader(`{"username":"admin","password":"Password123!"}`))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("admin setup failed: %v", err)
+	}
+	adminCookies := resp.Cookies()
+	_ = resp.Body.Close()
+
+	postJSON := func(path string, payload map[string]any) (int, string) {
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, adminSrv.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		for _, ck := range adminCookies {
+			req.AddCookie(ck)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(res.Body)
+		return res.StatusCode, buf.String()
+	}
+
+	// 1. Hidden IPv6-only node with has_ipv4=false and traffic_multiplier=0 must persist exact zeros in DB.
+	zeroMult := 0.0
+	code, rawNode := postJSON("/api/nodes", map[string]any{
+		"name":               "hidden-zero-node",
+		"public_ipv6":        "2001:db8::1",
+		"public_visible":     false,
+		"traffic_multiplier": zeroMult,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /api/nodes failed: %d %s", code, rawNode)
+	}
+	var nodeResp struct {
+		Node store.Node `json:"node"`
+	}
+	_ = json.Unmarshal([]byte(rawNode), &nodeResp)
+	var dbNode store.Node
+	if err := st.ReadDB().First(&dbNode, nodeResp.Node.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if dbNode.PublicVisible || dbNode.HasIPv4 || dbNode.TrafficMultiplier != 0 {
+		t.Fatalf("expected hidden/no-v4/0x node in DB, got pub=%v v4=%v mult=%v", dbNode.PublicVisible, dbNode.HasIPv4, dbNode.TrafficMultiplier)
+	}
+
+	// 2. Disabled inbound must persist enabled=false.
+	code, rawInb := postJSON("/api/inbounds", map[string]any{
+		"NodeID":     dbNode.ID,
+		"Name":       "disabled-vless",
+		"Protocol":   "vless",
+		"ListenPort": 14430,
+		"Enabled":    false,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /api/inbounds failed: %d %s", code, rawInb)
+	}
+	var inbResp store.Inbound
+	_ = json.Unmarshal([]byte(rawInb), &inbResp)
+	var dbInb store.Inbound
+	if err := st.ReadDB().First(&dbInb, inbResp.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if dbInb.Enabled {
+		t.Fatal("expected created inbound enabled=false in DB")
+	}
+
+	// 3. Hidden template must persist user_visible=false.
+	code, rawTpl := postJSON("/api/templates", map[string]any{
+		"Name":        "hidden-tpl",
+		"UserVisible": false,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /api/templates failed: %d %s", code, rawTpl)
+	}
+	var tplResp store.SubTemplate
+	_ = json.Unmarshal([]byte(rawTpl), &tplResp)
+	var dbTpl store.SubTemplate
+	if err := st.ReadDB().First(&dbTpl, tplResp.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if dbTpl.UserVisible {
+		t.Fatal("expected created template user_visible=false in DB")
+	}
+}
+
 

@@ -40,7 +40,7 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isHTTPS := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	isHTTPS := gateway.RequestIsHTTPS(r)
 	if strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubForceHTTPS, "false"), "true") && !isHTTPS {
 		gateway.Silent404(w)
 		return

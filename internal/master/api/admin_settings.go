@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -403,6 +404,11 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		clientIP := ClientIP(r)
 		preBackupPath, err := st.RestoreFromFile(r.Context(), uploadPath, backupDir)
 		if err != nil {
+			if st.DB() == nil {
+				log.Printf("[restore] active database unavailable; backup=%q: %v", preBackupPath, err)
+				writeErr(w, http.StatusInternalServerError, "活动数据库暂不可用，请检查恢复前快照和服务日志")
+				return
+			}
 			st.RecordAudit(r.Context(), actor, "admin", "backup.restore", header.Filename, err.Error(), clientIP, "fail")
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

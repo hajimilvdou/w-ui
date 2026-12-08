@@ -74,3 +74,119 @@ func TestWALReadPoolAuditAndLiveRestore(t *testing.T) {
 		t.Fatalf("prune audit logs: %v", err)
 	}
 }
+
+func TestRestoreFailurePreservesActiveDBAndConcurrentRestores(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "active.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open active store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+
+	if err := st.DB().Create(&Node{Name: "live-node", PublicVisible: true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(ctx, SettingProbeSiteTitle, "LiveTitle"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Build a candidate backup that passes ValidateBackupFile (valid SQLite + core tables)
+	//    but fails schema migration (a VIEW named agent_report_boot_states blocks INSERT).
+	badCandPath := filepath.Join(dir, "bad_migration.db")
+	badSt, err := Open(badCandPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := badSt.DB().Exec("DROP TABLE agent_report_boot_states").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := badSt.DB().Exec("CREATE VIEW agent_report_boot_states AS SELECT 1 AS node_id").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := badSt.DB().Create(&Node{Name: "bad-cand-node", PublicVisible: true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := badSt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.RestoreFromFile(ctx, badCandPath, filepath.Join(dir, "backups")); err == nil {
+		t.Fatal("expected RestoreFromFile to fail when candidate migration fails")
+	}
+
+	// Active DB and settings cache must still be intact and queryable!
+	var nodes []Node
+	if err := st.ReadDB().Find(&nodes).Error; err != nil {
+		t.Fatalf("active ReadDB broken after failed restore: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].Name != "live-node" {
+		t.Fatalf("expected live-node preserved after failed restore, got %+v", nodes)
+	}
+	if got := st.GetSetting(ctx, SettingProbeSiteTitle, ""); got != "LiveTitle" {
+		t.Fatalf("expected LiveTitle preserved in settings cache, got %q", got)
+	}
+
+	// 2. Build a legacy backup (has legacy agent_report_states, missing agent_report_boot_states).
+	legacyPath := filepath.Join(dir, "legacy.db")
+	legSt, err := Open(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legNode := Node{Name: "legacy-node", PublicVisible: true}
+	if err := legSt.DB().Create(&legNode).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := legSt.DB().Create(&AgentReportState{
+		NodeID:      legNode.ID,
+		XrayBootID:  "legacy-boot-1",
+		LastSeq:     7,
+		LastBatchID: "legacy-batch-7",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := legSt.DB().Exec("DROP TABLE agent_report_boot_states").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := legSt.SetSetting(ctx, SettingProbeSiteTitle, "LegacyRestored"); err != nil {
+		t.Fatal(err)
+	}
+	if err := legSt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Fire two concurrent restores within the same second; both must succeed with distinct snapshots.
+	backupDir := filepath.Join(dir, "backups")
+	type res struct {
+		backup string
+		err    error
+	}
+	ch := make(chan res, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			p, e := st.RestoreFromFile(ctx, legacyPath, backupDir)
+			ch <- res{backup: p, err: e}
+		}()
+	}
+	r1, r2 := <-ch, <-ch
+	if r1.err != nil || r2.err != nil {
+		t.Fatalf("concurrent restores failed: r1=%v r2=%v", r1.err, r2.err)
+	}
+	if r1.backup == "" || r2.backup == "" || r1.backup == r2.backup {
+		t.Fatalf("expected two distinct pre-restore snapshots, got %q and %q", r1.backup, r2.backup)
+	}
+	if got := st.GetSetting(ctx, SettingProbeSiteTitle, ""); got != "LegacyRestored" {
+		t.Fatalf("expected refreshed setting LegacyRestored, got %q", got)
+	}
+
+	// Verify migrated AgentReportBootState is readable via ReadDB immediately after restore.
+	var boot AgentReportBootState
+	if err := st.ReadDB().Where("node_id = ? AND xray_boot_id = ?", legNode.ID, "legacy-boot-1").Take(&boot).Error; err != nil {
+		t.Fatalf("expected migrated AgentReportBootState in restored DB: %v", err)
+	}
+	if boot.LastSeq != 7 || boot.LastBatchID != "legacy-batch-7" {
+		t.Fatalf("unexpected migrated watermark: %+v", boot)
+	}
+}
+

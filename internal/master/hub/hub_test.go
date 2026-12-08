@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -384,5 +385,80 @@ func TestProbeTargetSyncBadgeSummaryAndManifest(t *testing.T) {
 		t.Fatalf("manifest response invalid or leaked brand: code=%d body=%s", manRec.Code, manRec.Body.String())
 	}
 }
+
+func TestConcurrentAgentRegistrationConsumesTokenOnce(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "reg_race.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	tok := "single-use-race-token-12345"
+	node := store.Node{
+		Name:             "race-node",
+		PublicVisible:    true,
+		InstallTokenHash: protocol.HashToken(tok),
+	}
+	if err := st.DB().Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	h := hub.NewHub(st)
+	const workers = 16
+	start := make(chan struct{})
+	type outcome struct {
+		code   int
+		secret string
+	}
+	results := make(chan outcome, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			body := fmt.Sprintf(`{"install_token":%q,"has_ipv4":true}`, tok)
+			req := httptest.NewRequest(http.MethodPost, "/ws/agent/register", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeAgentHTTP(rec, req)
+			var resp protocol.RegisterResponse
+			if rec.Code == http.StatusOK {
+				_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+			}
+			results <- outcome{code: rec.Code, secret: resp.NodeSecret}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	okCount := 0
+	var winningSecret string
+	for r := range results {
+		switch r.code {
+		case http.StatusOK:
+			okCount++
+			winningSecret = r.secret
+		case http.StatusNotFound:
+		default:
+			t.Fatalf("unexpected HTTP status during concurrent register: %d", r.code)
+		}
+	}
+	if okCount != 1 {
+		t.Fatalf("expected exactly 1 winning registration, got %d", okCount)
+	}
+	var reloaded store.Node
+	if err := st.ReadDB().First(&reloaded, node.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.InstallTokenHash != "" {
+		t.Fatalf("expected install_token_hash cleared, got %q", reloaded.InstallTokenHash)
+	}
+	if reloaded.Secret != winningSecret || winningSecret == "" {
+		t.Fatalf("DB secret mismatch with winning response: db=%q resp=%q", reloaded.Secret, winningSecret)
+	}
+}
+
 
 

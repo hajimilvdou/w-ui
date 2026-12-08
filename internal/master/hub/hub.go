@@ -192,8 +192,15 @@ func (h *Hub) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 	if cc := normalizeCountryCode(req.CountryCode); cc != "" && (strings.TrimSpace(node.RegionCode) == "" || strings.EqualFold(strings.TrimSpace(node.RegionCode), "AUTO")) {
 		updates["region_code"] = cc
 	}
-	if err := h.store.DB().WithContext(r.Context()).Model(&store.Node{}).Where("id = ?", node.ID).Updates(updates).Error; err != nil {
+	result := h.store.DB().WithContext(r.Context()).Model(&store.Node{}).
+		Where("id = ? AND install_token_hash = ?", node.ID, tokenHash).
+		Updates(updates)
+	if result.Error != nil {
 		http.Error(w, "persist node credentials failed", http.StatusInternalServerError)
+		return
+	}
+	if result.RowsAffected == 0 {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 
@@ -1065,6 +1072,29 @@ func (h *Hub) LiveSummarySnapshot(includeGlobalSpeed bool) (map[uint]*NodeLiveSt
 		gbuf = append([]LiveSpeedPoint(nil), h.globalSpeedBuf...)
 	}
 	return out, gbuf
+}
+
+// LiveUserTotals aggregates per-user live speeds, active connections, and reported online IPs
+// across all currently online nodes in a single read-locked pass without copying node maps.
+func (h *Hub) LiveUserTotals() map[uint]protocol.UserLiveSpeed {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	totals := make(map[uint]protocol.UserLiveSpeed)
+	for _, node := range h.liveStates {
+		if !node.Online {
+			continue
+		}
+		for userID, speed := range node.UserSpeeds {
+			total := totals[userID]
+			total.UserID = userID
+			total.UpBps += speed.UpBps
+			total.DownBps += speed.DownBps
+			total.ActiveConns += speed.ActiveConns
+			total.OnlineIPs += speed.OnlineIPs
+			totals[userID] = total
+		}
+	}
+	return totals
 }
 
 // IsNodeOnline reports whether an Agent currently maintains an active WSS session.

@@ -185,7 +185,7 @@ func setSecurityHeaders(w http.ResponseWriter, r *http.Request, host string) {
 	hdr.Set("X-Content-Type-Options", "nosniff")
 	hdr.Set("Referrer-Policy", "no-referrer")
 	hdr.Set("X-Frame-Options", "SAMEORIGIN")
-	if (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) && !isIPLiteralHost(host) {
+	if RequestIsHTTPS(r) && !isIPLiteralHost(host) {
 		hdr.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
 }

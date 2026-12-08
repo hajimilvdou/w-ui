@@ -16,6 +16,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 
+	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 )
@@ -178,7 +179,7 @@ func (a *AuthService) SetSessionCookie(w http.ResponseWriter, r *http.Request, n
 		Path:     zonePath,
 		MaxAge:   maxAge,
 		HttpOnly: true,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   gateway.RequestIsHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 }

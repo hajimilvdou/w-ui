@@ -90,6 +90,7 @@ type Runner struct {
 	selfUpdating    atomic.Bool
 	urgentBillingCh chan struct{}
 	billingMu       sync.Mutex
+	billingRetry    *protocol.TrafficReportPayload
 }
 
 // NewRunner wires all Agent subsystems together.
@@ -387,10 +388,8 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 		return wsjson.Write(wc, conn, env)
 	}
 
-	// Flush any offline pending traffic batches immediately after reconnecting!
-	r.flushPendingTraffic(sendEnv)
-
 	// Background telemetry (every TelemetrySec) + carrier probe (every 30s) + billing (every BillingSec).
+	// Initial pending queue drain happens inside billingLoop once the read loop is active to receive ACKs.
 	go r.telemetryLoop(sessCtx, creds.NodeID, sendEnv)
 	go r.billingLoop(sessCtx, creds.NodeID, sendEnv)
 
@@ -527,11 +526,11 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 
 	case protocol.MsgTrafficAck:
 		var ack protocol.TrafficAckPayload
-		if err := json.Unmarshal(env.Payload, &ack); err != nil {
+		if err := json.Unmarshal(env.Payload, &ack); err != nil || !ack.OK {
 			return
 		}
-		if ack.OK {
-			_ = r.snapStore.AckTrafficBatch(ack.BatchID)
+		if err := r.snapStore.AckTrafficBatch(ack.BatchID); err != nil {
+			log.Printf("[agent] 确认计费批次 %s 失败: %v", ack.BatchID, err)
 		}
 		// Authoritative fallback blocklist + remaining quota threshold refresh.
 		r.engine.SetBlockedUsers(ack.BlockedClients)
@@ -1096,7 +1095,7 @@ func (r *Runner) telemetryLoop(ctx context.Context, nodeID uint, send func(*prot
 	}
 }
 
-func (r *Runner) snapshotBillingToQueue(nodeID uint) bool {
+func (r *Runner) snapshotBillingToQueue(nodeID uint) {
 	r.billingMu.Lock()
 	defer r.billingMu.Unlock()
 
@@ -1106,7 +1105,16 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) bool {
 		r.mu.RUnlock()
 	}
 	if nodeID == 0 {
-		return false
+		return
+	}
+
+	// Retry any previously unpersisted batch with the same BatchID/Seq before draining fresh counters.
+	if batch := r.billingRetry; batch != nil {
+		if err := r.snapStore.EnqueueTrafficBatch(*batch); err != nil {
+			log.Printf("[agent] 重试保存计费批次 %s: %v", batch.BatchID, err)
+			return
+		}
+		r.billingRetry = nil
 	}
 
 	bootID, deltas, proxyBytes, chainBytes := r.engine.SnapshotFullBilling()
@@ -1116,7 +1124,7 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) bool {
 	peak := r.peakSpeedBps.Swap(0)
 
 	if nicBytes == 0 && proxyBytes == 0 && chainBytes == 0 && len(deltas) == 0 {
-		return false
+		return
 	}
 	if bootID == "" {
 		// Unique per-process bootID ensures Master never drops post-restart traffic as duplicate seq.
@@ -1155,8 +1163,10 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) bool {
 		PeakSpeedBps:    peak,
 		UserDeltas:      userDeltas,
 	}
-	_ = r.snapStore.EnqueueTrafficBatch(batch)
-	return true
+	if err := r.snapStore.EnqueueTrafficBatch(batch); err != nil {
+		r.billingRetry = &batch
+		log.Printf("[agent] 保存计费批次 %s 失败，保留待重试: %v", batch.BatchID, err)
+	}
 }
 
 func (r *Runner) billingLoop(ctx context.Context, nodeID uint, send func(*protocol.Envelope) error) {
@@ -1166,6 +1176,12 @@ func (r *Runner) billingLoop(ctx context.Context, nodeID uint, send func(*protoc
 	}
 	ticker := time.NewTicker(time.Duration(curRepSec) * time.Second)
 	defer ticker.Stop()
+
+	flush := func() {
+		r.snapshotBillingToQueue(nodeID)
+		r.flushPendingTraffic(send)
+	}
+	flush()
 
 	var lastUrgent time.Time
 	for {
@@ -1177,17 +1193,13 @@ func (r *Runner) billingLoop(ctx context.Context, nodeID uint, send func(*protoc
 				continue
 			}
 			lastUrgent = time.Now()
-			if r.snapshotBillingToQueue(nodeID) {
-				r.flushPendingTraffic(send)
-			}
+			flush()
 		case <-ticker.C:
 			if nextSec := r.billingSec.Load(); nextSec >= 10 && nextSec != curRepSec {
 				curRepSec = nextSec
 				ticker.Reset(time.Duration(curRepSec) * time.Second)
 			}
-			if r.snapshotBillingToQueue(nodeID) {
-				r.flushPendingTraffic(send)
-			}
+			flush()
 		}
 	}
 }

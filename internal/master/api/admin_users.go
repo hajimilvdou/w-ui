@@ -23,25 +23,13 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Get("/api/users", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.User
 		_ = st.ReadDB().WithContext(r.Context()).Preload("Plan").Order("id asc").Find(&list).Error
-		liveMap, _ := h.LiveSummarySnapshot(false)
+		liveByUser := h.LiveUserTotals()
 		userPath := st.GetSetting(r.Context(), store.SettingUserPath, "")
 		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
 
 		out := make([]map[string]any, 0, len(list))
 		for _, u := range list {
-			var upBps, downBps int64
-			var conns, ips int
-			for _, lv := range liveMap {
-				if !lv.Online {
-					continue
-				}
-				if us, ok := lv.UserSpeeds[u.ID]; ok {
-					upBps += us.UpBps
-					downBps += us.DownBps
-					conns += us.ActiveConns
-					ips += us.OnlineIPs
-				}
-			}
+			live := liveByUser[u.ID]
 			out = append(out, map[string]any{
 				"id":                    u.ID,
 				"username":              u.Username,
@@ -62,10 +50,10 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				"enabled":               u.Enabled,
 				"sub_enabled":           u.SubEnabled,
 				"preferred_template_id": u.PreferredTemplateID,
-				"live_up_bps":           upBps,
-				"live_down_bps":         downBps,
-				"active_conns":          conns,
-				"online_ips":            ips,
+				"live_up_bps":           live.UpBps,
+				"live_down_bps":         live.DownBps,
+				"active_conns":          live.ActiveConns,
+				"online_ips":            live.OnlineIPs,
 			})
 		}
 		writeJSON(w, http.StatusOK, out)

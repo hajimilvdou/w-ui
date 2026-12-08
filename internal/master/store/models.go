@@ -263,14 +263,23 @@ type NodeTrafficDaily struct {
 	PeakSpeedBps    int64  `gorm:"not null;default:0"`
 }
 
-// AgentReportState persists each node's last processed traffic batch watermark so Master
-// restarts or out-of-order replays can never double-count user traffic.
+// AgentReportState persists each node's legacy last processed traffic batch watermark (kept for upgrade migration).
 type AgentReportState struct {
 	NodeID      uint      `gorm:"primaryKey"`
 	XrayBootID  string    `gorm:"size:64;not null"`
 	LastSeq     int64     `gorm:"not null;default:0"`
 	LastBatchID string    `gorm:"size:64;not null"`
 	UpdatedAt   time.Time `gorm:"autoUpdateTime"`
+}
+
+// AgentReportBootState retains the last ingested billing watermark per (node_id, xray_boot_id)
+// so replayed batches across multiple Xray restarts cannot double-bill traffic.
+type AgentReportBootState struct {
+	NodeID      uint      `gorm:"primaryKey;autoIncrement:false"`
+	XrayBootID  string    `gorm:"primaryKey;size:64"`
+	LastSeq     int64     `gorm:"not null"`
+	LastBatchID string    `gorm:"size:64;not null"`
+	UpdatedAt   time.Time
 }
 
 // ProbeTarget configures a multi-carrier latency target probed by every Agent.
