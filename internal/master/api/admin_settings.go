@@ -200,6 +200,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		delete(req, jwtSettingKey)
+		delete(req, store.SettingAdminSessionEpoch)
 		delete(req, store.SettingSubIPKeyPEM)
 		delete(req, store.SettingSubIPCertPEM)
 

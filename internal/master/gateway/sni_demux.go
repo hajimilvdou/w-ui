@@ -96,10 +96,12 @@ func (dummyAddr) String() string  { return "0.0.0.0:0" }
 // ChanListener adapts hand-off net.Conn streams from the Mode C 443 SNI demuxer into a standard net.Listener
 // consumed directly by Master's certmagic HTTPS server.
 type ChanListener struct {
-	addr   net.Addr
-	ch     chan net.Conn
-	closed chan struct{}
-	once   sync.Once
+	addr      net.Addr
+	ch        chan net.Conn
+	closed    chan struct{}
+	once      sync.Once
+	enqueueMu sync.Mutex
+	enqueueWG sync.WaitGroup
 }
 
 func NewChanListener(addr net.Addr) *ChanListener {
@@ -111,6 +113,18 @@ func NewChanListener(addr net.Addr) *ChanListener {
 }
 
 func (l *ChanListener) Enqueue(conn net.Conn) bool {
+	l.enqueueMu.Lock()
+	select {
+	case <-l.closed:
+		l.enqueueMu.Unlock()
+		_ = conn.Close()
+		return false
+	default:
+		l.enqueueWG.Add(1)
+	}
+	l.enqueueMu.Unlock()
+	defer l.enqueueWG.Done()
+
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	select {
@@ -130,13 +144,24 @@ func (l *ChanListener) Accept() (net.Conn, error) {
 	case <-l.closed:
 		return nil, net.ErrClosed
 	case conn := <-l.ch:
-		return conn, nil
+		select {
+		case <-l.closed:
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return nil, net.ErrClosed
+		default:
+			return conn, nil
+		}
 	}
 }
 
 func (l *ChanListener) Close() error {
 	l.once.Do(func() {
+		l.enqueueMu.Lock()
 		close(l.closed)
+		l.enqueueMu.Unlock()
+		l.enqueueWG.Wait()
 		for {
 			select {
 			case c := <-l.ch:

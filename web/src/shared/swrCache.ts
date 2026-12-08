@@ -9,20 +9,31 @@ const MAX_CACHE_ENTRIES = 200
 const cacheStore = new Map<string, CacheEntry>()
 const inflightRequests = new Map<string, Promise<any>>()
 
-let cacheEpoch = 0
-let globalClearEpoch = 0
-const prefixClearEpochs = new Map<string, number>()
+type CacheRead = { order: number; superseded?: 'write' | 'clear' }
+const activeReads = new Map<string, Set<CacheRead>>()
+let readOrder = 0
 
 function normalizeKey(url: string): string {
   return url.startsWith('./') || url.startsWith('/') ? url : `./${url}`
 }
 
-function isInvalidatedSince(key: string, startEpoch: number): boolean {
-  if (globalClearEpoch > startEpoch) return true
-  for (const [prefix, ep] of prefixClearEpochs) {
-    if (ep > startEpoch && key.startsWith(prefix)) return true
+function supersedeReads(key: string, reason: 'write' | 'clear', before = Infinity): void {
+  for (const read of activeReads.get(key) ?? []) {
+    if (read.order < before && read.superseded !== 'clear') {
+      read.superseded = reason
+    }
   }
-  return false
+}
+
+function putValue<T>(key: string, data: T): T {
+  cacheStore.delete(key)
+  cacheStore.set(key, { data, ts: Date.now() })
+  while (cacheStore.size > MAX_CACHE_ENTRIES) {
+    const oldest = cacheStore.keys().next().value
+    if (oldest === undefined) break
+    cacheStore.delete(oldest)
+  }
+  return data
 }
 
 /** Synchronously reads the last cached value for a GET endpoint (for zero-flash useState init). */
@@ -39,16 +50,9 @@ export function hasSwrCache(url: string): boolean {
 /** Writes fresh or optimistically updated data into the SWR memory cache with bounded size. */
 export function writeSwrCache<T>(url: string, data: T): T {
   const key = normalizeKey(url)
-  if (cacheStore.has(key)) {
-    cacheStore.delete(key)
-  }
-  cacheStore.set(key, { data, ts: Date.now() })
-  while (cacheStore.size > MAX_CACHE_ENTRIES) {
-    const oldest = cacheStore.keys().next().value
-    if (oldest === undefined) break
-    cacheStore.delete(oldest)
-  }
-  return data
+  supersedeReads(key, 'write')
+  inflightRequests.delete(key)
+  return putValue(key, data)
 }
 
 /**
@@ -66,15 +70,26 @@ export function fetchSwr<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
 
-  const startEpoch = ++cacheEpoch
+  const read: CacheRead = { order: ++readOrder }
+  const reads = activeReads.get(key) ?? new Set<CacheRead>()
+  reads.add(read)
+  activeReads.set(key, reads)
   const promise = apiFetch<T>(key, init)
-    .then((res) => {
-      if (!isInvalidatedSince(key, startEpoch)) {
-        writeSwrCache(key, res)
+    .then((data) => {
+      if (read.superseded === 'clear' || init?.signal?.aborted) {
+        throw new DOMException('读取已取消', 'AbortError')
       }
-      return res
+      if (read.superseded === 'write') {
+        const current = cacheStore.get(key)
+        if (current) return current.data as T
+        throw new DOMException('读取已被较新数据替代', 'AbortError')
+      }
+      supersedeReads(key, 'write', read.order)
+      return putValue(key, data)
     })
     .finally(() => {
+      reads.delete(read)
+      if (reads.size === 0) activeReads.delete(key)
       if (!hasCustomSignal && inflightRequests.get(key) === promise) {
         inflightRequests.delete(key)
       }
@@ -105,31 +120,13 @@ export function prefetchSwr(urls: string[], freshMs = 5000): void {
 
 /** Invalidates matching key prefixes, or clears the entire SWR cache when omitted. */
 export function clearSwrCache(prefixes?: string[]): void {
-  const ep = ++cacheEpoch
-  if (!prefixes || prefixes.length === 0) {
-    globalClearEpoch = ep
-    prefixClearEpochs.clear()
-    cacheStore.clear()
-    inflightRequests.clear()
-    return
-  }
-  const normPrefixes = prefixes.map(normalizeKey)
-  for (const p of normPrefixes) {
-    prefixClearEpochs.set(p, ep)
-  }
-  if (prefixClearEpochs.size > 64) {
-    const oldest = prefixClearEpochs.keys().next().value
-    if (oldest !== undefined) prefixClearEpochs.delete(oldest)
-  }
-  for (const key of Array.from(cacheStore.keys())) {
-    if (normPrefixes.some((p) => key.startsWith(p))) {
-      cacheStore.delete(key)
-    }
-  }
-  for (const key of Array.from(inflightRequests.keys())) {
-    if (normPrefixes.some((p) => key.startsWith(p))) {
-      inflightRequests.delete(key)
-    }
+  const matches = prefixes?.map(normalizeKey) ?? []
+  const keys = new Set([...cacheStore.keys(), ...inflightRequests.keys(), ...activeReads.keys()])
+  for (const key of keys) {
+    if (matches.length > 0 && !matches.some((prefix) => key.startsWith(prefix))) continue
+    supersedeReads(key, 'clear')
+    cacheStore.delete(key)
+    inflightRequests.delete(key)
   }
 }
 

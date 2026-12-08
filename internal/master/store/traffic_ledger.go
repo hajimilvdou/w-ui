@@ -283,34 +283,39 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 		if err := tx.Model(&Node{}).Where("id = ?", report.NodeID).Update("last_seen_at", &utcNow).Error; err != nil {
 			return fmt.Errorf("update node last_seen_at: %w", err)
 		}
+
+		// 6. Compute authoritative blocked_clients fallback list & per-user remaining quota thresholds
+		//    inside the write transaction so a policy read failure rolls back the ledger and watermark atomically.
+		var users []User
+		if err := tx.Select("id", "uuid", "username", "enabled", "expire_at",
+			"plan_id", "traffic_used_bytes", "traffic_limit_override").
+			Preload("Plan", func(plan *gorm.DB) *gorm.DB {
+				return plan.Select("id", "traffic_limit_bytes", "traffic_calc_mode")
+			}).Find(&users).Error; err != nil {
+			return fmt.Errorf("准备计费回执策略: %w", err)
+		}
+		blocked := make([]string, 0)
+		remaining := make(map[uint]int64)
+		for i := range users {
+			u := &users[i]
+			if u.IsBlockedAt(now) {
+				blocked = append(blocked, u.UUID)
+				if !result.Duplicate && billedByUser[u.ID] > 0 && !wasBlocked[u.ID] {
+					result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, *u)
+				}
+			}
+			if rem := ComputeQuotaRemainingBytes(u, nodeMult, now); rem != 0 {
+				remaining[u.ID] = rem
+			}
+		}
+		result.BlockedClients = blocked
+		if len(remaining) != 0 {
+			result.QuotaRemaining = remaining
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	// 6. Compute authoritative blocked_clients fallback list & per-user remaining quota thresholds
-	//    outside the write transaction using the concurrent WAL reader pool.
-	var users []User
-	if err := s.ReadDB().WithContext(ctx).Preload("Plan").Find(&users).Error; err != nil {
-		return nil, fmt.Errorf("load users for blocked list: %w", err)
-	}
-	blocked := make([]string, 0)
-	remMap := make(map[uint]int64)
-	for i := range users {
-		if users[i].IsBlockedAt(now) {
-			blocked = append(blocked, users[i].UUID)
-			if !result.Duplicate && billedByUser[users[i].ID] > 0 && !wasBlocked[users[i].ID] {
-				result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, users[i])
-			}
-		}
-		if rem := ComputeQuotaRemainingBytes(&users[i], nodeMult, now); rem != 0 {
-			remMap[users[i].ID] = rem
-		}
-	}
-	result.BlockedClients = blocked
-	if len(remMap) > 0 {
-		result.QuotaRemaining = remMap
 	}
 	return result, nil
 }

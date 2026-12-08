@@ -13,6 +13,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/store"
@@ -86,16 +87,67 @@ func (a *AuthService) AdminSessionEpoch(ctx context.Context) int64 {
 	return ep
 }
 
-// BumpAdminSessionEpoch increments the admin session epoch, immediately revoking all previously issued admin cookies.
+// BumpAdminSessionEpoch increments the admin session epoch atomically inside SQLite,
+// immediately revoking all previously issued admin cookies.
 func (a *AuthService) BumpAdminSessionEpoch(ctx context.Context) (int64, error) {
-	next := a.AdminSessionEpoch(ctx) + 1
-	if next <= 0 {
-		next = 1
+	return a.bumpAdminSessionEpoch(ctx, nil)
+}
+
+func (a *AuthService) bumpAdminSessionEpoch(ctx context.Context, change func(*gorm.DB) error) (int64, error) {
+	var next int64
+	values := make(map[string]string, 1)
+	err := a.store.UpdateWithSettings(ctx, values, func(tx *gorm.DB) error {
+		var row store.SystemSetting
+		err := tx.First(&row, "key = ?", store.SettingAdminSessionEpoch).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		var current int64
+		if err == nil {
+			current, err = strconv.ParseInt(strings.TrimSpace(row.Value), 10, 64)
+			if err != nil || current < 0 || current == (1<<63)-1 {
+				return errors.New("管理员会话代数无效")
+			}
+		}
+		if change != nil {
+			if err := change(tx); err != nil {
+				return err
+			}
+		}
+		next = current + 1
+		values[store.SettingAdminSessionEpoch] = strconv.FormatInt(next, 10)
+		return nil
+	})
+	return next, err
+}
+
+func (a *AuthService) adminSessionSigningState() ([]byte, int64, error) {
+	settings := a.store.AllSettings()
+	key := settings[jwtSettingKey]
+	rawEpoch := strings.TrimSpace(settings[store.SettingAdminSessionEpoch])
+	if rawEpoch == "" {
+		rawEpoch = "0"
 	}
-	if err := a.store.SetSetting(ctx, store.SettingAdminSessionEpoch, strconv.FormatInt(next, 10)); err != nil {
-		return 0, err
+	epoch, err := strconv.ParseInt(rawEpoch, 10, 64)
+	if key == "" || err != nil || epoch < 0 {
+		return nil, 0, errors.New("管理员会话配置无效")
 	}
-	return next, nil
+	return []byte(key), epoch, nil
+}
+
+func signSessionToken(key []byte, id uint, username, role string, epoch int64, ttl time.Duration) (string, error) {
+	now := time.Now().UTC()
+	claims := AuthClaims{
+		SubjectID: id,
+		Username:  username,
+		Role:      role,
+		Epoch:     epoch,
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+		},
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
 }
 
 // ClientIP returns the verified request source IP for audit logging.
@@ -119,22 +171,11 @@ func CheckPassword(hash, plain string) bool {
 }
 
 func (a *AuthService) issueToken(id uint, username, role string, epoch int64, ttl time.Duration) (string, error) {
-	now := time.Now().UTC()
-	claims := AuthClaims{
-		SubjectID: id,
-		Username:  username,
-		Role:      role,
-		Epoch:     epoch,
-		RegisteredClaims: jwt.RegisteredClaims{
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
-		},
-	}
 	key, err := a.getSecret()
 	if err != nil {
 		return "", err
 	}
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
+	return signSessionToken(key, id, username, role, epoch, ttl)
 }
 
 func (a *AuthService) IssueToken(id uint, username, role string, ttl time.Duration) (string, error) {
@@ -168,7 +209,7 @@ func (a *AuthService) ParseToken(tokenStr, expectedRole string) (*AuthClaims, er
 		return nil, errors.New("role mismatch")
 	}
 	if expectedRole == "admin" {
-		if minEpoch := a.AdminSessionEpoch(context.Background()); claims.Epoch < minEpoch {
+		if curEpoch := a.AdminSessionEpoch(context.Background()); claims.Epoch != curEpoch {
 			return nil, errors.New("session revoked")
 		}
 	}

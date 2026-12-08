@@ -2,8 +2,10 @@ package sysenv
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -63,4 +65,34 @@ func RestoreSELinuxContext(path string) {
 	if cp, err := exec.LookPath("chcon"); err == nil {
 		_ = exec.CommandContext(ctx, cp, "-t", "bin_t", path).Run()
 	}
+}
+
+// CopyFileAtomic 安全发布一份同目录暂存的文件副本。
+func CopyFileAtomic(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	out, err := os.CreateTemp(filepath.Dir(dst), ".wui-update-*")
+	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	defer func() { _ = os.Remove(tmp) }()
+	defer func() { _ = out.Close() }()
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	if err := out.Chmod(mode); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
 }

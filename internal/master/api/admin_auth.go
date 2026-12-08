@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
 )
@@ -92,6 +94,11 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "invalid payload")
 			return
 		}
+		signingKey, epoch, err := auth.adminSessionSigningState()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		var adm store.AdminUser
 		if err := st.ReadDB().WithContext(ctx).First(&adm, "username = ?", strings.TrimSpace(req.Username)).Error; err != nil || !CheckPassword(adm.PasswordHash, req.Password) {
 			auth.RecordLoginFailure(ctx, r)
@@ -100,7 +107,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 			return
 		}
 		auth.ClearLoginFailures(r)
-		tok, err := auth.IssueToken(adm.ID, adm.Username, "admin", 7*24*time.Hour)
+		tok, err := signSessionToken(signingKey, adm.ID, adm.Username, "admin", epoch, 7*24*time.Hour)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "token failed")
 			return
@@ -123,7 +130,7 @@ func registerAdminProtectedAuthAndAuditRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	auth := deps.Auth
 
-	// U1: Admin self-service password change (verifies old password, bumps session epoch, re-issues fresh cookie for current session).
+	// U1: Admin self-service password change (verifies old password, bumps session epoch atomically, re-issues fresh cookie for current session).
 	pr.Post("/api/auth/change-password", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		claims := currentAdminClaims(r)
@@ -147,6 +154,11 @@ func registerAdminProtectedAuthAndAuditRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "新管理员密码长度不能超过 72 字节")
 			return
 		}
+		signingKey, _, err := auth.adminSessionSigningState()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		var adm store.AdminUser
 		if err := st.DB().WithContext(ctx).First(&adm, claims.SubjectID).Error; err != nil {
 			writeErr(w, http.StatusNotFound, "管理员账户不存在")
@@ -162,13 +174,26 @@ func registerAdminProtectedAuthAndAuditRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "密码加密失败")
 			return
 		}
-		if err := st.DB().WithContext(ctx).Model(&store.AdminUser{}).Where("id = ?", adm.ID).Update("password_hash", hash).Error; err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+		epoch, err := auth.bumpAdminSessionEpoch(ctx, func(tx *gorm.DB) error {
+			res := tx.Model(&store.AdminUser{}).Where("id = ? AND password_hash = ?", adm.ID, adm.PasswordHash).
+				Update("password_hash", hash)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return nil
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusConflict, "管理员密码已变化，请重新登录")
 			return
 		}
-		// Bump session epoch so all other logged-in admin devices are immediately revoked, then issue a fresh cookie for this device.
-		_, _ = auth.BumpAdminSessionEpoch(ctx)
-		tok, err := auth.IssueToken(adm.ID, adm.Username, "admin", 7*24*time.Hour)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "改密和吊销会话失败")
+			return
+		}
+		tok, err := signSessionToken(signingKey, adm.ID, adm.Username, "admin", epoch, 7*24*time.Hour)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "签发新会话失败")
 			return

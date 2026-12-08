@@ -24,7 +24,7 @@ export function useKeyedSwr<T>(url: string, onError: (err: unknown) => void) {
         setFailedURL(undefined)
       }
     } catch (err) {
-      if (active.current !== ctrl || ctrl.signal.aborted) return
+      if (active.current !== ctrl || ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError') return
       setFailedURL(url)
       if (!silent) onError(err)
     } finally {

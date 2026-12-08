@@ -55,6 +55,7 @@ type RunnerConfig struct {
 	TelemetrySec int  // Default 2s
 	BillingSec   int  // Default 30s
 	MonitorOnly  bool // Pure lightweight monitoring agent (skips embedded proxy core)
+	Embedded     bool // True when running in-process inside w-ui-master --standalone
 }
 
 // Runner runs the full Agent lifecycle: offline snapshot boot, WSS reconnect loop,
@@ -73,6 +74,8 @@ type Runner struct {
 	runCtx          context.Context
 	nodeID          uint
 	probeTargets    []protocol.ProbeTargetSpec
+	nextCarrierAt   map[protocol.ProbeTargetSpec]time.Time
+	carrierRevision uint64
 	lastCarriers    []protocol.CarrierSample
 	lastProxyHash   string
 	hadPortHopRules bool
@@ -465,7 +468,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			r.billingSec.Store(int64(cfg.ReportSec))
 		}
 		if r.applyTargets(cfg.ProbeTargets) {
-			go r.refreshCarriers(ctx)
+			r.refreshCarriers(ctx)
 		}
 
 		isMonOnly := r.cfg.MonitorOnly || cfg.MonitorOnly
@@ -1016,6 +1019,10 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) p
 		res.OK = true
 		res.Output = b
 	case "self_update":
+		if r.cfg.Embedded {
+			res.Error = "内嵌 Agent 随 Master 一起升级"
+			return res
+		}
 		if !r.selfUpdating.CompareAndSwap(false, true) {
 			res.Error = "self_update already in progress"
 			return res
@@ -1060,12 +1067,12 @@ func (r *Runner) telemetryLoop(ctx context.Context, nodeID uint, send func(*prot
 		curTelSec = 2
 	}
 	ticker := time.NewTicker(time.Duration(curTelSec) * time.Second)
-	carrierTicker := time.NewTicker(30 * time.Second)
+	carrierTicker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	defer carrierTicker.Stop()
 
 	// Run initial carrier probe, public IP, and country detection asynchronously shortly after connect.
-	go r.refreshCarriers(ctx)
+	r.refreshCarriers(ctx)
 	var detectedIPs atomic.Pointer[checker.PublicIPInfo]
 	var ipOnce sync.Once
 	go func() {
@@ -1079,7 +1086,7 @@ func (r *Runner) telemetryLoop(ctx context.Context, nodeID uint, send func(*prot
 		case <-ctx.Done():
 			return
 		case <-carrierTicker.C:
-			go r.refreshCarriers(ctx)
+			r.refreshCarriers(ctx)
 		case <-ticker.C:
 			if nextSec := r.telemetrySec.Load(); nextSec > 0 && nextSec != curTelSec {
 				curTelSec = nextSec
@@ -1286,29 +1293,70 @@ func (r *Runner) applyTargets(targets []protocol.ProbeTargetSpec) bool {
 			}
 		}
 	}
-	r.probeTargets = append([]protocol.ProbeTargetSpec(nil), targets...)
-	if len(targets) == 0 {
-		r.lastCarriers = nil
+	if !changed {
+		return false
 	}
-	return changed && len(targets) > 0
+	next := make(map[protocol.ProbeTargetSpec]time.Time, len(targets))
+	for _, target := range targets {
+		next[target] = r.nextCarrierAt[target]
+	}
+	r.nextCarrierAt = next
+	r.probeTargets = append([]protocol.ProbeTargetSpec(nil), targets...)
+	r.carrierRevision++
+	r.lastCarriers = nil
+	return len(targets) > 0
 }
 
 func (r *Runner) refreshCarriers(ctx context.Context) {
-	if !r.carriersRunning.CompareAndSwap(false, true) {
+	if ctx.Err() != nil || !r.carriersRunning.CompareAndSwap(false, true) {
 		return
 	}
-	defer r.carriersRunning.Store(false)
 
-	r.mu.RLock()
-	targets := append([]protocol.ProbeTargetSpec(nil), r.probeTargets...)
-	r.mu.RUnlock()
-	if len(targets) == 0 {
+	now := time.Now()
+	r.mu.Lock()
+	rev := r.carrierRevision
+	if r.nextCarrierAt == nil && len(r.probeTargets) > 0 {
+		r.nextCarrierAt = make(map[protocol.ProbeTargetSpec]time.Time, len(r.probeTargets))
+	}
+	var due []protocol.ProbeTargetSpec
+	for _, target := range r.probeTargets {
+		if now.Before(r.nextCarrierAt[target]) {
+			continue
+		}
+		seconds := target.IntervalSec
+		if seconds <= 0 {
+			seconds = 30
+		}
+		r.nextCarrierAt[target] = now.Add(time.Duration(seconds) * time.Second)
+		due = append(due, target)
+	}
+	r.mu.Unlock()
+	if len(due) == 0 {
+		r.carriersRunning.Store(false)
 		return
 	}
-	samples := probe.ProbeCarriers(ctx, targets, 2*time.Second)
-	r.mu.Lock()
-	r.lastCarriers = samples
-	r.mu.Unlock()
+
+	go func() {
+		defer r.carriersRunning.Store(false)
+		samples := probe.ProbeCarriers(ctx, due, 2*time.Second)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if rev != r.carrierRevision || ctx.Err() != nil {
+			return
+		}
+		indices := make(map[uint]int, len(r.lastCarriers))
+		for i, sample := range r.lastCarriers {
+			indices[sample.TargetID] = i
+		}
+		for _, sample := range samples {
+			if i, ok := indices[sample.TargetID]; ok {
+				r.lastCarriers[i] = sample
+			} else {
+				indices[sample.TargetID] = len(r.lastCarriers)
+				r.lastCarriers = append(r.lastCarriers, sample)
+			}
+		}
+	}()
 }
 
 func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) error {

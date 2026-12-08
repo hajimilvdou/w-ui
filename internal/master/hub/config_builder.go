@@ -65,6 +65,59 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		return nil, fmt.Errorf("load node %d: %w", nodeID, err)
 	}
 
+	probeEnabled := st.IsProbeEnabled(ctx)
+	var probeSpecs []protocol.ProbeTargetSpec
+	if probeEnabled {
+		var targets []store.ProbeTarget
+		if err := rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&targets).Error; err != nil {
+			return nil, err
+		}
+		probeSpecs = ResolveNodeProbeTargets(node, targets)
+	}
+
+	telSec := node.TelemetrySec
+	if telSec <= 0 {
+		if !probeEnabled {
+			// Pure proxy mode: lightweight 10s heartbeat for admin status without probe overhead.
+			telSec = 10
+		} else {
+			if raw := strings.TrimSpace(st.GetSetting(ctx, store.SettingProbeWSIntervalSec, "2")); raw != "" {
+				var parsed int
+				if _, serr := fmt.Sscanf(raw, "%d", &parsed); serr == nil && parsed > 0 {
+					telSec = parsed
+				}
+			}
+			if telSec <= 0 {
+				telSec = 2
+			}
+		}
+	}
+	if telSec > 60 {
+		telSec = 60
+	}
+	repSec := node.ReportSec
+	if repSec <= 0 {
+		repSec = 30
+	}
+	if repSec < 10 {
+		repSec = 10
+	}
+
+	brutalCfg := protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON)
+	cfg := &protocol.ConfigSyncPayload{
+		Version:      node.ConfigVersion,
+		NodeID:       node.ID,
+		NICInterface: node.NICInterface,
+		MonitorOnly:  node.MonitorOnly,
+		TelemetrySec: telSec,
+		ReportSec:    repSec,
+		ProbeTargets: probeSpecs,
+		BrutalConfig: brutalCfg,
+	}
+	if node.MonitorOnly {
+		return cfg, nil
+	}
+
 	var inbounds []store.Inbound
 	if err := rdb.Where("node_id = ? AND enabled = ?", nodeID, true).Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
 		return nil, err
@@ -89,11 +142,6 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		if (ct == "" || ct == "node_to_node") && !strings.EqualFold(ch.DeliveryMode, "client_dialer") {
 			landingBridgeInbs[ch.LandingInboundID] = true
 		}
-	}
-
-	var targets []store.ProbeTarget
-	if err := rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&targets).Error; err != nil {
-		return nil, err
 	}
 
 	// Build user policies, blocked flags, and precompiled per-plan ACLs once outside the O(M*U) loop.
@@ -304,69 +352,11 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		}
 	}
 
-	probeEnabled := st.IsProbeEnabled(ctx)
-	var probeSpecs []protocol.ProbeTargetSpec
-	if probeEnabled {
-		probeSpecs = ResolveNodeProbeTargets(node, targets)
-	}
-
-	telSec := node.TelemetrySec
-	if telSec <= 0 {
-		if !probeEnabled {
-			// Pure proxy mode: lightweight 10s heartbeat for admin status without probe overhead.
-			telSec = 10
-		} else {
-			if raw := strings.TrimSpace(st.GetSetting(ctx, store.SettingProbeWSIntervalSec, "2")); raw != "" {
-				var parsed int
-				if _, serr := fmt.Sscanf(raw, "%d", &parsed); serr == nil && parsed > 0 {
-					telSec = parsed
-				}
-			}
-			if telSec <= 0 {
-				telSec = 2
-			}
-		}
-	}
-	if telSec > 60 {
-		telSec = 60
-	}
-	repSec := node.ReportSec
-	if repSec <= 0 {
-		repSec = 30
-	}
-	if repSec < 10 {
-		repSec = 10
-	}
-
-	brutalCfg := protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON)
-
-	if node.MonitorOnly {
-		return &protocol.ConfigSyncPayload{
-			Version:      node.ConfigVersion,
-			NodeID:       node.ID,
-			NICInterface: node.NICInterface,
-			MonitorOnly:  true,
-			TelemetrySec: telSec,
-			ReportSec:    repSec,
-			ProbeTargets: probeSpecs,
-			BrutalConfig: brutalCfg,
-		}, nil
-	}
-
-	return &protocol.ConfigSyncPayload{
-		Version:        node.ConfigVersion,
-		NodeID:         node.ID,
-		NICInterface:   node.NICInterface,
-		MonitorOnly:    false,
-		TelemetrySec:   telSec,
-		ReportSec:      repSec,
-		Inbounds:       inbSpecs,
-		ChainOutbounds: chainSpecs,
-		Users:          userPolicies,
-		BlockedUsers:   blocked,
-		ProbeTargets:   probeSpecs,
-		BrutalConfig:   brutalCfg,
-	}, nil
+	cfg.Inbounds = inbSpecs
+	cfg.ChainOutbounds = chainSpecs
+	cfg.Users = userPolicies
+	cfg.BlockedUsers = blocked
+	return cfg, nil
 }
 
 // NodeCustomTarget defines an optional per-node latency target override stored in Node.CustomTargetsJSON.

@@ -114,6 +114,7 @@ func TestQuotaResetUTCDateForZeroUsedAndAutoRenew(t *testing.T) {
 		PlanID:           monthlyPlan.ID,
 		TrafficUsedBytes: 0,
 		Enabled:          true,
+		CreatedAt:        now.AddDate(0, -1, 0),
 	}
 	expiredAt := now.Add(-time.Hour)
 	autoUser1 := store.User{

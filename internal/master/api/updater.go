@@ -290,7 +290,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 
 		// Backup current binary to <execPath>.bak and atomically rename <newPath> -> <execPath>.
 		bakPath := execPath + ".bak"
-		if err := copyFileAtomic(execPath, bakPath, 0o755); err != nil {
+		if err := sysenv.CopyFileAtomic(execPath, bakPath, 0o755); err != nil {
 			_ = os.Remove(newPath)
 			writeErr(w, http.StatusInternalServerError, "备份当前二进制失败: "+err.Error())
 			return
@@ -347,7 +347,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		tmpRestore := execPath + ".restore"
-		if err := copyFileAtomic(bakPath, tmpRestore, 0o755); err != nil {
+		if err := sysenv.CopyFileAtomic(bakPath, tmpRestore, 0o755); err != nil {
 			writeErr(w, http.StatusInternalServerError, "准备回滚文件失败: "+err.Error())
 			return
 		}
@@ -452,7 +452,10 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 
 			var nodes []store.Node
 			_ = st.ReadDB().WithContext(ctx).Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error
-			liveMap, _ := h.LiveSummarySnapshot(false)
+			var liveArch map[uint]string
+			if len(req.AgentAssets) != 0 {
+				liveArch = h.LiveArchitectures()
+			}
 			idFilter := make(map[uint]bool, len(targetIDs))
 			for _, id := range targetIDs {
 				idFilter[id] = true
@@ -471,8 +474,8 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				nodeSHA := shaHex
 				if len(req.AgentAssets) > 0 {
 					nodeArch := strings.ToLower(strings.TrimSpace(n.Arch))
-					if stLive := liveMap[n.ID]; stLive != nil && strings.TrimSpace(stLive.LastTelemetry.Arch) != "" {
-						nodeArch = strings.ToLower(strings.TrimSpace(stLive.LastTelemetry.Arch))
+					if arch := strings.TrimSpace(liveArch[n.ID]); arch != "" {
+						nodeArch = strings.ToLower(arch)
 					}
 					if nodeArch == "x86_64" {
 						nodeArch = "amd64"
@@ -641,29 +644,6 @@ func probeMasterBinaryVersion(binPath string) (string, error) {
 		return "", fmt.Errorf("输出不匹配 w-ui-master (%q)", text)
 	}
 	return text, nil
-}
-
-func copyFileAtomic(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, dst)
 }
 
 func fileSHA256(p string) (string, error) {

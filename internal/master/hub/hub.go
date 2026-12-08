@@ -177,8 +177,8 @@ func (h *Hub) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) registerAgentCredentials(ctx context.Context, req protocol.RegisterRequest) (protocol.RegisterResponse, int, string) {
-	h.agentStoreMu.RLock()
-	defer h.agentStoreMu.RUnlock()
+	h.agentStoreMu.Lock()
+	defer h.agentStoreMu.Unlock()
 	var reply protocol.RegisterResponse
 	tokenHash := protocol.HashToken(strings.TrimSpace(req.InstallToken))
 	var node store.Node
@@ -215,6 +215,16 @@ func (h *Hub) registerAgentCredentials(ctx context.Context, req protocol.Registe
 	}
 	if result.RowsAffected == 0 {
 		return reply, http.StatusNotFound, ""
+	}
+	h.mu.Lock()
+	previous := h.agents[node.ID]
+	disconnected := previous != nil && h.detachAgentLocked(previous, now)
+	h.mu.Unlock()
+	if disconnected {
+		if previous.conn != nil {
+			_ = previous.conn.CloseNow()
+		}
+		h.scheduleProbeBroadcast()
 	}
 	reply.NodeID = node.ID
 	reply.NodeSecret = secret
@@ -419,21 +429,25 @@ func (h *Hub) registerAgent(ac *agentConn) {
 	}
 }
 
+func (h *Hub) detachAgentLocked(ac *agentConn, now time.Time) bool {
+	if h.agents[ac.nodeID] != ac {
+		return false
+	}
+	delete(h.agents, ac.nodeID)
+	delete(h.nodeSpecSynced, ac.nodeID)
+	delete(h.lastObservedMeta, ac.nodeID)
+	if state := h.liveStates[ac.nodeID]; state != nil {
+		state.Online = false
+		state.OfflineSince = &now
+		state.UserSpeeds = make(map[uint]protocol.UserLiveSpeed)
+	}
+	return true
+}
+
 func (h *Hub) unregisterAgent(ac *agentConn) {
-	disconnected := false
 	now := time.Now().UTC()
 	h.mu.Lock()
-	if cur, ok := h.agents[ac.nodeID]; ok && cur == ac {
-		delete(h.agents, ac.nodeID)
-		delete(h.nodeSpecSynced, ac.nodeID)
-		delete(h.lastObservedMeta, ac.nodeID)
-		if st, exists := h.liveStates[ac.nodeID]; exists {
-			st.Online = false
-			st.OfflineSince = &now
-			st.UserSpeeds = make(map[uint]protocol.UserLiveSpeed)
-		}
-		disconnected = true
-	}
+	disconnected := h.detachAgentLocked(ac, now)
 	h.mu.Unlock()
 	_ = ac.conn.Close(websocket.StatusNormalClosure, "")
 	if disconnected {
@@ -995,6 +1009,22 @@ func (h *Hub) SendCommand(ctx context.Context, nodeID uint, action string, paylo
 	if ac == nil {
 		return nil, errors.New("node agent is offline")
 	}
+	if action == "self_update" {
+		if h.store == nil {
+			return nil, errors.New("数据库暂不可用，无法确认节点类型")
+		}
+		db := h.store.ReadDB()
+		if db == nil {
+			return nil, errors.New("数据库暂不可用，无法确认节点类型")
+		}
+		var node store.Node
+		if err := db.WithContext(ctx).Select("is_standalone").First(&node, nodeID).Error; err != nil {
+			return nil, fmt.Errorf("检查节点类型: %w", err)
+		}
+		if node.IsStandalone {
+			return nil, errors.New("内嵌 Agent 随 Master 一起升级")
+		}
+	}
 
 	var raw json.RawMessage
 	if payload != nil {
@@ -1155,6 +1185,19 @@ func (h *Hub) LiveSummarySnapshot(includeGlobalSpeed bool) (map[uint]*NodeLiveSt
 		gbuf = append([]LiveSpeedPoint(nil), h.globalSpeedBuf...)
 	}
 	return out, gbuf
+}
+
+// LiveArchitectures 返回上报过的节点架构。
+func (h *Hub) LiveArchitectures() map[uint]string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[uint]string, len(h.liveStates))
+	for id, state := range h.liveStates {
+		if arch := state.LastTelemetry.Arch; arch != "" {
+			out[id] = arch
+		}
+	}
+	return out
 }
 
 func addLiveSpeed(total *protocol.UserLiveSpeed, sample protocol.UserLiveSpeed) {

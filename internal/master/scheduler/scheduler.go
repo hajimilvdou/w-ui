@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strconv"
 	"sync"
@@ -73,9 +74,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 
 // RunOnce executes one full maintenance pass (exported for unit tests).
 func (s *Scheduler) RunOnce(ctx context.Context, now time.Time) {
-	s.pruneOldLogs(ctx, now)
 	s.EnforceExpiredUsers(ctx, now)
 	s.resetMonthlyUserTraffic(ctx, now)
+	s.pruneOldLogs(ctx, now)
 	s.runDailyCertRenewal(ctx, now)
 	if s.onSubIPCertRenew != nil {
 		s.onSubIPCertRenew(ctx)
@@ -194,70 +195,86 @@ func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time) {
 }
 
 func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) {
-	// Only trigger resets once per UTC day, tracked via a lightweight SystemSetting marker.
 	now = now.UTC()
-	today := now.Format(time.DateOnly)
+	todayAt := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	today := todayAt.Format(time.DateOnly)
 	if s.store.GetSetting(ctx, store.SettingLastTrafficResetDate, "") == today {
 		return
 	}
 
-	var users []store.User
-	if err := s.store.ReadDB().WithContext(ctx).Preload("Plan").Find(&users).Error; err != nil {
-		return
-	}
-
-	todayAt := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-
-	type renewItem struct {
-		id      uint
-		nextExp time.Time
-	}
-	var toRenew []renewItem
-	var toResetIDs []uint
-
-	for i := range users {
-		u := &users[i]
-		// Handle auto_renew expiry action if plan configures automatic renewal.
-		if u.ExpireAt != nil && now.After(*u.ExpireAt) && u.Plan.ExpireAction == "auto_renew" {
-			days := u.Plan.DefaultExpireDays
-			if days <= 0 {
-				days = 30
-			}
-			toRenew = append(toRenew, renewItem{id: u.ID, nextExp: now.AddDate(0, 0, days)})
-			continue
-		}
-		day, enabled := u.TrafficResetDay()
-		if enabled && store.TrafficResetDate(now, day).Equal(todayAt) {
-			toResetIDs = append(toResetIDs, u.ID)
-		}
-	}
-
-	marker := map[string]string{store.SettingLastTrafficResetDate: today}
+	marker := make(map[string]string, 1)
+	changed := false
 	err := s.store.UpdateWithSettings(ctx, marker, func(tx *gorm.DB) error {
-		for _, item := range toRenew {
-			exp := item.nextExp
-			if err := tx.Model(&store.User{}).Where("id = ?", item.id).Updates(map[string]any{
-				"expire_at":            &exp,
-				"traffic_used_bytes":   0,
-				"quota_reset_utc_date": today,
+		var row store.SystemSetting
+		err := tx.First(&row, "key = ?", store.SettingLastTrafficResetDate).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		last, err := time.Parse(time.DateOnly, row.Value)
+		if err != nil {
+			// 老库缺少标记时从今日开始。
+			last = todayAt.AddDate(0, 0, -1)
+		}
+		if !last.Before(todayAt) {
+			return nil
+		}
+
+		var users []store.User
+		if err := tx.Preload("Plan").Find(&users).Error; err != nil {
+			return err
+		}
+		for i := range users {
+			u := &users[i]
+			if u.ExpireAt != nil && now.After(*u.ExpireAt) && u.Plan.ExpireAction == "auto_renew" {
+				days := u.Plan.DefaultExpireDays
+				if days <= 0 {
+					days = 30
+				}
+				if err := tx.Model(u).Updates(map[string]any{
+					"expire_at": now.AddDate(0, 0, days), "traffic_used_bytes": 0,
+					"quota_reset_utc_date": today,
+				}).Error; err != nil {
+					return err
+				}
+				changed = true
+				continue
+			}
+			day, enabled := u.TrafficResetDay()
+			if !enabled {
+				continue
+			}
+			due := store.TrafficResetDate(todayAt, day)
+			if due.After(todayAt) {
+				previousMonth := time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, time.UTC)
+				due = store.TrafficResetDate(previousMonth, day)
+			}
+			cutoff := due.Format(time.DateOnly)
+			if !due.After(last) || u.QuotaResetUTCDate >= cutoff ||
+				u.CreatedAt.UTC().Format(time.DateOnly) > cutoff {
+				continue
+			}
+			var used int64
+			if err := tx.Model(&store.TrafficDaily{}).
+				Where("user_id = ? AND stat_date >= ? AND stat_date <= ?", u.ID, cutoff, today).
+				Select("COALESCE(SUM(billed_bytes), 0)").Scan(&used).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(u).Updates(map[string]any{
+				"traffic_used_bytes":   used,
+				"quota_reset_utc_date": cutoff,
 			}).Error; err != nil {
 				return err
 			}
+			changed = true
 		}
-		if len(toResetIDs) > 0 {
-			return tx.Model(&store.User{}).Where("id IN ?", toResetIDs).
-				Updates(map[string]any{
-					"traffic_used_bytes":   0,
-					"quota_reset_utc_date": today,
-				}).Error
-		}
+		marker[store.SettingLastTrafficResetDate] = today
 		return nil
 	})
 	if err != nil {
 		log.Printf("[scheduler] %s 配额重置失败: %v", today, err)
 		return
 	}
-	if s.hub != nil && (len(toRenew) > 0 || len(toResetIDs) > 0) {
+	if s.hub != nil && changed {
 		s.hub.BroadcastConfigSync(ctx)
 	}
 }

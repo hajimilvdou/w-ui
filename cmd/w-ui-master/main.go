@@ -312,6 +312,7 @@ func main() {
 			AgentVersion: version.Version + "-standalone",
 			TelemetrySec: *telemetrySec,
 			BillingSec:   *billingSec,
+			Embedded:     true,
 		})
 		if err != nil {
 			log.Fatalf("failed to init standalone local agent: %v", err)

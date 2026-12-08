@@ -170,6 +170,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       const pts = await fetchSwr<ProbeTargetModel[]>('./api/probe-targets')
       setTargets(pts || [])
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message, 'err')
     }
   }
@@ -195,6 +196,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setTargets(pts || [])
       if (ver) setSysVer(ver)
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message, 'err')
     } finally {
       setLoaded(true)

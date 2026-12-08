@@ -79,13 +79,10 @@ func performAgentSelfUpdate(ctx context.Context, downloadURL, expectedSHA string
 		return "", "", fmt.Errorf("new agent --version self-check failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	// Backup current binary before atomic rename.
-	if in, berr := os.Open(ep); berr == nil {
-		if bout, cerr := os.OpenFile(ep+".bak", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755); cerr == nil {
-			_, _ = io.Copy(bout, in)
-			_ = bout.Close()
-		}
-		_ = in.Close()
+	// Backup current binary atomically before renaming the replacement into place.
+	if err := sysenv.CopyFileAtomic(ep, ep+".bak", 0o755); err != nil {
+		_ = os.Remove(newPath)
+		return "", "", fmt.Errorf("备份当前 Agent 失败: %w", err)
 	}
 
 	if err := os.Chmod(newPath, 0o755); err != nil {

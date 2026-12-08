@@ -94,9 +94,10 @@ type Store struct {
 	readDB    *gorm.DB
 	dbPath    string
 
-	settingsMu     sync.RWMutex
-	settingsCache  map[string]string
-	settingsLoaded bool
+	settingsWriteMu sync.Mutex
+	settingsMu      sync.RWMutex
+	settingsCache   map[string]string
+	settingsLoaded  bool
 }
 
 func openSQLiteHandles(dbPath string) (writeDB, readDB *gorm.DB, err error) {
@@ -553,6 +554,8 @@ func (s *Store) GetSetting(ctx context.Context, key, fallback string) string {
 
 // SetSetting upserts a SystemSetting key-value pair and updates the in-memory cache atomically.
 func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if s.db == nil {
@@ -580,6 +583,8 @@ func (s *Store) UpdateWithSettings(ctx context.Context, kv map[string]string, up
 	if len(kv) == 0 && update == nil {
 		return nil
 	}
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
 	s.dbMu.RLock()
 	defer s.dbMu.RUnlock()
 	if s.db == nil {
