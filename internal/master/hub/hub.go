@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
@@ -42,9 +43,8 @@ type NodeLiveState struct {
 	LastConfigError  string
 	LastTelemetry    protocol.TelemetryPushPayload
 	LastUpdated      time.Time
-	CarrierHistory   map[string][]float64 // carrierName -> last 28 RTT samples (-1 = loss)
-	CarrierHistoryTS map[string][]int64   // carrierName -> last 28 sample unix timestamps
-	CarrierLatest    map[string]protocol.CarrierSample
+	CarrierHistory   map[uint][]float64 // targetID -> last 28 RTT samples (-1 = loss)
+	CarrierHistoryTS map[uint][]int64   // targetID -> last 28 sample unix timestamps
 	SpeedHistory     []LiveSpeedPoint
 	UserSpeeds       map[uint]protocol.UserLiveSpeed
 }
@@ -52,15 +52,36 @@ type NodeLiveState struct {
 type agentConn struct {
 	nodeID uint
 	conn   *websocket.Conn
+	done   chan struct{}
 	writeM sync.Mutex
 }
 
+// 调用方持有 h.mu，ac 仍是这个节点的当前连接。
+func (ac *agentConn) markRetired() {
+	if ac.done != nil {
+		close(ac.done)
+	}
+}
+
 func (a *agentConn) send(ctx context.Context, env *protocol.Envelope) error {
+	return a.sendBuilt(ctx, func(context.Context) (*protocol.Envelope, error) {
+		return env, nil
+	})
+}
+
+func (a *agentConn) sendBuilt(ctx context.Context, build func(context.Context) (*protocol.Envelope, error)) error {
 	a.writeM.Lock()
 	defer a.writeM.Unlock()
-	c, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	env, err := build(ctx)
+	if err != nil || env == nil {
+		return err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return wsjson.Write(c, a.conn, env)
+	return wsjson.Write(writeCtx, a.conn, env)
 }
 
 type probeViewer struct {
@@ -265,7 +286,7 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 	}
 	wsConn.SetReadLimit(4 << 20) // 4 MiB ceiling for config/telemetry frames
 
-	ac := &agentConn{nodeID: nodeID, conn: wsConn}
+	ac := &agentConn{nodeID: nodeID, conn: wsConn, done: make(chan struct{})}
 	h.registerAgent(ac, node)
 	return ac
 }
@@ -328,37 +349,34 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Hub) loadRecentCarrierHistory(ctx context.Context, node store.Node) (map[string][]float64, map[string][]int64) {
-	histories := make(map[string][]float64)
-	timestamps := make(map[string][]int64)
+func (h *Hub) loadRecentCarrierHistory(ctx context.Context, node store.Node) (map[uint][]float64, map[uint][]int64) {
+	histories := make(map[uint][]float64)
+	timestamps := make(map[uint][]int64)
 	if h.store == nil || !h.IsProbeEnabled(ctx) {
 		return histories, timestamps
 	}
 
 	db := h.store.ReadDB().WithContext(ctx)
 	var global []store.ProbeTarget
-	targetErr := db.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&global).Error
-	if targetErr != nil {
-		log.Printf("[hub] 读取探针目标失败: %v", targetErr)
+	if err := db.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&global).Error; err != nil {
+		log.Printf("[hub] 读取探针目标失败: %v", err)
 		return histories, timestamps
 	}
 	for _, target := range ResolveNodeProbeTargets(node, global) {
 		var rows []store.NodeLatencyLog
 		if err := db.Select("rtt_ms", "sampled_at").
 			Where("node_id = ? AND target_id = ?", node.ID, target.TargetID).
-			Order("sampled_at desc, id desc").
-			Limit(maxCarrierHistoryPoints).Find(&rows).Error; err != nil {
+			Order("sampled_at desc, id desc").Limit(maxCarrierHistoryPoints).Find(&rows).Error; err != nil {
 			log.Printf("[hub] 读取节点 %d 测点 %d 历史失败: %v", node.ID, target.TargetID, err)
 			continue
 		}
-
 		history := make([]float64, len(rows))
 		stamps := make([]int64, len(rows))
 		for i, row := range rows {
 			j := len(rows) - 1 - i
 			history[j], stamps[j] = row.RTTMs, row.SampledAt.UTC().Unix()
 		}
-		histories[target.Name], timestamps[target.Name] = history, stamps
+		histories[target.TargetID], timestamps[target.TargetID] = history, stamps
 	}
 	return histories, timestamps
 }
@@ -370,6 +388,7 @@ func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
 	var replacedConn *websocket.Conn
 	h.mu.Lock()
 	if old, ok := h.agents[ac.nodeID]; ok && old != ac {
+		old.markRetired()
 		replacedConn = old.conn
 	}
 	h.agents[ac.nodeID] = ac
@@ -378,21 +397,20 @@ func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
 		st = &NodeLiveState{
 			CarrierHistory:   preHist,
 			CarrierHistoryTS: preTS,
-			CarrierLatest:    make(map[string]protocol.CarrierSample),
 			UserSpeeds:       make(map[uint]protocol.UserLiveSpeed),
 		}
 		h.liveStates[ac.nodeID] = st
 	} else {
 		if st.CarrierHistory == nil {
-			st.CarrierHistory = make(map[string][]float64)
+			st.CarrierHistory = make(map[uint][]float64)
 		}
 		if st.CarrierHistoryTS == nil {
-			st.CarrierHistoryTS = make(map[string][]int64)
+			st.CarrierHistoryTS = make(map[uint][]int64)
 		}
-		for name, vals := range preHist {
-			if len(st.CarrierHistory[name]) == 0 {
-				st.CarrierHistory[name] = vals
-				st.CarrierHistoryTS[name] = preTS[name]
+		for id, vals := range preHist {
+			if len(st.CarrierHistory[id]) == 0 {
+				st.CarrierHistory[id] = vals
+				st.CarrierHistoryTS[id] = preTS[id]
 			}
 		}
 	}
@@ -416,6 +434,7 @@ func (h *Hub) detachAgentLocked(ac *agentConn, now time.Time) bool {
 	if h.agents[ac.nodeID] != ac {
 		return false
 	}
+	ac.markRetired()
 	delete(h.agents, ac.nodeID)
 	delete(h.nodeSpecSynced, ac.nodeID)
 	delete(h.lastObservedMeta, ac.nodeID)
@@ -438,24 +457,36 @@ func (h *Hub) unregisterAgent(ac *agentConn) {
 	}
 }
 
-// RemoveNode forcefully disconnects an agent and cleans up all in-memory telemetry/state when a Node is deleted.
-func (h *Hub) RemoveNode(nodeID uint) {
-	var activeConn *websocket.Conn
-	h.mu.Lock()
-	if ac, ok := h.agents[nodeID]; ok {
-		activeConn = ac.conn
-		delete(h.agents, nodeID)
-	}
-	delete(h.liveStates, nodeID)
-	delete(h.metricsBuckets, nodeID)
-	delete(h.nodeSpecSynced, nodeID)
-	delete(h.lastObservedMeta, nodeID)
-	h.mu.Unlock()
+// RemoveNode 提交节点删除并退役对应 Agent。
+func (h *Hub) RemoveNode(nodeID uint, deleteDB func() error) error {
+	ac, err := func() (*agentConn, error) {
+		h.agentStoreMu.Lock()
+		defer h.agentStoreMu.Unlock()
+		if err := deleteDB(); err != nil {
+			return nil, err
+		}
 
-	if activeConn != nil {
-		_ = activeConn.Close(websocket.StatusGoingAway, "node deleted")
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		active := h.agents[nodeID]
+		if active != nil {
+			active.markRetired()
+		}
+		delete(h.agents, nodeID)
+		delete(h.liveStates, nodeID)
+		delete(h.metricsBuckets, nodeID)
+		delete(h.nodeSpecSynced, nodeID)
+		delete(h.lastObservedMeta, nodeID)
+		return active, nil
+	}()
+	if err != nil {
+		return err
+	}
+	if ac != nil && ac.conn != nil {
+		_ = ac.conn.CloseNow()
 	}
 	h.broadcastProbeSnapshot(context.Background())
+	return nil
 }
 
 // DisconnectProbeViewers forcefully closes all active public probe WebSocket viewers (e.g. after setting a probe password).
@@ -494,6 +525,9 @@ func (h *Hub) PauseAgentsForRestore() func() {
 	h.agentStoreMu.Lock()
 	h.mu.Lock()
 	previous := h.agents
+	for _, agent := range previous {
+		agent.markRetired()
+	}
 	h.agents = make(map[uint]*agentConn)
 	clear(h.liveStates)
 	clear(h.nodeSpecSynced)
@@ -503,7 +537,9 @@ func (h *Hub) PauseAgentsForRestore() func() {
 	h.mu.Unlock()
 
 	for _, agent := range previous {
-		_ = agent.conn.CloseNow()
+		if agent.conn != nil {
+			_ = agent.conn.CloseNow()
+		}
 	}
 	return h.agentStoreMu.Unlock
 }
@@ -551,41 +587,27 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 			return fmt.Errorf("解码计费上报帧失败: %w", err)
 		}
 		tr.NodeID = ac.nodeID
-		res, err := h.store.IngestTrafficReport(ctx, tr, time.Now().UTC())
-		ack := protocol.TrafficAckPayload{BatchID: tr.BatchID, OK: err == nil}
-		if res != nil {
-			ack.Duplicate = res.Duplicate
-			ack.BlockedClients = res.BlockedClients
-			ack.QuotaRemaining = res.QuotaRemaining
-		}
-		if reply, merr := protocol.NewEnvelope(protocol.MsgTrafficAck, env.ID, ack); merr == nil {
-			_ = ac.send(ctx, reply)
-		}
-		if err != nil {
-			return fmt.Errorf("计费批次 %s 入账或读取策略失败: %w", tr.BatchID, err)
+		ledgerDB := h.store.DB()
+		var res *store.IngestTrafficResult
+		var ingestErr error
+		ackErr := ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
+			res, ingestErr = h.store.IngestTrafficReport(sendCtx, tr, time.Now().UTC())
+			ack := protocol.TrafficAckPayload{BatchID: tr.BatchID, OK: ingestErr == nil}
+			if res != nil {
+				ack.Duplicate = res.Duplicate
+				ack.BlockedClients = res.BlockedClients
+				ack.QuotaRemaining = res.QuotaRemaining
+			}
+			return protocol.NewEnvelope(protocol.MsgTrafficAck, env.ID, ack)
+		})
+		if ingestErr != nil {
+			return fmt.Errorf("计费批次 %s 入账或读取策略失败: %w", tr.BatchID, ingestErr)
 		}
 		if res != nil && len(res.NewlyBlockedUsers) > 0 {
-			ledgerDB := h.store.DB()
-			blockedUsers := res.NewlyBlockedUsers
-			go func() {
-				h.agentStoreMu.RLock()
-				defer h.agentStoreMu.RUnlock()
-
-				// -------------------- 丢弃恢复前数据库的通知 --------------------
-				if h.store.DB() != ledgerDB {
-					return
-				}
-				bctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				for _, user := range blockedUsers {
-					h.PushUserDelta(bctx, protocol.UserDeltaBlock, protocol.UserPolicy{
-						UserID:   user.ID,
-						Username: user.Username,
-						UUID:     user.UUID,
-						Enabled:  false,
-					}, nil)
-				}
-			}()
+			go h.pushCurrentQuotaBlocks(ledgerDB, res.NewlyBlockedUsers)
+		}
+		if ackErr != nil {
+			return fmt.Errorf("发送计费批次 %s 回执: %w", tr.BatchID, ackErr)
 		}
 
 	case protocol.MsgCmdResult:
@@ -622,15 +644,17 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 	st, ok := h.liveStates[tp.NodeID]
 	if !ok {
 		st = &NodeLiveState{
-			CarrierHistory:   make(map[string][]float64),
-			CarrierHistoryTS: make(map[string][]int64),
-			CarrierLatest:    make(map[string]protocol.CarrierSample),
+			CarrierHistory:   make(map[uint][]float64),
+			CarrierHistoryTS: make(map[uint][]int64),
 			UserSpeeds:       make(map[uint]protocol.UserLiveSpeed),
 		}
 		h.liveStates[tp.NodeID] = st
 	}
+	if st.CarrierHistory == nil {
+		st.CarrierHistory = make(map[uint][]float64)
+	}
 	if st.CarrierHistoryTS == nil {
-		st.CarrierHistoryTS = make(map[string][]int64)
+		st.CarrierHistoryTS = make(map[uint][]int64)
 	}
 	// Preserve previously known static specs if an incoming tick omits them.
 	if tp.OS == "" {
@@ -676,9 +700,12 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 	st.UserSpeeds = next
 
 	for _, c := range tp.Carriers {
-		st.CarrierLatest[c.Name] = c
-		hist := appendBounded(st.CarrierHistory[c.Name], maxCarrierHistoryPoints, c.RTTMs)
-		tsHist := appendBounded(st.CarrierHistoryTS[c.Name], maxCarrierHistoryPoints, nowUnix)
+		id := c.TargetID
+		if id == 0 {
+			continue
+		}
+		hist := appendBounded(st.CarrierHistory[id], maxCarrierHistoryPoints, c.RTTMs)
+		tsHist := appendBounded(st.CarrierHistoryTS[id], maxCarrierHistoryPoints, nowUnix)
 		// Keep timestamps aligned 1:1 with RTT history even if pre-existing slices differed.
 		if len(tsHist) < len(hist) {
 			pad := len(hist) - len(tsHist)
@@ -692,8 +719,7 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 			copy(tsHist, tsHist[len(tsHist)-len(hist):])
 			tsHist = tsHist[:len(hist)]
 		}
-		st.CarrierHistory[c.Name] = hist
-		st.CarrierHistoryTS[c.Name] = tsHist
+		st.CarrierHistory[id], st.CarrierHistoryTS[id] = hist, tsHist
 	}
 
 	// Recompute aggregate global speed point across all online nodes, coalescing sub-2s multi-node bursts.
@@ -799,15 +825,13 @@ func (h *Hub) PushConfigSync(ctx context.Context, nodeID uint) error {
 	if ac == nil {
 		return nil // Agent offline; will auto-sync on next reconnect.
 	}
-	cfg, err := BuildNodeConfig(ctx, h.store, nodeID)
-	if err != nil {
-		return err
-	}
-	env, err := protocol.NewEnvelope(protocol.MsgConfigSync, uuid.NewString(), cfg)
-	if err != nil {
-		return err
-	}
-	return ac.send(ctx, env)
+	return ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
+		cfg, err := BuildNodeConfig(sendCtx, h.store, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		return protocol.NewEnvelope(protocol.MsgConfigSync, uuid.NewString(), cfg)
+	})
 }
 
 // BroadcastConfigSync pushes refreshed configurations concurrently to all currently connected Agents.
@@ -842,15 +866,17 @@ func (h *Hub) BroadcastConfigSync(ctx context.Context) {
 }
 
 // PushUserDelta hot-pushes a single-user change concurrently to all connected Agents without interrupting other users.
-func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction, u protocol.UserPolicy, inboundTags []string) {
+func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction, user protocol.UserPolicy, tags []string) {
 	env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-		Action:      action,
-		InboundTags: inboundTags,
-		User:        u,
+		Action: action, User: user, InboundTags: tags,
 	})
 	if err != nil {
 		return
 	}
+	h.fanOutAgentFrame(ctx, func(context.Context) (*protocol.Envelope, error) { return env, nil })
+}
+
+func (h *Hub) fanOutAgentFrame(ctx context.Context, build func(context.Context) (*protocol.Envelope, error)) {
 	h.mu.RLock()
 	conns := make([]*agentConn, 0, len(h.agents))
 	for _, ac := range h.agents {
@@ -860,24 +886,65 @@ func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction
 	if len(conns) == 0 {
 		return
 	}
+
+	send := func(ac *agentConn) {
+		if err := ac.sendBuilt(ctx, build); err != nil && ctx.Err() == nil {
+			log.Printf("[hub] 向节点 %d 下发策略失败: %v", ac.nodeID, err)
+		}
+	}
 	if len(conns) == 1 {
-		_ = conns[0].send(ctx, env)
+		send(conns[0])
 		return
 	}
 	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 	for _, ac := range conns {
-		wg.Add(1)
 		sem <- struct{}{}
-		go func(c *agentConn) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
-			_ = c.send(ctx, env)
-		}(ac)
+		wg.Go(func() {
+			defer func() { <-sem }()
+			send(ac)
+		})
 	}
 	wg.Wait()
+}
+
+func (h *Hub) pushCurrentQuotaBlocks(ledgerDB *gorm.DB, users []store.User) {
+	h.agentStoreMu.RLock()
+	defer h.agentStoreMu.RUnlock()
+	if h.store.DB() != ledgerDB {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, user := range users {
+		env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
+			Action: protocol.UserDeltaBlock,
+			User: protocol.UserPolicy{
+				UserID: user.ID, UUID: user.UUID, Username: user.Username, Enabled: false,
+			},
+		})
+		if err != nil {
+			continue
+		}
+		h.fanOutAgentFrame(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
+			var current store.User
+			err := h.store.ReadDB().WithContext(sendCtx).
+				Select("id", "uuid", "enabled", "expire_at", "plan_id", "traffic_used_bytes", "traffic_limit_override").
+				Preload("Plan", func(tx *gorm.DB) *gorm.DB { return tx.Select("id", "traffic_limit_bytes") }).
+				Where("id = ? AND uuid = ?", user.ID, user.UUID).Take(&current).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !current.IsBlockedAt(time.Now().UTC()) {
+				return nil, nil
+			}
+			return env, nil
+		})
+	}
 }
 
 // PushPlanScopedUserDelta computes per-node authorized vs unauthorized inbound tags according to user.Plan
@@ -1052,12 +1119,21 @@ func (h *Hub) SendCommand(ctx context.Context, nodeID uint, action string, paylo
 	case "rollback_network", "tune_network", "tcpfit_archives":
 		timeout = 90 * time.Second
 	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case res := <-resCh:
 		return &res, nil
+	case <-ac.done:
+		select {
+		case res := <-resCh:
+			return &res, nil
+		default:
+			return nil, errors.New("Agent 连接已结束，命令结果未知")
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-time.After(timeout):
+	case <-timer.C:
 		return nil, errors.New("agent command timed out")
 	}
 }
@@ -1124,17 +1200,13 @@ func (h *Hub) LiveSnapshot() (map[uint]*NodeLiveState, []LiveSpeedPoint) {
 		for uid, us := range st.UserSpeeds {
 			cp.UserSpeeds[uid] = us
 		}
-		cp.CarrierHistory = make(map[string][]float64, len(st.CarrierHistory))
+		cp.CarrierHistory = make(map[uint][]float64, len(st.CarrierHistory))
 		for k, s := range st.CarrierHistory {
 			cp.CarrierHistory[k] = append([]float64(nil), s...)
 		}
-		cp.CarrierHistoryTS = make(map[string][]int64, len(st.CarrierHistoryTS))
+		cp.CarrierHistoryTS = make(map[uint][]int64, len(st.CarrierHistoryTS))
 		for k, s := range st.CarrierHistoryTS {
 			cp.CarrierHistoryTS[k] = append([]int64(nil), s...)
-		}
-		cp.CarrierLatest = make(map[string]protocol.CarrierSample, len(st.CarrierLatest))
-		for k, s := range st.CarrierLatest {
-			cp.CarrierLatest[k] = s
 		}
 		out[id] = &cp
 	}
@@ -1206,6 +1278,34 @@ func (h *Hub) LiveAgentVersions() map[uint]AgentVersionState {
 		}
 	}
 	return versions
+}
+
+type AlertNodeState struct {
+	Online              bool
+	OfflineSince        time.Time
+	CPUPercent, Load1   float64
+	MemUsed, MemTotal   uint64
+	DiskUsed, DiskTotal uint64
+}
+
+// AlertSnapshot 读取告警评估需要的状态与资源字段。
+func (h *Hub) AlertSnapshot() map[uint]AlertNodeState {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	state := make(map[uint]AlertNodeState, len(h.liveStates))
+	for id, node := range h.liveStates {
+		t := node.LastTelemetry
+		item := AlertNodeState{
+			Online: node.Online, CPUPercent: t.CPUPercent, Load1: t.Load1,
+			MemUsed: t.MemUsed, MemTotal: t.MemTotal,
+			DiskUsed: t.DiskUsed, DiskTotal: t.DiskTotal,
+		}
+		if node.OfflineSince != nil {
+			item.OfflineSince = *node.OfflineSince
+		}
+		state[id] = item
+	}
+	return state
 }
 
 func addLiveSpeed(total *protocol.UserLiveSpeed, sample protocol.UserLiveSpeed) {
@@ -1310,29 +1410,24 @@ func (h *Hub) PruneStaleCarriers(ctx context.Context) {
 		if st == nil {
 			continue
 		}
-		allowed := make(map[string]struct{})
-		if n, ok := nodeByID[nid]; ok {
-			for _, t := range ResolveNodeProbeTargets(n, enabledTargets) {
-				allowed[t.Name] = struct{}{}
+		allowed := make(map[uint]struct{})
+		if node, ok := nodeByID[nid]; ok {
+			for _, target := range ResolveNodeProbeTargets(node, enabledTargets) {
+				allowed[target.TargetID] = struct{}{}
 			}
 		} else {
-			for _, t := range enabledTargets {
-				allowed[t.Name] = struct{}{}
+			for _, target := range enabledTargets {
+				allowed[target.ID] = struct{}{}
 			}
 		}
-		for name := range st.CarrierHistory {
-			if _, ok := allowed[name]; !ok {
-				delete(st.CarrierHistory, name)
+		for id := range st.CarrierHistory {
+			if _, keep := allowed[id]; !keep {
+				delete(st.CarrierHistory, id)
 			}
 		}
-		for name := range st.CarrierHistoryTS {
-			if _, ok := allowed[name]; !ok {
-				delete(st.CarrierHistoryTS, name)
-			}
-		}
-		for name := range st.CarrierLatest {
-			if _, ok := allowed[name]; !ok {
-				delete(st.CarrierLatest, name)
+		for id := range st.CarrierHistoryTS {
+			if _, keep := allowed[id]; !keep {
+				delete(st.CarrierHistoryTS, id)
 			}
 		}
 	}
@@ -1606,8 +1701,8 @@ func (h *Hub) BuildPublicProbeSnapshot(ctx context.Context) protocol.ProbeSnapsh
 					var hist []float64
 					var tsSlice []int64
 					if st != nil {
-						hist = st.CarrierHistory[tgt.Name]
-						tsSlice = st.CarrierHistoryTS[tgt.Name]
+						hist = st.CarrierHistory[tgt.TargetID]
+						tsSlice = st.CarrierHistoryTS[tgt.TargetID]
 					}
 					var latestPtr *float64
 					lossCnt := 0
@@ -1641,6 +1736,7 @@ func (h *Hub) BuildPublicProbeSnapshot(ctx context.Context) protocol.ProbeSnapsh
 						}
 					}
 					pub.Carriers = append(pub.Carriers, protocol.ProbeCarrierPublic{
+						TargetID:    tgt.TargetID,
 						Name:        tgt.Name,
 						LatestMs:    latestPtr,
 						LossRate:    lossRate,
@@ -1681,9 +1777,8 @@ func (h *Hub) IsProbeEnabled(ctx context.Context) bool {
 func (h *Hub) ClearProbeCaches() {
 	h.mu.Lock()
 	for _, st := range h.liveStates {
-		st.CarrierHistory = make(map[string][]float64)
-		st.CarrierHistoryTS = make(map[string][]int64)
-		st.CarrierLatest = make(map[string]protocol.CarrierSample)
+		st.CarrierHistory = make(map[uint][]float64)
+		st.CarrierHistoryTS = make(map[uint][]int64)
 	}
 	h.metricsBuckets = make(map[uint]*minuteMetricsBucket)
 	h.mu.Unlock()

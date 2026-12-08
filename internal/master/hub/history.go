@@ -261,6 +261,11 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 		_ = rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&globalTargets).Error
 		effectiveTargets := ResolveNodeProbeTargets(node, globalTargets)
 
+		targetIDs := make([]uint, 0, len(effectiveTargets))
+		for _, target := range effectiveTargets {
+			targetIDs = append(targetIDs, target.TargetID)
+		}
+
 		type sqlLatBucket struct {
 			TargetID uint     `gorm:"column:target_id"`
 			BucketTS int64    `gorm:"column:bucket_ts"`
@@ -269,18 +274,20 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 			AvgRTT   *float64 `gorm:"column:avg_rtt"`
 		}
 		var latBuckets []sqlLatBucket
-		_ = rdb.Raw(`
-			SELECT
-				target_id,
-				(CAST(strftime('%s', substr(sampled_at, 1, 19)) AS INTEGER) / ?) * ? AS bucket_ts,
-				COUNT(*) AS total_cnt,
-				SUM(CASE WHEN rtt_ms < 0 THEN 1 ELSE 0 END) AS lost_cnt,
-				AVG(CASE WHEN rtt_ms >= 0 THEN rtt_ms ELSE NULL END) AS avg_rtt
-			FROM node_latency_logs
-			WHERE node_id = ? AND sampled_at >= ?
-			GROUP BY target_id, bucket_ts
-			ORDER BY target_id ASC, bucket_ts ASC
-		`, bucketSec, bucketSec, nodeID, cutoff).Scan(&latBuckets).Error
+		if len(targetIDs) > 0 {
+			_ = rdb.Raw(`
+				SELECT
+					target_id,
+					(CAST(strftime('%s', substr(sampled_at, 1, 19)) AS INTEGER) / ?) * ? AS bucket_ts,
+					COUNT(*) AS total_cnt,
+					SUM(CASE WHEN rtt_ms < 0 THEN 1 ELSE 0 END) AS lost_cnt,
+					AVG(CASE WHEN rtt_ms >= 0 THEN rtt_ms ELSE NULL END) AS avg_rtt
+				FROM node_latency_logs
+				WHERE node_id = ? AND target_id IN ? AND sampled_at >= ?
+				GROUP BY target_id, bucket_ts
+				ORDER BY target_id ASC, bucket_ts ASC
+			`, bucketSec, bucketSec, nodeID, targetIDs, cutoff).Scan(&latBuckets).Error
+		}
 
 		byTarget := make(map[uint][]sqlLatBucket)
 		for _, b := range latBuckets {

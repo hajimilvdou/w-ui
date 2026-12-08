@@ -300,7 +300,7 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, asyncDispatch bool
 		return
 	}
 
-	liveMap, _ := e.hub.LiveSnapshot()
+	liveMap := e.hub.AlertSnapshot()
 
 	// Load cycle-accurate node traffic sums (respecting QuotaResetDay, TrafficCalcMode, and offsets).
 	var cycleTraffic map[uint]hub.NodeCycleTraffic
@@ -316,7 +316,7 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, asyncDispatch bool
 		liveNodeIDs[n.ID] = struct{}{}
 		ws := e.stateFor(n.ID)
 		lv := liveMap[n.ID]
-		online := lv != nil && lv.Online
+		online := lv.Online
 
 		// 1. Offline & Recovery evaluation.
 		if online {
@@ -339,8 +339,8 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, asyncDispatch bool
 			ws.offlineStartAt = time.Time{}
 		} else if cfg.Rules.OfflineEnabled && ws.seenOnline {
 			if ws.offlineStartAt.IsZero() {
-				if lv != nil && lv.OfflineSince != nil {
-					ws.offlineStartAt = *lv.OfflineSince
+				if !lv.OfflineSince.IsZero() {
+					ws.offlineStartAt = lv.OfflineSince
 				} else {
 					ws.offlineStartAt = now
 				}
@@ -363,8 +363,8 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, asyncDispatch bool
 		}
 
 		// 2. Resource Load Threshold evaluation (CPU / RAM / Disk / Load1).
-		if online && cfg.Rules.ResourceEnabled && lv != nil {
-			t := lv.LastTelemetry
+		if online && cfg.Rules.ResourceEnabled {
+			t := lv
 			var memPct, diskPct float64
 			if t.MemTotal > 0 {
 				memPct = float64(t.MemUsed) / float64(t.MemTotal) * 100.0

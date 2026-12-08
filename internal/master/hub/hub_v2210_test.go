@@ -299,27 +299,27 @@ func TestX08CarrierHistoryRecoveryPerTargetCustomAndProbeDisabled(t *testing.T) 
 
 	// 1. Global-target node restores max 28 newest Fast samples + all 20 Slow samples, strictly chronological and aligned.
 	histG, tsG := h.loadRecentCarrierHistory(ctx, nodeGlobal)
-	if len(histG["FastGlobal"]) != maxCarrierHistoryPoints || len(tsG["FastGlobal"]) != maxCarrierHistoryPoints {
-		t.Fatalf("expected %d FastGlobal points, got rtt=%d ts=%d", maxCarrierHistoryPoints, len(histG["FastGlobal"]), len(tsG["FastGlobal"]))
+	if len(histG[tFast.ID]) != maxCarrierHistoryPoints || len(tsG[tFast.ID]) != maxCarrierHistoryPoints {
+		t.Fatalf("expected %d FastGlobal points, got rtt=%d ts=%d", maxCarrierHistoryPoints, len(histG[tFast.ID]), len(tsG[tFast.ID]))
 	}
-	if histG["FastGlobal"][0] != float64(10+60-maxCarrierHistoryPoints) || histG["FastGlobal"][maxCarrierHistoryPoints-1] != 69 {
-		t.Fatalf("FastGlobal chronological values mismatch: first=%v last=%v", histG["FastGlobal"][0], histG["FastGlobal"][maxCarrierHistoryPoints-1])
+	if histG[tFast.ID][0] != float64(10+60-maxCarrierHistoryPoints) || histG[tFast.ID][maxCarrierHistoryPoints-1] != 69 {
+		t.Fatalf("FastGlobal chronological values mismatch: first=%v last=%v", histG[tFast.ID][0], histG[tFast.ID][maxCarrierHistoryPoints-1])
 	}
-	if tsG["FastGlobal"][0] != base.Add(time.Duration(20+60-maxCarrierHistoryPoints)*time.Minute).Unix() ||
-		tsG["FastGlobal"][maxCarrierHistoryPoints-1] != base.Add(79*time.Minute).Unix() {
-		t.Fatalf("FastGlobal timestamps misaligned: first=%d last=%d", tsG["FastGlobal"][0], tsG["FastGlobal"][maxCarrierHistoryPoints-1])
+	if tsG[tFast.ID][0] != base.Add(time.Duration(20+60-maxCarrierHistoryPoints)*time.Minute).Unix() ||
+		tsG[tFast.ID][maxCarrierHistoryPoints-1] != base.Add(79*time.Minute).Unix() {
+		t.Fatalf("FastGlobal timestamps misaligned: first=%d last=%d", tsG[tFast.ID][0], tsG[tFast.ID][maxCarrierHistoryPoints-1])
 	}
-	if len(histG["SlowGlobal"]) != 20 || histG["SlowGlobal"][0] != 100 || histG["SlowGlobal"][19] != 119 {
-		t.Fatalf("SlowGlobal evicted or misaligned: len=%d vals=%v", len(histG["SlowGlobal"]), histG["SlowGlobal"])
+	if len(histG[tSlow.ID]) != 20 || histG[tSlow.ID][0] != 100 || histG[tSlow.ID][19] != 119 {
+		t.Fatalf("SlowGlobal evicted or misaligned: len=%d vals=%v", len(histG[tSlow.ID]), histG[tSlow.ID])
 	}
 
 	// 2. Custom-target node restores BOTH custom targets (not filtered out by global target dictionary!).
 	histC, tsC := h.loadRecentCarrierHistory(ctx, nodeCustom)
-	if len(histC["CustomFast"]) != maxCarrierHistoryPoints || len(histC["CustomSlow"]) != 15 {
-		t.Fatalf("custom target recovery failed: CustomFast=%d CustomSlow=%d", len(histC["CustomFast"]), len(histC["CustomSlow"]))
+	if len(histC[customSpecs[0].TargetID]) != maxCarrierHistoryPoints || len(histC[customSpecs[1].TargetID]) != 15 {
+		t.Fatalf("custom target recovery failed: CustomFast=%d CustomSlow=%d", len(histC[customSpecs[0].TargetID]), len(histC[customSpecs[1].TargetID]))
 	}
-	if histC["CustomSlow"][0] != 200 || histC["CustomSlow"][14] != 214 ||
-		tsC["CustomSlow"][0] != base.Unix() || tsC["CustomSlow"][14] != base.Add(14*time.Minute).Unix() {
+	if histC[customSpecs[1].TargetID][0] != 200 || histC[customSpecs[1].TargetID][14] != 214 ||
+		tsC[customSpecs[1].TargetID][0] != base.Unix() || tsC[customSpecs[1].TargetID][14] != base.Add(14*time.Minute).Unix() {
 		t.Fatalf("CustomSlow chronological alignment mismatch")
 	}
 

@@ -63,6 +63,11 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			writeErr(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
+		key, err := auth.getSecret()
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "读取用户会话配置失败")
+			return
+		}
 		var user store.User
 		if err := st.ReadDB().WithContext(ctx).First(&user, "username = ?", strings.TrimSpace(req.Username)).Error; err != nil || !CheckPassword(user.PasswordHash, req.Password) {
 			auth.RecordLoginFailure(ctx, r)
@@ -74,7 +79,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			return
 		}
 		auth.ClearLoginFailures(r)
-		tok, err := auth.IssueUserToken(&user, 7*24*time.Hour)
+		tok, err := signSessionToken(key, user.ID, user.Username, "user", user.SessionEpoch, 7*24*time.Hour)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "token error")
 			return
@@ -226,6 +231,11 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				writeErr(w, http.StatusBadRequest, "新密码长度不能超过 72 字节")
 				return
 			}
+			key, err := auth.getSecret()
+			if err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "读取用户会话配置失败")
+				return
+			}
 			var user store.User
 			if err := st.ReadDB().WithContext(ctx).First(&user, uid).Error; err != nil {
 				writeErr(w, http.StatusNotFound, "用户不存在")
@@ -257,7 +267,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				return
 			}
 			user.SessionEpoch++
-			tok, err := auth.IssueUserToken(&user, 7*24*time.Hour)
+			tok, err := signSessionToken(key, user.ID, user.Username, "user", user.SessionEpoch, 7*24*time.Hour)
 			if err == nil {
 				userPath := st.GetSetting(ctx, store.SettingUserPath, "/")
 				auth.SetSessionCookie(w, r, UserCookieName, tok, userPath, 7*86400)

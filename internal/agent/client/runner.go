@@ -533,6 +533,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		if err := json.Unmarshal(env.Payload, &delta); err != nil {
 			return
 		}
+		r.invalidateProxyConfigHash()
 		var opErr error
 		switch delta.Action {
 		case protocol.UserDeltaUpsert:
@@ -568,6 +569,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		// Authoritative fallback blocklist + remaining quota threshold refresh.
 		r.engine.SetBlockedUsers(ack.BlockedClients)
 		r.engine.UpdateQuotaRemaining(ack.QuotaRemaining)
+		r.invalidateProxyConfigHash()
 
 	case protocol.MsgCmdExec:
 		var cmd protocol.CmdExecPayload
@@ -581,6 +583,12 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			}
 		}()
 	}
+}
+
+func (r *Runner) invalidateProxyConfigHash() {
+	r.mu.Lock()
+	r.lastProxyHash = ""
+	r.mu.Unlock()
 }
 
 func applyUserDeltaToConfig(snap *protocol.ConfigSyncPayload, delta protocol.UserDeltaPayload) {
@@ -708,19 +716,6 @@ func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) err
 	}
 	if err := r.snapStore.SaveConfig(snap); err != nil {
 		return fmt.Errorf("保存用户授权快照: %w", err)
-	}
-	hasStaticAuth := false
-	for i := range snap.Inbounds {
-		p := strings.ToLower(strings.TrimSpace(snap.Inbounds[i].Protocol))
-		if p == "socks5" || p == "socks" || p == "http" {
-			hasStaticAuth = true
-			break
-		}
-	}
-	if !hasStaticAuth {
-		r.mu.Lock()
-		r.lastProxyHash = computeProxyConfigHash(snap)
-		r.mu.Unlock()
 	}
 	return nil
 }

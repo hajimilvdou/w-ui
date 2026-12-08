@@ -17,6 +17,7 @@ export interface ProbeBilling {
 }
 
 export interface ProbeCarrier {
+  target_id?: number
   name: string
   latest_ms: number | null
   loss_rate: number

@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -17,12 +16,15 @@ import (
 func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 	st := deps.Store
 	auth := deps.Auth
-	var setupMu sync.Mutex
+	alreadyInitialized := errors.New("panel already initialized")
 
 	// ---- Public Bootstrap & Auth Endpoints (inside /{AdminPath}/api/) ----
 	r.Get("/api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		var cnt int64
-		st.ReadDB().WithContext(r.Context()).Model(&store.AdminUser{}).Count(&cnt)
+		if err := st.ReadDB().WithContext(r.Context()).Model(&store.AdminUser{}).Count(&cnt).Error; err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "读取初始化状态失败")
+			return
+		}
 		authed := false
 		username := ""
 		if ck, err := r.Cookie(AdminCookieName); err == nil && ck.Value != "" {
@@ -54,28 +56,44 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "密码长度不能超过 72 字节")
 			return
 		}
-		setupMu.Lock()
-		defer setupMu.Unlock()
-
-		var cnt int64
-		st.DB().WithContext(ctx).Model(&store.AdminUser{}).Count(&cnt)
-		if cnt > 0 {
-			writeErr(w, http.StatusConflict, "panel already initialized")
+		var adm store.AdminUser
+		var token, adminPath string
+		err := st.UpdateWithSettings(ctx, nil, func(tx *gorm.DB) error {
+			var count int64
+			if err := tx.Model(&store.AdminUser{}).Count(&count).Error; err != nil {
+				return err
+			}
+			if count != 0 {
+				return alreadyInitialized
+			}
+			key, epoch, err := auth.adminSessionSigningState()
+			if err != nil {
+				return err
+			}
+			hash, err := HashPassword(req.Password)
+			if err != nil {
+				return err
+			}
+			adm = store.AdminUser{Username: strings.TrimSpace(req.Username), PasswordHash: hash}
+			if err := tx.Create(&adm).Error; err != nil {
+				return err
+			}
+			token, err = signSessionToken(key, adm.ID, adm.Username, "admin", epoch, 7*24*time.Hour)
+			if err != nil {
+				return err
+			}
+			adminPath = st.AllSettings()[store.SettingAdminPath]
+			return nil
+		})
+		if errors.Is(err, alreadyInitialized) {
+			writeErr(w, http.StatusConflict, alreadyInitialized.Error())
 			return
 		}
-		hash, err := HashPassword(req.Password)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "密码加密失败: "+err.Error())
+			writeErr(w, http.StatusInternalServerError, "初始化管理员失败")
 			return
 		}
-		adm := store.AdminUser{Username: strings.TrimSpace(req.Username), PasswordHash: hash}
-		if err := st.DB().WithContext(ctx).Create(&adm).Error; err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		tok, _ := auth.IssueToken(adm.ID, adm.Username, "admin", 7*24*time.Hour)
-		adminPath := st.GetSetting(ctx, store.SettingAdminPath, "/")
-		auth.SetSessionCookie(w, r, AdminCookieName, tok, adminPath, 7*86400)
+		auth.SetSessionCookie(w, r, AdminCookieName, token, adminPath, 7*86400)
 		st.RecordAudit(ctx, adm.Username, "admin", "admin.setup", adm.Username, "初始化创建首个管理员账户", ClientIP(r), "ok")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": adm.Username})
 	})

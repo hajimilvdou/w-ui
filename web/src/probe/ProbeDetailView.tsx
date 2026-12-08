@@ -561,12 +561,12 @@ export const ProbeDetailView: React.FC<NodeDetailViewProps> = ({
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {n.carriers.map((c) => {
+            {n.carriers.map((c, index) => {
               const stats = carrierStats(c.history_ms || [])
               const msCol = latencyColor(c.latest_ms)
               const lossCol = c.loss_rate >= 10 ? 'var(--p-danger)' : c.loss_rate > 0 ? 'var(--p-warn)' : 'var(--p-ok)'
               return (
-                <div key={c.name} className="p-4 rounded-xl p-subtle space-y-2.5">
+                <div key={c.target_id ?? index} className="p-4 rounded-xl p-subtle space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-[13px]">{c.name}</span>

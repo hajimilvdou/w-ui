@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -386,35 +387,63 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Delete("/api/nodes/{id}", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
 		id := parseID(chi.URLParam(r, "id"))
+		if id == 0 {
+			writeErr(w, http.StatusNotFound, "服务器不存在")
+			return
+		}
 		var delNode store.Node
-		_ = st.DB().WithContext(r.Context()).Select("id, name").First(&delNode, id).Error
 		var relatedChains []store.ChainRoute
-		_ = st.DB().WithContext(r.Context()).Where("transit_node_id = ? OR landing_node_id = ?", id, id).Find(&relatedChains).Error
-		_ = st.DB().WithContext(r.Context()).Where("transit_node_id = ? OR landing_node_id = ?", id, id).Delete(&store.ChainRoute{}).Error
-		_ = st.DB().WithContext(r.Context()).Where("node_id = ?", id).Delete(&store.Inbound{}).Error
-		_ = st.DB().WithContext(r.Context()).Where("node_id = ?", id).Delete(&store.AgentReportState{}).Error
-		_ = st.DB().WithContext(r.Context()).Where("node_id = ?", id).Delete(&store.NodeMetricsHistory{}).Error
-		_ = st.DB().WithContext(r.Context()).Where("node_id = ?", id).Delete(&store.NodeLatencyLog{}).Error
-		if err := st.DB().WithContext(r.Context()).Delete(&store.Node{}, id).Error; err != nil {
+		deleteDB := func() error {
+			return st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				if err := tx.Select("id", "name").First(&delNode, id).Error; err != nil {
+					return err
+				}
+				const chainFilter = "transit_node_id = ? OR landing_node_id = ?"
+				if err := tx.Select("transit_node_id", "landing_node_id").
+					Where(chainFilter, id, id).Find(&relatedChains).Error; err != nil {
+					return err
+				}
+				if err := tx.Where(chainFilter, id, id).Delete(&store.ChainRoute{}).Error; err != nil {
+					return err
+				}
+				for _, model := range []any{
+					&store.Inbound{}, &store.AgentReportState{}, &store.AgentReportBootState{},
+					&store.NodeMetricsHistory{}, &store.NodeLatencyLog{},
+				} {
+					if err := tx.Where("node_id = ?", id).Delete(model).Error; err != nil {
+						return err
+					}
+				}
+				return tx.Delete(&store.Node{}, id).Error
+			})
+		}
+		var err error
+		if h != nil {
+			err = h.RemoveNode(id, deleteDB)
+		} else {
+			err = deleteDB()
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "服务器不存在")
+			return
+		}
+		if err != nil {
+			log.Printf("[nodes] 删除节点 %d: %v", id, err)
 			writeErr(w, http.StatusInternalServerError, "删除服务器失败")
 			return
 		}
-		if err := st.DB().WithContext(r.Context()).
-			Where("node_id = ?", id).Delete(&store.AgentReportBootState{}).Error; err != nil {
-			log.Printf("[nodes] 清理服务器 %d 计费水位: %v", id, err)
-		}
 		if h != nil {
-			h.RemoveNode(id)
 			synced := map[uint]bool{id: true}
 			for _, ch := range relatedChains {
 				if ch.TransitNodeID > 0 && !synced[ch.TransitNodeID] {
 					synced[ch.TransitNodeID] = true
-					bumpNodeVersionAndSync(r.Context(), st, h, ch.TransitNodeID)
+					bumpNodeVersionAndSync(ctx, st, h, ch.TransitNodeID)
 				}
 				if ch.LandingNodeID > 0 && !synced[ch.LandingNodeID] {
 					synced[ch.LandingNodeID] = true
-					bumpNodeVersionAndSync(r.Context(), st, h, ch.LandingNodeID)
+					bumpNodeVersionAndSync(ctx, st, h, ch.LandingNodeID)
 				}
 			}
 		}

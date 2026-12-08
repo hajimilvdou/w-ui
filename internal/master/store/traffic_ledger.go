@@ -60,11 +60,10 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 	if report.NodeID == 0 || report.XrayBootID == "" || report.BatchID == "" || report.Seq <= 0 {
 		return nil, errors.New("invalid traffic report: missing node_id, xray_boot_id, batch_id, or seq")
 	}
+	today := now.UTC().Format(time.DateOnly)
 	statDate := report.StatDate
-	if len(statDate) != len(time.DateOnly) {
-		statDate = now.UTC().Format(time.DateOnly)
-	} else if _, parseErr := time.Parse(time.DateOnly, statDate); parseErr != nil {
-		statDate = now.UTC().Format(time.DateOnly)
+	if _, err := time.Parse(time.DateOnly, statDate); err != nil || statDate > today {
+		statDate = today
 	}
 
 	result := &IngestTrafficResult{}

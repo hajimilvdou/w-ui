@@ -302,11 +302,11 @@ export const ProbeNodeCard: React.FC<NodeGridCardProps> = React.memo(
             className={`pt-2 border-t ${isWide ? 'grid grid-cols-2 gap-x-4 gap-y-2' : 'space-y-2'}`}
             style={{ borderColor: 'var(--p-border)' }}
           >
-            {n.carriers.map((c) => {
+            {n.carriers.map((c, index) => {
               const msCol = latencyColor(c.latest_ms)
               const lossCol = c.loss_rate >= 10 ? 'var(--p-danger)' : c.loss_rate > 0 ? 'var(--p-warn)' : 'var(--p-ok)'
               return (
-                <div key={c.name} className="space-y-1">
+                <div key={c.target_id ?? index} className="space-y-1">
                   <div className="flex items-center justify-between font-mono">
                     <span className="font-sans" style={{ color: 'var(--p-muted)' }}>
                       {c.name}

@@ -127,38 +127,66 @@ const UserPortalInner: React.FC = () => {
     saveStoredSkin('portal', skin, next, true)
   }
 
-  const loadMe = useCallback(async () => {
-    try {
-      const st = await apiFetch<{ authed: boolean; panel_theme?: string; panel_night?: boolean }>('./api/auth/status')
-      if (!skinCustomizedRef.current) {
-        if (st?.panel_theme) setSkin(normalizeSkinID(st.panel_theme))
-        if (typeof st?.panel_night === 'boolean') setDark(st.panel_night)
-      }
-      if (!st?.authed) {
-        setProfile(null)
-        return
-      }
-      const data = await apiFetch<UserProfile>('./api/me')
-      setProfile(data)
-    } catch {
-      setProfile(null)
-    } finally {
-      setLoading(false)
-    }
+  const profileRequestRef = useRef<AbortController | null>(null)
+  const allowProfileReads = useRef(true)
+  const authBusyRef = useRef(false)
+
+  const cancelProfileRead = useCallback(() => {
+    profileRequestRef.current?.abort()
+    profileRequestRef.current = null
   }, [])
 
+  const loadMe = useCallback(async (checkAuth = true) => {
+    if (!allowProfileReads.current) return
+    cancelProfileRead()
+    const controller = new AbortController()
+    profileRequestRef.current = controller
+    const { signal } = controller
+    const current = () => profileRequestRef.current === controller && !signal.aborted
+
+    try {
+      if (checkAuth) {
+        const status = await apiFetch<{ authed: boolean; panel_theme?: string; panel_night?: boolean }>(
+          './api/auth/status', { signal }, current,
+        )
+        if (!current()) return
+        if (!skinCustomizedRef.current) {
+          if (status.panel_theme) setSkin(normalizeSkinID(status.panel_theme))
+          if (typeof status.panel_night === 'boolean') setDark(status.panel_night)
+        }
+        if (!status.authed) {
+          setProfile(null)
+          return
+        }
+      }
+      const next = await apiFetch<UserProfile>('./api/me', { signal }, current)
+      if (current()) setProfile(next)
+    } catch {
+      if (checkAuth && current()) setProfile(null)
+    } finally {
+      if (current()) {
+        profileRequestRef.current = null
+        if (checkAuth) setLoading(false)
+      }
+    }
+  }, [cancelProfileRead])
+
   useEffect(() => {
-    loadMe()
-  }, [loadMe])
+    void loadMe()
+    return cancelProfileRead
+  }, [loadMe, cancelProfileRead])
 
   useEffect(() => {
     const onUnauthorized = () => {
+      allowProfileReads.current = false
+      cancelProfileRead()
+      setLoading(false)
       setProfile(null)
       setNotice('')
     }
     window.addEventListener('wui:unauthorized', onUnauthorized)
     return () => window.removeEventListener('wui:unauthorized', onUnauthorized)
-  }, [])
+  }, [cancelProfileRead])
 
   const copyTimerRef = useRef<number | null>(null)
   useEffect(() => {
@@ -174,33 +202,25 @@ const UserPortalInner: React.FC = () => {
   const isLoggedIn = Boolean(profile)
   useEffect(() => {
     if (!isLoggedIn) return
-    let active = true
-    let ctrl: AbortController | null = null
     const refresh = () => {
-      if (!active || document.visibilityState !== 'visible') return
-      ctrl?.abort()
-      ctrl = new AbortController()
-      const signal = ctrl.signal
-      apiFetch<UserProfile>('./api/me', { signal })
-        .then((data) => {
-          if (active && !signal.aborted) {
-            setProfile(data)
-          }
-        })
-        .catch(() => {})
+      if (document.visibilityState === 'visible' && !profileRequestRef.current) {
+        void loadMe(false)
+      }
     }
-    const timer = window.setInterval(refresh, 15000)
+    const timer = window.setInterval(refresh, 15_000)
     document.addEventListener('visibilitychange', refresh)
     return () => {
-      active = false
-      ctrl?.abort()
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', refresh)
     }
-  }, [isLoggedIn])
+  }, [isLoggedIn, loadMe])
 
   const onLogin = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (authBusyRef.current) return
+    authBusyRef.current = true
+    allowProfileReads.current = false
+    cancelProfileRead()
     setErr('')
     setNotice('')
     try {
@@ -208,20 +228,28 @@ const UserPortalInner: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({ username, password }),
       })
+      allowProfileReads.current = true
       await loadMe()
     } catch (ex: any) {
       setErr(ex.message || '登录失败')
+    } finally {
+      authBusyRef.current = false
     }
   }
 
   const onLogout = async () => {
+    if (authBusyRef.current) return
+    authBusyRef.current = true
+    allowProfileReads.current = false
+    cancelProfileRead()
     setErr('')
     setNotice('')
     try {
       await apiFetch('./api/auth/logout', { method: 'POST' })
     } catch {
-      // clear local state even if network fails
+      // 网络失败时仍清空当前页面上的资料。
     } finally {
+      authBusyRef.current = false
       setProfile(null)
     }
   }

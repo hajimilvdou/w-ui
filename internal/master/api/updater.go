@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/hub"
@@ -61,6 +62,7 @@ func ServeHostedAgentBinary(w http.ResponseWriter, r *http.Request) {
 func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
+	instanceID := uuid.NewString()
 	var updateOpMu sync.Mutex
 	restartPending := false // 由 updateOpMu 保护。
 
@@ -203,6 +205,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
+			"instance_id":         instanceID,
 			"master":              version.Info(),
 			"exec_path":           execPath,
 			"has_rollback_backup": bakErr == nil,
@@ -327,10 +330,11 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		restartPending = deps.RequestHotRestart != nil
 
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":          true,
-			"old_version": version.Version,
-			"new_version": newVerStr,
-			"restarting":  deps.RequestHotRestart != nil,
+			"ok":                   true,
+			"old_version":          version.Version,
+			"new_version":          newVerStr,
+			"restarting":           deps.RequestHotRestart != nil,
+			"previous_instance_id": instanceID,
 		})
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
@@ -377,9 +381,10 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		sysenv.RestoreSELinuxContext(execPath)
 		restartPending = deps.RequestHotRestart != nil
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":               true,
-			"restored_version": bakVer,
-			"restarting":       deps.RequestHotRestart != nil,
+			"ok":                   true,
+			"restored_version":     bakVer,
+			"restarting":           deps.RequestHotRestart != nil,
+			"previous_instance_id": instanceID,
 		})
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()

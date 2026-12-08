@@ -30,7 +30,7 @@ import { apiFetch } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
-import { fetchSwr, hasSwrCache, prefetchSwr, readSwrCache, writeSwrCache } from '@shared/swrCache'
+import { clearSwrCache, fetchSwr, hasSwrCache, prefetchSwr, readSwrCache, writeSwrCache } from '@shared/swrCache'
 import { SkinID } from '@shared/themes'
 import { ProbeSkinModel, ProbeTargetModel, ToastFn } from '../types'
 import { ProbeIntegrationsCard } from './ProbeIntegrationsCard'
@@ -110,36 +110,52 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const masterBinRef = useRef<HTMLInputElement | null>(null)
   const agentBinRef = useRef<HTMLInputElement | null>(null)
   const restartPollRef = useRef<number | null>(null)
-  const restartPollActiveRef = useRef(false)
+  const restartRequestRef = useRef<AbortController | null>(null)
   const dirtyKeysRef = useRef<Set<string>>(new Set())
 
   const stopRestartPoll = () => {
-    restartPollActiveRef.current = false
+    restartRequestRef.current?.abort()
+    restartRequestRef.current = null
     if (restartPollRef.current !== null) {
       window.clearTimeout(restartPollRef.current)
       restartPollRef.current = null
     }
   }
 
-  const startRestartPoll = () => {
+  const startRestartPoll = (previousID: string) => {
     stopRestartPoll()
-    restartPollActiveRef.current = true
-    const poll = async () => {
-      if (!restartPollActiveRef.current) return
-      try {
-        await apiFetch('./api/system/version')
-        if (!restartPollActiveRef.current) return
-        stopRestartPoll()
-        window.location.reload()
-        return
-      } catch {
-        // still restarting
-      }
-      if (restartPollActiveRef.current) {
-        restartPollRef.current = window.setTimeout(poll, 1000)
-      }
+    if (!previousID) {
+      setRestartingMsg('')
+      notify('更新已提交，请在主控恢复后刷新页面确认版本')
+      return
     }
-    restartPollRef.current = window.setTimeout(poll, 1000)
+    const controller = new AbortController()
+    restartRequestRef.current = controller
+    const { signal } = controller
+    const deadline = window.setTimeout(() => {
+      stopRestartPoll()
+      setRestartingMsg('')
+      notify('60 秒内未确认主控已恢复，请稍后刷新版本状态', 'err')
+    }, 60_000)
+    signal.addEventListener('abort', () => window.clearTimeout(deadline), { once: true })
+
+    const poll = async () => {
+      if (signal.aborted) return
+      try {
+        const state = await apiFetch<{ instance_id?: string; master?: { version: string } }>(
+          './api/system/version', { signal, cache: 'no-store' }, () => false,
+        )
+        if (!signal.aborted && state.master?.version && state.instance_id !== previousID) {
+          stopRestartPoll()
+          window.location.reload()
+          return
+        }
+      } catch {
+        // 服务切换期间允许下一次轮询。
+      }
+      if (!signal.aborted) restartPollRef.current = window.setTimeout(poll, 1_000)
+    }
+    restartPollRef.current = window.setTimeout(poll, 1_000)
   }
 
   useEffect(() => {
@@ -213,6 +229,29 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setSettings((prev) => ({ ...prev, [k]: v }))
   }
 
+  const publishSavedSettings = (
+    confirmed: Record<string, string>,
+    sent: Record<string, string> = confirmed,
+  ) => {
+    const url = './api/settings'
+    const saved = readSwrCache<Record<string, string>>(url)
+    if (saved) {
+      writeSwrCache(url, { ...saved, ...confirmed })
+    } else {
+      clearSwrCache([url])
+    }
+
+    const draft = { ...settingsRef.current }
+    for (const [key, value] of Object.entries(confirmed)) {
+      if (!dirtyKeysRef.current.has(key) || draft[key] === sent[key]) {
+        draft[key] = value
+        dirtyKeysRef.current.delete(key)
+      }
+    }
+    settingsRef.current = draft
+    setSettings(draft)
+  }
+
   const saveSettings = async (keys: string[]) => {
     setSaving(true)
     const oldPath = window.location.pathname.replace(/\/+$/, '')
@@ -226,8 +265,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         method: 'PUT',
         body: JSON.stringify(payload),
       })
-      keys.forEach((k) => dirtyKeysRef.current.delete(k))
-      writeSwrCache('./api/settings', { ...cur })
+      const confirmed = { ...payload }
+      if (payload.admin_path !== undefined && typeof res.admin_path === 'string') {
+        confirmed.admin_path = res.admin_path
+      }
+      if (payload.user_path !== undefined && typeof res.user_path === 'string') {
+        confirmed.user_path = res.user_path
+      }
+      publishSavedSettings(confirmed, payload)
       notify('系统设置已热重载生效')
       if (res?.admin_path && payload.admin_path && res.admin_path !== oldPath) {
         notify(`后台安全路径已更新为 ${res.admin_path}，正在跳转...`)
@@ -351,8 +396,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         method: 'PUT',
         body: JSON.stringify({ probe_enabled: nextVal }),
       })
-      setVal('probe_enabled', nextVal)
-      writeSwrCache('./api/settings', { ...settingsRef.current })
+      publishSavedSettings({ probe_enabled: nextVal })
       notify(
         enable
           ? '公开探针模块已开启并热生效（访问 / 即可查看，Agent 已自动恢复拨测）'
@@ -378,9 +422,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       const res = await apiFetch<{ deleted_latency: number; deleted_metrics: number; deleted_skins: number }>('./api/probe/purge', {
         method: 'POST',
       })
-      setVal('probe_enabled', 'false')
-      setVal('active_probe_skin', '')
-      writeSwrCache('./api/settings', { ...settingsRef.current })
+      publishSavedSettings({ probe_enabled: 'false', active_probe_skin: '' })
       notify(
         `已关闭探针并清理：延迟记录 ${res.deleted_latency || 0} 条、趋势记录 ${res.deleted_metrics || 0} 条、自定义皮肤 ${res.deleted_skins || 0} 套`,
       )
@@ -1350,7 +1392,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         const res = await apiFetch('./api/system/update/rollback', { method: 'POST' })
                         if (res?.restarting !== false) {
                           setRestartingMsg(`已回滚至 ${res.restored_version || '上一版本'}，正在原地无缝热重启，恢复后自动刷新...`)
-                          startRestartPoll()
+                          startRestartPoll(res.previous_instance_id)
                         } else {
                           notify(`已回滚至 ${res.restored_version || '上一版本'}，请手动重启服务`)
                         }
@@ -1525,7 +1567,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                               })
                               if (res?.restarting !== false) {
                                 setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在原地热重启，恢复后自动刷新...`)
-                                startRestartPoll()
+                                startRestartPoll(res.previous_instance_id)
                               } else {
                                 notify(`新版本 ${res.new_version} 已替换就绪`)
                               }
@@ -1620,7 +1662,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       })
                       if (res?.restarting !== false) {
                         setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在无缝热重启...`)
-                        startRestartPoll()
+                        startRestartPoll(res.previous_instance_id)
                       } else {
                         notify(`新版本 ${res.new_version} 已替换就绪`)
                       }
@@ -1653,7 +1695,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       const res = await apiFetch('./api/system/update/apply', { method: 'POST', body: fd })
                       if (res?.restarting !== false) {
                         setRestartingMsg(`上传的新版主控 (${res.new_version}) 校验通过，正在原地热重启...`)
-                        startRestartPoll()
+                        startRestartPoll(res.previous_instance_id)
                       } else {
                         notify(`上传的新版主控 (${res.new_version}) 已替换就绪`)
                       }

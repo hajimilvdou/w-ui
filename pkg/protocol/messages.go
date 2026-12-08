@@ -292,6 +292,7 @@ type ProbeBillingPublic struct {
 
 // ProbeCarrierPublic represents one carrier latency row (with recent history bar points).
 type ProbeCarrierPublic struct {
+	TargetID    uint      `json:"target_id,omitempty"`
 	Name        string    `json:"name"`
 	LatestMs    *float64  `json:"latest_ms"` // nil when unreachable
 	LossRate    float64   `json:"loss_rate"`
