@@ -467,10 +467,14 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		}
 
 		st.RecordAudit(ctx, actor, "admin", "backup.restore", header.Filename, "已热恢复数据库并生成恢复前快照 "+filepath.Base(preBackupPath), clientIP, "ok")
+		adminPath := st.GetSetting(ctx, store.SettingAdminPath, "/w-admin")
+		if deps.Gateway != nil {
+			adminPath = deps.Gateway.Config().AdminPath
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                 true,
 			"pre_restore_backup": filepath.Base(preBackupPath),
-			"admin_path":         st.GetSetting(ctx, store.SettingAdminPath, "/w-admin"),
+			"admin_path":         adminPath,
 		})
 	})
 }

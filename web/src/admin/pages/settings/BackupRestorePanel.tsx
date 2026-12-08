@@ -38,9 +38,22 @@ export const BackupRestorePanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
       setRestoreResult(res)
       setSelectedFile(null)
       if (fileRef.current) fileRef.current.value = ''
-      notify('数据库已校验并热恢复成功！页面即将自动刷新以载入最新数据')
+      const rawPath = res.admin_path?.trim().replace(/\/+$/, '') || ''
+      const restored = new URL(window.location.origin)
+      if (rawPath.startsWith('/') && !rawPath.startsWith('//') && !/[\s\\?#]/.test(rawPath)) {
+        restored.pathname = rawPath + '/'
+      }
+      const nextURL = restored.pathname !== '/' && !restored.pathname.startsWith('//')
+        ? restored.href
+        : null
+
+      notify('数据库恢复成功，请在恢复后的管理入口重新登录')
       window.setTimeout(() => {
-        window.location.reload()
+        if (nextURL) {
+          window.location.replace(nextURL)
+        } else {
+          window.location.reload()
+        }
       }, 1500)
     } catch (err: any) {
       notify(err.message || '数据库恢复失败', 'err')
@@ -105,7 +118,7 @@ export const BackupRestorePanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
           <div className="p-4 rounded-2xl m-subtle border m-border flex items-start gap-2.5 text-xs">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
             <div className="leading-relaxed m-muted">
-              恢复操作将用备份文件内容替换当前数据库，并自动向所有在线 Agent 广播最新配置。若备份文件中的管理员密码或 JWT 密钥与当前不同，页面刷新后可能需要重新登录。
+              恢复会替换当前数据库，浏览器需重新登录，Agent 会重新认证后获取配置。
             </div>
           </div>
 

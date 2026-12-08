@@ -304,16 +304,13 @@ export const CertificatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     const desiredAdminPath = (settings.admin_path || '').trim()
     const willRotateAdminPath = Boolean(desiredAdminPath && desiredAdminPath.replace(/\/+$/, '') !== oldPath)
     try {
-      // Save domain & TLS settings first WITHOUT rotating admin_path yet so ./api/certs/https/enable stays reachable
+      // Save domains and user_path first; let ./api/certs/https/enable persist listen mode/addr atomically.
       await apiFetch('./api/settings', {
         method: 'PUT',
         body: JSON.stringify({
-          ingress_mode: ingressMode,
-          cert_external_https_proxy: ingressMode === 'mode_b_external_nginx' ? 'true' : 'false',
           probe_domain: pDom,
           panel_domain: mDom,
           user_path: (settings.user_path || '').trim(),
-          https_listen_addr: httpsAddrInput.trim() || ':443',
         }),
       })
       const res = await apiFetch<{ message?: string; https_status?: HTTPSRuntimeStatus }>('./api/certs/https/enable', {

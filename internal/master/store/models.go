@@ -81,12 +81,14 @@ type User struct {
 	Nickname             string     `gorm:"size:64;not null;default:''"`
 	Remark               string     `gorm:"size:255;not null;default:''"`
 	PasswordHash         string     `gorm:"size:255;not null" json:"-"`
+	SessionEpoch         int64      `gorm:"not null;default:0" json:"-"`
 	UUID                 string     `gorm:"size:64;uniqueIndex;not null"`
 	SubToken             string     `gorm:"size:64;uniqueIndex;not null"`
 	PlanID               uint       `gorm:"index;not null"`
 	Plan                 Plan       `gorm:"foreignKey:PlanID"`
 	PreferredTemplateID  uint       `gorm:"not null;default:0"`
 	TrafficUsedBytes     int64      `gorm:"not null;default:0"`
+	QuotaResetUTCDate    string     `gorm:"size:10;not null;default:''" json:"-"`
 	TrafficLimitOverride *int64     `gorm:""` // nil = inherit from Plan
 	SpeedLimitOverride   *int       `gorm:""` // nil = inherit from Plan
 	CustomResetDay       int        `gorm:"not null;default:0"` // 0 = follow Plan.ResetDay

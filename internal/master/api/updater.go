@@ -1,13 +1,14 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"os/exec"
@@ -245,16 +246,16 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		var expectedSHA string
 		ct := r.Header.Get("Content-Type")
 		if strings.HasPrefix(ct, "multipart/form-data") {
-			if err := r.ParseMultipartForm(128 << 20); err != nil {
-				writeErr(w, http.StatusBadRequest, "解析上传文件失败: "+err.Error())
+			f, ok := readUpdateUpload(w, r)
+			if !ok {
 				return
 			}
-			f, _, err := r.FormFile("file")
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, "未找到上传的二进制文件 (file)")
-				return
-			}
-			defer func() { _ = f.Close() }()
+			defer func() {
+				_ = f.Close()
+				if r.MultipartForm != nil {
+					_ = r.MultipartForm.RemoveAll()
+				}
+			}()
 			expectedSHA = strings.TrimSpace(r.FormValue("sha256"))
 			if err := writeAndVerifyBinary(f, newPath, expectedSHA); err != nil {
 				_ = os.Remove(newPath)
@@ -385,16 +386,16 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 
 		ct := r.Header.Get("Content-Type")
 		if strings.HasPrefix(ct, "multipart/form-data") {
-			if err := r.ParseMultipartForm(128 << 20); err != nil {
-				writeErr(w, http.StatusBadRequest, "解析 Agent 二进制失败: "+err.Error())
+			f, ok := readUpdateUpload(w, r)
+			if !ok {
 				return
 			}
-			f, _, err := r.FormFile("file")
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, "未找到上传的 w-ui-agent 二进制文件")
-				return
-			}
-			defer func() { _ = f.Close() }()
+			defer func() {
+				_ = f.Close()
+				if r.MultipartForm != nil {
+					_ = r.MultipartForm.RemoveAll()
+				}
+			}()
 			tok, err := protocol.GenerateSecureToken(16)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "生成临时下载令牌失败")
@@ -558,6 +559,31 @@ func resolveExecutablePath() (string, error) {
 	return p, nil
 }
 
+func readUpdateUpload(w http.ResponseWriter, r *http.Request) (multipart.File, bool) {
+	const maxFormOverhead = 64 << 10
+	r.Body = http.MaxBytesReader(w, r.Body, protocol.MaxUpdateBinaryBytes+maxFormOverhead)
+	if err := r.ParseMultipartForm(4 << 20); err != nil {
+		var limitErr *http.MaxBytesError
+		if errors.As(err, &limitErr) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "更新文件超过 128 MiB")
+		} else {
+			writeErr(w, http.StatusBadRequest, "解析更新上传失败")
+		}
+		return nil, false
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "缺少更新二进制文件")
+		return nil, false
+	}
+	if header.Size > protocol.MaxUpdateBinaryBytes {
+		_ = file.Close()
+		writeErr(w, http.StatusRequestEntityTooLarge, "更新文件超过 128 MiB")
+		return nil, false
+	}
+	return file, true
+}
+
 func downloadAndVerifyBinary(ctx context.Context, rawURL, dstPath, expectedSHA string) error {
 	expectedSHA, err := protocol.RequireSHA256(expectedSHA)
 	if err != nil {
@@ -580,7 +606,7 @@ func downloadAndVerifyBinary(ctx context.Context, rawURL, dstPath, expectedSHA s
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("远端返回 HTTP %d", resp.StatusCode)
 	}
-	return writeAndVerifyBinary(io.LimitReader(resp.Body, 128<<20), dstPath, expectedSHA)
+	return writeAndVerifyBinary(resp.Body, dstPath, expectedSHA)
 }
 
 func writeAndVerifyBinary(r io.Reader, dstPath, expectedSHA string) error {
@@ -589,24 +615,9 @@ func writeAndVerifyBinary(r io.Reader, dstPath, expectedSHA string) error {
 		return fmt.Errorf("创建临时二进制失败: %w", err)
 	}
 	hasher := sha256.New()
-	var head [4]byte
-	nHead, err := io.ReadFull(r, head[:])
-	if err != nil || nHead < 4 {
-		_ = f.Close()
-		return fmt.Errorf("文件过小，不是有效的可执行程序")
-	}
-	if !bytes.Equal(head[:], []byte{0x7f, 'E', 'L', 'F'}) {
-		_ = f.Close()
-		return fmt.Errorf("文件头校验失败：仅支持 Linux ELF 二进制文件")
-	}
-	_, _ = hasher.Write(head[:])
-	if _, err := f.Write(head[:]); err != nil {
+	if err := protocol.CopyUpdateBinary(io.MultiWriter(f, hasher), r); err != nil {
 		_ = f.Close()
 		return err
-	}
-	if _, err := io.Copy(io.MultiWriter(f, hasher), r); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("写入二进制失败: %w", err)
 	}
 	if err := f.Close(); err != nil {
 		return err

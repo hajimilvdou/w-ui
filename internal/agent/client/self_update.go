@@ -1,7 +1,6 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -55,15 +54,7 @@ func performAgentSelfUpdate(ctx context.Context, downloadURL, expectedSHA string
 		return "", "", err
 	}
 	h := sha256.New()
-	var head [4]byte
-	if _, err := io.ReadFull(resp.Body, head[:]); err != nil || !bytes.Equal(head[:], []byte{0x7f, 'E', 'L', 'F'}) {
-		_ = f.Close()
-		_ = os.Remove(newPath)
-		return "", "", fmt.Errorf("invalid ELF binary header")
-	}
-	_, _ = h.Write(head[:])
-	_, _ = f.Write(head[:])
-	if _, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, 128<<20)); err != nil {
+	if err := protocol.CopyUpdateBinary(io.MultiWriter(f, h), resp.Body); err != nil {
 		_ = f.Close()
 		_ = os.Remove(newPath)
 		return "", "", err

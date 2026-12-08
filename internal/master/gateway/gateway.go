@@ -75,6 +75,14 @@ func (g *Gateway) Config() *DomainConfig {
 	return g.cfg.Load()
 }
 
+// IsIsolatedProbeHost 判断当前探针请求是否落在独立域名。
+func (g *Gateway) IsIsolatedProbeHost(r *http.Request) bool {
+	cfg := g.Config()
+	return cfg.ProbeDomain != "" && cfg.PanelDomain != "" &&
+		cfg.ProbeDomain != cfg.PanelDomain &&
+		strings.EqualFold(stripPort(r.Host), cfg.ProbeDomain)
+}
+
 // IsPanelOrProbeSNI reports whether a TLS ClientHello SNI belongs to Master (used by Mode C 443 SNI Demuxer).
 func (g *Gateway) IsPanelOrProbeSNI(sni string) bool {
 	cfg := g.cfg.Load()
@@ -255,10 +263,51 @@ func (g *Gateway) dispatchZone(w http.ResponseWriter, r *http.Request, prefix st
 	}
 	r2.URL = u2
 	if strings.HasPrefix(trimmed, "/api/") {
+		if !allowBrowserAPI(r) {
+			Silent404(w)
+			return
+		}
 		serveOr404(apiHandler, w, r2)
 		return
 	}
 	serveOr404(staticHandler, w, r2)
+}
+
+func allowBrowserAPI(r *http.Request) bool {
+	upgrade := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		if !upgrade {
+			return true
+		}
+	}
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
+		site := r.Header.Get("Sec-Fetch-Site")
+		return site == "" || site == "same-origin" || site == "none"
+	}
+	if len(origins) != 1 {
+		return false
+	}
+	origin, err := url.Parse(origins[0])
+	if err != nil || origin.User != nil || origin.Hostname() == "" ||
+		origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
+		return false
+	}
+	scheme := "http"
+	defaultPort := "80"
+	if RequestIsHTTPS(r) {
+		scheme, defaultPort = "https", "443"
+	}
+	host := &url.URL{Host: r.Host}
+	port := func(u *url.URL) string {
+		if value := u.Port(); value != "" {
+			return value
+		}
+		return defaultPort
+	}
+	return origin.Scheme == scheme && strings.EqualFold(origin.Hostname(), host.Hostname()) &&
+		port(origin) == port(host)
 }
 
 func serveOr404(h http.Handler, w http.ResponseWriter, r *http.Request) {

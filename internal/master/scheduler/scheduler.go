@@ -114,8 +114,9 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 			}
 			nextExp := now.AddDate(0, 0, days)
 			if err := s.store.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", u.ID).Updates(map[string]any{
-				"expire_at":          &nextExp,
-				"traffic_used_bytes": 0,
+				"expire_at":            &nextExp,
+				"traffic_used_bytes":   0,
+				"quota_reset_utc_date": now.UTC().Format(time.DateOnly),
 			}).Error; err == nil {
 				anyRenewed = true
 			}
@@ -195,7 +196,7 @@ func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time) {
 func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) {
 	// Only trigger resets once per UTC day, tracked via a lightweight SystemSetting marker.
 	now = now.UTC()
-	today := now.Format("2006-01-02")
+	today := now.Format(time.DateOnly)
 	if s.store.GetSetting(ctx, store.SettingLastTrafficResetDate, "") == today {
 		return
 	}
@@ -226,7 +227,7 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 			continue
 		}
 		day, enabled := u.TrafficResetDay()
-		if enabled && u.TrafficUsedBytes > 0 && store.TrafficResetDate(now, day).Equal(todayAt) {
+		if enabled && store.TrafficResetDate(now, day).Equal(todayAt) {
 			toResetIDs = append(toResetIDs, u.ID)
 		}
 	}
@@ -236,14 +237,19 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 		for _, item := range toRenew {
 			exp := item.nextExp
 			if err := tx.Model(&store.User{}).Where("id = ?", item.id).Updates(map[string]any{
-				"expire_at":          &exp,
-				"traffic_used_bytes": 0,
+				"expire_at":            &exp,
+				"traffic_used_bytes":   0,
+				"quota_reset_utc_date": today,
 			}).Error; err != nil {
 				return err
 			}
 		}
 		if len(toResetIDs) > 0 {
-			return tx.Model(&store.User{}).Where("id IN ?", toResetIDs).Update("traffic_used_bytes", 0).Error
+			return tx.Model(&store.User{}).Where("id IN ?", toResetIDs).
+				Updates(map[string]any{
+					"traffic_used_bytes":   0,
+					"quota_reset_utc_date": today,
+				}).Error
 		}
 		return nil
 	})

@@ -118,17 +118,13 @@ func CheckPassword(hash, plain string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
 }
 
-func (a *AuthService) IssueToken(id uint, username, role string, ttl time.Duration) (string, error) {
+func (a *AuthService) issueToken(id uint, username, role string, epoch int64, ttl time.Duration) (string, error) {
 	now := time.Now().UTC()
-	var ep int64
-	if role == "admin" {
-		ep = a.AdminSessionEpoch(context.Background())
-	}
 	claims := AuthClaims{
 		SubjectID: id,
 		Username:  username,
 		Role:      role,
-		Epoch:     ep,
+		Epoch:     epoch,
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
@@ -139,6 +135,18 @@ func (a *AuthService) IssueToken(id uint, username, role string, ttl time.Durati
 		return "", err
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
+}
+
+func (a *AuthService) IssueToken(id uint, username, role string, ttl time.Duration) (string, error) {
+	var ep int64
+	if role == "admin" {
+		ep = a.AdminSessionEpoch(context.Background())
+	}
+	return a.issueToken(id, username, role, ep, ttl)
+}
+
+func (a *AuthService) IssueUserToken(user *store.User, ttl time.Duration) (string, error) {
+	return a.issueToken(user.ID, user.Username, "user", user.SessionEpoch, ttl)
 }
 
 func (a *AuthService) ParseToken(tokenStr, expectedRole string) (*AuthClaims, error) {

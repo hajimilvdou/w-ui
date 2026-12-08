@@ -534,11 +534,14 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			mode = "mode_c"
 		}
 		if mode == "mode_b_external_nginx" {
-			_ = st.SetSettings(ctx, map[string]string{
+			if err := st.SetSettings(ctx, map[string]string{
 				store.SettingIngressMode:    "mode_b_external_nginx",
 				store.SettingExternalHTTPS:  "true",
 				store.SettingHTTPSAutoStart: "false",
-			})
+			}); err != nil {
+				writeErr(w, http.StatusInternalServerError, "保存反代模式设置失败: "+err.Error())
+				return
+			}
 			if deps.HTTPSRuntime != nil {
 				deps.HTTPSRuntime.Stop()
 			}
@@ -573,17 +576,17 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusServiceUnavailable, "内置 HTTPS 运行时未初始化")
 			return
 		}
-		if err := deps.HTTPSRuntime.Start(mode, addr, ""); err != nil {
+		if err := deps.HTTPSRuntime.StartAndPersist(mode, addr, "", func() error {
+			return st.SetSettings(ctx, map[string]string{
+				store.SettingIngressMode:     mode,
+				store.SettingExternalHTTPS:   "false",
+				store.SettingHTTPSAutoStart:  "true",
+				store.SettingHTTPSListenAddr: addr,
+			})
+		}); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-
-		_ = st.SetSettings(ctx, map[string]string{
-			store.SettingIngressMode:     mode,
-			store.SettingExternalHTTPS:   "false",
-			store.SettingHTTPSAutoStart:  "true",
-			store.SettingHTTPSListenAddr: addr,
-		})
 		if deps.SubIPCert != nil {
 			deps.SubIPCert.Reevaluate(ctx)
 		}
@@ -599,7 +602,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 
 	pr.Post("/api/certs/https/disable", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		_ = st.SetSetting(ctx, store.SettingHTTPSAutoStart, "false")
+		if err := st.SetSetting(ctx, store.SettingHTTPSAutoStart, "false"); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存 HTTPS 停用状态失败: "+err.Error())
+			return
+		}
 		if deps.HTTPSRuntime != nil {
 			deps.HTTPSRuntime.Stop()
 		}

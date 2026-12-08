@@ -61,8 +61,10 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 		return nil, errors.New("invalid traffic report: missing node_id, xray_boot_id, batch_id, or seq")
 	}
 	statDate := report.StatDate
-	if len(statDate) != 10 {
-		statDate = now.UTC().Format("2006-01-02")
+	if len(statDate) != len(time.DateOnly) {
+		statDate = now.UTC().Format(time.DateOnly)
+	} else if _, parseErr := time.Parse(time.DateOnly, statDate); parseErr != nil {
+		statDate = now.UTC().Format(time.DateOnly)
 	}
 
 	result := &IngestTrafficResult{}
@@ -142,6 +144,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				}
 			}
 			userPlanMap := make(map[uint]Plan, len(userIDSet))
+			quotaResetDates := make(map[uint]string, len(userIDSet))
 			if len(userIDSet) > 0 {
 				uids := make([]uint, 0, len(userIDSet))
 				for uid := range userIDSet {
@@ -153,6 +156,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				}
 				for i := range urows {
 					userPlanMap[urows[i].ID] = urows[i].Plan
+					quotaResetDates[urows[i].ID] = urows[i].QuotaResetUTCDate
 					wasBlocked[urows[i].ID] = urows[i].IsBlockedAt(now)
 				}
 			}
@@ -204,7 +208,9 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 					baseBytes = up + down
 				}
 				billed := int64(math.Round(float64(baseBytes) * effMult))
-				userBilledTotals[d.UserID] += billed
+				if since, exists := quotaResetDates[d.UserID]; exists && (since == "" || statDate >= since) {
+					userBilledTotals[d.UserID] += billed
+				}
 
 				key := trafficDailyKey{userID: d.UserID, inboundID: d.InboundID}
 				if idx, exists := trafficRowIdx[key]; exists {

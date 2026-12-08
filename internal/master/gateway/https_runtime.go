@@ -77,9 +77,42 @@ func NewHTTPSRuntime(
 // Start binds and serves the built-in HTTPS listener in Mode A or Mode C.
 // In Mode B (external Nginx/Caddy reverse proxy), it safely stops the internal HTTPS listener.
 func (r *HTTPSRuntime) Start(mode, httpsAddr, httpAddr string) error {
+	return r.StartAndPersist(mode, httpsAddr, httpAddr, nil)
+}
+
+// StartAndPersist 启用候选监听，保存失败时恢复旧监听。
+func (r *HTTPSRuntime) StartAndPersist(mode, httpsAddr, httpAddr string, persist func() error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	wasActive := r.active
+	oldMode, oldAddr, oldHTTP := r.activeMode, r.httpsAddr, r.httpAddr
+	reopenAddr := oldAddr
+	if r.rawLn != nil {
+		reopenAddr = r.rawLn.Addr().String()
+	}
+	err := r.startLocked(mode, httpsAddr, httpAddr)
+	if err == nil && persist != nil {
+		err = persist()
+	}
+	if err == nil {
+		return nil
+	}
+	if wasActive {
+		if restoreErr := r.startLocked(oldMode, reopenAddr, oldHTTP); restoreErr != nil {
+			err = errors.Join(err, fmt.Errorf("恢复旧 HTTPS 监听失败: %w", restoreErr))
+		} else if oldAddr != "" && !strings.HasSuffix(oldAddr, ":0") {
+			r.httpsAddr = oldAddr
+		}
+	} else {
+		r.stopLocked()
+		r.activeMode, r.httpsAddr, r.httpAddr = oldMode, oldAddr, oldHTTP
+	}
+	r.lastErr = err.Error()
+	return err
+}
+
+func (r *HTTPSRuntime) startLocked(mode, httpsAddr, httpAddr string) error {
 	r.stopLocked()
 
 	mode = strings.ToLower(strings.TrimSpace(mode))

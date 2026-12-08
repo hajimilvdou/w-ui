@@ -449,29 +449,38 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 	_ = a.store.ReadDB().WithContext(ctx).Preload("Plan").Order("id asc").Find(&users).Error
 
 	d30Start := now.AddDate(0, 0, -29).Format("2006-01-02")
-	var daily []store.TrafficDaily
-	_ = a.store.ReadDB().WithContext(ctx).Where("stat_date >= ? AND stat_date <= ?", d30Start, endDate).Find(&daily).Error
-
-	dauSets := map[string]map[uint]struct{}{}
-	userUp := map[uint]int64{}
-	userDown := map[uint]int64{}
-	for _, d := range daily {
-		if d.RawUpBytes+d.RawDownBytes > 0 {
-			if dauSets[d.StatDate] == nil {
-				dauSets[d.StatDate] = map[uint]struct{}{}
-			}
-			dauSets[d.StatDate][d.UserID] = struct{}{}
-		}
-		if d.StatDate >= startDate && d.StatDate <= endDate {
-			userUp[d.UserID] += d.RawUpBytes
-			userDown[d.UserID] += d.RawDownBytes
+	type dailyUserTotal struct {
+		StatDate     string
+		UserID       uint
+		RawUpBytes   int64
+		RawDownBytes int64
+		Active       int
+	}
+	var daily []dailyUserTotal
+	err := a.store.ReadDB().WithContext(ctx).Model(&store.TrafficDaily{}).
+		Select("stat_date, user_id, SUM(raw_up_bytes) AS raw_up_bytes, SUM(raw_down_bytes) AS raw_down_bytes, "+
+			"MAX(CASE WHEN raw_up_bytes + raw_down_bytes > 0 THEN 1 ELSE 0 END) AS active").
+		Where("stat_date >= ? AND stat_date <= ?", d30Start, endDate).
+		Group("stat_date, user_id").Scan(&daily).Error
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取用户流量统计失败")
+		return
+	}
+	dauCounts := make(map[string]int)
+	userUp := make(map[uint]int64)
+	userDown := make(map[uint]int64)
+	for _, row := range daily {
+		dauCounts[row.StatDate] += row.Active
+		if row.StatDate >= startDate {
+			userUp[row.UserID] += row.RawUpBytes
+			userDown[row.UserID] += row.RawDownBytes
 		}
 	}
 
 	dau30 := make([]map[string]any, 0, 30)
 	for i := 29; i >= 0; i-- {
 		dt := now.AddDate(0, 0, -i).Format("2006-01-02")
-		dau30 = append(dau30, map[string]any{"date": dt, "count": len(dauSets[dt])})
+		dau30 = append(dau30, map[string]any{"date": dt, "count": dauCounts[dt]})
 	}
 
 	liveByUser := a.hub.LiveUserTotals()
@@ -569,7 +578,7 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, map[string]any{
 		"kpi": map[string]any{
 			"total_users":        len(users),
-			"today_active":       len(dauSets[endDate]),
+			"today_active":       dauCounts[endDate],
 			"avg_bytes":          avgBytes,
 			"total_billed_bytes": totalBilled,
 			"period_total_bytes": totalPeriodUserBytes,

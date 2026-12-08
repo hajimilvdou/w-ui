@@ -208,7 +208,7 @@ func main() {
 	userAPI := api.NewUserRouterWithSubIP(st, h, authSvc, httpsRT, subIPMgr)
 
 	gw.SetHandlers(gateway.Handlers{
-		ProbeStatic:     skinMgr.WrapStaticHandler(webui.ProbeHandler()),
+		ProbeStatic:     skinMgr.WrapStaticHandler(webui.ProbeHandler(), gw.IsIsolatedProbeHost),
 		ProbeSnapshot:   http.HandlerFunc(h.HandleProbeSnapshot),
 		ProbeHistory:    http.HandlerFunc(h.HandleProbeHistory),
 		ProbeBadge:      http.HandlerFunc(h.HandleProbeBadgeSVG),

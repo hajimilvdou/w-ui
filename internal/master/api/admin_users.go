@@ -143,7 +143,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		stripProtectedKeys(patch, "id", "password_hash", "uuid", "created_at", "updated_at")
+		stripProtectedKeys(patch, "id", "password_hash", "session_epoch", "quota_reset_utc_date", "uuid", "created_at", "updated_at")
 		if rawPwd, exists := patch["password"]; exists {
 			if plain, ok := rawPwd.(string); ok && plain != "" {
 				if len(plain) < 4 {
@@ -160,6 +160,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 					return
 				}
 				patch["password_hash"] = hsh
+				patch["session_epoch"] = gorm.Expr("session_epoch + 1")
 			}
 		}
 		delete(patch, "password")
@@ -208,19 +209,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			if err := tx.Preload("Plan").First(&u, id).Error; err != nil {
 				return err
 			}
-			base := time.Now().UTC()
-			if u.ExpireAt != nil && u.ExpireAt.After(base) {
-				base = *u.ExpireAt
-			}
-			next := base.AddDate(0, 0, req.Days)
-			if err := tx.Model(&u).Updates(map[string]any{
-				"expire_at": &next,
-				"enabled":   true,
-			}).Error; err != nil {
-				return err
-			}
-			u.ExpireAt, u.Enabled = &next, true
-			return nil
+			return renewUserExpiry(tx, &u, time.Now().UTC(), req.Days)
 		})
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "用户不存在")
@@ -237,7 +226,19 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Post("/api/users/{id}/reset-traffic", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		_ = st.DB().WithContext(r.Context()).Model(&store.User{}).Where("id = ?", id).Update("traffic_used_bytes", 0).Error
+		res := st.DB().WithContext(r.Context()).Model(&store.User{}).Where("id = ?", id).
+			Updates(map[string]any{
+				"traffic_used_bytes":   0,
+				"quota_reset_utc_date": time.Now().UTC().Format(time.DateOnly),
+			})
+		if res.Error != nil {
+			writeErr(w, http.StatusInternalServerError, "流量重置保存失败")
+			return
+		}
+		if res.RowsAffected == 0 {
+			writeErr(w, http.StatusNotFound, "用户不存在")
+			return
+		}
 		var u store.User
 		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
 			h.PushPlanScopedUserDelta(r.Context(), &u)
@@ -336,22 +337,18 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		if err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			switch action {
 			case "renew_days":
+				var current []store.User
+				if err := tx.Where("id IN ?", ids).Find(&current).Error; err != nil {
+					return err
+				}
+				if len(current) == 0 {
+					return gorm.ErrRecordNotFound
+				}
 				now := time.Now().UTC()
-				for i := range users {
-					u := &users[i]
-					base := now
-					if u.ExpireAt != nil && u.ExpireAt.After(now) {
-						base = *u.ExpireAt
-					}
-					nextExp := base.AddDate(0, 0, req.Days)
-					if err := tx.Model(u).Updates(map[string]any{
-						"expire_at": nextExp,
-						"enabled":   true,
-					}).Error; err != nil {
+				for i := range current {
+					if err := renewUserExpiry(tx, &current[i], now, req.Days); err != nil {
 						return err
 					}
-					u.ExpireAt = &nextExp
-					u.Enabled = true
 					affected++
 				}
 			case "never_expire":
@@ -385,6 +382,10 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			}
 			return nil
 		}); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErr(w, http.StatusNotFound, "未找到匹配的用户")
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -395,4 +396,20 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		auditAdmin(r, st, "user.batch."+action, fmt.Sprintf("%d users", affected), fmt.Sprintf("action=%s days=%d plan_id=%d affected=%d", action, req.Days, req.PlanID, affected))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "affected": affected})
 	})
+}
+
+func renewUserExpiry(tx *gorm.DB, user *store.User, now time.Time, days int) error {
+	base := now
+	if user.ExpireAt != nil && user.ExpireAt.After(now) {
+		base = *user.ExpireAt
+	}
+	next := base.AddDate(0, 0, days)
+	if err := tx.Model(user).Updates(map[string]any{
+		"expire_at": &next,
+		"enabled":   true,
+	}).Error; err != nil {
+		return err
+	}
+	user.ExpireAt, user.Enabled = &next, true
+	return nil
 }

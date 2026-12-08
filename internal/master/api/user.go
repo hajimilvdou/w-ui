@@ -24,6 +24,13 @@ func NewUserRouter(st *store.Store, h *hub.Hub, auth *AuthService) http.Handler 
 	return NewUserRouterWithSubIP(st, h, auth, nil, nil)
 }
 
+func userSessionIsCurrent(ctx context.Context, st *store.Store, claims *AuthClaims) bool {
+	var user store.User
+	err := st.ReadDB().WithContext(ctx).Select("id", "enabled", "session_epoch").
+		First(&user, claims.SubjectID).Error
+	return err == nil && user.Enabled && user.SessionEpoch == claims.Epoch
+}
+
 // NewUserRouterWithSubIP constructs the Friend Self-Service API wired with HTTPS / IP-cert origin resolution.
 func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, httpsRT *gateway.HTTPSRuntime, subIPMgr *SubIPCertManager) http.Handler {
 	r := chi.NewRouter()
@@ -31,11 +38,8 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 	r.Get("/api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		authed := false
 		if ck, err := r.Cookie(UserCookieName); err == nil && ck.Value != "" {
-			if claims, err := auth.ParseToken(ck.Value, "user"); err == nil {
-				var u store.User
-				if err := st.ReadDB().WithContext(r.Context()).Select("id, enabled").First(&u, claims.SubjectID).Error; err == nil && u.Enabled {
-					authed = true
-				}
+			if claims, err := auth.ParseToken(ck.Value, "user"); err == nil && userSessionIsCurrent(r.Context(), st, claims) {
+				authed = true
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -70,7 +74,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			return
 		}
 		auth.ClearLoginFailures(r)
-		tok, err := auth.IssueToken(user.ID, user.Username, "user", 7*24*time.Hour)
+		tok, err := auth.IssueUserToken(&user, 7*24*time.Hour)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "token error")
 			return
@@ -100,9 +104,8 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 					writeErr(w, http.StatusUnauthorized, "unauthorized")
 					return
 				}
-				var u store.User
-				if err := st.ReadDB().WithContext(r.Context()).Select("id, enabled").First(&u, claims.SubjectID).Error; err != nil || !u.Enabled {
-					writeErr(w, http.StatusUnauthorized, "账号已停用或不存在")
+				if !userSessionIsCurrent(r.Context(), st, claims) {
+					writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
 					return
 				}
 				ctx := context.WithValue(r.Context(), userCtxKey{}, claims.SubjectID)
@@ -238,11 +241,23 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				writeErr(w, http.StatusInternalServerError, "密码加密失败")
 				return
 			}
-			if err := st.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", uid).Update("password_hash", hash).Error; err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
+			result := st.DB().WithContext(ctx).Model(&store.User{}).
+				Where("id = ? AND enabled = ? AND password_hash = ? AND session_epoch = ?",
+					uid, true, user.PasswordHash, user.SessionEpoch).
+				Updates(map[string]any{
+					"password_hash": hash,
+					"session_epoch": gorm.Expr("session_epoch + 1"),
+				})
+			if result.Error != nil {
+				writeErr(w, http.StatusInternalServerError, "密码保存失败")
 				return
 			}
-			tok, err := auth.IssueToken(user.ID, user.Username, "user", 7*24*time.Hour)
+			if result.RowsAffected == 0 {
+				writeErr(w, http.StatusConflict, "账号或密码已变化，请重新登录")
+				return
+			}
+			user.SessionEpoch++
+			tok, err := auth.IssueUserToken(&user, 7*24*time.Hour)
 			if err == nil {
 				userPath := st.GetSetting(ctx, store.SettingUserPath, "/")
 				auth.SetSessionCookie(w, r, UserCookieName, tok, userPath, 7*86400)

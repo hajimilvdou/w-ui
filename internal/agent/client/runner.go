@@ -197,16 +197,20 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 		if r.cfg.MonitorOnly || snap.MonitorOnly {
 			r.monitorOnly.Store(true)
-			r.syncPortHopping(nil)
+			if hopErr := r.syncPortHopping(nil); hopErr != nil {
+				log.Printf("[agent] offline monitor-only port-hop cleanup warning: %v", hopErr)
+			}
 			log.Printf("[agent] loaded monitor-only offline snapshot (version=%d)", snap.Version)
 		} else {
-			r.syncPortHopping(snap.Inbounds)
 			if startErr := r.engine.Start(ctx, snap); startErr != nil {
 				log.Printf("[agent] offline snapshot boot warning: %v", startErr)
 			} else {
 				r.mu.Lock()
 				r.lastProxyHash = computeProxyConfigHash(snap)
 				r.mu.Unlock()
+				if hopErr := r.syncPortHopping(snap.Inbounds); hopErr != nil {
+					log.Printf("[agent] offline port-hop firewall sync warning: %v", hopErr)
+				}
 				log.Printf("[agent] booted embedded Xray from offline snapshot (version=%d)", snap.Version)
 			}
 		}
@@ -472,15 +476,16 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			log.Printf("[agent] apply brutal config warning: %v", brutalErr)
 			err = brutalErr
 		}
+		var proxyErr error
+		hopInbounds := cfg.Inbounds
 		if isMonOnly {
 			// Pure lightweight monitoring node: stop embedded proxy core and clear stale port-hop rules.
-			r.syncPortHopping(nil)
-			_ = r.engine.Stop()
+			hopInbounds = nil
+			proxyErr = r.engine.Stop()
 			r.mu.Lock()
 			r.lastProxyHash = ""
 			r.mu.Unlock()
 		} else {
-			r.syncPortHopping(cfg.Inbounds)
 			nextHash := computeProxyConfigHash(&cfg)
 			r.mu.RLock()
 			sameProxyCfg := nextHash != "" && r.lastProxyHash == nextHash
@@ -489,26 +494,33 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 				// CRITICAL: pass daemon-lifetime context (NOT WSS sessCtx) so Master restarts/disconnects
 				// never tear down active proxy listeners or user connections!
 				// Try zero-downtime hot policy/ACL application first; only Reload on structural changes.
-				var appliedHot bool
-				var proxyErr error
-				appliedHot, proxyErr = r.engine.ApplyConfigHot(r.daemonCtx(), &cfg)
-				if proxyErr == nil && !appliedHot {
+				var hot bool
+				hot, proxyErr = r.engine.ApplyConfigHot(r.daemonCtx(), &cfg)
+				if proxyErr == nil && !hot {
 					proxyErr = r.engine.Reload(r.daemonCtx(), &cfg)
 				}
-				if proxyErr != nil {
-					err = proxyErr
-				} else {
-					r.mu.Lock()
+				r.mu.Lock()
+				if proxyErr == nil {
 					r.lastProxyHash = nextHash
-					r.mu.Unlock()
+				} else {
+					r.lastProxyHash = ""
 				}
+				r.mu.Unlock()
+			}
+		}
+		if proxyErr == nil {
+			err = errors.Join(err, r.syncPortHopping(hopInbounds))
+		} else {
+			err = errors.Join(err, proxyErr)
+		}
+		if err == nil {
+			if saveErr := r.snapStore.SaveConfig(&cfg); saveErr != nil {
+				err = fmt.Errorf("保存完整代理快照: %w", saveErr)
 			}
 		}
 		ack := protocol.ConfigAckPayload{Version: cfg.Version, OK: err == nil}
 		if err != nil {
 			ack.Error = err.Error()
-		} else {
-			_ = r.snapStore.SaveConfig(&cfg)
 		}
 		if reply, merr := protocol.NewEnvelope(protocol.MsgConfigAck, env.ID, ack); merr == nil {
 			_ = send(reply)
@@ -527,7 +539,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			opErr = r.engine.RemoveUserByUUID(delta.InboundTags, delta.User.UserID, delta.User.UUID)
 		}
 		if opErr == nil {
-			r.persistUserDeltaToSnapshot(delta)
+			opErr = r.persistUserDeltaToSnapshot(delta)
 		}
 		ack := protocol.UserDeltaAckPayload{UserID: delta.User.UserID, OK: opErr == nil}
 		if opErr != nil {
@@ -569,11 +581,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 	}
 }
 
-func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) {
-	snap, err := r.snapStore.LoadConfig()
-	if err != nil || snap == nil {
-		return
-	}
+func applyUserDeltaToConfig(snap *protocol.ConfigSyncPayload, delta protocol.UserDeltaPayload) {
 	u := delta.User
 	switch delta.Action {
 	case protocol.UserDeltaUpsert:
@@ -633,13 +641,15 @@ func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) {
 
 	case protocol.UserDeltaRemove, protocol.UserDeltaBlock:
 		if delta.Action == protocol.UserDeltaRemove {
-			nextUsers := snap.Users[:0]
-			for _, existing := range snap.Users {
-				if existing.UserID != u.UserID {
-					nextUsers = append(nextUsers, existing)
+			if len(delta.InboundTags) == 0 {
+				nextUsers := snap.Users[:0]
+				for _, existing := range snap.Users {
+					if existing.UserID != u.UserID {
+						nextUsers = append(nextUsers, existing)
+					}
 				}
+				snap.Users = nextUsers
 			}
-			snap.Users = nextUsers
 		} else {
 			for i := range snap.Users {
 				if snap.Users[i].UserID == u.UserID {
@@ -682,6 +692,21 @@ func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) {
 			inb.UserIDs = nextIDs
 		}
 	}
+}
+
+func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) error {
+	if r.monitorOnly.Load() {
+		return nil
+	}
+	snap := r.engine.UpdateRollbackUsers(func(next *protocol.ConfigSyncPayload) {
+		applyUserDeltaToConfig(next, delta)
+	})
+	if snap == nil {
+		return errors.New("代理运行配置尚未初始化")
+	}
+	if err := r.snapStore.SaveConfig(snap); err != nil {
+		return fmt.Errorf("保存用户授权快照: %w", err)
+	}
 	hasStaticAuth := false
 	for i := range snap.Inbounds {
 		p := strings.ToLower(strings.TrimSpace(snap.Inbounds[i].Protocol))
@@ -690,11 +715,12 @@ func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) {
 			break
 		}
 	}
-	if err := r.snapStore.SaveConfig(snap); err == nil && !hasStaticAuth {
+	if !hasStaticAuth {
 		r.mu.Lock()
 		r.lastProxyHash = computeProxyConfigHash(snap)
 		r.mu.Unlock()
 	}
+	return nil
 }
 
 func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) protocol.CmdResultPayload {
@@ -1285,7 +1311,7 @@ func (r *Runner) refreshCarriers(ctx context.Context) {
 	r.mu.Unlock()
 }
 
-func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) {
+func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) error {
 	var rules []firewall.HopRule
 	for _, inb := range inbounds {
 		if !strings.HasPrefix(strings.ToLower(inb.Protocol), "hysteria") || strings.TrimSpace(inb.PortHopRange) == "" {
@@ -1293,7 +1319,7 @@ func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) {
 		}
 		s, e, err := firewall.ParsePortRange(inb.PortHopRange)
 		if err != nil {
-			continue
+			return fmt.Errorf("入站 %s 的 Hy2 跳跃端口范围 %q 无效: %w", inb.Tag, inb.PortHopRange, err)
 		}
 		rules = append(rules, firewall.HopRule{
 			StartPort:   s,
@@ -1304,15 +1330,17 @@ func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) {
 		})
 	}
 	r.mu.Lock()
-	shouldSync := len(rules) > 0 || r.hadPortHopRules
+	r.hadPortHopRules = r.hadPortHopRules || len(rules) > 0
+	shouldSync := r.hadPortHopRules
 	r.mu.Unlock()
-	if shouldSync {
-		if _, err := r.fwMgr.Sync(rules); err != nil {
-			log.Printf("[agent] hy2 port-hop firewall sync warning: %v", err)
-		} else {
-			r.mu.Lock()
-			r.hadPortHopRules = len(rules) > 0
-			r.mu.Unlock()
-		}
+	if !shouldSync {
+		return nil
 	}
+	if _, err := r.fwMgr.Sync(rules); err != nil {
+		return fmt.Errorf("Hy2 跳跃端口规则未生效: %w", err)
+	}
+	r.mu.Lock()
+	r.hadPortHopRules = len(rules) > 0
+	r.mu.Unlock()
+	return nil
 }

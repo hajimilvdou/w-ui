@@ -309,12 +309,12 @@ func hasDotDotSegment(p string) bool {
 	return len(p)-start == 2 && p[start] == '.' && p[start+1] == '.'
 }
 
-// WrapStaticHandler serves the active custom .zip skin if enabled, or falls back to builtInHandler
-// (exposing /custom-skin.css when a CSS override skin is active).
-func (m *Manager) WrapStaticHandler(builtInHandler http.Handler) http.Handler {
+// WrapStaticHandler serves the active custom .zip skin if enabled on an isolated probe host,
+// or falls back to builtInHandler (exposing /custom-skin.css when a CSS override skin is active).
+func (m *Manager) WrapStaticHandler(builtInHandler http.Handler, allowZip func(*http.Request) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cur := m.active.Load()
-		if cur == nil {
+		if cur == nil || (cur.Kind == "zip" && (allowZip == nil || !allowZip(r))) {
 			builtInHandler.ServeHTTP(w, r)
 			return
 		}

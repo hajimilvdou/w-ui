@@ -153,9 +153,6 @@ func (h *Hub) ServeAgentHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
-	h.agentStoreMu.RLock()
-	defer h.agentStoreMu.RUnlock()
-
 	var req protocol.RegisterRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		http.Error(w, "invalid register payload", http.StatusBadRequest)
@@ -166,17 +163,31 @@ func (h *Hub) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokenHash := protocol.HashToken(strings.TrimSpace(req.InstallToken))
-	var node store.Node
-	if err := h.store.DB().WithContext(r.Context()).First(&node, "install_token_hash = ?", tokenHash).Error; err != nil {
-		w.WriteHeader(http.StatusNotFound)
+	reply, status, message := h.registerAgentCredentials(r.Context(), req)
+	if status != http.StatusOK {
+		if message == "" {
+			w.WriteHeader(status)
+		} else {
+			http.Error(w, message, status)
+		}
 		return
 	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(reply)
+}
 
+func (h *Hub) registerAgentCredentials(ctx context.Context, req protocol.RegisterRequest) (protocol.RegisterResponse, int, string) {
+	h.agentStoreMu.RLock()
+	defer h.agentStoreMu.RUnlock()
+	var reply protocol.RegisterResponse
+	tokenHash := protocol.HashToken(strings.TrimSpace(req.InstallToken))
+	var node store.Node
+	if err := h.store.DB().WithContext(ctx).First(&node, "install_token_hash = ?", tokenHash).Error; err != nil {
+		return reply, http.StatusNotFound, ""
+	}
 	secret, err := protocol.GenerateSecureToken(24)
 	if err != nil {
-		http.Error(w, "keygen failed", http.StatusInternalServerError)
-		return
+		return reply, http.StatusInternalServerError, "keygen failed"
 	}
 	now := time.Now().UTC()
 	updates := map[string]any{
@@ -196,23 +207,18 @@ func (h *Hub) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 	if cc := normalizeCountryCode(req.CountryCode); cc != "" && (strings.TrimSpace(node.RegionCode) == "" || strings.EqualFold(strings.TrimSpace(node.RegionCode), "AUTO")) {
 		updates["region_code"] = cc
 	}
-	result := h.store.DB().WithContext(r.Context()).Model(&store.Node{}).
+	result := h.store.DB().WithContext(ctx).Model(&store.Node{}).
 		Where("id = ? AND install_token_hash = ?", node.ID, tokenHash).
 		Updates(updates)
 	if result.Error != nil {
-		http.Error(w, "persist node credentials failed", http.StatusInternalServerError)
-		return
+		return reply, http.StatusInternalServerError, "persist node credentials failed"
 	}
 	if result.RowsAffected == 0 {
-		w.WriteHeader(http.StatusNotFound)
-		return
+		return reply, http.StatusNotFound, ""
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(protocol.RegisterResponse{
-		NodeID:     node.ID,
-		NodeSecret: secret,
-	})
+	reply.NodeID = node.ID
+	reply.NodeSecret = secret
+	return reply, http.StatusOK, ""
 }
 
 func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
@@ -523,6 +529,15 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 		h.mu.Unlock()
 		if !ack.OK {
 			log.Printf("[hub] node %d config sync v%d FAILED: %s", ac.nodeID, ack.Version, ack.Error)
+		}
+
+	case protocol.MsgUserDeltaAck:
+		var ack protocol.UserDeltaAckPayload
+		if err := json.Unmarshal(env.Payload, &ack); err != nil {
+			return nil
+		}
+		if !ack.OK {
+			log.Printf("[hub] node %d user delta uid=%d FAILED: %s", ac.nodeID, ack.UserID, ack.Error)
 		}
 
 	case protocol.MsgTelemetryPush:

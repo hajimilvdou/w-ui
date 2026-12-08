@@ -138,6 +138,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	nodeNameLower := strings.ToLower(node.Name)
 	inbSpecs := make([]protocol.InboundRuntimeSpec, 0, len(inbounds))
 	inbByID := make(map[uint]store.Inbound, len(inbounds))
+	allowedPlans := make(map[uint]bool, len(planACLs))
 	for i := range inbounds {
 		if EnsureInboundAutoTLS(&inbounds[i], false) {
 			_ = st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("id = ?", inbounds[i].ID).Update("settings_json", inbounds[i].SettingsJSON).Error
@@ -147,13 +148,20 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		inbTagsLower := parseLowerTags(inb.TagsJSON)
 
 		// Non-nil empty slice guarantees JSON `"user_ids":[]` so Agent enforces zero authorized users when empty.
+		clear(allowedPlans)
 		allowedUIDs := make([]uint, 0, len(users)+1)
 		for j := range users {
 			if userBlocked[j] {
 				continue
 			}
-			acl := planACLs[users[j].PlanID]
-			if acl != nil && acl.allows(inb.ID, inbTagsLower, nodeNameLower) {
+			planID := users[j].PlanID
+			allowed, cached := allowedPlans[planID]
+			if !cached {
+				acl := planACLs[planID]
+				allowed = acl != nil && acl.allows(inb.ID, inbTagsLower, nodeNameLower)
+				allowedPlans[planID] = allowed
+			}
+			if allowed {
 				allowedUIDs = append(allowedUIDs, users[j].ID)
 			}
 		}

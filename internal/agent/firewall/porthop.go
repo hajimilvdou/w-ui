@@ -83,6 +83,17 @@ func NewManager() *Manager {
 	}
 }
 
+// NewManagerWithExec constructs a firewall Manager with injectable binary lookup and command runner.
+func NewManagerWithExec(
+	lookPath func(file string) (string, error),
+	runCmd func(stdin string, name string, args ...string) (string, error),
+) *Manager {
+	return &Manager{
+		lookPath: lookPath,
+		runCmd:   runCmd,
+	}
+}
+
 // Sync atomically replaces all W-UI Hysteria2 port-hopping rules (empty slice clears all W-UI rules).
 func (m *Manager) Sync(rules []HopRule) (backend string, err error) {
 	var nftErr error
@@ -102,7 +113,9 @@ func (m *Manager) Sync(rules []HopRule) (backend string, err error) {
 			return "iptables", err
 		}
 		if _, err6 := m.lookPath("ip6tables"); err6 == nil {
-			_ = m.syncIPTables("ip6tables", rules, true)
+			if err := m.syncIPTables("ip6tables", rules, true); err != nil {
+				return "iptables", err
+			}
 		}
 		return "iptables", nil
 	}

@@ -94,7 +94,7 @@ func TestSkinRootBoundaryLoadServeAndRemove(t *testing.T) {
 
 	handler := mgr.WrapStaticHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("BUILTIN_FALLBACK"))
-	}))
+	}), func(*http.Request) bool { return true })
 
 	// Valid index & JS still serve from baseDir/skin-<id>.
 	rec := httptest.NewRecorder()

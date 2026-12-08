@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -121,7 +122,9 @@ func (e *Engine) Reload(ctx context.Context, cfg *protocol.ConfigSyncPayload) er
 
 	if err := e.startLocked(ctx, cfg); err != nil {
 		if prevCfg != nil {
-			_ = e.startLocked(ctx, prevCfg)
+			if rbErr := e.startLocked(ctx, prevCfg); rbErr != nil {
+				return errors.Join(err, fmt.Errorf("rollback previous config: %w", rbErr))
+			}
 		}
 		return err
 	}
@@ -607,6 +610,30 @@ func sameAppliedUUIDSet(applied map[string]struct{}, next []protocol.UserPolicy)
 	return true
 }
 
+// UpdateRollbackUsers 记录已生效的用户增量并返回离线快照副本。
+func (e *Engine) UpdateRollbackUsers(update func(*protocol.ConfigSyncPayload)) *protocol.ConfigSyncPayload {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.instance == nil || e.lastCfg == nil {
+		return nil
+	}
+	next := cloneProxyConfig(e.lastCfg)
+	active := activeUserMap(next)
+	for i := range next.Inbounds {
+		if next.Inbounds[i].UserIDs == nil {
+			users := resolveInboundUsers(nil, active, next.Users)
+			ids := make([]uint, 0, len(users))
+			for _, user := range users {
+				ids = append(ids, user.UserID)
+			}
+			next.Inbounds[i].UserIDs = ids
+		}
+	}
+	update(next)
+	e.lastCfg = next
+	return cloneProxyConfig(next)
+}
+
 func cloneProxyConfig(cfg *protocol.ConfigSyncPayload) *protocol.ConfigSyncPayload {
 	if cfg == nil {
 		return nil
@@ -614,9 +641,7 @@ func cloneProxyConfig(cfg *protocol.ConfigSyncPayload) *protocol.ConfigSyncPaylo
 	cp := *cfg
 	cp.Inbounds = append([]protocol.InboundRuntimeSpec(nil), cfg.Inbounds...)
 	for i := range cp.Inbounds {
-		if cfg.Inbounds[i].UserIDs != nil {
-			cp.Inbounds[i].UserIDs = append([]uint(nil), cfg.Inbounds[i].UserIDs...)
-		}
+		cp.Inbounds[i].UserIDs = slices.Clone(cfg.Inbounds[i].UserIDs)
 	}
 	cp.ChainOutbounds = append([]protocol.ChainOutboundSpec(nil), cfg.ChainOutbounds...)
 	cp.Users = append([]protocol.UserPolicy(nil), cfg.Users...)

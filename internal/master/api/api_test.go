@@ -65,7 +65,7 @@ func TestFullAdminUserSubscriptionAndProbeSkinWorkflow(t *testing.T) {
 	subH := api.NewSubHandler(st, auth)
 
 	gw.SetHandlers(gateway.Handlers{
-		ProbeStatic:   skinMgr.WrapStaticHandler(builtInProbe),
+		ProbeStatic:   skinMgr.WrapStaticHandler(builtInProbe, func(*http.Request) bool { return true }),
 		ProbeSnapshot: http.HandlerFunc(h.HandleProbeSnapshot),
 		ProbeWS:       http.HandlerFunc(h.HandleProbeWS),
 		UserAPI:       userAPI,

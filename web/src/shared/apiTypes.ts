@@ -31,6 +31,7 @@ export interface AuditLogResponse {
 export interface BackupRestoreResponse {
   ok: boolean
   pre_restore_backup?: string
+  admin_path?: string
   message?: string
 }
 

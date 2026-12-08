@@ -38,7 +38,7 @@ func TestInstallZipHotSwapAndRollback(t *testing.T) {
 	builtIn := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("BUILTIN_PROBE"))
 	})
-	handler := mgr.WrapStaticHandler(builtIn)
+	handler := mgr.WrapStaticHandler(builtIn, func(*http.Request) bool { return true })
 
 	// Default serves built-in probe.
 	rr := httptest.NewRecorder()
@@ -120,7 +120,7 @@ func TestInstallCSSOverride(t *testing.T) {
 	builtIn := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("BUILTIN_HTML"))
 	})
-	handler := mgr.WrapStaticHandler(builtIn)
+	handler := mgr.WrapStaticHandler(builtIn, nil)
 
 	rrCSS := httptest.NewRecorder()
 	handler.ServeHTTP(rrCSS, httptest.NewRequest(http.MethodGet, "/custom-skin.css", nil))
@@ -153,7 +153,7 @@ func TestZipSkinPathTraversalAndSecurityHeaders(t *testing.T) {
 
 	handler := mgr.WrapStaticHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("BUILTIN"))
-	}))
+	}), func(*http.Request) bool { return true })
 
 	// Valid asset must return 200 with security headers
 	rrOk := httptest.NewRecorder()
@@ -184,6 +184,35 @@ func TestZipSkinPathTraversalAndSecurityHeaders(t *testing.T) {
 		}
 		if strings.Contains(rr.Body.String(), "root:") {
 			t.Fatalf("CRITICAL: host file leaked via %q", attack)
+		}
+	}
+}
+
+func TestZipSkinFallbackWhenAllowZipDenies(t *testing.T) {
+	mgr, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk, err := mgr.InstallZip("ZipTest", buildTestZip(t, map[string]string{
+		"index.html": "<html>ZIP_ONLY</html>",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.Activate(sk)
+
+	builtIn := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("BUILTIN_UI"))
+	})
+
+	for name, allow := range map[string]func(*http.Request) bool{
+		"nil":   nil,
+		"false": func(*http.Request) bool { return false },
+	} {
+		rr := httptest.NewRecorder()
+		mgr.WrapStaticHandler(builtIn, allow).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rr.Body.String() != "BUILTIN_UI" {
+			t.Fatalf("allowZip=%s: expected fallback to BUILTIN_UI, got %q", name, rr.Body.String())
 		}
 	}
 }

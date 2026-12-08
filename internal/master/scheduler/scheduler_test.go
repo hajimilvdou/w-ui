@@ -89,3 +89,69 @@ func TestResetMonthlyUserTrafficAtomicCommitAndRollback(t *testing.T) {
 		t.Fatalf("expected same-day new traffic 12345 preserved, got %d", afterSecond.TrafficUsedBytes)
 	}
 }
+
+func TestQuotaResetUTCDateForZeroUsedAndAutoRenew(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "sched_v228.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 7, 15, 2, 0, 0, 0, time.UTC)
+	today := now.Format(time.DateOnly)
+
+	monthlyPlan := store.Plan{Name: "Monthly", ResetDay: 15, MonthlyResetEnabled: true}
+	autoRenewPlan := store.Plan{Name: "AutoRenew", ExpireAction: "auto_renew", DefaultExpireDays: 30, MonthlyResetEnabled: false}
+	st.DB().Create(&monthlyPlan)
+	st.DB().Create(&autoRenewPlan)
+
+	zeroUsed := store.User{
+		Username:         "zero-used",
+		PasswordHash:     "x",
+		UUID:             "u-zero-1",
+		SubToken:         "tok-zero-1",
+		PlanID:           monthlyPlan.ID,
+		TrafficUsedBytes: 0,
+		Enabled:          true,
+	}
+	expiredAt := now.Add(-time.Hour)
+	autoUser1 := store.User{
+		Username:         "auto-enforce",
+		PasswordHash:     "x",
+		UUID:             "u-auto-1",
+		SubToken:         "tok-auto-1",
+		PlanID:           autoRenewPlan.ID,
+		TrafficUsedBytes: 999,
+		ExpireAt:         &expiredAt,
+		Enabled:          true,
+	}
+	autoUser2 := store.User{
+		Username:         "auto-monthly",
+		PasswordHash:     "x",
+		UUID:             "u-auto-2",
+		SubToken:         "tok-auto-2",
+		PlanID:           autoRenewPlan.ID,
+		TrafficUsedBytes: 888,
+		ExpireAt:         &expiredAt,
+		Enabled:          false, // Skipped by EnforceExpiredUsers, renewed by resetMonthlyUserTraffic
+	}
+	st.DB().Create(&zeroUsed)
+	st.DB().Create(&autoUser1)
+	st.DB().Create(&autoUser2)
+
+	sched := New(st, nil)
+	sched.EnforceExpiredUsers(ctx, now)
+	sched.resetMonthlyUserTraffic(ctx, now)
+
+	for _, id := range []uint{zeroUsed.ID, autoUser1.ID, autoUser2.ID} {
+		var got store.User
+		st.DB().First(&got, id)
+		if got.TrafficUsedBytes != 0 {
+			t.Fatalf("user %s: expected traffic_used_bytes=0, got %d", got.Username, got.TrafficUsedBytes)
+		}
+		if got.QuotaResetUTCDate != today {
+			t.Fatalf("user %s: expected quota_reset_utc_date=%q, got %q", got.Username, today, got.QuotaResetUTCDate)
+		}
+	}
+}

@@ -44,3 +44,29 @@ func TestParsePortRangeAndNftablesScript(t *testing.T) {
 		t.Fatalf("expected nftables sync success, got backend=%s err=%v", backend, err)
 	}
 }
+
+func TestSyncPropagatesIP6TablesFailure(t *testing.T) {
+	mgr := NewManagerWithExec(
+		func(file string) (string, error) {
+			if file == "iptables" || file == "ip6tables" {
+				return "/usr/sbin/" + file, nil
+			}
+			return "", errors.New("not found")
+		},
+		func(stdin string, name string, args ...string) (string, error) {
+			if name == "ip6tables" && len(args) > 0 && strings.Contains(strings.Join(args, " "), "REDIRECT") {
+				return "ip6tables nat module unavailable", errors.New("exit status 1")
+			}
+			return "", nil
+		},
+	)
+	backend, err := mgr.Sync([]HopRule{{
+		StartPort:  20000,
+		EndPort:    29999,
+		ListenPort: 8443,
+		EnableIPv6: true,
+	}})
+	if err == nil || backend != "iptables" || !strings.Contains(err.Error(), "ip6tables") {
+		t.Fatalf("expected ip6tables error propagated, got backend=%q err=%v", backend, err)
+	}
+}
