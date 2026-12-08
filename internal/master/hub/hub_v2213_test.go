@@ -218,7 +218,7 @@ func TestA05AndAO2BuildNodeConfigChainQueryErrorsAndProjection(t *testing.T) {
 	for _, want := range []string{
 		"chain_routes:chain_type,delivery_mode,landing_inbound_id",
 		"nodes:id,public_host,public_ipv4,public_ipv6,secret",
-		"inbounds:id,protocol,listen_port,tls_mode,sni_or_domain,settings_json",
+		"inbounds:id,node_id,enabled,protocol,listen_port,tls_mode,sni_or_domain,settings_json",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("A-O2 failed: expected projection %q in queries, got %s", want, joined)

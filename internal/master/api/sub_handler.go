@@ -35,10 +35,6 @@ func (h *SubHandler) SetSubIPCert(httpsRT *gateway.HTTPSRuntime, subIPMgr *SubIP
 
 func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if !h.auth.AllowSubscriptionPull(ctx, r) {
-		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
-		return
-	}
 
 	token := strings.TrimPrefix(r.URL.Path, "/s/")
 	token = strings.Trim(token, "/")
@@ -55,16 +51,17 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	release := h.store.HoldUserPortalState()
 	defer release()
 
-	if !strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubGlobalEnabled, "true"), "true") {
+	if !strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubGlobalEnabled, "true"), "true") ||
+		(strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubForceHTTPS, "false"), "true") &&
+			!gateway.RequestIsHTTPS(r)) {
 		release()
 		gateway.Silent404(w)
 		return
 	}
 
-	isHTTPS := gateway.RequestIsHTTPS(r)
-	if strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubForceHTTPS, "false"), "true") && !isHTTPS {
+	if !h.auth.AllowSubscriptionPull(ctx, r) {
 		release()
-		gateway.Silent404(w)
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
 
@@ -215,56 +212,85 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 	}
 	defaultOrderKeys := make([]string, 0, len(inbounds))
 
+	matchesTaggedItem := func(tagsJSON, name string) bool {
+		var tags []string
+		if len(planTagSet) > 0 && strings.TrimSpace(tagsJSON) != "" && tagsJSON != "[]" {
+			_ = json.Unmarshal([]byte(tagsJSON), &tags)
+		}
+		return matchesPlanTagSet(planTagSet, tags, name)
+	}
+
 	for _, inb := range inbounds {
 		srv, ok := nodeByID[inb.NodeID]
 		if !ok {
 			continue
 		}
+		key := fmt.Sprintf("inb:%d", inb.ID)
+		allowed := selectedSet[key]
+		if !explicit {
+			allowed = matchesTaggedItem(inb.TagsJSON, srv.Name)
+		}
+		if !allowed {
+			continue
+		}
+
 		ir := inboundToNodeIR(srv, inb, user)
 		if ch, isChained := serverChainByTransit[inb.ID]; isChained && strings.TrimSpace(ch.Name) != "" {
 			ir.Name = ch.Name
 		}
-		key := fmt.Sprintf("inb:%d", inb.ID)
 		finalIR := applyOverride(key, ir)
 		irByKey[key] = finalIR
 		irByInbID[inb.ID] = finalIR
-
-		if explicit {
-			if selectedSet[key] {
-				authorizedInbIDs[inb.ID] = true
-			}
-		} else {
-			var inbTags []string
-			if len(planTagSet) > 0 && strings.TrimSpace(inb.TagsJSON) != "" && inb.TagsJSON != "[]" {
-				_ = json.Unmarshal([]byte(inb.TagsJSON), &inbTags)
-			}
-			if matchesPlanTagSet(planTagSet, inbTags, srv.Name) {
-				authorizedInbIDs[inb.ID] = true
-				if !hiddenLandingInb[inb.ID] {
-					defaultOrderKeys = append(defaultOrderKeys, key)
-				}
-			}
+		authorizedInbIDs[inb.ID] = true
+		if !explicit && !hiddenLandingInb[inb.ID] {
+			defaultOrderKeys = append(defaultOrderKeys, key)
 		}
 	}
 
-	// Prebuild external nodes as well.
-	var extSubs []store.ExternalSub
-	_ = rdb.Where("enabled = ?", true).Order("id asc").Find(&extSubs).Error
-	for _, es := range extSubs {
-		var parsed []sub.ProxyNodeIR
-		if err := json.Unmarshal([]byte(es.ParsedNodesJSON), &parsed); err != nil {
-			continue
+	// Prebuild only authorized external nodes; skip reading/parsing unneeded external subs.
+	selectedSources := make(map[uint]bool)
+	if explicit {
+		for _, key := range overrides.SelectedKeys {
+			var id uint
+			var idx int
+			if n, err := fmt.Sscanf(key, "ext:%d:%d", &id, &idx); err == nil && n == 2 {
+				selectedSources[id] = true
+			}
 		}
-		var esTags []string
-		if len(planTagSet) > 0 && strings.TrimSpace(es.TagsJSON) != "" && es.TagsJSON != "[]" {
-			_ = json.Unmarshal([]byte(es.TagsJSON), &esTags)
+	}
+	if !explicit || len(selectedSources) > 0 {
+		var extSubs []store.ExternalSub
+		q := rdb.Where("enabled = ?", true).Order("id asc")
+		if explicit {
+			sourceIDs := make([]uint, 0, len(selectedSources))
+			for id := range selectedSources {
+				sourceIDs = append(sourceIDs, id)
+			}
+			q = q.Where("id IN ?", sourceIDs)
 		}
-		tagMatched := matchesPlanTagSet(planTagSet, esTags, es.Name)
-		for idx, item := range parsed {
-			key := fmt.Sprintf("ext:%d:%d", es.ID, idx)
-			irByKey[key] = applyOverride(key, item)
-			if !explicit && tagMatched {
-				defaultOrderKeys = append(defaultOrderKeys, key)
+		_ = q.Find(&extSubs).Error
+		for _, es := range extSubs {
+			if explicit {
+				if !selectedSources[es.ID] {
+					continue
+				}
+			} else if !matchesTaggedItem(es.TagsJSON, es.Name) {
+				continue
+			}
+
+			var parsed []sub.ProxyNodeIR
+			if err := json.Unmarshal([]byte(es.ParsedNodesJSON), &parsed); err != nil {
+				continue
+			}
+			for idx, item := range parsed {
+				key := fmt.Sprintf("ext:%d:%d", es.ID, idx)
+				if explicit && !selectedSet[key] {
+					continue
+				}
+				irByKey[key] = applyOverride(key, item)
+				if !explicit {
+					defaultOrderKeys = append(defaultOrderKeys, key)
+				}
 			}
 		}
 	}

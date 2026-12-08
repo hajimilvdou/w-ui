@@ -533,6 +533,9 @@ func (s *Store) PurgeProbeHistory(ctx context.Context) (ProbePurgeCounts, error)
 		if metrics.Error != nil {
 			return metrics.Error
 		}
+		if err := tx.Model(&ProbeSkin{}).Where("active = ?", true).Update("active", false).Error; err != nil {
+			return err
+		}
 		counts = ProbePurgeCounts{Latency: latency.RowsAffected, Metrics: metrics.RowsAffected}
 		return nil
 	})
@@ -542,14 +545,28 @@ func (s *Store) PurgeProbeHistory(ctx context.Context) (ProbePurgeCounts, error)
 	return counts, nil
 }
 
+// UserSessionScope binds a user-portal read or write to the authenticated session epoch and enabled state.
+func UserSessionScope(db *gorm.DB, userID uint, epoch int64) *gorm.DB {
+	return db.Model(&User{}).Where("id = ? AND enabled = ? AND session_epoch = ?", userID, true, epoch)
+}
+
 // ResetUserSubscriptionToken rotates a user's subscription token and returns it only after SQLite confirms the update.
 func (s *Store) ResetUserSubscriptionToken(ctx context.Context, userID uint) (string, error) {
+	q := s.DB().WithContext(ctx).Model(&User{}).Where("id = ?", userID)
+	return resetUserSubscriptionToken(q)
+}
+
+// ResetUserSubscriptionTokenForSession rotates a user's subscription token only while the session epoch remains valid.
+func (s *Store) ResetUserSubscriptionTokenForSession(ctx context.Context, userID uint, epoch int64) (string, error) {
+	return resetUserSubscriptionToken(UserSessionScope(s.DB().WithContext(ctx), userID, epoch))
+}
+
+func resetUserSubscriptionToken(q *gorm.DB) (string, error) {
 	token, err := protocol.GenerateSecureToken(16)
 	if err != nil {
 		return "", err
 	}
-	res := s.DB().WithContext(ctx).Model(&User{}).Where("id = ?", userID).
-		Update("sub_token", token)
+	res := q.Update("sub_token", token)
 	if res.Error != nil {
 		return "", res.Error
 	}

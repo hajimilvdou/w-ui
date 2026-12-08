@@ -213,8 +213,8 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	inbByID := make(map[uint]store.Inbound, len(inbounds))
 	allowedPlans := make(map[uint]bool, len(planACLs))
 	for i := range inbounds {
-		if EnsureInboundAutoTLS(&inbounds[i], false) {
-			_ = st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("id = ?", inbounds[i].ID).Update("settings_json", inbounds[i].SettingsJSON).Error
+		if err := ensurePersistedInboundTLS(ctx, st, &inbounds[i]); err != nil {
+			return nil, err
 		}
 		inb := inbounds[i]
 		inbByID[inb.ID] = inb
@@ -309,14 +309,16 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			ids = append(ids, id)
 		}
 		var lInbs []store.Inbound
-		if err := rdb.Select("id", "protocol", "listen_port", "tls_mode", "sni_or_domain", "settings_json").
+		if err := rdb.Select("id", "node_id", "enabled", "protocol", "listen_port", "tls_mode", "sni_or_domain", "settings_json").
 			Where("id IN ?", ids).
 			Find(&lInbs).Error; err != nil {
 			return nil, fmt.Errorf("load landing inbounds: %w", err)
 		}
 		for i := range lInbs {
-			if EnsureInboundAutoTLS(&lInbs[i], false) {
-				_ = st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("id = ?", lInbs[i].ID).Update("settings_json", lInbs[i].SettingsJSON).Error
+			if lInbs[i].Enabled {
+				if err := ensurePersistedInboundTLS(ctx, st, &lInbs[i]); err != nil {
+					return nil, err
+				}
 			}
 			landingInbByID[lInbs[i].ID] = lInbs[i]
 		}
@@ -340,8 +342,8 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 
 		switch chainType {
 		case "node_to_socks5", "node_to_http":
-			if strings.TrimSpace(ch.ExitHost) == "" || ch.ExitPort <= 0 {
-				continue
+			if strings.TrimSpace(ch.ExitHost) == "" || ch.ExitPort < 1 || ch.ExitPort > 65535 {
+				return nil, fmt.Errorf("链路 %d 的外部落地配置无效", ch.ID)
 			}
 			outProto := "socks"
 			if chainType == "node_to_http" {
@@ -358,11 +360,11 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 				SettingsJSON:      outSettings,
 			})
 
-		default: // node_to_node
+		case "node_to_node":
 			landingNode, okNode := landingNodeByID[ch.LandingNodeID]
 			landingInb, okInb := landingInbByID[ch.LandingInboundID]
-			if !okNode || !okInb {
-				continue
+			if !okNode || !okInb || !landingInb.Enabled || landingInb.NodeID != ch.LandingNodeID {
+				return nil, fmt.Errorf("链路 %d 的落地入站不可用", ch.ID)
 			}
 			targetHost := landingNode.PublicHost
 			if targetHost == "" {
@@ -382,6 +384,9 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 				TargetPort:        landingInb.ListenPort,
 				SettingsJSON:      outSettings,
 			})
+
+		default:
+			return nil, fmt.Errorf("链路 %d 的类型 %q 不受支持", ch.ID, ch.ChainType)
 		}
 	}
 
@@ -744,6 +749,25 @@ func buildExternalProxyOutboundSettings(host string, port int, username, passwor
 	}
 	b, _ := json.Marshal(out)
 	return b
+}
+
+func ensurePersistedInboundTLS(ctx context.Context, st *store.Store, inb *store.Inbound) error {
+	next := *inb
+	if !EnsureInboundAutoTLS(&next, false) {
+		return nil
+	}
+	res := st.DB().WithContext(ctx).Model(&store.Inbound{}).
+		Where("id = ? AND protocol = ? AND tls_mode = ? AND sni_or_domain = ? AND settings_json = ?",
+			inb.ID, inb.Protocol, inb.TLSMode, inb.SNIOrDomain, inb.SettingsJSON).
+		Update("settings_json", next.SettingsJSON)
+	if res.Error != nil {
+		return fmt.Errorf("保存入站 %d 的 TLS 参数: %w", inb.ID, res.Error)
+	}
+	if res.RowsAffected != 1 {
+		return fmt.Errorf("入站 %d 在生成 TLS 参数期间被修改，请重新同步", inb.ID)
+	}
+	*inb = next
+	return nil
 }
 
 // EnsureInboundAutoTLS generates and persists a 5-year ECDSA P-256 self-signed certificate

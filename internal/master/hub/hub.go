@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ const (
 	maxCarrierHistoryPoints = 28
 	maxSpeedHistoryPoints   = 60
 	maxProbeViewers         = 200
+	defaultAgentPushTimeout = 20 * time.Second
 )
 
 // LiveSpeedPoint stores one timestamped aggregate upload/download sample for dashboard charts.
@@ -185,6 +187,14 @@ type Hub struct {
 	slaCacheAt  time.Time
 
 	liveWatchers atomic.Int32
+	pushTimeout  time.Duration
+}
+
+func (h *Hub) agentPushTimeout() time.Duration {
+	if h.pushTimeout > 0 {
+		return h.pushTimeout
+	}
+	return defaultAgentPushTimeout
 }
 
 // NewHub constructs the Master WebSocket & Telemetry Hub.
@@ -344,7 +354,7 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	if ac == nil {
 		return
 	}
-	wsConn, nodeID := ac.conn, ac.nodeID
+	wsConn := ac.conn
 	defer h.unregisterAgent(ac)
 
 	sessCtx, sessCancel := context.WithCancel(r.Context())
@@ -372,8 +382,14 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Push full authoritative config snapshot immediately on connect.
-	if err := h.PushConfigSync(sessCtx, nodeID); err != nil {
-		log.Printf("[hub] initial config.sync to node %d failed: %v", nodeID, err)
+	initCtx, initCancel := context.WithTimeout(sessCtx, h.agentPushTimeout())
+	err := h.pushConfigToAgent(initCtx, ac)
+	initCancel()
+	if err != nil {
+		if !errors.Is(err, errAgentRetired) && sessCtx.Err() == nil {
+			log.Printf("[hub] 节点 %d 首次配置下发失败: %v", ac.nodeID, err)
+		}
+		return
 	}
 	// If any dashboard admin is actively watching, enable high-frequency live speed push.
 	if h.liveWatchers.Load() > 0 {
@@ -879,23 +895,27 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 	}
 }
 
-// PushConfigSync builds and pushes the latest ConfigSyncPayload to one connected Agent.
-func (h *Hub) PushConfigSync(ctx context.Context, nodeID uint) error {
-	h.mu.RLock()
-	ac := h.agents[nodeID]
-	h.mu.RUnlock()
+func (h *Hub) pushConfigToAgent(ctx context.Context, ac *agentConn) error {
 	if ac == nil {
 		return nil // Agent offline; will auto-sync on next reconnect.
 	}
 	return ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
 		return buildForCurrentAgent(h, ac, func() (*protocol.Envelope, error) {
-			cfg, err := BuildNodeConfig(sendCtx, h.store, nodeID)
+			cfg, err := BuildNodeConfig(sendCtx, h.store, ac.nodeID)
 			if err != nil {
 				return nil, err
 			}
 			return protocol.NewEnvelope(protocol.MsgConfigSync, uuid.NewString(), cfg)
 		})
 	})
+}
+
+// PushConfigSync builds and pushes the latest ConfigSyncPayload to one connected Agent.
+func (h *Hub) PushConfigSync(ctx context.Context, nodeID uint) error {
+	h.mu.RLock()
+	ac := h.agents[nodeID]
+	h.mu.RUnlock()
+	return h.pushConfigToAgent(ctx, ac)
 }
 
 // BroadcastConfigSync pushes refreshed configurations concurrently to all currently connected Agents.
@@ -909,8 +929,12 @@ func (h *Hub) BroadcastConfigSync(ctx context.Context) {
 	if len(ids) == 0 {
 		return
 	}
+	timeout := h.agentPushTimeout()
 	pushOne := func(nodeID uint) {
-		if err := h.PushConfigSync(ctx, nodeID); err != nil && ctx.Err() == nil && !errors.Is(err, errAgentRetired) {
+		nodeCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := h.PushConfigSync(nodeCtx, nodeID); err != nil &&
+			ctx.Err() == nil && !errors.Is(err, errAgentRetired) {
 			log.Printf("[hub] 节点 %d 配置同步失败: %v", nodeID, err)
 		}
 	}
@@ -921,15 +945,17 @@ func (h *Hub) BroadcastConfigSync(ctx context.Context) {
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for _, id := range ids {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(nodeID uint) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
+		nodeID := id
+		wg.Go(func() {
+			defer func() { <-sem }()
 			pushOne(nodeID)
-		}(id)
+		})
 	}
 	wg.Wait()
 }
@@ -942,8 +968,8 @@ func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction
 	if err != nil {
 		return
 	}
-	h.forEachAgent(ctx, func(ac *agentConn) error {
-		return ac.sendBuilt(ctx, func(context.Context) (*protocol.Envelope, error) {
+	h.forEachAgent(ctx, func(nodeCtx context.Context, ac *agentConn) error {
+		return ac.sendBuilt(nodeCtx, func(context.Context) (*protocol.Envelope, error) {
 			return buildForCurrentAgent(h, ac, func() (*protocol.Envelope, error) {
 				return env, nil
 			})
@@ -951,17 +977,7 @@ func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction
 	})
 }
 
-func (h *Hub) fanOutAgentFrame(ctx context.Context, build func(context.Context) (*protocol.Envelope, error)) {
-	h.forEachAgent(ctx, func(ac *agentConn) error {
-		return ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
-			return buildForCurrentAgent(h, ac, func() (*protocol.Envelope, error) {
-				return build(sendCtx)
-			})
-		})
-	})
-}
-
-func (h *Hub) forEachAgent(ctx context.Context, send func(*agentConn) error) {
+func (h *Hub) forEachAgent(ctx context.Context, send func(context.Context, *agentConn) error) {
 	h.mu.RLock()
 	conns := make([]*agentConn, 0, len(h.agents))
 	for _, ac := range h.agents {
@@ -972,8 +988,12 @@ func (h *Hub) forEachAgent(ctx context.Context, send func(*agentConn) error) {
 		return
 	}
 
+	timeout := h.agentPushTimeout()
 	run := func(ac *agentConn) {
-		if err := send(ac); err != nil && ctx.Err() == nil && !errors.Is(err, errAgentRetired) {
+		nodeCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := send(nodeCtx, ac); err != nil &&
+			ctx.Err() == nil && !errors.Is(err, errAgentRetired) {
 			log.Printf("[hub] 向节点 %d 下发策略失败: %v", ac.nodeID, err)
 		}
 	}
@@ -984,58 +1004,82 @@ func (h *Hub) forEachAgent(ctx context.Context, send func(*agentConn) error) {
 	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 	for _, ac := range conns {
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
+		target := ac
 		wg.Go(func() {
 			defer func() { <-sem }()
-			run(ac)
+			run(target)
 		})
 	}
 	wg.Wait()
 }
 
 func (h *Hub) pushCurrentQuotaBlocks(ledgerDB *gorm.DB, users []store.User) {
-	h.agentStoreMu.RLock()
-	sameDB := h.store != nil && h.store.DB() == ledgerDB
-	h.agentStoreMu.RUnlock()
-	if !sameDB {
+	if len(users) == 0 || h.store == nil {
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	for _, user := range users {
-		h.fanOutAgentFrame(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
-			if h.store == nil || h.store.DB() != ledgerDB {
-				return nil, nil
-			}
-			var current store.User
-			err := h.store.ReadDB().WithContext(sendCtx).
-				Select("id", "uuid", "username", "enabled", "expire_at", "plan_id", "traffic_used_bytes", "traffic_limit_override").
-				Preload("Plan", func(tx *gorm.DB) *gorm.DB { return tx.Select("id", "traffic_limit_bytes") }).
-				Where("id = ? AND uuid = ?", user.ID, user.UUID).Take(&current).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-			now := time.Now().UTC()
-			if !current.IsBlockedAt(now) {
-				return nil, nil
-			}
-			quotaOnly := current.ProxyEnabledAt(now)
-			return protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-				Action:    protocol.UserDeltaBlock,
-				QuotaOnly: quotaOnly,
-				User: protocol.UserPolicy{
-					UserID:   user.ID,
-					UUID:     user.UUID,
-					Username: current.Username,
-					Enabled:  quotaOnly,
-				},
+	h.forEachAgent(context.Background(), func(nodeCtx context.Context, ac *agentConn) error {
+		for batch := range slices.Chunk(users, 128) {
+			err := ac.sendFramesBuilt(nodeCtx, func(ctx context.Context) ([]*protocol.Envelope, error) {
+				return buildForCurrentAgent(h, ac, func() ([]*protocol.Envelope, error) {
+					if h.store == nil || h.store.DB() != ledgerDB {
+						return nil, nil
+					}
+					ids := make([]uint, 0, len(batch))
+					for _, u := range batch {
+						ids = append(ids, u.ID)
+					}
+					var current []store.User
+					err := h.store.ReadDB().WithContext(ctx).
+						Select("id", "uuid", "username", "enabled", "expire_at", "plan_id",
+							"traffic_used_bytes", "traffic_limit_override").
+						Preload("Plan", func(tx *gorm.DB) *gorm.DB {
+							return tx.Select("id", "traffic_limit_bytes")
+						}).Where("id IN ?", ids).Find(&current).Error
+					if err != nil {
+						return nil, err
+					}
+					byID := make(map[uint]store.User, len(current))
+					for _, u := range current {
+						byID[u.ID] = u
+					}
+					now := time.Now().UTC()
+					frames := make([]*protocol.Envelope, 0, len(current))
+					for _, previous := range batch {
+						u, exists := byID[previous.ID]
+						if !exists || u.UUID != previous.UUID || !u.IsBlockedAt(now) {
+							continue
+						}
+						quotaOnly := u.ProxyEnabledAt(now)
+						frame, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
+							Action:    protocol.UserDeltaBlock,
+							QuotaOnly: quotaOnly,
+							User: protocol.UserPolicy{
+								UserID:   u.ID,
+								UUID:     u.UUID,
+								Username: u.Username,
+								Enabled:  quotaOnly,
+							},
+						})
+						if err != nil {
+							return nil, err
+						}
+						frames = append(frames, frame)
+					}
+					return frames, nil
+				})
 			})
-		})
-	}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // PushPlanScopedUserDelta re-reads the user's current DB authorization policy inside each connected Agent's
@@ -1045,8 +1089,8 @@ func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User) {
 		return
 	}
 	id, key := user.ID, user.UUID
-	h.forEachAgent(ctx, func(ac *agentConn) error {
-		return ac.sendFramesBuilt(ctx, func(sendCtx context.Context) ([]*protocol.Envelope, error) {
+	h.forEachAgent(ctx, func(nodeCtx context.Context, ac *agentConn) error {
+		return ac.sendFramesBuilt(nodeCtx, func(sendCtx context.Context) ([]*protocol.Envelope, error) {
 			return buildForCurrentAgent(h, ac, func() ([]*protocol.Envelope, error) {
 				return h.buildCurrentUserDelta(sendCtx, ac.nodeID, id, key)
 			})
@@ -1273,8 +1317,8 @@ func (h *Hub) broadcastWatchLive(ctx context.Context, enabled bool) {
 	if err != nil {
 		return
 	}
-	h.forEachAgent(ctx, func(ac *agentConn) error {
-		return ac.send(ctx, env)
+	h.forEachAgent(ctx, func(nodeCtx context.Context, ac *agentConn) error {
+		return ac.send(nodeCtx, env)
 	})
 }
 

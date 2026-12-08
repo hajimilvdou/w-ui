@@ -164,17 +164,30 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     if (masterSwapBusyRef.current || restartingMsg) return null
     masterSwapBusyRef.current = true
     setUpdatingMaster(true)
-    const fallbackPrevID = sysVer?.instance_id || ''
     try {
-      return await apiFetch(path, init)
-    } catch (err: any) {
-      if (isMasterRestartDisconnect(err)) {
-        setRestartingMsg(disconnectLabel)
-        startRestartPoll(fallbackPrevID)
-      } else {
-        notify(err?.message || '主控操作失败', 'err')
+      let previousID = ''
+      try {
+        const current = await apiFetch<{ instance_id?: string; can_hot_restart?: boolean }>(
+          './api/system/version', { cache: 'no-store' }, () => false,
+        )
+        if (current.can_hot_restart) previousID = current.instance_id ?? ''
+      } catch {
+        // 正常更新回执仍可提供准确的实例标识。
       }
-      return null
+
+      try {
+        return await apiFetch(path, init)
+      } catch (err) {
+        if (isMasterRestartDisconnect(err) && previousID) {
+          setRestartingMsg(disconnectLabel)
+          startRestartPoll(previousID)
+        } else if (isMasterRestartDisconnect(err)) {
+          notify('更新回执中断，请刷新版本确认结果', 'err')
+        } else {
+          notify(err instanceof Error ? err.message : '主控操作失败', 'err')
+        }
+        return null
+      }
     } finally {
       masterSwapBusyRef.current = false
       setUpdatingMaster(false)
@@ -1428,7 +1441,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       if (!res) return
                       if (res.restarting !== false) {
                         setRestartingMsg(`已回滚至 ${res.restored_version || '上一版本'}，正在原地无缝热重启，恢复后自动刷新...`)
-                        startRestartPoll(res.previous_instance_id || sysVer?.instance_id || '')
+                        startRestartPoll(res.previous_instance_id || '')
                       } else {
                         notify(`已回滚至 ${res.restored_version || '上一版本'}，请手动重启服务`)
                       }
@@ -1602,7 +1615,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             if (!res) return
                             if (res.restarting !== false) {
                               setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在原地热重启，恢复后自动刷新...`)
-                              startRestartPoll(res.previous_instance_id || sysVer?.instance_id || '')
+                              startRestartPoll(res.previous_instance_id || '')
                             } else {
                               notify(`新版本 ${res.new_version} 已替换就绪`)
                             }
@@ -1695,7 +1708,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     if (!res) return
                     if (res.restarting !== false) {
                       setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在无缝热重启...`)
-                      startRestartPoll(res.previous_instance_id || sysVer?.instance_id || '')
+                      startRestartPoll(res.previous_instance_id || '')
                     } else {
                       notify(`新版本 ${res.new_version} 已替换就绪`)
                     }
@@ -1727,7 +1740,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       if (!res) return
                       if (res.restarting !== false) {
                         setRestartingMsg(`上传的新版主控 (${res.new_version}) 校验通过，正在原地热重启...`)
-                        startRestartPoll(res.previous_instance_id || sysVer?.instance_id || '')
+                        startRestartPoll(res.previous_instance_id || '')
                       } else {
                         notify(`上传的新版主控 (${res.new_version}) 已替换就绪`)
                       }

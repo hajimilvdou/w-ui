@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -90,7 +91,9 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		h.BroadcastConfigSync(r.Context())
+		if h != nil {
+			go h.BroadcastConfigSync(context.Background())
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	pr.Delete("/api/plans/{id}", func(w http.ResponseWriter, r *http.Request) {

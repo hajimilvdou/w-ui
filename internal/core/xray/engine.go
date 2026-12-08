@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ type Engine struct {
 	inbMeta             map[string]protocol.InboundRuntimeSpec
 	companionTags       map[string][]string
 	appliedInboundUsers map[string]map[string]struct{}
+	aclNeedsReload      bool
 	egress              EgressCapabilities
 	lastSample          time.Time
 }
@@ -259,6 +261,7 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 	e.inbMeta = make(map[string]protocol.InboundRuntimeSpec, len(cfg.Inbounds))
 	e.companionTags = make(map[string][]string)
 	e.appliedInboundUsers = make(map[string]map[string]struct{}, len(cfg.Inbounds))
+	e.aclNeedsReload = false
 
 	activeByID := activeUserMap(cfg)
 	for _, spec := range cfg.Inbounds {
@@ -484,7 +487,7 @@ func (e *Engine) SetBlockedUsers(blockedKeys []string) {
 
 // SaveQuotaBlockList reconciles the stored rollback snapshot's BlockedUsers and quota sign with
 // Master's authoritative blocked list, returning a cloned snapshot only when persistence is needed.
-func (e *Engine) SaveQuotaBlockList(blockedKeys []string) *protocol.ConfigSyncPayload {
+func (e *Engine) SaveQuotaBlockList(blockedKeys []string, force bool) *protocol.ConfigSyncPayload {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.instance == nil || e.lastCfg == nil {
@@ -540,7 +543,7 @@ func (e *Engine) SaveQuotaBlockList(blockedKeys []string) *protocol.ConfigSyncPa
 	}
 	slices.Sort(prevBlocked)
 
-	if !quotaChanged && slices.Equal(prevBlocked, nextBlocked) {
+	if !force && !quotaChanged && slices.Equal(prevBlocked, nextBlocked) {
 		return nil
 	}
 	e.lastCfg.BlockedUsers = nextBlocked
@@ -582,7 +585,7 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if e.instance == nil || e.lastCfg == nil || cfg == nil {
+	if e.instance == nil || e.lastCfg == nil || cfg == nil || e.aclNeedsReload {
 		return false, nil
 	}
 	if !proxyTopologyMatches(e.lastCfg, cfg) {
@@ -604,11 +607,13 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 		}
 	}
 
-	// 1. Hot-update PolicyEnforcer (updates speed limits, max_connections, max_online_ips, over_limit_action,
-	//    quota_remaining_bytes, and kicks disabled/blocked users) WITHOUT dropping active valid streams!
-	e.enforcer.SyncUsers(cfg.Users, cfg.BlockedUsers)
+	fallback := func(tag string, err error) (bool, error) {
+		e.aclNeedsReload = true
+		log.Printf("[xray] 入站 %s 热更新失败，改用完整加载: %v", tag, err)
+		return false, nil
+	}
 
-	// 2. Apply exact per-inbound UserManager / AnyTLS ACL diffs against authoritative appliedInboundUsers
+	// 1. Apply exact per-inbound UserManager / AnyTLS ACL diffs against authoritative appliedInboundUsers
 	//    so prior AddUser / RemoveUserByUUID deltas never cause stale diff misses or lockouts.
 	ibm, _ := e.instance.GetFeature(inbound.ManagerType()).(inbound.Manager)
 	if ctx == nil {
@@ -629,54 +634,69 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 			}
 		}
 
+		oldSet := e.appliedInboundUsers[newInb.Tag]
+		if sameAppliedUUIDSet(oldSet, newList) {
+			continue
+		}
 		if p == "anytls" {
 			// Single atomic service rebuild per inbound instead of O(U^2) per-user rebuilds.
-			e.anytlsMgr.SyncInboundUsers(newInb.Tag, newList)
+			if !e.anytlsMgr.SyncInboundUsers(newInb.Tag, newList) {
+				return fallback(newInb.Tag, errors.New("找不到 AnyTLS 入站或重建失败"))
+			}
 			e.appliedInboundUsers[newInb.Tag] = nextSet
 			continue
 		}
-
 		if ibm == nil {
-			continue
+			return fallback(newInb.Tag, errors.New("找不到 Xray 入站管理器"))
 		}
-		oldSet := e.appliedInboundUsers[newInb.Tag]
-		handlerTags := e.targetHandlerTagsLocked(newInb.Tag)
-		var ums []proxy.UserManager
-		for _, hTag := range handlerTags {
-			h, err := ibm.GetHandler(ctx, hTag)
+
+		var managers []proxy.UserManager
+		for _, tag := range e.targetHandlerTagsLocked(newInb.Tag) {
+			handler, err := ibm.GetHandler(ctx, tag)
 			if err != nil {
-				continue
+				return fallback(newInb.Tag, err)
 			}
-			gi, ok := h.(proxy.GetInbound)
+			inb, ok := handler.(proxy.GetInbound)
 			if !ok {
+				return fallback(newInb.Tag, fmt.Errorf("handler %s 无入站对象", tag))
+			}
+			manager, ok := inb.GetInbound().(proxy.UserManager)
+			if !ok {
+				return fallback(newInb.Tag, fmt.Errorf("handler %s 不支持动态改权", tag))
+			}
+			managers = append(managers, manager)
+		}
+
+		for key := range oldSet {
+			if _, keep := newByUUID[key]; keep {
 				continue
 			}
-			if um, ok := gi.GetInbound().(proxy.UserManager); ok {
-				ums = append(ums, um)
-			}
-		}
-		if len(ums) == 0 {
-			continue
-		}
-		for uuid := range oldSet {
-			if _, keep := newByUUID[uuid]; !keep {
-				for _, um := range ums {
-					_ = um.RemoveUser(ctx, uuid)
+			for _, manager := range managers {
+				if err := manager.RemoveUser(ctx, key); err != nil {
+					return fallback(newInb.Tag, err)
 				}
 			}
 		}
-		for uuid, u := range newByUUID {
-			if _, had := oldSet[uuid]; !had {
-				if memUser, merr := buildMemoryUser(newInb, u); merr == nil {
-					for _, um := range ums {
-						_ = um.AddUser(ctx, memUser)
-					}
+		for key, user := range newByUUID {
+			if _, exists := oldSet[key]; exists {
+				continue
+			}
+			memUser, err := buildMemoryUser(newInb, user)
+			if err != nil {
+				return fallback(newInb.Tag, err)
+			}
+			for _, manager := range managers {
+				if err := manager.AddUser(ctx, memUser); err != nil {
+					return fallback(newInb.Tag, err)
 				}
 			}
 		}
 		e.appliedInboundUsers[newInb.Tag] = nextSet
 	}
 
+	// 2. Hot-update PolicyEnforcer after all inbound user managers succeed (updates speed limits,
+	//    max_connections, max_online_ips, over_limit_action, quota_remaining_bytes, and kicks blocked users).
+	e.enforcer.SyncUsers(cfg.Users, cfg.BlockedUsers)
 	e.lastCfg = cloneProxyConfig(cfg)
 	return true, nil
 }

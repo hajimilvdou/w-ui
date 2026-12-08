@@ -229,18 +229,19 @@ type UserTrafficDelta struct {
 
 // TrafficReportPayload is sent every 30s (or replayed after reconnect) for atomic idempotent accounting.
 type TrafficReportPayload struct {
-	NodeID          uint               `json:"node_id"`
-	XrayBootID      string             `json:"xray_boot_id"` // Unique per Xray process start; prevents restart double-count
-	Seq             int64              `json:"seq"`          // Strictly monotonic per XrayBootID
-	BatchID         string             `json:"batch_id"`     // UUID for idempotent ACK/replay
-	StatDate        string             `json:"stat_date"`    // YYYY-MM-DD (UTC)
-	NICDeltaBytes   int64              `json:"nic_delta_bytes"`
-	NICRxDeltaBytes int64              `json:"nic_rx_delta_bytes,omitempty"`
-	NICTxDeltaBytes int64              `json:"nic_tx_delta_bytes,omitempty"`
-	ProxyBytes      int64              `json:"proxy_bytes"`
-	ChainBytes      int64              `json:"chain_bytes"`
-	PeakSpeedBps    int64              `json:"peak_speed_bps"`
-	UserDeltas      []UserTrafficDelta `json:"user_deltas"`
+	NodeID           uint               `json:"node_id"`
+	XrayBootID       string             `json:"xray_boot_id"` // Unique per Xray process start; prevents restart double-count
+	Seq              int64              `json:"seq"`          // Strictly monotonic per XrayBootID
+	BatchID          string             `json:"batch_id"`     // UUID for idempotent ACK/replay
+	StatDate         string             `json:"stat_date"`    // YYYY-MM-DD (UTC)
+	CapturedAtUnixMS int64              `json:"captured_at_unix_ms,omitempty"`
+	NICDeltaBytes    int64              `json:"nic_delta_bytes"`
+	NICRxDeltaBytes  int64              `json:"nic_rx_delta_bytes,omitempty"`
+	NICTxDeltaBytes  int64              `json:"nic_tx_delta_bytes,omitempty"`
+	ProxyBytes       int64              `json:"proxy_bytes"`
+	ChainBytes       int64              `json:"chain_bytes"`
+	PeakSpeedBps     int64              `json:"peak_speed_bps"`
+	UserDeltas       []UserTrafficDelta `json:"user_deltas"`
 }
 
 // TrafficAckPayload confirms ledger persistence and piggybacks the authoritative blocked list.

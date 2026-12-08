@@ -152,25 +152,41 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			}
 		}
 
-		if err := st.DB().WithContext(r.Context()).Model(&existing).Updates(patch).Error; err != nil {
+		var reloaded store.Inbound
+		var syncIDs []uint
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if len(patch) > 0 {
+				if err := tx.Model(&existing).Updates(patch).Error; err != nil {
+					return err
+				}
+			}
+			if err := tx.First(&reloaded, id).Error; err != nil {
+				return err
+			}
+			_, settingsUpdated := patch["settings_json"]
+			_, tlsUpdated := patch["tls_mode"]
+			_, protoUpdated := patch["protocol"]
+			if (sniChanged || settingsUpdated || tlsUpdated || protoUpdated) && hub.EnsureInboundAutoTLS(&reloaded, sniChanged) {
+				if err := tx.Model(&reloaded).Update("settings_json", reloaded.SettingsJSON).Error; err != nil {
+					return err
+				}
+			}
+			var bumpErr error
+			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, map[uint]struct{}{
+				oldNodeID:       {},
+				reloaded.NodeID: {},
+			})
+			return bumpErr
+		})
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErr(w, http.StatusNotFound, "inbound not found")
+				return
+			}
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		var reloaded store.Inbound
-		if err := st.DB().WithContext(r.Context()).First(&reloaded, id).Error; err == nil {
-			_, settingsUpdated := patch["settings_json"]
-			if sniChanged || settingsUpdated {
-				if hub.EnsureInboundAutoTLS(&reloaded, sniChanged) {
-					_ = st.DB().WithContext(r.Context()).Model(&reloaded).Update("settings_json", reloaded.SettingsJSON).Error
-				}
-			}
-			bumpNodeVersionAndSync(r.Context(), st, h, oldNodeID)
-			if reloaded.NodeID != 0 && reloaded.NodeID != oldNodeID {
-				bumpNodeVersionAndSync(r.Context(), st, h, reloaded.NodeID)
-			}
-		} else {
-			bumpNodeVersionAndSync(r.Context(), st, h, oldNodeID)
-		}
+		pushAffectedNodeConfigs(h, syncIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -275,48 +291,82 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "unsupported chain_type: "+ch.ChainType)
 			return
 		}
-		var overrides map[string]any
-		if !wantEnabled {
-			overrides = map[string]any{"enabled": false}
-		}
-		if err := createWithOverrides(st.DB().WithContext(r.Context()), &ch, overrides); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		var syncIDs []uint
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := validateChainEndpoints(tx, ch); err != nil {
+				return err
+			}
+			var overrides map[string]any
+			if !wantEnabled {
+				overrides = map[string]any{"enabled": false}
+			}
+			if err := createWithOverrides(tx, &ch, overrides); err != nil {
+				return err
+			}
+			ch.Enabled = wantEnabled
+			var bumpErr error
+			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, map[uint]struct{}{
+				ch.TransitNodeID: {},
+				ch.LandingNodeID: {},
+			})
+			return bumpErr
+		})
+		if err != nil {
+			if errors.Is(err, errInvalidChain) || strings.Contains(err.Error(), "UNIQUE constraint") {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		ch.Enabled = wantEnabled
-		bumpNodeVersionAndSync(r.Context(), st, h, ch.TransitNodeID)
-		if ch.LandingNodeID > 0 && ch.LandingNodeID != ch.TransitNodeID {
-			bumpNodeVersionAndSync(r.Context(), st, h, ch.LandingNodeID)
-		}
+		pushAffectedNodeConfigs(h, syncIDs)
 		writeJSON(w, http.StatusCreated, ch)
 	})
 	pr.Put("/api/chains/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var existing store.ChainRoute
-		if err := st.DB().WithContext(r.Context()).First(&existing, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "chain route not found")
-			return
-		}
-		oldTransit, oldLanding := existing.TransitNodeID, existing.LandingNodeID
 		var patch map[string]any
 		if err := readJSON(r, &patch); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
 		stripProtectedKeys(patch, "id", "created_at", "updated_at")
-		if err := st.DB().WithContext(r.Context()).Model(&existing).Updates(patch).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		var syncIDs []uint
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			var before, after store.ChainRoute
+			if err := tx.First(&before, id).Error; err != nil {
+				return err
+			}
+			if len(patch) > 0 {
+				if err := tx.Model(&before).Updates(patch).Error; err != nil {
+					return err
+				}
+			}
+			if err := tx.First(&after, id).Error; err != nil {
+				return err
+			}
+			if err := validateChainEndpoints(tx, after); err != nil {
+				return err
+			}
+			var bumpErr error
+			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, map[uint]struct{}{
+				before.TransitNodeID: {}, before.LandingNodeID: {},
+				after.TransitNodeID: {}, after.LandingNodeID: {},
+			})
+			return bumpErr
+		})
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErr(w, http.StatusNotFound, "chain route not found")
+				return
+			}
+			if errors.Is(err, errInvalidChain) || strings.Contains(err.Error(), "UNIQUE constraint") {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		var reloaded store.ChainRoute
-		_ = st.DB().WithContext(r.Context()).First(&reloaded, id).Error
-		synced := map[uint]bool{}
-		for _, nid := range []uint{oldTransit, oldLanding, reloaded.TransitNodeID, reloaded.LandingNodeID} {
-			if nid > 0 && !synced[nid] {
-				synced[nid] = true
-				bumpNodeVersionAndSync(r.Context(), st, h, nid)
-			}
-		}
+		pushAffectedNodeConfigs(h, syncIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	pr.Delete("/api/chains/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -448,5 +498,39 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		_ = st.DB().WithContext(r.Context()).Delete(&store.ExternalSub{}, parseID(chi.URLParam(r, "id"))).Error
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+}
 
+var errInvalidChain = errors.New("链式路由配置无效")
+
+func validateChainEndpoints(tx *gorm.DB, ch store.ChainRoute) error {
+	if !ch.Enabled {
+		return nil
+	}
+	check := func(role string, nodeID, inboundID uint) error {
+		var inb store.Inbound
+		err := tx.Select("id").Where("id = ? AND node_id = ? AND enabled = ?",
+			inboundID, nodeID, true).Take(&inb).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("%w：%s入站不存在、已停用或不属于所选服务器", errInvalidChain, role)
+		}
+		return err
+	}
+
+	if err := check("前置", ch.TransitNodeID, ch.TransitInboundID); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(ch.ChainType)) {
+	case "", "node_to_node":
+		if ch.TransitInboundID == ch.LandingInboundID {
+			return fmt.Errorf("%w：前置和落地入站必须不同", errInvalidChain)
+		}
+		return check("落地", ch.LandingNodeID, ch.LandingInboundID)
+	case "node_to_socks5", "node_to_http":
+		if strings.TrimSpace(ch.ExitHost) == "" || ch.ExitPort < 1 || ch.ExitPort > 65535 {
+			return fmt.Errorf("%w：落地地址或端口无效", errInvalidChain)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w：不支持的链路类型", errInvalidChain)
+	}
 }

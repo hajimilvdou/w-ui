@@ -89,6 +89,7 @@ type User struct {
 	PreferredTemplateID  uint       `gorm:"not null;default:0"`
 	TrafficUsedBytes     int64      `gorm:"not null;default:0"`
 	QuotaResetUTCDate    string     `gorm:"size:10;not null;default:''" json:"-"`
+	QuotaResetUTCAt      *time.Time `gorm:"" json:"-"`
 	TrafficLimitOverride *int64     `gorm:""`                   // nil = inherit from Plan
 	SpeedLimitOverride   *int       `gorm:""`                   // nil = inherit from Plan
 	CustomResetDay       int        `gorm:"not null;default:0"` // 0 = follow Plan.ResetDay
@@ -159,6 +160,15 @@ func TrafficResetDate(month time.Time, day int) time.Time {
 	month = month.UTC()
 	last := time.Date(month.Year(), month.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 	return time.Date(month.Year(), month.Month(), min(day, last), 0, 0, 0, 0, time.UTC)
+}
+
+// QuotaResetStamp returns the DB patch recording both the UTC reset date and exact reset instant.
+func QuotaResetStamp(at time.Time) map[string]any {
+	at = at.UTC()
+	return map[string]any{
+		"quota_reset_utc_date": at.Format(time.DateOnly),
+		"quota_reset_utc_at":   at,
+	}
 }
 
 // Node represents a managed VPS running w-ui-agent (or local standalone agent).

@@ -25,10 +25,12 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		if h == nil {
 			return
 		}
-		pushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		h.PushPlanScopedUserDelta(pushCtx, &user)
-		syncNodesWithStaticAuthInbounds(pushCtx, st, h)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			syncNodesWithStaticAuthInbounds(ctx, st, h)
+			cancel()
+			h.PushPlanScopedUserDelta(context.Background(), &user)
+		}()
 	}
 
 	// ---- Users (用户管理) ----
@@ -153,7 +155,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		stripProtectedKeys(patch, "id", "password_hash", "session_epoch", "quota_reset_utc_date", "uuid", "created_at", "updated_at")
+		stripProtectedKeys(patch, "id", "password_hash", "session_epoch", "quota_reset_utc_date", "quota_reset_utc_at", "uuid", "created_at", "updated_at")
 		if rawPwd, exists := patch["password"]; exists {
 			if plain, ok := rawPwd.(string); ok && plain != "" {
 				if len(plain) < 4 {
@@ -257,11 +259,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			if err := tx.Select("id", "uuid").First(&u, id).Error; err != nil {
 				return err
 			}
-			res := tx.Model(&store.User{}).Where("id = ? AND uuid = ?", u.ID, u.UUID).
-				Updates(map[string]any{
-					"traffic_used_bytes":   0,
-					"quota_reset_utc_date": time.Now().UTC().Format(time.DateOnly),
-				})
+			patch := store.QuotaResetStamp(time.Now().UTC())
+			patch["traffic_used_bytes"] = 0
+			res := tx.Model(&store.User{}).Where("id = ? AND uuid = ?", u.ID, u.UUID).Updates(patch)
 			if res.Error != nil {
 				return res.Error
 			}
@@ -331,11 +331,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		if h != nil {
-			go func() {
-				pushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				h.BroadcastConfigSync(pushCtx)
-			}()
+			go h.BroadcastConfigSync(context.Background())
 		}
 		auditAdmin(r, st, "user.delete", u.Username, fmt.Sprintf("删除用户 id=%d", id))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -446,9 +442,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		}
 
 		if h != nil {
-			pushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			h.BroadcastConfigSync(pushCtx)
-			cancel()
+			go h.BroadcastConfigSync(context.Background())
 		}
 		auditAdmin(r, st, "user.batch."+action, fmt.Sprintf("%d users", affected), fmt.Sprintf("action=%s days=%d plan_id=%d affected=%d", action, req.Days, req.PlanID, affected))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "affected": affected})

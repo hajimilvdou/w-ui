@@ -174,12 +174,12 @@ func (m *anytlsManager) RemoveUser(tags []string, userUUID string) {
 
 // SyncInboundUsers atomically replaces the full authorized UUID set for one AnyTLS inbound,
 // rebuilding singanytls.Service at most once only when the membership actually changed.
-func (m *anytlsManager) SyncInboundUsers(tag string, users []protocol.UserPolicy) {
+func (m *anytlsManager) SyncInboundUsers(tag string, users []protocol.UserPolicy) bool {
 	m.mu.Lock()
 	inb := m.inbounds[tag]
 	m.mu.Unlock()
 	if inb == nil {
-		return
+		return false
 	}
 	next := make(map[string]struct{}, len(users))
 	for _, u := range users {
@@ -187,7 +187,7 @@ func (m *anytlsManager) SyncInboundUsers(tag string, users []protocol.UserPolicy
 			next[u.UUID] = struct{}{}
 		}
 	}
-	inb.SyncUsers(next)
+	return inb.SyncUsers(next) == nil
 }
 
 func (m *anytlsManager) selectLocked(tags []string) []*anytlsInbound {
@@ -350,7 +350,7 @@ func (a *anytlsInbound) RemoveUser(userUUID string) {
 	a.usersMu.Unlock()
 }
 
-func (a *anytlsInbound) SyncUsers(next map[string]struct{}) {
+func (a *anytlsInbound) SyncUsers(next map[string]struct{}) error {
 	a.usersMu.Lock()
 	defer a.usersMu.Unlock()
 	if len(a.users) == len(next) {
@@ -362,11 +362,16 @@ func (a *anytlsInbound) SyncUsers(next map[string]struct{}) {
 			}
 		}
 		if same {
-			return
+			return nil
 		}
 	}
+	prev := a.users
 	a.users = next
-	_ = a.rebuildServiceLocked()
+	if err := a.rebuildServiceLocked(); err != nil {
+		a.users = prev
+		return err
+	}
+	return nil
 }
 
 func (a *anytlsInbound) Close() {

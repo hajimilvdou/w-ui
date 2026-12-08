@@ -198,7 +198,11 @@ func bumpNodeVersionAndSync(ctx context.Context, st *store.Store, h *hub.Hub, no
 	_ = st.DB().WithContext(ctx).Exec("UPDATE nodes SET config_version = config_version + 1 WHERE id = ?", nodeID).Error
 	if h != nil {
 		go func() {
-			_ = h.PushConfigSync(context.Background(), nodeID)
+			pushCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := h.PushConfigSync(pushCtx, nodeID); err != nil {
+				log.Printf("[api] 推送节点 %d 配置同步失败: %v", nodeID, err)
+			}
 		}()
 	}
 }
@@ -227,7 +231,7 @@ func pushAffectedNodeConfigs(h *hub.Hub, nodeIDs []uint) {
 	}
 	for _, nodeID := range nodeIDs {
 		go func(id uint) {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			if err := h.PushConfigSync(ctx, id); err != nil {
 				log.Printf("[api] 推送节点 %d 配置同步失败: %v", id, err)

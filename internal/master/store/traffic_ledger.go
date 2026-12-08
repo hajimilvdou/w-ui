@@ -65,6 +65,13 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 	if _, err := time.Parse(time.DateOnly, statDate); err != nil || statDate > today {
 		statDate = today
 	}
+	var capturedAt time.Time
+	if report.CapturedAtUnixMS > 0 {
+		at := time.UnixMilli(report.CapturedAtUnixMS).UTC()
+		if at.Format(time.DateOnly) == statDate && !at.After(now) {
+			capturedAt = at
+		}
+	}
 
 	result := &IngestTrafficResult{}
 
@@ -143,14 +150,14 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				}
 			}
 			userPlanMap := make(map[uint]Plan, len(userIDSet))
-			quotaResetDates := make(map[uint]string, len(userIDSet))
+			quotaEligible := make(map[uint]bool, len(userIDSet))
 			if len(userIDSet) > 0 {
 				uids := make([]uint, 0, len(userIDSet))
 				for uid := range userIDSet {
 					uids = append(uids, uid)
 				}
 				var urows []User
-				if err := tx.Select("id", "plan_id", "quota_reset_utc_date", "enabled", "expire_at",
+				if err := tx.Select("id", "plan_id", "quota_reset_utc_date", "quota_reset_utc_at", "enabled", "expire_at",
 					"traffic_used_bytes", "traffic_limit_override").
 					Preload("Plan", func(plan *gorm.DB) *gorm.DB {
 						return plan.Select("id", "traffic_calc_mode", "traffic_limit_bytes", "node_overrides_json")
@@ -158,9 +165,13 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 					return fmt.Errorf("读取计费用户和套餐: %w", err)
 				}
 				for i := range urows {
-					userPlanMap[urows[i].ID] = urows[i].Plan
-					quotaResetDates[urows[i].ID] = urows[i].QuotaResetUTCDate
-					wasBlocked[urows[i].ID] = urows[i].IsBlockedAt(now)
+					u := &urows[i]
+					userPlanMap[u.ID] = u.Plan
+					dateOK := u.QuotaResetUTCDate == "" || statDate >= u.QuotaResetUTCDate
+					timeOK := capturedAt.IsZero() || u.QuotaResetUTCAt == nil ||
+						capturedAt.UnixMilli() >= u.QuotaResetUTCAt.UnixMilli()
+					quotaEligible[u.ID] = dateOK && timeOK
+					wasBlocked[u.ID] = u.IsBlockedAt(now)
 				}
 			}
 			type nodeOverrideItem struct {
@@ -211,7 +222,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 					baseBytes = up + down
 				}
 				billed := int64(math.Round(float64(baseBytes) * effMult))
-				if since, exists := quotaResetDates[d.UserID]; exists && (since == "" || statDate >= since) {
+				if quotaEligible[d.UserID] {
 					userBilledTotals[d.UserID] += billed
 				}
 

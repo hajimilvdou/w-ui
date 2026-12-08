@@ -710,7 +710,9 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 
 		// Sync all connected Agents once cleanly so every protocol (including static-auth SOCKS5/HTTP & AnyTLS)
 		// recognizes all newly created users immediately.
-		h.BroadcastConfigSync(ctx)
+		if h != nil {
+			go h.BroadcastConfigSync(context.Background())
+		}
 
 		userPath := st.GetSetting(ctx, store.SettingUserPath, "")
 		subOrigin := ResolveSubscriptionOrigin(ctx, st, deps.HTTPSRuntime, deps.SubIPCert, r)

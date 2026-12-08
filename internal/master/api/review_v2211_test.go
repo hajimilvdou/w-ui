@@ -394,8 +394,10 @@ func TestY04DeleteNodeAtomicRollbackAndAgentRetirement(t *testing.T) {
 	st.DB().Create(&n2)
 
 	inb := store.Inbound{NodeID: n1.ID, Tag: "inb-y04", Protocol: "vless", ListenPort: 24443, Enabled: true}
+	inbLand := store.Inbound{NodeID: n2.ID, Tag: "inb-y04-land", Protocol: "vless", ListenPort: 24444, Enabled: true}
 	st.DB().Create(&inb)
-	chain := store.ChainRoute{Name: "ch-y04", ChainType: "node_to_node", TransitNodeID: n1.ID, TransitInboundID: inb.ID, LandingNodeID: n2.ID, Enabled: true}
+	st.DB().Create(&inbLand)
+	chain := store.ChainRoute{Name: "ch-y04", ChainType: "node_to_node", TransitNodeID: n1.ID, TransitInboundID: inb.ID, LandingNodeID: n2.ID, LandingInboundID: inbLand.ID, Enabled: true}
 	st.DB().Create(&chain)
 	st.DB().Create(&store.AgentReportState{NodeID: n1.ID, LastSeq: 5})
 	st.DB().Create(&store.AgentReportBootState{NodeID: n1.ID, XrayBootID: "boot-y04", LastSeq: 5})

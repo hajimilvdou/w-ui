@@ -119,21 +119,21 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 		return ck.Value, true
 	}
 
-	requireUserToken := func(w http.ResponseWriter, r *http.Request, token string) (uint, func(), bool) {
+	requireUserToken := func(w http.ResponseWriter, r *http.Request, token string) (*AuthClaims, func(), bool) {
 		release := st.HoldUserPortalState()
 		claims, err := auth.ParseToken(token, "user")
 		if err != nil || !userSessionIsCurrent(r.Context(), st, claims) {
 			release()
 			writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
-			return 0, nil, false
+			return nil, nil, false
 		}
-		return claims.SubjectID, release, true
+		return claims, release, true
 	}
 
-	requireUser := func(w http.ResponseWriter, r *http.Request) (uint, func(), bool) {
+	requireUser := func(w http.ResponseWriter, r *http.Request) (*AuthClaims, func(), bool) {
 		token, ok := readUserCookie(w, r)
 		if !ok {
-			return 0, nil, false
+			return nil, nil, false
 		}
 		return requireUserToken(w, r, token)
 	}
@@ -142,14 +142,14 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 	r.Group(func(pr chi.Router) {
 		pr.Get("/api/me", func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
-			uid, release, ok := requireUser(w, r)
+			claims, release, ok := requireUser(w, r)
 			if !ok {
 				return
 			}
 			defer release()
 
 			var user store.User
-			if err := st.ReadDB().WithContext(ctx).Preload("Plan").First(&user, uid).Error; err != nil {
+			if err := st.ReadDB().WithContext(ctx).Preload("Plan").First(&user, claims.SubjectID).Error; err != nil {
 				release()
 				writeErr(w, http.StatusNotFound, "user not found")
 				return
@@ -228,7 +228,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 			bodyErr := readJSON(r, &req)
 
-			uid, release, ok := requireUserToken(w, r, token)
+			claims, release, ok := requireUserToken(w, r, token)
 			if !ok {
 				return
 			}
@@ -247,9 +247,16 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 					return
 				}
 			}
-			if err := st.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", uid).Update("preferred_template_id", req.TemplateID).Error; err != nil {
+			result := store.UserSessionScope(st.DB().WithContext(ctx), claims.SubjectID, claims.Epoch).
+				Update("preferred_template_id", req.TemplateID)
+			if result.Error != nil {
 				release()
-				writeErr(w, http.StatusInternalServerError, err.Error())
+				writeErr(w, http.StatusInternalServerError, "保存分流模板失败")
+				return
+			}
+			if result.RowsAffected == 0 {
+				release()
+				writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
 				return
 			}
 			release()
@@ -268,7 +275,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 			bodyErr := readJSON(r, &req)
 
-			uid, release, ok := requireUserToken(w, r, token)
+			claims, release, ok := requireUserToken(w, r, token)
 			if !ok {
 				return
 			}
@@ -296,9 +303,13 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				return
 			}
 			var user store.User
-			if err := st.ReadDB().WithContext(ctx).First(&user, uid).Error; err != nil {
+			if err := store.UserSessionScope(st.ReadDB().WithContext(ctx), claims.SubjectID, claims.Epoch).First(&user).Error; err != nil {
 				release()
-				writeErr(w, http.StatusNotFound, "用户不存在")
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
+					return
+				}
+				writeErr(w, http.StatusInternalServerError, "读取用户信息失败")
 				return
 			}
 			if !CheckPassword(user.PasswordHash, req.CurrentPassword) {
@@ -313,9 +324,8 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				writeErr(w, http.StatusInternalServerError, "密码加密失败")
 				return
 			}
-			result := st.DB().WithContext(ctx).Model(&store.User{}).
-				Where("id = ? AND enabled = ? AND password_hash = ? AND session_epoch = ?",
-					uid, true, user.PasswordHash, user.SessionEpoch).
+			result := store.UserSessionScope(st.DB().WithContext(ctx), claims.SubjectID, claims.Epoch).
+				Where("password_hash = ?", user.PasswordHash).
 				Updates(map[string]any{
 					"password_hash": hash,
 					"session_epoch": gorm.Expr("session_epoch + 1"),
@@ -327,11 +337,10 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 			if result.RowsAffected == 0 {
 				release()
-				writeErr(w, http.StatusConflict, "账号或密码已变化，请重新登录")
+				writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
 				return
 			}
-			user.SessionEpoch++
-			tok, err := signSessionToken(key, user.ID, user.Username, "user", user.SessionEpoch, 7*24*time.Hour)
+			tok, err := signSessionToken(key, user.ID, user.Username, "user", claims.Epoch+1, 7*24*time.Hour)
 			if err == nil {
 				userPath := st.GetSetting(ctx, store.SettingUserPath, "/")
 				auth.SetSessionCookie(w, r, UserCookieName, tok, userPath, 7*86400)
@@ -343,26 +352,27 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 
 		pr.Post("/api/me/reset-token", func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
-			uid, release, ok := requireUser(w, r)
+			claims, release, ok := requireUser(w, r)
 			if !ok {
 				return
 			}
 			defer release()
 
 			var user store.User
-			if err := st.ReadDB().WithContext(ctx).Select("id, username").First(&user, uid).Error; err != nil {
+			if err := store.UserSessionScope(st.ReadDB().WithContext(ctx), claims.SubjectID, claims.Epoch).
+				Select("id, username").First(&user).Error; err != nil {
 				release()
 				if errors.Is(err, gorm.ErrRecordNotFound) {
-					writeErr(w, http.StatusNotFound, "用户不存在")
+					writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
 					return
 				}
 				writeErr(w, http.StatusInternalServerError, "读取用户信息失败")
 				return
 			}
-			nextTok, err := st.ResetUserSubscriptionToken(ctx, uid)
+			nextTok, err := st.ResetUserSubscriptionTokenForSession(ctx, claims.SubjectID, claims.Epoch)
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				release()
-				writeErr(w, http.StatusNotFound, "用户不存在")
+				writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
 				return
 			}
 			if err != nil {

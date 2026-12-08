@@ -94,6 +94,7 @@ type Runner struct {
 	trafficReady     chan struct{}
 	billingMu        sync.Mutex
 	billingRetry     *protocol.TrafficReportPayload
+	snapshotDirty    bool
 }
 
 // NewRunner wires all Agent subsystems together.
@@ -517,10 +518,11 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			err = errors.Join(err, proxyErr)
 		}
 		if err == nil {
-			if saveErr := r.snapStore.SaveConfig(&cfg); saveErr != nil {
-				err = fmt.Errorf("保存完整代理快照: %w", saveErr)
-			} else if sameProxyCfg {
+			if sameProxyCfg {
 				r.engine.RememberAppliedConfig(&cfg)
+			}
+			if saveErr := r.saveAppliedSnapshot(&cfg); saveErr != nil {
+				err = fmt.Errorf("保存完整代理快照: %w", saveErr)
 			}
 		}
 		ack := protocol.ConfigAckPayload{Version: cfg.Version, OK: err == nil}
@@ -572,17 +574,19 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		if err := json.Unmarshal(env.Payload, &ack); err != nil || !ack.OK {
 			return
 		}
-		if err := r.snapStore.AckTrafficBatch(ack.BatchID); err != nil {
-			log.Printf("[agent] 确认计费批次 %s 失败: %v", ack.BatchID, err)
-		}
 		// Authoritative fallback blocklist + remaining quota threshold refresh.
 		r.engine.SetBlockedUsers(ack.BlockedClients)
 		r.engine.UpdateQuotaRemaining(ack.QuotaRemaining)
 		r.invalidateProxyConfigHash()
-		if snap := r.engine.SaveQuotaBlockList(ack.BlockedClients); snap != nil {
-			if err := r.snapStore.SaveConfig(snap); err != nil {
+
+		if snap := r.engine.SaveQuotaBlockList(ack.BlockedClients, r.snapshotDirty); snap != nil {
+			if err := r.saveAppliedSnapshot(snap); err != nil {
 				log.Printf("[agent] 保存额度阻断快照失败: %v", err)
+				return
 			}
+		}
+		if err := r.snapStore.AckTrafficBatch(ack.BatchID); err != nil {
+			log.Printf("[agent] 确认计费批次 %s 失败: %v", ack.BatchID, err)
 		}
 
 	case protocol.MsgCmdExec:
@@ -725,6 +729,13 @@ func applyUserDeltaToConfig(snap *protocol.ConfigSyncPayload, delta protocol.Use
 	}
 }
 
+// saveAppliedSnapshot 把已应用的配置写入离线快照，并记录是否需要重试。
+func (r *Runner) saveAppliedSnapshot(cfg *protocol.ConfigSyncPayload) error {
+	err := r.snapStore.SaveConfig(cfg)
+	r.snapshotDirty = err != nil
+	return err
+}
+
 func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) error {
 	if r.monitorOnly.Load() {
 		return nil
@@ -735,7 +746,7 @@ func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) err
 	if snap == nil {
 		return errors.New("代理运行配置尚未初始化")
 	}
-	if err := r.snapStore.SaveConfig(snap); err != nil {
+	if err := r.saveAppliedSnapshot(snap); err != nil {
 		return fmt.Errorf("保存用户授权快照: %w", err)
 	}
 	return nil
@@ -1210,19 +1221,21 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) {
 		})
 	}
 
+	capturedAt := time.Now().UTC()
 	batch := protocol.TrafficReportPayload{
-		NodeID:          nodeID,
-		XrayBootID:      bootID,
-		Seq:             seq,
-		BatchID:         uuid.NewString(),
-		StatDate:        time.Now().UTC().Format("2006-01-02"),
-		NICDeltaBytes:   nicBytes,
-		NICRxDeltaBytes: nicRxBytes,
-		NICTxDeltaBytes: nicTxBytes,
-		ProxyBytes:      proxyBytes,
-		ChainBytes:      chainBytes,
-		PeakSpeedBps:    peak,
-		UserDeltas:      userDeltas,
+		NodeID:           nodeID,
+		XrayBootID:       bootID,
+		Seq:              seq,
+		BatchID:          uuid.NewString(),
+		StatDate:         capturedAt.Format(time.DateOnly),
+		CapturedAtUnixMS: capturedAt.UnixMilli(),
+		NICDeltaBytes:    nicBytes,
+		NICRxDeltaBytes:  nicRxBytes,
+		NICTxDeltaBytes:  nicTxBytes,
+		ProxyBytes:       proxyBytes,
+		ChainBytes:       chainBytes,
+		PeakSpeedBps:     peak,
+		UserDeltas:       userDeltas,
 	}
 	if err := r.snapStore.EnqueueTrafficBatch(batch); err != nil {
 		r.billingRetry = &batch

@@ -119,11 +119,10 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 				if days <= 0 {
 					days = 30
 				}
-				if err := tx.Model(u).Updates(map[string]any{
-					"expire_at":            now.AddDate(0, 0, days),
-					"traffic_used_bytes":   0,
-					"quota_reset_utc_date": now.Format(time.DateOnly),
-				}).Error; err != nil {
+				patch := store.QuotaResetStamp(now)
+				patch["expire_at"] = now.AddDate(0, 0, days)
+				patch["traffic_used_bytes"] = 0
+				if err := tx.Model(u).Updates(patch).Error; err != nil {
 					return err
 				}
 				renewed = true
@@ -230,10 +229,10 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 				if days <= 0 {
 					days = 30
 				}
-				if err := tx.Model(u).Updates(map[string]any{
-					"expire_at": now.AddDate(0, 0, days), "traffic_used_bytes": 0,
-					"quota_reset_utc_date": today,
-				}).Error; err != nil {
+				patch := store.QuotaResetStamp(now)
+				patch["expire_at"] = now.AddDate(0, 0, days)
+				patch["traffic_used_bytes"] = 0
+				if err := tx.Model(u).Updates(patch).Error; err != nil {
 					return err
 				}
 				changed = true
@@ -259,10 +258,9 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 				Select("COALESCE(SUM(billed_bytes), 0)").Scan(&used).Error; err != nil {
 				return err
 			}
-			if err := tx.Model(u).Updates(map[string]any{
-				"traffic_used_bytes":   used,
-				"quota_reset_utc_date": cutoff,
-			}).Error; err != nil {
+			patch := store.QuotaResetStamp(due)
+			patch["traffic_used_bytes"] = used
+			if err := tx.Model(u).Updates(patch).Error; err != nil {
 				return err
 			}
 			changed = true
