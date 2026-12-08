@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,7 +20,6 @@ import (
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/skin"
 	"w-ui/internal/master/store"
-	"w-ui/pkg/protocol"
 )
 
 type adminCtxKey struct{}
@@ -202,6 +203,39 @@ func bumpNodeVersionAndSync(ctx context.Context, st *store.Store, h *hub.Hub, no
 	}
 }
 
+func bumpAffectedNodeVersions(tx *gorm.DB, nodeIDs map[uint]struct{}) ([]uint, error) {
+	ids := make([]uint, 0, len(nodeIDs))
+	for id := range nodeIDs {
+		if id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	slices.Sort(ids)
+	if err := tx.Model(&store.Node{}).Where("id IN ?", ids).
+		Update("config_version", gorm.Expr("config_version + 1")).Error; err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func pushAffectedNodeConfigs(h *hub.Hub, nodeIDs []uint) {
+	if h == nil || len(nodeIDs) == 0 {
+		return
+	}
+	for _, nodeID := range nodeIDs {
+		go func(id uint) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := h.PushConfigSync(ctx, id); err != nil {
+				log.Printf("[api] 推送节点 %d 配置同步失败: %v", id, err)
+			}
+		}(nodeID)
+	}
+}
+
 // syncNodesWithStaticAuthInbounds triggers a config sync ONLY on nodes hosting SOCKS5 or HTTP
 // direct proxy inbounds (which do not implement Xray's dynamic proxy.UserManager interface).
 func syncNodesWithStaticAuthInbounds(ctx context.Context, st *store.Store, h *hub.Hub) {
@@ -215,18 +249,6 @@ func syncNodesWithStaticAuthInbounds(ctx context.Context, st *store.Store, h *hu
 	}
 	for _, nid := range nodeIDs {
 		bumpNodeVersionAndSync(ctx, st, h, nid)
-	}
-}
-
-func userToPolicy(u *store.User) protocol.UserPolicy {
-	return protocol.UserPolicy{
-		UserID:         u.ID,
-		Username:       u.Username,
-		UUID:           u.UUID,
-		SpeedLimitKbps: u.EffectiveSpeedLimitKbps(),
-		MaxConnections: u.Plan.MaxConnections,
-		MaxOnlineIPs:   u.Plan.MaxOnlineIPs,
-		Enabled:        !u.IsBlockedAt(time.Now().UTC()),
 	}
 }
 

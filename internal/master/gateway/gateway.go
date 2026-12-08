@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -39,6 +40,7 @@ type Handlers struct {
 
 // Gateway performs lock-free multi-host + 3-zone path dispatch with default silent 404 camouflage.
 type Gateway struct {
+	updateMu sync.Mutex
 	cfg      atomic.Pointer[DomainConfig]
 	handlers Handlers
 }
@@ -55,8 +57,7 @@ func (g *Gateway) SetHandlers(h Handlers) {
 	g.handlers = h
 }
 
-// UpdateConfig atomically swaps routing domains and secret paths with zero downtime.
-func (g *Gateway) UpdateConfig(next *DomainConfig) {
+func (g *Gateway) storeConfigLocked(next *DomainConfig) *DomainConfig {
 	if next == nil {
 		next = &DomainConfig{}
 	}
@@ -68,6 +69,22 @@ func (g *Gateway) UpdateConfig(next *DomainConfig) {
 		ProbeDisabled: next.ProbeDisabled,
 	}
 	g.cfg.Store(norm)
+	return norm
+}
+
+// UpdateConfig atomically swaps routing domains and secret paths with zero downtime.
+func (g *Gateway) UpdateConfig(next *DomainConfig) {
+	g.updateMu.Lock()
+	defer g.updateMu.Unlock()
+	g.storeConfigLocked(next)
+}
+
+// RefreshConfig serializes reading authoritative settings and publishing the normalized
+// DomainConfig so concurrent writers never overwrite newer gateway state with stale reads.
+func (g *Gateway) RefreshConfig(build func() *DomainConfig) *DomainConfig {
+	g.updateMu.Lock()
+	defer g.updateMu.Unlock()
+	return g.storeConfigLocked(build())
 }
 
 // Config returns the active immutable DomainConfig snapshot.

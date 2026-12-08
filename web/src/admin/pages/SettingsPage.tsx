@@ -26,7 +26,7 @@ import {
   Upload,
   X,
 } from 'lucide-react'
-import { apiFetch } from '@shared/format'
+import { apiFetch, isMasterRestartDisconnect } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
@@ -109,9 +109,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [restartingMsg, setRestartingMsg] = useState('')
   const masterBinRef = useRef<HTMLInputElement | null>(null)
   const agentBinRef = useRef<HTMLInputElement | null>(null)
+  const masterSwapBusyRef = useRef(false)
   const restartPollRef = useRef<number | null>(null)
   const restartRequestRef = useRef<AbortController | null>(null)
   const dirtyKeysRef = useRef<Set<string>>(new Set())
+  const masterSwapBusy = updatingMaster || Boolean(restartingMsg)
 
   const stopRestartPoll = () => {
     restartRequestRef.current?.abort()
@@ -145,7 +147,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         const state = await apiFetch<{ instance_id?: string; master?: { version: string } }>(
           './api/system/version', { signal, cache: 'no-store' }, () => false,
         )
-        if (!signal.aborted && state.master?.version && state.instance_id !== previousID) {
+        if (!signal.aborted && state.master?.version && Boolean(state.instance_id) && state.instance_id !== previousID) {
           stopRestartPoll()
           window.location.reload()
           return
@@ -156,6 +158,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       if (!signal.aborted) restartPollRef.current = window.setTimeout(poll, 1_000)
     }
     restartPollRef.current = window.setTimeout(poll, 1_000)
+  }
+
+  const submitMasterSwap = async (path: string, init: RequestInit, disconnectLabel: string): Promise<any | null> => {
+    if (masterSwapBusyRef.current || restartingMsg) return null
+    masterSwapBusyRef.current = true
+    setUpdatingMaster(true)
+    const fallbackPrevID = sysVer?.instance_id || ''
+    try {
+      return await apiFetch(path, init)
+    } catch (err: any) {
+      if (isMasterRestartDisconnect(err)) {
+        setRestartingMsg(disconnectLabel)
+        startRestartPoll(fallbackPrevID)
+      } else {
+        notify(err?.message || '主控操作失败', 'err')
+      }
+      return null
+    } finally {
+      masterSwapBusyRef.current = false
+      setUpdatingMaster(false)
+    }
   }
 
   useEffect(() => {
@@ -1393,25 +1416,24 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <button
                     type="button"
                     data-update-rollback="true"
-                    disabled={updatingMaster}
+                    disabled={masterSwapBusy}
                     onClick={async () => {
+                      if (masterSwapBusy) return
                       if (!(await confirm({ title: '回滚上一版本', message: '确认回滚至上一版本备份并原地热重启？', confirmLabel: '确认回滚', danger: true }))) return
-                      setUpdatingMaster(true)
-                      try {
-                        const res = await apiFetch('./api/system/update/rollback', { method: 'POST' })
-                        if (res?.restarting !== false) {
-                          setRestartingMsg(`已回滚至 ${res.restored_version || '上一版本'}，正在原地无缝热重启，恢复后自动刷新...`)
-                          startRestartPoll(res.previous_instance_id)
-                        } else {
-                          notify(`已回滚至 ${res.restored_version || '上一版本'}，请手动重启服务`)
-                        }
-                      } catch (err: any) {
-                        notify(err.message, 'err')
-                      } finally {
-                        setUpdatingMaster(false)
+                      const res = await submitMasterSwap(
+                        './api/system/update/rollback',
+                        { method: 'POST' },
+                        '回滚请求在主控热重启期间断开，正在等待主控恢复后自动刷新...',
+                      )
+                      if (!res) return
+                      if (res.restarting !== false) {
+                        setRestartingMsg(`已回滚至 ${res.restored_version || '上一版本'}，正在原地无缝热重启，恢复后自动刷新...`)
+                        startRestartPoll(res.previous_instance_id || sysVer?.instance_id || '')
+                      } else {
+                        notify(`已回滚至 ${res.restored_version || '上一版本'}，请手动重启服务`)
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl m-subtle border m-border font-medium cursor-pointer hover:opacity-85"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl m-subtle border m-border font-medium cursor-pointer hover:opacity-85 disabled:opacity-50"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     一键回滚上一版本
@@ -1561,29 +1583,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       {remoteRelease.download_url && (
                         <button
                           type="button"
-                          disabled={updatingMaster || !/^[0-9a-fA-F]{64}$/.test((remoteRelease.sha256 || '').trim())}
+                          disabled={masterSwapBusy || !/^[0-9a-fA-F]{64}$/.test((remoteRelease.sha256 || '').trim())}
                           title={/^[0-9a-fA-F]{64}$/.test((remoteRelease.sha256 || '').trim()) ? undefined : '当前发布缺少有效 SHA-256，请从可信发布源补齐校验值后使用下方直链更新'}
                           onClick={async () => {
+                            if (masterSwapBusy) return
                             if (!(await confirm({ title: '在线热更新主控', message: `确认从 GitHub Release 拉取 ${remoteRelease.latest_version}（含 SHA-256 强校验）并原地原子热更新主控？`, confirmLabel: '立即热更新' }))) return
-                            setUpdatingMaster(true)
-                            try {
-                              const res = await apiFetch('./api/system/update/apply', {
+                            const res = await submitMasterSwap(
+                              './api/system/update/apply',
+                              {
                                 method: 'POST',
                                 body: JSON.stringify({
                                   download_url: remoteRelease.download_url,
                                   sha256: remoteRelease.sha256 || '',
                                 }),
-                              })
-                              if (res?.restarting !== false) {
-                                setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在原地热重启，恢复后自动刷新...`)
-                                startRestartPoll(res.previous_instance_id)
-                              } else {
-                                notify(`新版本 ${res.new_version} 已替换就绪`)
-                              }
-                            } catch (err: any) {
-                              notify(err.message, 'err')
-                            } finally {
-                              setUpdatingMaster(false)
+                              },
+                              '更新请求在主控热重启期间断开，正在等待主控恢复后自动刷新...',
+                            )
+                            if (!res) return
+                            if (res.restarting !== false) {
+                              setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在原地热重启，恢复后自动刷新...`)
+                              startRestartPoll(res.previous_instance_id || sysVer?.instance_id || '')
+                            } else {
+                              notify(`新版本 ${res.new_version} 已替换就绪`)
                             }
                           }}
                           className="skin-btn-rose px-4 py-1.5 rounded-xl font-semibold cursor-pointer disabled:opacity-50"
@@ -1661,24 +1682,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  disabled={updatingMaster || !manualUrl.trim() || !/^[0-9a-fA-F]{64}$/.test(manualSha.trim())}
+                  disabled={masterSwapBusy || !manualUrl.trim() || !/^[0-9a-fA-F]{64}$/.test(manualSha.trim())}
                   onClick={async () => {
-                    setUpdatingMaster(true)
-                    try {
-                      const res = await apiFetch('./api/system/update/apply', {
+                    const res = await submitMasterSwap(
+                      './api/system/update/apply',
+                      {
                         method: 'POST',
                         body: JSON.stringify({ download_url: manualUrl.trim(), sha256: manualSha.trim() }),
-                      })
-                      if (res?.restarting !== false) {
-                        setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在无缝热重启...`)
-                        startRestartPoll(res.previous_instance_id)
-                      } else {
-                        notify(`新版本 ${res.new_version} 已替换就绪`)
-                      }
-                    } catch (err: any) {
-                      notify(err.message, 'err')
-                    } finally {
-                      setUpdatingMaster(false)
+                      },
+                      '更新请求在主控热重启期间断开，正在等待主控恢复后自动刷新...',
+                    )
+                    if (!res) return
+                    if (res.restarting !== false) {
+                      setRestartingMsg(`新版本 ${res.new_version} 校验通过，正在无缝热重启...`)
+                      startRestartPoll(res.previous_instance_id || sysVer?.instance_id || '')
+                    } else {
+                      notify(`新版本 ${res.new_version} 已替换就绪`)
                     }
                   }}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-cocoa font-medium cursor-pointer disabled:opacity-50"
@@ -1691,27 +1710,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   ref={masterBinRef}
                   type="file"
                   id="wui-master-bin-upload"
-                  disabled={updatingMaster}
+                  disabled={masterSwapBusy}
                   className="hidden"
                   onChange={async (e) => {
                     const f = e.target.files?.[0]
                     if (!f) return
-                    setUpdatingMaster(true)
                     const fd = new FormData()
                     fd.append('file', f)
                     if (manualSha.trim()) fd.append('sha256', manualSha.trim())
                     try {
-                      const res = await apiFetch('./api/system/update/apply', { method: 'POST', body: fd })
-                      if (res?.restarting !== false) {
+                      const res = await submitMasterSwap(
+                        './api/system/update/apply',
+                        { method: 'POST', body: fd },
+                        '上传的更新在主控热重启期间断开，正在等待主控恢复后自动刷新...',
+                      )
+                      if (!res) return
+                      if (res.restarting !== false) {
                         setRestartingMsg(`上传的新版主控 (${res.new_version}) 校验通过，正在原地热重启...`)
-                        startRestartPoll(res.previous_instance_id)
+                        startRestartPoll(res.previous_instance_id || sysVer?.instance_id || '')
                       } else {
                         notify(`上传的新版主控 (${res.new_version}) 已替换就绪`)
                       }
-                    } catch (err: any) {
-                      notify(err.message, 'err')
                     } finally {
-                      setUpdatingMaster(false)
                       if (masterBinRef.current) masterBinRef.current.value = ''
                     }
                   }}
@@ -1720,7 +1740,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   htmlFor="wui-master-bin-upload"
                   data-master-upload-label="true"
                   className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-card border m-border font-medium hover:opacity-85 ${
-                    updatingMaster ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+                    masterSwapBusy ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
                   }`}
                 >
                   <Upload className="w-3.5 h-3.5" />

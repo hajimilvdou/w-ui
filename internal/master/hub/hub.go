@@ -552,7 +552,20 @@ func (h *Hub) DisconnectProbeViewers() {
 	}
 }
 
+func buildForCurrentAgent[T any](h *Hub, ac *agentConn, build func() (T, error)) (T, error) {
+	var zero T
+	h.agentStoreMu.RLock()
+	defer h.agentStoreMu.RUnlock()
+	if !h.isCurrentAgent(ac) {
+		return zero, errAgentRetired
+	}
+	return build()
+}
+
 func (h *Hub) handleCurrentAgentFrame(ctx context.Context, ac *agentConn, env *protocol.Envelope) error {
+	if env.Type == protocol.MsgTrafficReport {
+		return h.handleTrafficReport(ctx, ac, env)
+	}
 	h.agentStoreMu.RLock()
 	defer h.agentStoreMu.RUnlock()
 	if !h.isCurrentAgent(ac) {
@@ -630,33 +643,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 		h.recordTelemetry(ctx, tp)
 
 	case protocol.MsgTrafficReport:
-		var tr protocol.TrafficReportPayload
-		if err := json.Unmarshal(env.Payload, &tr); err != nil {
-			return fmt.Errorf("解码计费上报帧失败: %w", err)
-		}
-		tr.NodeID = ac.nodeID
-		ledgerDB := h.store.DB()
-		var res *store.IngestTrafficResult
-		var ingestErr error
-		ackErr := ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
-			res, ingestErr = h.store.IngestTrafficReport(sendCtx, tr, time.Now().UTC())
-			ack := protocol.TrafficAckPayload{BatchID: tr.BatchID, OK: ingestErr == nil}
-			if res != nil {
-				ack.Duplicate = res.Duplicate
-				ack.BlockedClients = res.BlockedClients
-				ack.QuotaRemaining = res.QuotaRemaining
-			}
-			return protocol.NewEnvelope(protocol.MsgTrafficAck, env.ID, ack)
-		})
-		if ingestErr != nil {
-			return fmt.Errorf("计费批次 %s 入账或读取策略失败: %w", tr.BatchID, ingestErr)
-		}
-		if res != nil && len(res.NewlyBlockedUsers) > 0 {
-			go h.pushCurrentQuotaBlocks(ledgerDB, res.NewlyBlockedUsers)
-		}
-		if ackErr != nil {
-			return fmt.Errorf("发送计费批次 %s 回执: %w", tr.BatchID, ackErr)
-		}
+		return h.handleTrafficReport(ctx, ac, env)
 
 	case protocol.MsgCmdResult:
 		var cr protocol.CmdResultPayload
@@ -670,6 +657,40 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 			want.result <- cr
 		}
 		h.mu.Unlock()
+	}
+	return nil
+}
+
+func (h *Hub) handleTrafficReport(ctx context.Context, ac *agentConn, env *protocol.Envelope) error {
+	var tr protocol.TrafficReportPayload
+	if err := json.Unmarshal(env.Payload, &tr); err != nil {
+		return fmt.Errorf("解码计费上报帧失败: %w", err)
+	}
+	tr.NodeID = ac.nodeID
+	var ledgerDB *gorm.DB
+	var res *store.IngestTrafficResult
+	var ingestErr error
+	ackErr := ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
+		return buildForCurrentAgent(h, ac, func() (*protocol.Envelope, error) {
+			ledgerDB = h.store.DB()
+			res, ingestErr = h.store.IngestTrafficReport(sendCtx, tr, time.Now().UTC())
+			ack := protocol.TrafficAckPayload{BatchID: tr.BatchID, OK: ingestErr == nil}
+			if res != nil {
+				ack.Duplicate = res.Duplicate
+				ack.BlockedClients = res.BlockedClients
+				ack.QuotaRemaining = res.QuotaRemaining
+			}
+			return protocol.NewEnvelope(protocol.MsgTrafficAck, env.ID, ack)
+		})
+	})
+	if ingestErr != nil {
+		return fmt.Errorf("计费批次 %s 入账或读取策略失败: %w", tr.BatchID, ingestErr)
+	}
+	if res != nil && len(res.NewlyBlockedUsers) > 0 {
+		go h.pushCurrentQuotaBlocks(ledgerDB, res.NewlyBlockedUsers)
+	}
+	if ackErr != nil {
+		return fmt.Errorf("发送计费批次 %s 回执: %w", tr.BatchID, ackErr)
 	}
 	return nil
 }
@@ -860,9 +881,6 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 
 // PushConfigSync builds and pushes the latest ConfigSyncPayload to one connected Agent.
 func (h *Hub) PushConfigSync(ctx context.Context, nodeID uint) error {
-	h.agentStoreMu.RLock()
-	defer h.agentStoreMu.RUnlock()
-
 	h.mu.RLock()
 	ac := h.agents[nodeID]
 	h.mu.RUnlock()
@@ -870,14 +888,13 @@ func (h *Hub) PushConfigSync(ctx context.Context, nodeID uint) error {
 		return nil // Agent offline; will auto-sync on next reconnect.
 	}
 	return ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
-		if !h.isCurrentAgent(ac) {
-			return nil, nil
-		}
-		cfg, err := BuildNodeConfig(sendCtx, h.store, nodeID)
-		if err != nil {
-			return nil, err
-		}
-		return protocol.NewEnvelope(protocol.MsgConfigSync, uuid.NewString(), cfg)
+		return buildForCurrentAgent(h, ac, func() (*protocol.Envelope, error) {
+			cfg, err := BuildNodeConfig(sendCtx, h.store, nodeID)
+			if err != nil {
+				return nil, err
+			}
+			return protocol.NewEnvelope(protocol.MsgConfigSync, uuid.NewString(), cfg)
+		})
 	})
 }
 
@@ -892,8 +909,13 @@ func (h *Hub) BroadcastConfigSync(ctx context.Context) {
 	if len(ids) == 0 {
 		return
 	}
+	pushOne := func(nodeID uint) {
+		if err := h.PushConfigSync(ctx, nodeID); err != nil && ctx.Err() == nil && !errors.Is(err, errAgentRetired) {
+			log.Printf("[hub] 节点 %d 配置同步失败: %v", nodeID, err)
+		}
+	}
 	if len(ids) == 1 {
-		_ = h.PushConfigSync(ctx, ids[0])
+		pushOne(ids[0])
 		return
 	}
 	sem := make(chan struct{}, 8)
@@ -906,7 +928,7 @@ func (h *Hub) BroadcastConfigSync(ctx context.Context) {
 				<-sem
 				wg.Done()
 			}()
-			_ = h.PushConfigSync(ctx, nodeID)
+			pushOne(nodeID)
 		}(id)
 	}
 	wg.Wait()
@@ -920,14 +942,11 @@ func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction
 	if err != nil {
 		return
 	}
-	h.agentStoreMu.RLock()
-	defer h.agentStoreMu.RUnlock()
 	h.forEachAgent(ctx, func(ac *agentConn) error {
 		return ac.sendBuilt(ctx, func(context.Context) (*protocol.Envelope, error) {
-			if !h.isCurrentAgent(ac) {
-				return nil, nil
-			}
-			return env, nil
+			return buildForCurrentAgent(h, ac, func() (*protocol.Envelope, error) {
+				return env, nil
+			})
 		})
 	})
 }
@@ -935,10 +954,9 @@ func (h *Hub) PushUserDelta(ctx context.Context, action protocol.UserDeltaAction
 func (h *Hub) fanOutAgentFrame(ctx context.Context, build func(context.Context) (*protocol.Envelope, error)) {
 	h.forEachAgent(ctx, func(ac *agentConn) error {
 		return ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
-			if !h.isCurrentAgent(ac) {
-				return nil, nil
-			}
-			return build(sendCtx)
+			return buildForCurrentAgent(h, ac, func() (*protocol.Envelope, error) {
+				return build(sendCtx)
+			})
 		})
 	})
 }
@@ -977,27 +995,22 @@ func (h *Hub) forEachAgent(ctx context.Context, send func(*agentConn) error) {
 
 func (h *Hub) pushCurrentQuotaBlocks(ledgerDB *gorm.DB, users []store.User) {
 	h.agentStoreMu.RLock()
-	defer h.agentStoreMu.RUnlock()
-	if h.store.DB() != ledgerDB {
+	sameDB := h.store != nil && h.store.DB() == ledgerDB
+	h.agentStoreMu.RUnlock()
+	if !sameDB {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	for _, user := range users {
-		env, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-			Action: protocol.UserDeltaBlock,
-			User: protocol.UserPolicy{
-				UserID: user.ID, UUID: user.UUID, Username: user.Username, Enabled: false,
-			},
-		})
-		if err != nil {
-			continue
-		}
 		h.fanOutAgentFrame(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
+			if h.store == nil || h.store.DB() != ledgerDB {
+				return nil, nil
+			}
 			var current store.User
 			err := h.store.ReadDB().WithContext(sendCtx).
-				Select("id", "uuid", "enabled", "expire_at", "plan_id", "traffic_used_bytes", "traffic_limit_override").
+				Select("id", "uuid", "username", "enabled", "expire_at", "plan_id", "traffic_used_bytes", "traffic_limit_override").
 				Preload("Plan", func(tx *gorm.DB) *gorm.DB { return tx.Select("id", "traffic_limit_bytes") }).
 				Where("id = ? AND uuid = ?", user.ID, user.UUID).Take(&current).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1006,10 +1019,21 @@ func (h *Hub) pushCurrentQuotaBlocks(ledgerDB *gorm.DB, users []store.User) {
 			if err != nil {
 				return nil, err
 			}
-			if !current.IsBlockedAt(time.Now().UTC()) {
+			now := time.Now().UTC()
+			if !current.IsBlockedAt(now) {
 				return nil, nil
 			}
-			return env, nil
+			quotaOnly := current.ProxyEnabledAt(now)
+			return protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
+				Action:    protocol.UserDeltaBlock,
+				QuotaOnly: quotaOnly,
+				User: protocol.UserPolicy{
+					UserID:   user.ID,
+					UUID:     user.UUID,
+					Username: current.Username,
+					Enabled:  quotaOnly,
+				},
+			})
 		})
 	}
 }
@@ -1021,14 +1045,11 @@ func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User) {
 		return
 	}
 	id, key := user.ID, user.UUID
-	h.agentStoreMu.RLock()
-	defer h.agentStoreMu.RUnlock()
 	h.forEachAgent(ctx, func(ac *agentConn) error {
 		return ac.sendFramesBuilt(ctx, func(sendCtx context.Context) ([]*protocol.Envelope, error) {
-			if !h.isCurrentAgent(ac) {
-				return nil, nil
-			}
-			return h.buildCurrentUserDelta(sendCtx, ac.nodeID, id, key)
+			return buildForCurrentAgent(h, ac, func() ([]*protocol.Envelope, error) {
+				return h.buildCurrentUserDelta(sendCtx, ac.nodeID, id, key)
+			})
 		})
 	})
 }
@@ -1073,8 +1094,30 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, nodeID, userID uint, ke
 		return err
 	}
 	if blocked {
-		err := add(protocol.UserDeltaBlock, nil)
-		return frames, err
+		if !user.ProxyEnabledAt(now) {
+			err := add(protocol.UserDeltaBlock, nil)
+			return frames, err
+		}
+		var node store.Node
+		err := db.Select("id", "monitor_only").First(&node, nodeID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if node.MonitorOnly {
+			return nil, nil
+		}
+		cfg, err := BuildNodeConfig(ctx, h.store, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		frame, err := protocol.NewEnvelope(protocol.MsgConfigSync, uuid.NewString(), cfg)
+		if err != nil {
+			return nil, err
+		}
+		return []*protocol.Envelope{frame}, nil
 	}
 
 	var node store.Node

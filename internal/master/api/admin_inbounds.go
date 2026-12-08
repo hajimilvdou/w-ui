@@ -183,19 +183,30 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		}
 
 		var entry store.Inbound
-		var chains []store.ChainRoute
+		var syncIDs []uint
 		err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if err := tx.Select("id", "node_id", "name", "protocol", "listen_port").First(&entry, id).Error; err != nil {
 				return err
 			}
 			const related = "transit_inbound_id = ? OR landing_inbound_id = ?"
+			var chains []store.ChainRoute
 			if err := tx.Select("transit_node_id", "landing_node_id").Where(related, id, id).Find(&chains).Error; err != nil {
 				return err
 			}
 			if err := tx.Where(related, id, id).Delete(&store.ChainRoute{}).Error; err != nil {
 				return err
 			}
-			return tx.Delete(&store.Inbound{}, id).Error
+			if err := tx.Delete(&store.Inbound{}, id).Error; err != nil {
+				return err
+			}
+			affected := map[uint]struct{}{entry.NodeID: {}}
+			for _, ch := range chains {
+				affected[ch.TransitNodeID] = struct{}{}
+				affected[ch.LandingNodeID] = struct{}{}
+			}
+			var bumpErr error
+			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, affected)
+			return bumpErr
 		})
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -206,15 +217,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		affected := map[uint]struct{}{entry.NodeID: {}}
-		for _, ch := range chains {
-			affected[ch.TransitNodeID] = struct{}{}
-			affected[ch.LandingNodeID] = struct{}{}
-		}
-		delete(affected, 0)
-		for nodeID := range affected {
-			bumpNodeVersionAndSync(ctx, st, h, nodeID)
-		}
+		pushAffectedNodeConfigs(h, syncIDs)
 		auditAdmin(r, st, "inbound.delete", entry.Name,
 			fmt.Sprintf("删除入站 id=%d proto=%s port=%d", entry.ID, entry.Protocol, entry.ListenPort))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -323,12 +326,21 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusNotFound, "链式路由不存在")
 			return
 		}
-		var ch store.ChainRoute
+		var syncIDs []uint
 		err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var ch store.ChainRoute
 			if err := tx.Select("id", "transit_node_id", "landing_node_id").First(&ch, id).Error; err != nil {
 				return err
 			}
-			return tx.Delete(&store.ChainRoute{}, id).Error
+			if err := tx.Delete(&store.ChainRoute{}, id).Error; err != nil {
+				return err
+			}
+			var bumpErr error
+			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, map[uint]struct{}{
+				ch.TransitNodeID: {},
+				ch.LandingNodeID: {},
+			})
+			return bumpErr
 		})
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -338,12 +350,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "删除链式路由失败")
 			return
 		}
-		if ch.TransitNodeID > 0 {
-			bumpNodeVersionAndSync(ctx, st, h, ch.TransitNodeID)
-		}
-		if ch.LandingNodeID > 0 && ch.LandingNodeID != ch.TransitNodeID {
-			bumpNodeVersionAndSync(ctx, st, h, ch.LandingNodeID)
-		}
+		pushAffectedNodeConfigs(h, syncIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 

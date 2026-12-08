@@ -52,11 +52,11 @@ type UserPolicy struct {
 	UserID              uint   `json:"user_id"`
 	Username            string `json:"username"`
 	UUID                string `json:"uuid"`
-	Password            string `json:"password,omitempty"` // Used by SS2022 / Hysteria2
-	SpeedLimitKbps      int    `json:"speed_limit_kbps"`   // 0 = unlimited
-	MaxConnections      int    `json:"max_connections"`    // 0 = unlimited
-	MaxOnlineIPs        int    `json:"max_online_ips"`     // 0 = unlimited (60s sliding window)
-	OverLimitAction     string `json:"over_limit_action,omitempty"` // reject_new | kick_oldest | warn_only
+	Password            string `json:"password,omitempty"`              // Used by SS2022 / Hysteria2
+	SpeedLimitKbps      int    `json:"speed_limit_kbps"`                // 0 = unlimited
+	MaxConnections      int    `json:"max_connections"`                 // 0 = unlimited
+	MaxOnlineIPs        int    `json:"max_online_ips"`                  // 0 = unlimited (60s sliding window)
+	OverLimitAction     string `json:"over_limit_action,omitempty"`     // reject_new | kick_oldest | warn_only
 	QuotaRemainingBytes int64  `json:"quota_remaining_bytes,omitempty"` // 0 = unlimited, >0 = remaining raw-scaled trigger, <0 = exhausted
 	Enabled             bool   `json:"enabled"`
 }
@@ -141,6 +141,7 @@ const (
 // UserDeltaPayload pushes a single-user hot change.
 type UserDeltaPayload struct {
 	Action      UserDeltaAction `json:"action"`
+	QuotaOnly   bool            `json:"quota_only,omitempty"`
 	InboundTags []string        `json:"inbound_tags,omitempty"`
 	User        UserPolicy      `json:"user"`
 }

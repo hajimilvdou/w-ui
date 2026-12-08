@@ -5,9 +5,11 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { NodeSummary, ToastFn } from '../../types'
 
 interface CustomTargetRow {
+  target_id?: number
   name: string
   host_port: string
   probe_type: 'tcping' | 'icmp'
+  interval_sec?: number
 }
 
 const CF_DUALSTACK_TEMPLATE: CustomTargetRow[] = [
@@ -43,11 +45,17 @@ export const ServerFormModal: React.FC<{
       if (!Array.isArray(arr)) return []
       return arr
         .filter((x: any) => x && (x.name || x.host_port))
-        .map((x: any) => ({
-          name: String(x.name || ''),
-          host_port: String(x.host_port || ''),
-          probe_type: x.probe_type === 'icmp' ? 'icmp' : 'tcping',
-        }))
+        .map((x: any) => {
+          const targetId = Number(x.target_id)
+          const intervalSec = Number(x.interval_sec)
+          return {
+            ...(Number.isInteger(targetId) && targetId > 0 ? { target_id: targetId } : {}),
+            name: String(x.name || ''),
+            host_port: String(x.host_port || ''),
+            probe_type: x.probe_type === 'icmp' ? 'icmp' : 'tcping',
+            ...(Number.isInteger(intervalSec) && intervalSec > 0 ? { interval_sec: intervalSec } : {}),
+          }
+        })
     } catch {
       return []
     }
@@ -103,9 +111,11 @@ export const ServerFormModal: React.FC<{
       .filter(Boolean)
     const validCustom = customTargets
       .map((t) => ({
+        ...(Number.isInteger(t.target_id) && (t.target_id as number) > 0 ? { target_id: t.target_id } : {}),
         name: t.name.trim(),
         host_port: t.host_port.trim(),
         probe_type: t.probe_type === 'icmp' ? 'icmp' : 'tcping',
+        ...(Number.isInteger(t.interval_sec) && (t.interval_sec as number) > 0 ? { interval_sec: t.interval_sec } : {}),
       }))
       .filter((t) => t.name && t.host_port)
     const parsedMult = Number(mult)

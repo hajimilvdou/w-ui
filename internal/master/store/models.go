@@ -115,13 +115,22 @@ func (u *User) EffectiveSpeedLimitKbps() int {
 	return u.Plan.SpeedLimitKbps
 }
 
+// ProxyEnabledAt reports whether the user's account itself is authorized for proxy credentials
+// (enabled and not expired), independent of transient traffic-quota exhaustion.
+func (u *User) ProxyEnabledAt(now time.Time) bool {
+	if !u.Enabled {
+		return false
+	}
+	if u.ExpireAt != nil && now.After(*u.ExpireAt) {
+		return false
+	}
+	return true
+}
+
 // IsBlockedAt checks whether the user must be disconnected/rejected at time now.
 // Per confirmed W-UI policy: disabled, expired, or traffic quota exhausted => immediate block.
 func (u *User) IsBlockedAt(now time.Time) bool {
-	if !u.Enabled {
-		return true
-	}
-	if u.ExpireAt != nil && now.After(*u.ExpireAt) {
+	if !u.ProxyEnabledAt(now) {
 		return true
 	}
 	limit := u.EffectiveTrafficLimit()

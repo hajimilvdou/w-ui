@@ -472,9 +472,92 @@ func (e *Engine) RemoveUserByUUID(inboundTags []string, userID uint, fallbackUUI
 	return nil
 }
 
+// BlockQuotaUser enforces a quota-only block in PolicyEnforcer without revoking inbound credentials.
+func (e *Engine) BlockQuotaUser(key string) {
+	e.enforcer.BlockQuotaUser(key)
+}
+
 // SetBlockedUsers updates the authoritative blocked_clients set and kicks active sessions immediately.
 func (e *Engine) SetBlockedUsers(blockedKeys []string) {
 	e.enforcer.SetBlockedUUIDs(blockedKeys)
+}
+
+// SaveQuotaBlockList reconciles the stored rollback snapshot's BlockedUsers and quota sign with
+// Master's authoritative blocked list, returning a cloned snapshot only when persistence is needed.
+func (e *Engine) SaveQuotaBlockList(blockedKeys []string) *protocol.ConfigSyncPayload {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.instance == nil || e.lastCfg == nil {
+		return nil
+	}
+
+	blockedSet := make(map[string]struct{}, len(blockedKeys))
+	for _, key := range blockedKeys {
+		if key != "" {
+			blockedSet[key] = struct{}{}
+		}
+	}
+
+	nextSet := make(map[string]struct{}, len(blockedSet))
+	for key := range blockedSet {
+		nextSet[key] = struct{}{}
+	}
+	quotaChanged := false
+	for i := range e.lastCfg.Users {
+		u := &e.lastCfg.Users[i]
+		if !u.Enabled {
+			if u.UUID != "" {
+				nextSet[u.UUID] = struct{}{}
+			}
+			continue
+		}
+		if _, isBlocked := blockedSet[u.UUID]; isBlocked {
+			if u.QuotaRemainingBytes >= 0 {
+				u.QuotaRemainingBytes = -1
+				quotaChanged = true
+			}
+		} else if u.QuotaRemainingBytes < 0 {
+			u.QuotaRemainingBytes = 0
+			quotaChanged = true
+		}
+	}
+
+	nextBlocked := make([]string, 0, len(nextSet))
+	for key := range nextSet {
+		nextBlocked = append(nextBlocked, key)
+	}
+	slices.Sort(nextBlocked)
+
+	prevSet := make(map[string]struct{}, len(e.lastCfg.BlockedUsers))
+	for _, key := range e.lastCfg.BlockedUsers {
+		if key != "" {
+			prevSet[key] = struct{}{}
+		}
+	}
+	prevBlocked := make([]string, 0, len(prevSet))
+	for key := range prevSet {
+		prevBlocked = append(prevBlocked, key)
+	}
+	slices.Sort(prevBlocked)
+
+	if !quotaChanged && slices.Equal(prevBlocked, nextBlocked) {
+		return nil
+	}
+	e.lastCfg.BlockedUsers = nextBlocked
+	return cloneProxyConfig(e.lastCfg)
+}
+
+// RememberAppliedConfig updates the stored rollback/snapshot config when a ConfigSync skipped
+// proxy reload because only non-proxy fields (e.g. Version, ProbeTargets, BrutalConfig) changed.
+func (e *Engine) RememberAppliedConfig(cfg *protocol.ConfigSyncPayload) {
+	if cfg == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.instance != nil {
+		e.lastCfg = cloneProxyConfig(cfg)
+	}
+	e.mu.Unlock()
 }
 
 // IsUserBlocked reports whether key is currently in the authoritative blocked_clients set.
@@ -678,13 +761,9 @@ func proxyTopologyMatches(a, b *protocol.ConfigSyncPayload) bool {
 }
 
 func activeUserMap(cfg *protocol.ConfigSyncPayload) map[uint]protocol.UserPolicy {
-	blocked := make(map[string]struct{}, len(cfg.BlockedUsers))
-	for _, id := range cfg.BlockedUsers {
-		blocked[id] = struct{}{}
-	}
 	m := make(map[uint]protocol.UserPolicy, len(cfg.Users))
 	for _, u := range cfg.Users {
-		if _, isBlocked := blocked[u.UUID]; u.Enabled && !isBlocked {
+		if u.Enabled && u.UUID != "" {
 			m[u.UserID] = u
 		}
 	}
@@ -833,4 +912,3 @@ func ssCipherFromString(method string) shadowsocks.CipherType {
 }
 
 var _ core.CoreEngine = (*Engine)(nil)
-

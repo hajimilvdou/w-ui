@@ -260,20 +260,10 @@ func reloadGatewayAndTLS(ctx context.Context, deps AdminDeps) {
 	if deps.Store == nil {
 		return
 	}
-	probeDom := deps.Store.GetSetting(ctx, store.SettingProbeDomain, "")
-	panelDom := deps.Store.GetSetting(ctx, store.SettingPanelDomain, "")
-	adminPath := deps.Store.GetSetting(ctx, store.SettingAdminPath, "/w-admin")
-	userPath := deps.Store.GetSetting(ctx, store.SettingUserPath, "/u-box")
+	gwCfg := publishGatewaySettings(deps)
+	probeDom := gwCfg.ProbeDomain
+	panelDom := gwCfg.PanelDomain
 	cfToken := deps.Store.GetSetting(ctx, store.SettingCFToken, "")
-	if deps.Gateway != nil {
-		deps.Gateway.UpdateConfig(&gateway.DomainConfig{
-			ProbeDomain:   probeDom,
-			PanelDomain:   panelDom,
-			AdminPath:     adminPath,
-			UserPath:      userPath,
-			ProbeDisabled: !deps.Store.IsProbeEnabled(ctx),
-		})
-	}
 	if deps.TLS != nil {
 		SyncCustomCertsToTLS(ctx, deps.Store, deps.TLS)
 		if deps.Store.GetSetting(ctx, store.SettingExternalHTTPS, "false") != "true" &&

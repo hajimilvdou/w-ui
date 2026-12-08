@@ -35,17 +35,6 @@ func (h *SubHandler) SetSubIPCert(httpsRT *gateway.HTTPSRuntime, subIPMgr *SubIP
 
 func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if !strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubGlobalEnabled, "true"), "true") {
-		gateway.Silent404(w)
-		return
-	}
-
-	isHTTPS := gateway.RequestIsHTTPS(r)
-	if strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubForceHTTPS, "false"), "true") && !isHTTPS {
-		gateway.Silent404(w)
-		return
-	}
-
 	if !h.auth.AllowSubscriptionPull(ctx, r) {
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
@@ -63,9 +52,26 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		queryFmt = r.URL.Query().Get("target")
 	}
 
+	release := h.store.HoldUserPortalState()
+	defer release()
+
+	if !strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubGlobalEnabled, "true"), "true") {
+		release()
+		gateway.Silent404(w)
+		return
+	}
+
+	isHTTPS := gateway.RequestIsHTTPS(r)
+	if strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubForceHTTPS, "false"), "true") && !isHTTPS {
+		release()
+		gateway.Silent404(w)
+		return
+	}
+
 	// Optional anti-browser direct access guard.
 	if strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubBlockBrowser, "false"), "true") {
 		if queryFmt == "" && sub.IsBrowserUA(r.UserAgent()) {
+			release()
 			gateway.Silent404(w)
 			return
 		}
@@ -73,10 +79,12 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var user store.User
 	if err := h.store.ReadDB().WithContext(ctx).Preload("Plan").First(&user, "sub_token = ?", token).Error; err != nil {
+		release()
 		gateway.Silent404(w)
 		return
 	}
 	if !user.Enabled || !user.SubEnabled {
+		release()
 		gateway.Silent404(w)
 		return
 	}
@@ -89,6 +97,8 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hardenedSec := strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubHardenedSecurity, "true"), "true")
 	blockQUIC := strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubBlockQUIC, "true"), "true")
 	subOrigin := ResolveSubscriptionOrigin(ctx, h.store, h.httpsRT, h.subIPMgr, r)
+	release()
+
 	subURL := fmt.Sprintf("%s/s/%s", subOrigin, token)
 	if format == sub.FormatSurge {
 		subURL += "?t=surge"

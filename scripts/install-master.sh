@@ -288,17 +288,38 @@ elif [ ! -x "$INSTALL_BIN" ]; then
   exit 1
 fi
 
-# Apply optional Probe module mode (default is OFF on fresh install; panel UI toggle persists across restarts).
-if [ -n "$PROBE_MODE" ]; then
-  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet w-ui-master.service 2>/dev/null; then
-    systemctl stop w-ui-master.service >/dev/null 2>&1 || true
-  elif command -v rc-service >/dev/null 2>&1; then
-    rc-service w-ui-master stop >/dev/null 2>&1 || true
-  fi
+apply_probe_mode() {
   if [ "$PROBE_MODE" = "purge" ]; then
     "$INSTALL_BIN" --data-dir "$DATA_DIR" --purge-probe
   else
     "$INSTALL_BIN" --data-dir "$DATA_DIR" --set-probe "$PROBE_MODE"
+  fi
+}
+
+# Apply optional Probe module mode (default is OFF on fresh install; panel UI toggle persists across restarts).
+if [ -n "$PROBE_MODE" ]; then
+  STOPPED_INIT=""
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    if systemctl is-active --quiet w-ui-master.service 2>/dev/null; then
+      systemctl stop w-ui-master.service
+      STOPPED_INIT="systemd"
+    fi
+  elif command -v rc-service >/dev/null 2>&1 && [ -d /etc/init.d ]; then
+    if rc-service w-ui-master status >/dev/null 2>&1; then
+      rc-service w-ui-master stop
+      STOPPED_INIT="openrc"
+    fi
+  fi
+
+  PROBE_RC=0
+  apply_probe_mode || PROBE_RC=$?
+  if [ "$PROBE_RC" -ne 0 ]; then
+    if [ "$STOPPED_INIT" = "systemd" ]; then
+      systemctl start w-ui-master.service || true
+    elif [ "$STOPPED_INIT" = "openrc" ]; then
+      rc-service w-ui-master start || true
+    fi
+    exit "$PROBE_RC"
   fi
 fi
 

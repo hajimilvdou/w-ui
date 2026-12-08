@@ -208,16 +208,23 @@ func TestY03AdminSetupAtomicStatusErrorAndUserSigningAcrossRestore(t *testing.T)
 	}
 	_ = bakStore.Close()
 
-	// Hook ReadDB() query on `users` to run hot-restore RIGHT AFTER the user row is read by POST /api/auth/login!
+	// Hook ReadDB() query on `users` to launch hot-restore mid-login (async so it queues on
+	// HoldUserPortalState instead of self-deadlocking the in-flight login goroutine).
 	var hookArmed atomic.Bool
 	hookArmed.Store(true)
+	restoreStarted := make(chan struct{})
+	restoreErrCh := make(chan error, 1)
 	if err := st.ReadDB().Callback().Query().After("gorm:query").Register("test:y03_swap_mid_login", func(tx *gorm.DB) {
 		if tx.Statement != nil && tx.Statement.Table == "users" && hookArmed.CompareAndSwap(true, false) {
-			if _, rerr := st.RestoreFromFileWithCutover(context.Background(), bakPath, bakDir, func() func() {
-				return h.PauseAgentsForRestore()
-			}); rerr != nil {
-				t.Errorf("mid-login restore failed: %v", rerr)
-			}
+			go func() {
+				close(restoreStarted)
+				_, rerr := st.RestoreFromFileWithCutover(context.Background(), bakPath, bakDir, func() func() {
+					return h.PauseAgentsForRestore()
+				})
+				restoreErrCh <- rerr
+			}()
+			<-restoreStarted
+			time.Sleep(25 * time.Millisecond)
 		}
 	}); err != nil {
 		t.Fatal(err)
@@ -227,6 +234,9 @@ func TestY03AdminSetupAtomicStatusErrorAndUserSigningAcrossRestore(t *testing.T)
 		strings.NewReader(`{"username":"alice-y03","password":"OldPass123!"}`))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if rerr := <-restoreErrCh; rerr != nil {
+		t.Fatalf("mid-login restore failed: %v", rerr)
 	}
 	var staleCookie *http.Cookie
 	for _, ck := range respLogin.Cookies() {

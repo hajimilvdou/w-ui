@@ -150,7 +150,11 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 
 	// Check whether any enabled server-side node_to_node chain targets an inbound on THIS node as its landing hop.
 	var incomingChains []store.ChainRoute
-	_ = rdb.Where("landing_node_id = ? AND enabled = ?", nodeID, true).Find(&incomingChains).Error
+	if err := rdb.Select("chain_type", "delivery_mode", "landing_inbound_id").
+		Where("landing_node_id = ? AND enabled = ?", nodeID, true).
+		Find(&incomingChains).Error; err != nil {
+		return nil, fmt.Errorf("load incoming chains: %w", err)
+	}
 	landingBridgeInbs := make(map[uint]bool)
 	for _, ch := range incomingChains {
 		ct := strings.ToLower(strings.TrimSpace(ch.ChainType))
@@ -160,18 +164,24 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	}
 
 	// Build user policies, blocked flags, and precompiled per-plan ACLs once outside the O(M*U) loop.
+	// Quota-only blocks keep Enabled=true and inbound credentials intact so PolicyEnforcer drops traffic
+	// immediately and later TrafficAck unblocks without requiring a full ConfigSync or Xray reload.
 	userPolicies := make([]protocol.UserPolicy, 0, len(users)+1)
-	userBlocked := make([]bool, len(users))
+	userProxyEnabled := make([]bool, len(users))
 	planACLs := make(map[uint]*compiledPlanACL, 8)
 	blocked := make([]string, 0)
 	for i := range users {
 		u := &users[i]
+		proxyEnabled := u.ProxyEnabledAt(now)
 		isBlocked := u.IsBlockedAt(now)
-		userBlocked[i] = isBlocked
+		userProxyEnabled[i] = proxyEnabled
 		if isBlocked {
 			blocked = append(blocked, u.UUID)
-		} else if _, ok := planACLs[u.PlanID]; !ok {
-			planACLs[u.PlanID] = compilePlanACL(u.Plan)
+		}
+		if proxyEnabled {
+			if _, ok := planACLs[u.PlanID]; !ok {
+				planACLs[u.PlanID] = compilePlanACL(u.Plan)
+			}
 		}
 		userPolicies = append(userPolicies, protocol.UserPolicy{
 			UserID:              u.ID,
@@ -183,7 +193,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			MaxOnlineIPs:        u.Plan.MaxOnlineIPs,
 			OverLimitAction:     u.Plan.OverLimitAction,
 			QuotaRemainingBytes: store.ComputeQuotaRemainingBytes(u, node.TrafficMultiplier, now),
-			Enabled:             !isBlocked,
+			Enabled:             proxyEnabled,
 		})
 	}
 	if len(landingBridgeInbs) > 0 {
@@ -214,7 +224,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		clear(allowedPlans)
 		allowedUIDs := make([]uint, 0, len(users)+1)
 		for j := range users {
-			if userBlocked[j] {
+			if !userProxyEnabled[j] {
 				continue
 			}
 			planID := users[j].PlanID
@@ -283,7 +293,11 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			ids = append(ids, id)
 		}
 		var lNodes []store.Node
-		_ = rdb.Where("id IN ?", ids).Find(&lNodes).Error
+		if err := rdb.Select("id", "public_host", "public_ipv4", "public_ipv6", "secret").
+			Where("id IN ?", ids).
+			Find(&lNodes).Error; err != nil {
+			return nil, fmt.Errorf("load landing nodes: %w", err)
+		}
 		for _, ln := range lNodes {
 			landingNodeByID[ln.ID] = ln
 		}
@@ -295,7 +309,11 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			ids = append(ids, id)
 		}
 		var lInbs []store.Inbound
-		_ = rdb.Where("id IN ?", ids).Find(&lInbs).Error
+		if err := rdb.Select("id", "protocol", "listen_port", "tls_mode", "sni_or_domain", "settings_json").
+			Where("id IN ?", ids).
+			Find(&lInbs).Error; err != nil {
+			return nil, fmt.Errorf("load landing inbounds: %w", err)
+		}
 		for i := range lInbs {
 			if EnsureInboundAutoTLS(&lInbs[i], false) {
 				_ = st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("id = ?", lInbs[i].ID).Update("settings_json", lInbs[i].SettingsJSON).Error
@@ -400,8 +418,8 @@ func customTargetID(node store.Node, index int, target NodeCustomTarget) uint {
 	return uint(100000 + index + 1)
 }
 
-// NormalizeNodeCustomTargets preserves stable TargetIDs for existing custom targets across reordering/edits
-// and allocates monotonically increasing high-bit IDs for new targets.
+// NormalizeNodeCustomTargets preserves stable TargetIDs for existing custom targets across reordering/renames
+// and allocates monotonically increasing high-bit IDs for new or endpoint-changed targets.
 func NormalizeNodeCustomTargets(node store.Node, raw string) (string, uint, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -416,7 +434,13 @@ func NormalizeNodeCustomTargets(node store.Node, raw string) (string, uint, erro
 	if err := json.Unmarshal([]byte(node.CustomTargetsJSON), &old); err != nil {
 		old = nil
 	}
-	oldIDs := make(map[[3]string][]uint, len(old))
+	type oldTargetEntry struct {
+		id       uint
+		key      [3]string
+		endpoint [2]string
+	}
+	oldEntries := make([]oldTargetEntry, 0, len(old))
+	oldByID := make(map[uint]int, len(old))
 	nextID := max(node.CustomTargetNextID, firstAllocatedCustomTargetID)
 	for i, target := range old {
 		key := customTargetKey(target)
@@ -427,7 +451,15 @@ func NormalizeNodeCustomTargets(node store.Node, raw string) (string, uint, erro
 		if id >= nextID {
 			nextID = id + 1
 		}
-		oldIDs[key] = append(oldIDs[key], id)
+		idx := len(oldEntries)
+		oldEntries = append(oldEntries, oldTargetEntry{
+			id:       id,
+			key:      key,
+			endpoint: [2]string{key[1], key[2]},
+		})
+		if _, exists := oldByID[id]; !exists {
+			oldByID[id] = idx
+		}
 	}
 
 	targets := make([]NodeCustomTarget, 0, len(requested))
@@ -437,15 +469,85 @@ func NormalizeNodeCustomTargets(node store.Node, raw string) (string, uint, erro
 			continue
 		}
 		target.Name, target.HostPort, target.ProbeType = key[0], key[1], key[2]
-		if ids := oldIDs[key]; len(ids) > 0 {
-			target.TargetID = ids[0]
-			oldIDs[key] = ids[1:]
-		} else {
-			target.TargetID = nextID
-			nextID++
+		if target.IntervalSec < 0 {
+			target.IntervalSec = 0
 		}
 		targets = append(targets, target)
 	}
+
+	usedOld := make([]bool, len(oldEntries))
+	assigned := make([]bool, len(targets))
+
+	// Pass 1: honor explicit target_id only when it belongs to this node and keeps the same (host_port, probe_type).
+	for i := range targets {
+		if targets[i].TargetID == 0 {
+			continue
+		}
+		ep := [2]string{targets[i].HostPort, targets[i].ProbeType}
+		if idx, ok := oldByID[targets[i].TargetID]; ok && !usedOld[idx] && oldEntries[idx].endpoint == ep {
+			targets[i].TargetID = oldEntries[idx].id
+			usedOld[idx] = true
+			assigned[i] = true
+		} else {
+			targets[i].TargetID = 0
+		}
+	}
+
+	// Pass 2: match remaining entries by exact (name, host_port, probe_type).
+	for i := range targets {
+		if assigned[i] {
+			continue
+		}
+		key := [3]string{targets[i].Name, targets[i].HostPort, targets[i].ProbeType}
+		for idx := range oldEntries {
+			if !usedOld[idx] && oldEntries[idx].key == key {
+				targets[i].TargetID = oldEntries[idx].id
+				usedOld[idx] = true
+				assigned[i] = true
+				break
+			}
+		}
+	}
+
+	// Pass 3: match remaining renames when (host_port, probe_type) is uniquely unpaired on both sides.
+	unusedOldCount := make(map[[2]string]int)
+	unusedOldIdx := make(map[[2]string]int)
+	for idx, entry := range oldEntries {
+		if !usedOld[idx] {
+			unusedOldCount[entry.endpoint]++
+			unusedOldIdx[entry.endpoint] = idx
+		}
+	}
+	unassignedNewCount := make(map[[2]string]int)
+	for i := range targets {
+		if !assigned[i] {
+			ep := [2]string{targets[i].HostPort, targets[i].ProbeType}
+			unassignedNewCount[ep]++
+		}
+	}
+	for i := range targets {
+		if assigned[i] {
+			continue
+		}
+		ep := [2]string{targets[i].HostPort, targets[i].ProbeType}
+		if unusedOldCount[ep] == 1 && unassignedNewCount[ep] == 1 {
+			idx := unusedOldIdx[ep]
+			if !usedOld[idx] {
+				targets[i].TargetID = oldEntries[idx].id
+				usedOld[idx] = true
+				assigned[i] = true
+			}
+		}
+	}
+
+	// Pass 4: allocate fresh monotonic high-bit IDs for new or endpoint-changed targets.
+	for i := range targets {
+		if !assigned[i] {
+			targets[i].TargetID = nextID
+			nextID++
+		}
+	}
+
 	encoded, err := json.Marshal(targets)
 	return string(encoded), nextID, err
 }

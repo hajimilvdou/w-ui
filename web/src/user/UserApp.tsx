@@ -101,12 +101,14 @@ const UserPortalInner: React.FC = () => {
   const [deviceTab, setDeviceTab] = useState<DeviceTab>('ios')
   const [qrFormat, setQrFormat] = useState<'auto' | 'clash' | 'base64' | 'singbox' | 'surge'>('auto')
 
-  // U10: Self-service password change modal
+  // U10: Self-service password change modal & serialized portal mutations
   const [pwdModalOpen, setPwdModalOpen] = useState(false)
   const [curPwd, setCurPwd] = useState('')
   const [newPwd, setNewPwd] = useState('')
   const [confirmPwd, setConfirmPwd] = useState('')
   const [changingPwd, setChangingPwd] = useState(false)
+  const [portalEditBusy, setPortalEditBusy] = useState(false)
+  const portalActionsLocked = portalEditBusy || changingPwd
 
   usePolarSpotlight(skin === 'polar-glass')
 
@@ -131,6 +133,7 @@ const UserPortalInner: React.FC = () => {
   const allowProfileReads = useRef(true)
   const passwordSessionChangingRef = useRef(false)
   const authBusyRef = useRef(false)
+  const sessionSeqRef = useRef(0)
 
   const cancelProfileRead = useCallback(() => {
     profileRequestRef.current?.abort()
@@ -179,6 +182,7 @@ const UserPortalInner: React.FC = () => {
 
   useEffect(() => {
     const onUnauthorized = () => {
+      sessionSeqRef.current += 1
       allowProfileReads.current = false
       cancelProfileRead()
       setLoading(false)
@@ -221,6 +225,7 @@ const UserPortalInner: React.FC = () => {
     e.preventDefault()
     if (authBusyRef.current) return
     authBusyRef.current = true
+    sessionSeqRef.current += 1
     allowProfileReads.current = false
     cancelProfileRead()
     setPwdModalOpen(false)
@@ -243,6 +248,8 @@ const UserPortalInner: React.FC = () => {
   const onLogout = async () => {
     if (authBusyRef.current) return
     authBusyRef.current = true
+    setPortalEditBusy(true)
+    sessionSeqRef.current += 1
     allowProfileReads.current = false
     cancelProfileRead()
     setPwdModalOpen(false)
@@ -254,6 +261,7 @@ const UserPortalInner: React.FC = () => {
       // 网络失败时仍清空当前页面上的资料。
     } finally {
       authBusyRef.current = false
+      setPortalEditBusy(false)
       setProfile(null)
     }
   }
@@ -286,36 +294,60 @@ const UserPortalInner: React.FC = () => {
   }
 
   const onSwitchTemplate = async (tplID: number) => {
+    if (authBusyRef.current) return
+    authBusyRef.current = true
+    setPortalEditBusy(true)
+    cancelProfileRead()
+    const reqSeq = sessionSeqRef.current
+    const isCurrent = () => reqSeq === sessionSeqRef.current
     setErr('')
     setNotice('')
     try {
-      await apiFetch('./api/me/template', {
-        method: 'PUT',
-        body: JSON.stringify({ template_id: tplID }),
-      })
+      await apiFetch(
+        './api/me/template',
+        {
+          method: 'PUT',
+          body: JSON.stringify({ template_id: tplID }),
+        },
+        isCurrent,
+      )
+      if (!isCurrent()) return
       setNotice('分流模板已更新，在代理客户端刷新订阅即可生效')
-      await loadMe()
+      if (allowProfileReads.current) await loadMe()
     } catch (ex: any) {
-      setErr(ex.message)
+      if (isCurrent()) setErr(ex.message)
+    } finally {
+      authBusyRef.current = false
+      setPortalEditBusy(false)
     }
   }
 
   const onResetToken = async () => {
+    if (authBusyRef.current) return
     const ok = await confirm({
       title: '重置专属订阅链接',
       message: '确认重置订阅链接？重置后旧链接会立即失效，需要在所有客户端重新导入新链接。',
       confirmLabel: '确认重置',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || authBusyRef.current || !allowProfileReads.current) return
+    authBusyRef.current = true
+    setPortalEditBusy(true)
+    cancelProfileRead()
+    const reqSeq = sessionSeqRef.current
+    const isCurrent = () => reqSeq === sessionSeqRef.current
     setErr('')
     setNotice('')
     try {
-      await apiFetch('./api/me/reset-token', { method: 'POST' })
+      await apiFetch('./api/me/reset-token', { method: 'POST' }, isCurrent)
+      if (!isCurrent()) return
       setNotice('已生成全新 32 位订阅链接，旧链接已立即失效')
-      await loadMe()
+      if (allowProfileReads.current) await loadMe()
     } catch (ex: any) {
-      setErr(ex.message)
+      if (isCurrent()) setErr(ex.message)
+    } finally {
+      authBusyRef.current = false
+      setPortalEditBusy(false)
     }
   }
 
@@ -334,25 +366,34 @@ const UserPortalInner: React.FC = () => {
     if (authBusyRef.current) return
     authBusyRef.current = true
     passwordSessionChangingRef.current = true
+    setPortalEditBusy(true)
     cancelProfileRead()
     setChangingPwd(true)
+    const reqSeq = sessionSeqRef.current
+    const isCurrent = () => reqSeq === sessionSeqRef.current
     try {
-      await apiFetch('./api/me/password', {
-        method: 'POST',
-        body: JSON.stringify({ current_password: curPwd, new_password: newPwd }),
-      })
+      await apiFetch(
+        './api/me/password',
+        {
+          method: 'POST',
+          body: JSON.stringify({ current_password: curPwd, new_password: newPwd }),
+        },
+        isCurrent,
+      )
+      if (!isCurrent()) return
       setCurPwd('')
       setNewPwd('')
       setConfirmPwd('')
       setPwdModalOpen(false)
       setNotice('登录密码已修改成功，下次登录请使用新密码')
     } catch (ex: any) {
-      setErr(ex.message || '修改密码失败')
+      if (isCurrent()) setErr(ex.message || '修改密码失败')
     } finally {
       passwordSessionChangingRef.current = false
       authBusyRef.current = false
+      setPortalEditBusy(false)
       setChangingPwd(false)
-      if (allowProfileReads.current) void loadMe(false)
+      if (isCurrent() && allowProfileReads.current) void loadMe(false)
     }
   }
 
@@ -429,15 +470,17 @@ const UserPortalInner: React.FC = () => {
                 <button
                   type="button"
                   data-change-password-btn="true"
+                  disabled={portalActionsLocked}
                   onClick={() => setPwdModalOpen(true)}
-                  className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:opacity-85"
+                  className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:opacity-85 disabled:opacity-50"
                 >
                   <KeyRound size={13} /> 改密
                 </button>
                 <button
                   type="button"
+                  disabled={portalActionsLocked}
                   onClick={onLogout}
-                  className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:text-red-500"
+                  className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:text-red-500 disabled:opacity-50"
                 >
                   <LogOut size={13} /> 退出
                 </button>
@@ -807,8 +850,10 @@ const UserPortalInner: React.FC = () => {
                 <span className="text-sm font-bold">专属订阅链接（自动识别客户端）</span>
                 <button
                   type="button"
+                  data-reset-token-btn="true"
+                  disabled={portalActionsLocked}
                   onClick={onResetToken}
-                  className="px-3 py-1.5 rounded-full border m-border flex items-center gap-1.5 cursor-pointer font-medium"
+                  className="px-3 py-1.5 rounded-full border m-border flex items-center gap-1.5 cursor-pointer font-medium disabled:opacity-50"
                   style={{ color: 'var(--m-danger)' }}
                 >
                   <RefreshCw size={13} /> 重置泄露链接
@@ -851,6 +896,7 @@ const UserPortalInner: React.FC = () => {
                   <span className="m-muted shrink-0">我的分流模板：</span>
                   <SkinSelect
                     value={profile.preferred_template_id}
+                    disabled={portalActionsLocked}
                     onChange={(v) => onSwitchTemplate(Number(v))}
                     options={[
                       { value: 0, label: '跟随套餐默认' },
@@ -891,7 +937,9 @@ const UserPortalInner: React.FC = () => {
       {/* U10: User Self-Service Password Change Modal */}
       <Modal
         open={pwdModalOpen}
-        onClose={() => setPwdModalOpen(false)}
+        onClose={() => {
+          if (!portalActionsLocked) setPwdModalOpen(false)
+        }}
         title="修改门户登录密码"
         subtitle="密码修改后立即生效，不会影响已发放的代理节点与订阅链接"
         maxWidthClass="max-w-md"
@@ -939,15 +987,16 @@ const UserPortalInner: React.FC = () => {
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
+              disabled={portalActionsLocked}
               onClick={() => setPwdModalOpen(false)}
-              className="px-4 py-2 rounded-xl m-subtle cursor-pointer"
+              className="px-4 py-2 rounded-xl m-subtle cursor-pointer disabled:opacity-50"
             >
               取消
             </button>
             <button
               type="submit"
               data-user-save-pwd="true"
-              disabled={changingPwd}
+              disabled={portalActionsLocked}
               className="px-5 py-2 rounded-xl m-cocoa font-semibold cursor-pointer disabled:opacity-50"
             >
               {changingPwd ? '提交中...' : '保存新密码'}

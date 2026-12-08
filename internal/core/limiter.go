@@ -434,6 +434,33 @@ func (e *PolicyEnforcer) KickUserInbounds(userID uint, inboundIDs map[uint]struc
 	return uuid
 }
 
+// BlockQuotaUser adds a user UUID to the authoritative quota blocklist and terminates active
+// sessions without clearing their persistent Enabled flag or revoking inbound credentials.
+func (e *PolicyEnforcer) BlockQuotaUser(userUUID string) {
+	if userUUID == "" {
+		return
+	}
+	var toClose []*SessionHandle
+	e.mu.Lock()
+	e.blockedUUIDs[userUUID] = struct{}{}
+	if uid, ok := e.userIDByUUID[userUUID]; ok {
+		if st, exists := e.usersByID[uid]; exists && st != nil {
+			st.mu.Lock()
+			st.policy.QuotaRemainingBytes = -1
+			st.quotaRem.Store(-1)
+			for sh := range st.sessions {
+				toClose = append(toClose, sh)
+			}
+			st.mu.Unlock()
+		}
+	}
+	e.mu.Unlock()
+
+	for _, sh := range toClose {
+		sh.Close()
+	}
+}
+
 // SetBlockedUUIDs updates the authoritative blocked_clients fallback set and immediately kicks active sessions.
 func (e *PolicyEnforcer) SetBlockedUUIDs(blockedUUIDs []string) {
 	var toClose []*SessionHandle

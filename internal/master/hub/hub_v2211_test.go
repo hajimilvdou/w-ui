@@ -289,6 +289,9 @@ func TestY02QuotaBlockRevalidatedUnderLockAndDroppedAcrossRestoreAndSerialized(t
 		done:      make(chan struct{}),
 		writeGate: make(chan struct{}, 1),
 	}
+	h.mu.Lock()
+	h.agents[node1.ID] = inFlightRepAC
+	h.mu.Unlock()
 
 	// Drive handleAgentFrame directly on the closed WS so IngestTrafficReport commits
 	// while ac.sendBuilt fails on wsjson.Write (ackErr != nil). Peer MUST STILL receive UserDeltaBlock!

@@ -49,6 +49,31 @@ func PurgeProbeSkins(ctx context.Context, st *store.Store, manager *skin.Manager
 	return removed, errors.Join(failures...)
 }
 
+func publishGatewaySettings(deps AdminDeps) *gateway.DomainConfig {
+	build := func() *gateway.DomainConfig {
+		all := deps.Store.AllSettings()
+		adminPath := all[store.SettingAdminPath]
+		if strings.TrimSpace(adminPath) == "" {
+			adminPath = "/w-admin"
+		}
+		userPath := all[store.SettingUserPath]
+		if strings.TrimSpace(userPath) == "" {
+			userPath = "/u-box"
+		}
+		return &gateway.DomainConfig{
+			ProbeDomain:   all[store.SettingProbeDomain],
+			PanelDomain:   all[store.SettingPanelDomain],
+			AdminPath:     adminPath,
+			UserPath:      userPath,
+			ProbeDisabled: !strings.EqualFold(strings.TrimSpace(all[store.SettingProbeEnabled]), "true"),
+		}
+	}
+	if deps.Gateway == nil {
+		return build()
+	}
+	return deps.Gateway.RefreshConfig(build)
+}
+
 func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
@@ -264,23 +289,14 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		}
 
 		// Hot-reload Gateway domains/paths, probe module state, and CertMagic TLS without restarting Master!
-		probeEnabled := st.IsProbeEnabled(ctx)
-		probeDom := st.GetSetting(ctx, store.SettingProbeDomain, "")
-		panelDom := st.GetSetting(ctx, store.SettingPanelDomain, "")
-		adminPath := st.GetSetting(ctx, store.SettingAdminPath, "")
-		userPath := st.GetSetting(ctx, store.SettingUserPath, "")
+		gwCfg := publishGatewaySettings(deps)
+		probeEnabled := !gwCfg.ProbeDisabled
+		probeDom := gwCfg.ProbeDomain
+		panelDom := gwCfg.PanelDomain
+		adminPath := gwCfg.AdminPath
+		userPath := gwCfg.UserPath
 		cfToken := st.GetSetting(ctx, store.SettingCFToken, "")
 		probePwd := st.GetSetting(ctx, store.SettingProbeAccessPassword, "")
-
-		if deps.Gateway != nil {
-			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
-				ProbeDomain:   probeDom,
-				PanelDomain:   panelDom,
-				AdminPath:     adminPath,
-				UserPath:      userPath,
-				ProbeDisabled: !probeEnabled,
-			})
-		}
 		tlsChanged := probeDom != oldProbeDom || panelDom != oldPanelDom || cfToken != oldCFToken
 		extHTTPS := st.GetSetting(ctx, store.SettingExternalHTTPS, "false") == "true" ||
 			st.GetSetting(ctx, store.SettingIngressMode, "mode_a") == "mode_b_external_nginx"
@@ -298,7 +314,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			}
 		}
 		// -------------------- 迁移管理端 Cookie --------------------
-		if adminPath != "" && adminPath != oldAdminPath {
+		if _, ok := req[store.SettingAdminPath]; ok && adminPath != "" && adminPath != oldAdminPath {
 			claims := currentAdminClaims(r)
 			cookie, err := r.Cookie(AdminCookieName)
 			if claims != nil && claims.ExpiresAt != nil && err == nil {
@@ -349,20 +365,14 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "探针关闭和历史清理失败")
 			return
 		}
+		// Refresh Gateway immediately after DB commit (before skin file I/O) so concurrent
+		// PUT /api/settings toggles serialize against the latest committed settings cache.
+		publishGatewaySettings(deps)
 		removedSkins, skinErr := PurgeProbeSkins(ctx, st, deps.Skins)
 		if skinErr != nil {
 			log.Printf("[probe.purge] 皮肤清理未完成: %v", skinErr)
 		}
 
-		if deps.Gateway != nil {
-			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
-				ProbeDomain:   st.GetSetting(ctx, store.SettingProbeDomain, ""),
-				PanelDomain:   st.GetSetting(ctx, store.SettingPanelDomain, ""),
-				AdminPath:     st.GetSetting(ctx, store.SettingAdminPath, "/w-admin"),
-				UserPath:      st.GetSetting(ctx, store.SettingUserPath, "/u-box"),
-				ProbeDisabled: true,
-			})
-		}
 		if h != nil {
 			h.DisconnectProbeViewers()
 			go h.BroadcastConfigSync(context.Background())
@@ -460,16 +470,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		// Reload TLS custom certs, Sub-IP cert, active probe skin, and Gateway/Probe caches.
 		// JWT secret was rotated atomically in the restored candidate DB, invalidating pre-restore Web sessions.
 		ctx := r.Context()
-		probeEnabled := st.IsProbeEnabled(ctx)
-		if deps.Gateway != nil {
-			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
-				ProbeDomain:   st.GetSetting(ctx, store.SettingProbeDomain, ""),
-				PanelDomain:   st.GetSetting(ctx, store.SettingPanelDomain, ""),
-				AdminPath:     st.GetSetting(ctx, store.SettingAdminPath, "/w-admin"),
-				UserPath:      st.GetSetting(ctx, store.SettingUserPath, "/u-box"),
-				ProbeDisabled: !probeEnabled,
-			})
-		}
+		gwCfg := publishGatewaySettings(deps)
 		if deps.TLS != nil {
 			SyncCustomCertsToTLS(ctx, st, deps.TLS)
 		}
@@ -497,14 +498,10 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		}
 
 		st.RecordAudit(ctx, actor, "admin", "backup.restore", header.Filename, "已热恢复数据库并生成恢复前快照 "+filepath.Base(preBackupPath), clientIP, "ok")
-		adminPath := st.GetSetting(ctx, store.SettingAdminPath, "/w-admin")
-		if deps.Gateway != nil {
-			adminPath = deps.Gateway.Config().AdminPath
-		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                 true,
 			"pre_restore_backup": filepath.Base(preBackupPath),
-			"admin_path":         adminPath,
+			"admin_path":         gwCfg.AdminPath,
 		})
 	})
 }

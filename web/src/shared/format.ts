@@ -89,6 +89,22 @@ export function downloadBlob(content: string | Blob, filename: string, mime = 't
   window.setTimeout(() => URL.revokeObjectURL(url), 1500)
 }
 
+export class ApiHTTPError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiHTTPError'
+    this.status = status
+  }
+}
+
+export function isMasterRestartDisconnect(err: unknown): boolean {
+  if (err instanceof ApiHTTPError) {
+    return err.status === 502 || err.status === 503 || err.status === 504
+  }
+  return err instanceof TypeError || err instanceof SyntaxError
+}
+
 export async function apiFetch<T = any>(
   path: string,
   init?: RequestInit,
@@ -121,7 +137,7 @@ export async function apiFetch<T = any>(
     } catch {
       // ignore
     }
-    throw new Error(msg)
+    throw new ApiHTTPError(resp.status, msg)
   }
   const ct = resp.headers.get('content-type') || ''
   if (ct.includes('application/json')) {

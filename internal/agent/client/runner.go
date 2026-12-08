@@ -479,6 +479,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			err = brutalErr
 		}
 		var proxyErr error
+		sameProxyCfg := false
 		hopInbounds := cfg.Inbounds
 		if isMonOnly {
 			// Pure lightweight monitoring node: stop embedded proxy core and clear stale port-hop rules.
@@ -490,7 +491,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		} else {
 			nextHash := computeProxyConfigHash(&cfg)
 			r.mu.RLock()
-			sameProxyCfg := nextHash != "" && r.lastProxyHash == nextHash
+			sameProxyCfg = nextHash != "" && r.lastProxyHash == nextHash
 			r.mu.RUnlock()
 			if !sameProxyCfg {
 				// CRITICAL: pass daemon-lifetime context (NOT WSS sessCtx) so Master restarts/disconnects
@@ -518,6 +519,8 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		if err == nil {
 			if saveErr := r.snapStore.SaveConfig(&cfg); saveErr != nil {
 				err = fmt.Errorf("保存完整代理快照: %w", saveErr)
+			} else if sameProxyCfg {
+				r.engine.RememberAppliedConfig(&cfg)
 			}
 		}
 		ack := protocol.ConfigAckPayload{Version: cfg.Version, OK: err == nil}
@@ -538,8 +541,14 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		switch delta.Action {
 		case protocol.UserDeltaUpsert:
 			opErr = r.engine.AddUser(delta.InboundTags, delta.User)
-		case protocol.UserDeltaRemove, protocol.UserDeltaBlock:
+		case protocol.UserDeltaRemove:
 			opErr = r.engine.RemoveUserByUUID(delta.InboundTags, delta.User.UserID, delta.User.UUID)
+		case protocol.UserDeltaBlock:
+			if delta.QuotaOnly {
+				r.engine.BlockQuotaUser(delta.User.UUID)
+			} else {
+				opErr = r.engine.RemoveUserByUUID(delta.InboundTags, delta.User.UserID, delta.User.UUID)
+			}
 		}
 		if opErr == nil {
 			opErr = r.persistUserDeltaToSnapshot(delta)
@@ -570,6 +579,11 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		r.engine.SetBlockedUsers(ack.BlockedClients)
 		r.engine.UpdateQuotaRemaining(ack.QuotaRemaining)
 		r.invalidateProxyConfigHash()
+		if snap := r.engine.SaveQuotaBlockList(ack.BlockedClients); snap != nil {
+			if err := r.snapStore.SaveConfig(snap); err != nil {
+				log.Printf("[agent] 保存额度阻断快照失败: %v", err)
+			}
+		}
 
 	case protocol.MsgCmdExec:
 		var cmd protocol.CmdExecPayload
@@ -663,7 +677,11 @@ func applyUserDeltaToConfig(snap *protocol.ConfigSyncPayload, delta protocol.Use
 		} else {
 			for i := range snap.Users {
 				if snap.Users[i].UserID == u.UserID {
-					snap.Users[i].Enabled = false
+					if delta.QuotaOnly {
+						snap.Users[i].QuotaRemainingBytes = -1
+					} else {
+						snap.Users[i].Enabled = false
+					}
 				}
 			}
 			if u.UUID != "" {
@@ -677,6 +695,9 @@ func applyUserDeltaToConfig(snap *protocol.ConfigSyncPayload, delta protocol.Use
 				if !already {
 					snap.BlockedUsers = append(snap.BlockedUsers, u.UUID)
 				}
+			}
+			if delta.QuotaOnly {
+				return
 			}
 		}
 		tagSet := make(map[string]struct{}, len(delta.InboundTags))

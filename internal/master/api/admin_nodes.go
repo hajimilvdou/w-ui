@@ -444,13 +444,14 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		var delNode store.Node
-		var relatedChains []store.ChainRoute
+		var syncIDs []uint
 		deleteDB := func() error {
 			return st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 				if err := tx.Select("id", "name").First(&delNode, id).Error; err != nil {
 					return err
 				}
 				const chainFilter = "transit_node_id = ? OR landing_node_id = ?"
+				var relatedChains []store.ChainRoute
 				if err := tx.Select("transit_node_id", "landing_node_id").
 					Where(chainFilter, id, id).Find(&relatedChains).Error; err != nil {
 					return err
@@ -466,7 +467,18 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 						return err
 					}
 				}
-				return tx.Delete(&store.Node{}, id).Error
+				if err := tx.Delete(&store.Node{}, id).Error; err != nil {
+					return err
+				}
+				affected := make(map[uint]struct{}, len(relatedChains)*2)
+				for _, ch := range relatedChains {
+					affected[ch.TransitNodeID] = struct{}{}
+					affected[ch.LandingNodeID] = struct{}{}
+				}
+				delete(affected, id)
+				var bumpErr error
+				syncIDs, bumpErr = bumpAffectedNodeVersions(tx, affected)
+				return bumpErr
 			})
 		}
 		var err error
@@ -484,19 +496,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "删除服务器失败")
 			return
 		}
-		if h != nil {
-			synced := map[uint]bool{id: true}
-			for _, ch := range relatedChains {
-				if ch.TransitNodeID > 0 && !synced[ch.TransitNodeID] {
-					synced[ch.TransitNodeID] = true
-					bumpNodeVersionAndSync(ctx, st, h, ch.TransitNodeID)
-				}
-				if ch.LandingNodeID > 0 && !synced[ch.LandingNodeID] {
-					synced[ch.LandingNodeID] = true
-					bumpNodeVersionAndSync(ctx, st, h, ch.LandingNodeID)
-				}
-			}
-		}
+		pushAffectedNodeConfigs(h, syncIDs)
 		targetName := delNode.Name
 		if targetName == "" {
 			targetName = fmt.Sprintf("node#%d", id)

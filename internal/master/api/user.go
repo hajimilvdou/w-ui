@@ -34,18 +34,21 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 	r := chi.NewRouter()
 
 	r.Get("/api/auth/status", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		release := st.HoldUserPortalState()
 		authed := false
 		if ck, err := r.Cookie(UserCookieName); err == nil && ck.Value != "" {
-			release := st.HoldUserPortalState()
-			if claims, err := auth.ParseToken(ck.Value, "user"); err == nil && userSessionIsCurrent(r.Context(), st, claims) {
+			if claims, err := auth.ParseToken(ck.Value, "user"); err == nil && userSessionIsCurrent(ctx, st, claims) {
 				authed = true
 			}
-			release()
 		}
+		panelTheme := st.GetSetting(ctx, store.SettingPanelTheme, "classic")
+		panelNight := strings.EqualFold(st.GetSetting(ctx, store.SettingPanelNight, "false"), "true")
+		release()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"authed":      authed,
-			"panel_theme": st.GetSetting(r.Context(), store.SettingPanelTheme, "classic"),
-			"panel_night": strings.EqualFold(st.GetSetting(r.Context(), store.SettingPanelNight, "false"), "true"),
+			"panel_theme": panelTheme,
+			"panel_night": panelNight,
 		})
 	})
 
@@ -63,34 +66,46 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			writeErr(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
+
+		release := st.HoldUserPortalState()
+		defer release()
+
 		key, err := auth.getSecret()
 		if err != nil {
+			release()
 			writeErr(w, http.StatusServiceUnavailable, "读取用户会话配置失败")
 			return
 		}
 		var user store.User
 		if err := st.ReadDB().WithContext(ctx).First(&user, "username = ?", strings.TrimSpace(req.Username)).Error; err != nil || !CheckPassword(user.PasswordHash, req.Password) {
+			release()
 			auth.RecordLoginFailure(ctx, r)
 			writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 			return
 		}
 		if !user.Enabled {
+			release()
 			writeErr(w, http.StatusForbidden, "账号已被停用，请联系管理员")
 			return
 		}
-		auth.ClearLoginFailures(r)
 		tok, err := signSessionToken(key, user.ID, user.Username, "user", user.SessionEpoch, 7*24*time.Hour)
 		if err != nil {
+			release()
 			writeErr(w, http.StatusInternalServerError, "token error")
 			return
 		}
 		userPath := st.GetSetting(ctx, store.SettingUserPath, "/")
+		release()
+
+		auth.ClearLoginFailures(r)
 		auth.SetSessionCookie(w, r, UserCookieName, tok, userPath, 7*86400)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": user.Username})
 	})
 
 	r.Post("/api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		release := st.HoldUserPortalState()
 		userPath := st.GetSetting(r.Context(), store.SettingUserPath, "/")
+		release()
 		auth.ClearSessionCookie(w, r, UserCookieName, userPath)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})

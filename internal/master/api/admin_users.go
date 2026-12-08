@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,6 +20,16 @@ import (
 func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
+
+	pushCommittedUser := func(user store.User) {
+		if h == nil {
+			return
+		}
+		pushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		h.PushPlanScopedUserDelta(pushCtx, &user)
+		syncNodesWithStaticAuthInbounds(pushCtx, st, h)
+	}
 
 	// ---- Users (用户管理) ----
 	pr.Get("/api/users", func(w http.ResponseWriter, r *http.Request) {
@@ -125,8 +136,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		u.Plan = plan
-		h.PushPlanScopedUserDelta(r.Context(), &u)
-		syncNodesWithStaticAuthInbounds(r.Context(), st, h)
+		pushCommittedUser(u)
 		auditAdmin(r, st, "user.create", u.Username, fmt.Sprintf("创建用户 id=%d plan=%s", u.ID, plan.Name))
 		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
 		writeJSON(w, http.StatusCreated, map[string]any{
@@ -182,15 +192,32 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				}
 			}
 		}
-		if err := st.DB().WithContext(r.Context()).Model(&store.User{}).Where("id = ?", id).Updates(patch).Error; err != nil {
+		var u store.User
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Select("id", "uuid").First(&u, id).Error; err != nil {
+				return err
+			}
+			if len(patch) == 0 {
+				return nil
+			}
+			res := tx.Model(&store.User{}).Where("id = ? AND uuid = ?", u.ID, u.UUID).Updates(patch)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return nil
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "用户不存在")
+			return
+		}
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		var u store.User
-		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
-			h.PushPlanScopedUserDelta(r.Context(), &u)
-			syncNodesWithStaticAuthInbounds(r.Context(), st, h)
-		}
+		pushCommittedUser(u)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -219,31 +246,39 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "续期保存失败")
 			return
 		}
-		h.PushPlanScopedUserDelta(ctx, &u)
-		syncNodesWithStaticAuthInbounds(ctx, st, h)
+		pushCommittedUser(u)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expire_at": u.ExpireAt})
 	})
 
 	pr.Post("/api/users/{id}/reset-traffic", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		res := st.DB().WithContext(r.Context()).Model(&store.User{}).Where("id = ?", id).
-			Updates(map[string]any{
-				"traffic_used_bytes":   0,
-				"quota_reset_utc_date": time.Now().UTC().Format(time.DateOnly),
-			})
-		if res.Error != nil {
-			writeErr(w, http.StatusInternalServerError, "流量重置保存失败")
-			return
-		}
-		if res.RowsAffected == 0 {
+		var u store.User
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Select("id", "uuid").First(&u, id).Error; err != nil {
+				return err
+			}
+			res := tx.Model(&store.User{}).Where("id = ? AND uuid = ?", u.ID, u.UUID).
+				Updates(map[string]any{
+					"traffic_used_bytes":   0,
+					"quota_reset_utc_date": time.Now().UTC().Format(time.DateOnly),
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return nil
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "用户不存在")
 			return
 		}
-		var u store.User
-		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
-			h.PushPlanScopedUserDelta(r.Context(), &u)
-			syncNodesWithStaticAuthInbounds(r.Context(), st, h)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "流量重置保存失败")
+			return
 		}
+		pushCommittedUser(u)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -276,13 +311,33 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Delete("/api/users/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var u store.User
-		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err == nil {
-			_ = st.DB().WithContext(r.Context()).Delete(&store.User{}, id).Error
-			h.PushUserDelta(r.Context(), protocol.UserDeltaRemove, userToPolicy(&u), nil)
-			syncNodesWithStaticAuthInbounds(r.Context(), st, h)
-			auditAdmin(r, st, "user.delete", u.Username, fmt.Sprintf("删除用户 id=%d", id))
+		if id == 0 {
+			writeErr(w, http.StatusNotFound, "用户不存在")
+			return
 		}
+		var u store.User
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Select("id", "username").First(&u, id).Error; err != nil {
+				return err
+			}
+			return tx.Delete(&store.User{}, id).Error
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "删除用户失败")
+			return
+		}
+		if h != nil {
+			go func() {
+				pushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				h.BroadcastConfigSync(pushCtx)
+			}()
+		}
+		auditAdmin(r, st, "user.delete", u.Username, fmt.Sprintf("删除用户 id=%d", id))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -391,7 +446,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		}
 
 		if h != nil {
-			h.BroadcastConfigSync(ctx)
+			pushCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			h.BroadcastConfigSync(pushCtx)
+			cancel()
 		}
 		auditAdmin(r, st, "user.batch."+action, fmt.Sprintf("%d users", affected), fmt.Sprintf("action=%s days=%d plan_id=%d affected=%d", action, req.Days, req.PlanID, affected))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "affected": affected})
