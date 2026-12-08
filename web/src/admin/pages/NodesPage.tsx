@@ -163,6 +163,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       setExtSubs(exts || [])
       probeOnlineNodesBrutal(list, forceBrutalRefresh)
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       if (mountedRef.current) {
         notify(err.message || '加载节点失败', 'err')
       }

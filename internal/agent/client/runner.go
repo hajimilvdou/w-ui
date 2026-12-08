@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,31 +71,29 @@ type Runner struct {
 	fwMgr         *firewall.Manager
 	processBootID string
 
-	mu              sync.RWMutex
-	runCtx          context.Context
-	nodeID          uint
-	probeTargets    []protocol.ProbeTargetSpec
-	nextCarrierAt   map[protocol.ProbeTargetSpec]time.Time
-	carrierRevision uint64
-	lastCarriers    []protocol.CarrierSample
-	lastProxyHash   string
-	hadPortHopRules bool
-	nicBillingMu    sync.Mutex
-	nicRxAccum      int64
-	nicTxAccum      int64
-	peakSpeedBps    int64
-	watchLive       atomic.Bool
-	monitorOnly     atomic.Bool
-	telemetrySec    atomic.Int64
-	billingSec      atomic.Int64
-	reportSeq       atomic.Int64
-	lastBootID      string
-	carriersRunning atomic.Bool
-	selfUpdating    atomic.Bool
-	urgentBillingCh chan struct{}
-	trafficReady    chan struct{}
-	billingMu       sync.Mutex
-	billingRetry    *protocol.TrafficReportPayload
+	mu               sync.RWMutex
+	runCtx           context.Context
+	nodeID           uint
+	probeTargets     []protocol.ProbeTargetSpec
+	carrierSchedules map[protocol.ProbeTargetSpec]*carrierSchedule
+	lastCarriers     []protocol.CarrierSample
+	lastProxyHash    string
+	hadPortHopRules  bool
+	nicBillingMu     sync.Mutex
+	nicRxAccum       int64
+	nicTxAccum       int64
+	peakSpeedBps     int64
+	watchLive        atomic.Bool
+	monitorOnly      atomic.Bool
+	telemetrySec     atomic.Int64
+	billingSec       atomic.Int64
+	reportSeq        atomic.Int64
+	lastBootID       string
+	selfUpdating     atomic.Bool
+	urgentBillingCh  chan struct{}
+	trafficReady     chan struct{}
+	billingMu        sync.Mutex
+	billingRetry     *protocol.TrafficReportPayload
 }
 
 // NewRunner wires all Agent subsystems together.
@@ -1281,82 +1280,86 @@ func (r *Runner) flushPendingTraffic(send func(*protocol.Envelope) error) {
 	}
 }
 
+type carrierSchedule struct {
+	next     time.Time
+	inFlight bool
+}
+
 func (r *Runner) applyTargets(targets []protocol.ProbeTargetSpec) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	changed := len(r.probeTargets) != len(targets)
-	if !changed {
-		for i := range targets {
-			if r.probeTargets[i] != targets[i] {
-				changed = true
-				break
-			}
-		}
-	}
-	if !changed {
+	if slices.Equal(r.probeTargets, targets) {
 		return false
 	}
-	next := make(map[protocol.ProbeTargetSpec]time.Time, len(targets))
+
+	next := make(map[protocol.ProbeTargetSpec]*carrierSchedule, len(targets))
+	unchanged := make(map[uint]struct{}, len(targets))
 	for _, target := range targets {
-		next[target] = r.nextCarrierAt[target]
+		schedule := r.carrierSchedules[target]
+		if schedule == nil {
+			schedule = new(carrierSchedule)
+		} else {
+			unchanged[target.TargetID] = struct{}{}
+		}
+		next[target] = schedule
 	}
-	r.nextCarrierAt = next
-	r.probeTargets = append([]protocol.ProbeTargetSpec(nil), targets...)
-	r.carrierRevision++
-	r.lastCarriers = nil
+
+	// -------------------- 保留未变测点的待发样本 --------------------
+	var pending []protocol.CarrierSample
+	for _, sample := range r.lastCarriers {
+		if _, keep := unchanged[sample.TargetID]; keep {
+			pending = append(pending, sample)
+		}
+	}
+	r.lastCarriers = pending
+	r.probeTargets = slices.Clone(targets)
+	r.carrierSchedules = next
 	return len(targets) > 0
 }
 
 func (r *Runner) refreshCarriers(ctx context.Context) {
-	if ctx.Err() != nil || !r.carriersRunning.CompareAndSwap(false, true) {
+	if ctx.Err() != nil {
 		return
 	}
 
 	now := time.Now()
 	r.mu.Lock()
-	rev := r.carrierRevision
-	if r.nextCarrierAt == nil && len(r.probeTargets) > 0 {
-		r.nextCarrierAt = make(map[protocol.ProbeTargetSpec]time.Time, len(r.probeTargets))
-	}
-	var due []protocol.ProbeTargetSpec
+	defer r.mu.Unlock()
 	for _, target := range r.probeTargets {
-		if now.Before(r.nextCarrierAt[target]) {
+		schedule := r.carrierSchedules[target]
+		if schedule.inFlight || now.Before(schedule.next) {
 			continue
 		}
 		seconds := target.IntervalSec
 		if seconds <= 0 {
 			seconds = 30
 		}
-		r.nextCarrierAt[target] = now.Add(time.Duration(seconds) * time.Second)
-		due = append(due, target)
+		schedule.next = now.Add(time.Duration(seconds) * time.Second)
+		schedule.inFlight = true
+		go r.collectCarrierSample(ctx, target, schedule)
 	}
-	r.mu.Unlock()
-	if len(due) == 0 {
-		r.carriersRunning.Store(false)
+}
+
+func (r *Runner) collectCarrierSample(ctx context.Context, target protocol.ProbeTargetSpec, schedule *carrierSchedule) {
+	sample := probe.ProbeCarrier(ctx, target, 2*time.Second)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	schedule.inFlight = false
+	if r.carrierSchedules[target] != schedule {
 		return
 	}
-
-	go func() {
-		defer r.carriersRunning.Store(false)
-		samples := probe.ProbeCarriers(ctx, due, 2*time.Second)
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if rev != r.carrierRevision || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		schedule.next = time.Time{}
+		return
+	}
+	for i := range r.lastCarriers {
+		if r.lastCarriers[i].TargetID == sample.TargetID {
+			r.lastCarriers[i] = sample
 			return
 		}
-		indices := make(map[uint]int, len(r.lastCarriers))
-		for i, sample := range r.lastCarriers {
-			indices[sample.TargetID] = i
-		}
-		for _, sample := range samples {
-			if i, ok := indices[sample.TargetID]; ok {
-				r.lastCarriers[i] = sample
-			} else {
-				indices[sample.TargetID] = len(r.lastCarriers)
-				r.lastCarriers = append(r.lastCarriers, sample)
-			}
-		}
-	}()
+	}
+	r.lastCarriers = append(r.lastCarriers, sample)
 }
 
 func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) error {

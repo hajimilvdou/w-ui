@@ -74,19 +74,31 @@ export function fetchSwr<T>(url: string, init?: RequestInit): Promise<T> {
   const reads = activeReads.get(key) ?? new Set<CacheRead>()
   reads.add(read)
   activeReads.set(key, reads)
-  const promise = apiFetch<T>(key, init)
-    .then((data) => {
-      if (read.superseded === 'clear' || init?.signal?.aborted) {
-        throw new DOMException('读取已取消', 'AbortError')
-      }
-      if (read.superseded === 'write') {
-        const current = cacheStore.get(key)
-        if (current) return current.data as T
-        throw new DOMException('读取已被较新数据替代', 'AbortError')
-      }
-      supersedeReads(key, 'write', read.order)
-      return putValue(key, data)
-    })
+  const replacement = (): CacheEntry<T> | undefined => {
+    if (init?.signal?.aborted || read.superseded === 'clear') {
+      throw new DOMException('读取已取消', 'AbortError')
+    }
+    if (read.superseded === 'write') {
+      const current = cacheStore.get(key)
+      if (current) return current
+      throw new DOMException('读取已被较新数据替代', 'AbortError')
+    }
+    return undefined
+  }
+  const promise = apiFetch<T>(key, init, () => read.superseded === undefined)
+    .then(
+      (data) => {
+        const current = replacement()
+        if (current) return current.data
+        supersedeReads(key, 'write', read.order)
+        return putValue(key, data)
+      },
+      (err: unknown) => {
+        const current = replacement()
+        if (current) return current.data
+        throw err
+      },
+    )
     .finally(() => {
       reads.delete(read)
       if (reads.size === 0) activeReads.delete(key)

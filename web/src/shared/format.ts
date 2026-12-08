@@ -89,7 +89,11 @@ export function downloadBlob(content: string | Blob, filename: string, mime = 't
   window.setTimeout(() => URL.revokeObjectURL(url), 1500)
 }
 
-export async function apiFetch<T = any>(path: string, init?: RequestInit): Promise<T> {
+export async function apiFetch<T = any>(
+  path: string,
+  init?: RequestInit,
+  isCurrent?: () => boolean,
+): Promise<T> {
   // Always resolve relative to the current mount prefix (e.g. ./api/...) so hot admin/user path rotation works seamlessly!
   const url = path.startsWith('./') || path.startsWith('/') ? path : `./${path}`
   const resp = await fetch(url, {
@@ -101,7 +105,13 @@ export async function apiFetch<T = any>(path: string, init?: RequestInit): Promi
     },
   })
   if (!resp.ok) {
-    if (resp.status === 401 && !url.includes('/api/auth/') && typeof window !== 'undefined') {
+    if (
+      resp.status === 401 &&
+      !url.includes('/api/auth/') &&
+      typeof window !== 'undefined' &&
+      !init?.signal?.aborted &&
+      (isCurrent?.() ?? true)
+    ) {
       window.dispatchEvent(new CustomEvent('wui:unauthorized'))
     }
     let msg = `HTTP ${resp.status}`

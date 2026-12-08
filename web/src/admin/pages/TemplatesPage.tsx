@@ -71,6 +71,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       const target = rows.find((t) => t.ID === (selectId || selected?.ID)) || rows[0]
       if (target) pickTemplate(target)
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message, 'err')
     } finally {
       setLoaded(true)

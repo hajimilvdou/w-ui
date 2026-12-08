@@ -110,6 +110,7 @@ export const CertificatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         setHttpsAddrInput(sRes.https_listen_addr)
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message || '加载证书与域名配置失败', 'err')
     } finally {
       setLoading(false)

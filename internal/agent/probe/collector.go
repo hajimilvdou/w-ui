@@ -265,44 +265,34 @@ func (c *Collector) SampleHardwareDetailed(nodeID uint, agentVersion string) (pa
 	}, nicRxDelta, nicTxDelta
 }
 
-// ProbeCarriers concurrently executes TCPing or ICMP Ping probes for all configured targets
-// and returns RTT ms (-1 on timeout) and loss rate.
+// ProbeCarrier 采集一个测点的延时。
+func ProbeCarrier(ctx context.Context, target protocol.ProbeTargetSpec, timeout time.Duration) protocol.CarrierSample {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	run := probeTCP
+	if strings.EqualFold(strings.TrimSpace(target.ProbeType), "icmp") {
+		run = probeICMP
+	}
+	sample := protocol.CarrierSample{TargetID: target.TargetID, Name: target.Name}
+	rtt, ok := run(ctx, target.HostPort, timeout)
+	if !ok {
+		sample.RTTMs, sample.LossRate = -1, 100
+		return sample
+	}
+	sample.RTTMs = math.Round(rtt*100) / 100
+	return sample
+}
+
+// ProbeCarriers 并行采集多个测点，并按配置顺序返回样本。
 func ProbeCarriers(ctx context.Context, targets []protocol.ProbeTargetSpec, timeout time.Duration) []protocol.CarrierSample {
 	if len(targets) == 0 {
 		return nil
 	}
-	if timeout <= 0 {
-		timeout = 2 * time.Second
-	}
 	samples := make([]protocol.CarrierSample, len(targets))
 	var wg sync.WaitGroup
-	for i, tgt := range targets {
-		wg.Add(1)
-		go func(idx int, t protocol.ProbeTargetSpec) {
-			defer wg.Done()
-			var rtt float64
-			var ok bool
-			if strings.EqualFold(strings.TrimSpace(t.ProbeType), "icmp") {
-				rtt, ok = probeICMP(ctx, t.HostPort, timeout)
-			} else {
-				rtt, ok = probeTCP(ctx, t.HostPort, timeout)
-			}
-			if !ok {
-				samples[idx] = protocol.CarrierSample{
-					TargetID: t.TargetID,
-					Name:     t.Name,
-					RTTMs:    -1,
-					LossRate: 100.0,
-				}
-				return
-			}
-			samples[idx] = protocol.CarrierSample{
-				TargetID: t.TargetID,
-				Name:     t.Name,
-				RTTMs:    math.Round(rtt*100) / 100,
-				LossRate: 0.0,
-			}
-		}(i, tgt)
+	for i, target := range targets {
+		wg.Go(func() { samples[i] = ProbeCarrier(ctx, target, timeout) })
 	}
 	wg.Wait()
 	return samples

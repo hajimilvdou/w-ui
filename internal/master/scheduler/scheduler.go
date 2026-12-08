@@ -12,7 +12,6 @@ import (
 
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
-	"w-ui/pkg/protocol"
 )
 
 // Scheduler executes periodic low-overhead maintenance jobs on Master:
@@ -75,8 +74,8 @@ func (s *Scheduler) Run(ctx context.Context) {
 // RunOnce executes one full maintenance pass (exported for unit tests).
 func (s *Scheduler) RunOnce(ctx context.Context, now time.Time) {
 	s.EnforceExpiredUsers(ctx, now)
-	s.resetMonthlyUserTraffic(ctx, now)
-	s.pruneOldLogs(ctx, now)
+	quotaErr := s.resetMonthlyUserTraffic(ctx, now)
+	s.pruneOldLogs(ctx, now, quotaErr == nil)
 	s.runDailyCertRenewal(ctx, now)
 	if s.onSubIPCertRenew != nil {
 		s.onSubIPCertRenew(ctx)
@@ -97,70 +96,69 @@ func (s *Scheduler) runDailyCertRenewal(ctx context.Context, now time.Time) {
 
 // EnforceExpiredUsers immediately kicks newly expired users (or rolls over auto_renew plans) every 5 minutes.
 func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
-	var users []store.User
-	if err := s.store.ReadDB().WithContext(ctx).Preload("Plan").Where("enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?", true, now).Find(&users).Error; err != nil {
+	now = now.UTC()
+	expired := make(map[uint]int64)
+	renewed := false
+
+	// -------------------- 从写事务读取并更新到期状态 --------------------
+	err := s.store.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var users []store.User
+		if err := tx.Preload("Plan").
+			Where("enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?", true, now).
+			Find(&users).Error; err != nil {
+			return err
+		}
+		for i := range users {
+			u := &users[i]
+			if u.ExpireAt == nil || !now.After(*u.ExpireAt) {
+				continue
+			}
+			switch u.Plan.ExpireAction {
+			case "auto_renew":
+				days := u.Plan.DefaultExpireDays
+				if days <= 0 {
+					days = 30
+				}
+				if err := tx.Model(u).Updates(map[string]any{
+					"expire_at":            now.AddDate(0, 0, days),
+					"traffic_used_bytes":   0,
+					"quota_reset_utc_date": now.Format(time.DateOnly),
+				}).Error; err != nil {
+					return err
+				}
+				renewed = true
+				continue
+			case "", "disable":
+				if err := tx.Model(u).Update("enabled", false).Error; err != nil {
+					return err
+				}
+			}
+			expired[u.ID] = u.ExpireAt.UTC().Unix()
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("[scheduler] 到期用户处理失败: %v", err)
 		return
 	}
-	activeExpired := make(map[uint]struct{}, len(users))
-	anyRenewed := false
-	for i := range users {
-		u := &users[i]
-		if u.ExpireAt == nil || !now.After(*u.ExpireAt) {
-			continue
-		}
-		if u.Plan.ExpireAction == "auto_renew" {
-			days := u.Plan.DefaultExpireDays
-			if days <= 0 {
-				days = 30
-			}
-			nextExp := now.AddDate(0, 0, days)
-			if err := s.store.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", u.ID).Updates(map[string]any{
-				"expire_at":            &nextExp,
-				"traffic_used_bytes":   0,
-				"quota_reset_utc_date": now.UTC().Format(time.DateOnly),
-			}).Error; err == nil {
-				anyRenewed = true
-			}
-			continue
-		}
 
-		activeExpired[u.ID] = struct{}{}
-		if u.Plan.ExpireAction == "" || u.Plan.ExpireAction == "disable" {
-			_ = s.store.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", u.ID).Update("enabled", false).Error
-		}
-
-		expUnix := u.ExpireAt.UTC().Unix()
-		s.enforcedMu.Lock()
-		already := s.enforcedExpire[u.ID] == expUnix
-		if !already {
-			s.enforcedExpire[u.ID] = expUnix
-		}
-		s.enforcedMu.Unlock()
-
-		if !already && s.hub != nil {
-			s.hub.PushUserDelta(ctx, protocol.UserDeltaBlock, protocol.UserPolicy{
-				UserID:   u.ID,
-				Username: u.Username,
-				UUID:     u.UUID,
-				Enabled:  false,
-			}, nil)
-		}
-	}
-	// Prune stale entries for users that were renewed, disabled, or deleted.
+	// -------------------- 提交后从当前数据库构建 Agent 配置 --------------------
+	newlyExpired := false
 	s.enforcedMu.Lock()
-	for uid := range s.enforcedExpire {
-		if _, ok := activeExpired[uid]; !ok {
-			delete(s.enforcedExpire, uid)
+	for id, when := range expired {
+		if previous, ok := s.enforcedExpire[id]; !ok || previous != when {
+			newlyExpired = true
 		}
 	}
+	s.enforcedExpire = expired
 	s.enforcedMu.Unlock()
 
-	if anyRenewed && s.hub != nil {
+	if s.hub != nil && (renewed || newlyExpired) {
 		s.hub.BroadcastConfigSync(ctx)
 	}
 }
 
-func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time) {
+func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time, allowUserTrafficPrune bool) {
 	latDays, _ := strconv.Atoi(s.store.GetSetting(ctx, store.SettingLatencyRetentionDays, "7"))
 	if latDays <= 0 {
 		latDays = 7
@@ -190,16 +188,18 @@ func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time) {
 		trafficDays = 90
 	}
 	cutoffDate := now.AddDate(0, 0, -trafficDays).Format("2006-01-02")
-	_ = s.store.DB().WithContext(ctx).Where("stat_date < ?", cutoffDate).Delete(&store.TrafficDaily{}).Error
+	if allowUserTrafficPrune {
+		_ = s.store.DB().WithContext(ctx).Where("stat_date < ?", cutoffDate).Delete(&store.TrafficDaily{}).Error
+	}
 	_ = s.store.DB().WithContext(ctx).Where("stat_date < ?", cutoffDate).Delete(&store.NodeTrafficDaily{}).Error
 }
 
-func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) {
+func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) error {
 	now = now.UTC()
 	todayAt := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	today := todayAt.Format(time.DateOnly)
 	if s.store.GetSetting(ctx, store.SettingLastTrafficResetDate, "") == today {
-		return
+		return nil
 	}
 
 	marker := make(map[string]string, 1)
@@ -272,9 +272,10 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 	})
 	if err != nil {
 		log.Printf("[scheduler] %s 配额重置失败: %v", today, err)
-		return
+		return err
 	}
 	if s.hub != nil && changed {
 		s.hub.BroadcastConfigSync(ctx)
 	}
+	return nil
 }

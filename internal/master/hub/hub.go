@@ -266,7 +266,7 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 	wsConn.SetReadLimit(4 << 20) // 4 MiB ceiling for config/telemetry frames
 
 	ac := &agentConn{nodeID: nodeID, conn: wsConn}
-	h.registerAgent(ac)
+	h.registerAgent(ac, node)
 	return ac
 }
 
@@ -328,61 +328,44 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Hub) loadRecentCarrierHistory(ctx context.Context, nodeID uint) (map[string][]float64, map[string][]int64) {
-	histMap := make(map[string][]float64)
-	tsMap := make(map[string][]int64)
-	if h.store == nil {
-		return histMap, tsMap
+func (h *Hub) loadRecentCarrierHistory(ctx context.Context, node store.Node) (map[string][]float64, map[string][]int64) {
+	histories := make(map[string][]float64)
+	timestamps := make(map[string][]int64)
+	if h.store == nil || !h.IsProbeEnabled(ctx) {
+		return histories, timestamps
 	}
-	rdb := h.store.ReadDB().WithContext(ctx)
-	var targets []store.ProbeTarget
-	if err := rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&targets).Error; err != nil || len(targets) == 0 {
-		return histMap, tsMap
+
+	db := h.store.ReadDB().WithContext(ctx)
+	var global []store.ProbeTarget
+	targetErr := db.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&global).Error
+	if targetErr != nil {
+		log.Printf("[hub] 读取探针目标失败: %v", targetErr)
+		return histories, timestamps
 	}
-	targetNames := make(map[uint]string, len(targets))
-	for _, t := range targets {
-		targetNames[t.ID] = t.Name
-	}
-	// Fetch recent bounded rows for this node in descending order, then reverse chronologically per target.
-	limit := len(targets) * maxCarrierHistoryPoints
-	if limit < 120 {
-		limit = 120
-	}
-	var rows []store.NodeLatencyLog
-	if err := rdb.
-		Where("node_id = ?", nodeID).
-		Order("sampled_at desc, id desc").
-		Limit(limit).
-		Find(&rows).Error; err != nil {
-		return histMap, tsMap
-	}
-	// Group newest-first up to maxCarrierHistoryPoints per target, then reverse to chronological order.
-	for _, r := range rows {
-		name, ok := targetNames[r.TargetID]
-		if !ok {
+	for _, target := range ResolveNodeProbeTargets(node, global) {
+		var rows []store.NodeLatencyLog
+		if err := db.Select("rtt_ms", "sampled_at").
+			Where("node_id = ? AND target_id = ?", node.ID, target.TargetID).
+			Order("sampled_at desc, id desc").
+			Limit(maxCarrierHistoryPoints).Find(&rows).Error; err != nil {
+			log.Printf("[hub] 读取节点 %d 测点 %d 历史失败: %v", node.ID, target.TargetID, err)
 			continue
 		}
-		if len(histMap[name]) >= maxCarrierHistoryPoints {
-			continue
+
+		history := make([]float64, len(rows))
+		stamps := make([]int64, len(rows))
+		for i, row := range rows {
+			j := len(rows) - 1 - i
+			history[j], stamps[j] = row.RTTMs, row.SampledAt.UTC().Unix()
 		}
-		histMap[name] = append(histMap[name], r.RTTMs)
-		tsMap[name] = append(tsMap[name], r.SampledAt.UTC().Unix())
+		histories[target.Name], timestamps[target.Name] = history, stamps
 	}
-	for name, vals := range histMap {
-		ts := tsMap[name]
-		for i, j := 0, len(vals)-1; i < j; i, j = i+1, j-1 {
-			vals[i], vals[j] = vals[j], vals[i]
-			ts[i], ts[j] = ts[j], ts[i]
-		}
-		histMap[name] = vals
-		tsMap[name] = ts
-	}
-	return histMap, tsMap
+	return histories, timestamps
 }
 
-func (h *Hub) registerAgent(ac *agentConn) {
+func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
 	// Preload recent latency logs before acquiring write lock so Master restarts keep full 28-block history.
-	preHist, preTS := h.loadRecentCarrierHistory(context.Background(), ac.nodeID)
+	preHist, preTS := h.loadRecentCarrierHistory(context.Background(), node)
 
 	var replacedConn *websocket.Conn
 	h.mu.Lock()
@@ -582,22 +565,23 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 			return fmt.Errorf("计费批次 %s 入账或读取策略失败: %w", tr.BatchID, err)
 		}
 		if res != nil && len(res.NewlyBlockedUsers) > 0 {
-			// Fan out user blocks asynchronously so the reporting agent's WS reader loop never stalls.
-			blockedUsers := append([]store.User(nil), res.NewlyBlockedUsers...)
+			ledgerDB := h.store.DB()
+			blockedUsers := res.NewlyBlockedUsers
 			go func() {
 				h.agentStoreMu.RLock()
 				defer h.agentStoreMu.RUnlock()
-				if !h.isCurrentAgent(ac) {
+
+				// -------------------- 丢弃恢复前数据库的通知 --------------------
+				if h.store.DB() != ledgerDB {
 					return
 				}
 				bctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				for i := range blockedUsers {
-					bu := &blockedUsers[i]
+				for _, user := range blockedUsers {
 					h.PushUserDelta(bctx, protocol.UserDeltaBlock, protocol.UserPolicy{
-						UserID:   bu.ID,
-						Username: bu.Username,
-						UUID:     bu.UUID,
+						UserID:   user.ID,
+						Username: user.Username,
+						UUID:     user.UUID,
 						Enabled:  false,
 					}, nil)
 				}
@@ -1062,6 +1046,9 @@ func (h *Hub) SendCommand(ctx context.Context, nodeID uint, action string, paylo
 	switch action {
 	case "install_iperf3", "harden_swap":
 		timeout = 180 * time.Second
+	case "self_update":
+		// 预留下载、自检和备份后的回执时间。
+		timeout = 120 * time.Second
 	case "rollback_network", "tune_network", "tcpfit_archives":
 		timeout = 90 * time.Second
 	}
@@ -1198,6 +1185,27 @@ func (h *Hub) LiveArchitectures() map[uint]string {
 		}
 	}
 	return out
+}
+
+type AgentVersionState struct {
+	Online  bool
+	Version string
+	Arch    string
+}
+
+// LiveAgentVersions 读取版本页面需要的在线状态和构建信息。
+func (h *Hub) LiveAgentVersions() map[uint]AgentVersionState {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	versions := make(map[uint]AgentVersionState, len(h.liveStates))
+	for id, node := range h.liveStates {
+		versions[id] = AgentVersionState{
+			Online:  node.Online,
+			Version: node.LastTelemetry.AgentVersion,
+			Arch:    node.LastTelemetry.Arch,
+		}
+	}
+	return versions
 }
 
 func addLiveSpeed(total *protocol.UserLiveSpeed, sample protocol.UserLiveSpeed) {

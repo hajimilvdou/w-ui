@@ -64,6 +64,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         setBatchPlanId(ps[0].ID)
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message, 'err')
     } finally {
       setLoaded(true)

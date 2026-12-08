@@ -117,6 +117,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
       setSubExpiryInput((c.rules.sub_expiry_warn_days || [7, 3, 1]).join(','))
       setEvents(evs || [])
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message, 'err')
     } finally {
       setLoading(false)
@@ -132,6 +133,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
     try {
       setEvents((await fetchSwr<AlertEvent[]>('./api/alerts/events?limit=80')) || [])
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message, 'err')
     } finally {
       setLoadingEvents(false)

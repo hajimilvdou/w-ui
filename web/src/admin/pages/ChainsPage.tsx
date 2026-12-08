@@ -104,6 +104,7 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       setNodes(ns || [])
       setInbounds(inbs || [])
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message, 'err')
     } finally {
       setLoaded(true)

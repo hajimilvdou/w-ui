@@ -1,9 +1,12 @@
 .PHONY: all build build-web build-master build-agent build-arm64 build-all test tidy clean
 
 BINARY_DIR := bin
-VERSION ?= v2.2.1
+VERSION ?=
 BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
-LDFLAGS := -s -w -X w-ui/pkg/version.Version=$(VERSION) -X w-ui/pkg/version.BuildTime=$(BUILD_TIME)
+LDFLAGS := -s -w -X w-ui/pkg/version.BuildTime=$(BUILD_TIME)
+ifneq ($(strip $(VERSION)),)
+LDFLAGS += -X w-ui/pkg/version.Version=$(VERSION)
+endif
 GO_BUILD := CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)"
 
 all: build-all

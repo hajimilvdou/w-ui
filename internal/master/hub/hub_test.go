@@ -191,6 +191,7 @@ func TestProbeCarrierHistoryTimestampsAndHydration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = st.Close() }()
+	_ = st.SetSetting(ctx, store.SettingProbeEnabled, "true")
 
 	// Seed two ordered probe targets + a public node with historical latency rows in SQLite.
 	var targets []store.ProbeTarget

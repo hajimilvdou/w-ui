@@ -106,14 +106,30 @@ func TestW08CarrierProbePerTargetIntervalAndRevisionDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waitProbeIdle := func() {
+	waitProbeIdle := func(targets ...*carrierSchedule) {
 		deadline := time.Now().Add(3 * time.Second)
-		for r.carriersRunning.Load() && time.Now().Before(deadline) {
+		for time.Now().Before(deadline) {
+			busy := false
+			r.mu.RLock()
+			for _, sched := range r.carrierSchedules {
+				if sched.inFlight {
+					busy = true
+					break
+				}
+			}
+			for _, sched := range targets {
+				if sched != nil && sched.inFlight {
+					busy = true
+					break
+				}
+			}
+			r.mu.RUnlock()
+			if !busy {
+				return
+			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		if r.carriersRunning.Load() {
-			t.Fatal("timed out waiting for carrier probe goroutine to finish")
-		}
+		t.Fatal("timed out waiting for carrier probe goroutine to finish")
 	}
 
 	tFast := protocol.ProbeTargetSpec{TargetID: 1, Name: "Fast", HostPort: fastAddr, ProbeType: "tcping", IntervalSec: 1}
@@ -151,21 +167,21 @@ func TestW08CarrierProbePerTargetIntervalAndRevisionDrop(t *testing.T) {
 		t.Fatalf("expected latest samples for both targets retained (len=2), got %d", carrierCount)
 	}
 
-	// 4. Changing targets while a probe is in-flight must discard stale revision results.
-	// Use an unreachable/blackhole-like closed-then-busy or fast revision bump check:
+	// 4. Changing targets while a probe is in-flight must discard stale schedule results.
 	r.mu.Lock()
-	r.nextCarrierAt[tFast] = time.Time{} // make tFast due immediately
+	fastSched := r.carrierSchedules[tFast]
+	fastSched.next = time.Time{} // make tFast due immediately
 	r.mu.Unlock()
 	r.refreshCarriers(ctx)
-	// Immediately switch target list to empty (probe disabled) -> bumps carrierRevision and clears lastCarriers.
+	// Immediately switch target list to empty (probe disabled) -> drops schedule & clears lastCarriers.
 	r.applyTargets(nil)
-	waitProbeIdle()
+	waitProbeIdle(fastSched)
 
 	r.mu.RLock()
 	afterClear := len(r.lastCarriers)
 	r.mu.RUnlock()
 	if afterClear != 0 {
-		t.Fatalf("stale in-flight probe must not repopulate lastCarriers after revision bump, got %d", afterClear)
+		t.Fatalf("stale in-flight probe must not repopulate lastCarriers after target removal, got %d", afterClear)
 	}
 
 	// 5. With probe disabled (empty targets), refreshCarriers does nothing.

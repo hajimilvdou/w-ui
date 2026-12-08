@@ -268,12 +268,15 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 				deps.SubIPCert.Reevaluate(ctx)
 			}
 		}
-		// If AdminPath changed, re-issue the HttpOnly JWT cookie scoped to the new path so redirect stays seamless!
+		// -------------------- 迁移管理端 Cookie --------------------
 		if adminPath != "" && adminPath != oldAdminPath {
-			if claims, ok := ctx.Value(adminCtxKey{}).(*AuthClaims); ok && claims != nil {
-				if tok, err := auth.IssueToken(claims.SubjectID, claims.Username, "admin", 7*24*time.Hour); err == nil {
+			claims := currentAdminClaims(r)
+			cookie, err := r.Cookie(AdminCookieName)
+			if claims != nil && claims.ExpiresAt != nil && err == nil {
+				remaining := int(time.Until(claims.ExpiresAt.Time) / time.Second)
+				if remaining > 0 {
 					auth.ClearSessionCookie(w, r, AdminCookieName, oldAdminPath)
-					auth.SetSessionCookie(w, r, AdminCookieName, tok, adminPath, 7*86400)
+					auth.SetSessionCookie(w, r, AdminCookieName, cookie.Value, adminPath, remaining)
 				}
 			}
 		}

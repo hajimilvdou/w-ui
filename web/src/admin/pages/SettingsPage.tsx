@@ -1540,7 +1540,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           {updatingMaster ? '拉取并校验中...' : '一键在线拉取并热更新主控'}
                         </button>
                       )}
-                      {(remoteRelease.agent_download_url || remoteRelease.agent_assets) && (sysVer?.agents || []).some((ag: any) => !ag.is_standalone && ag.online) && (
+                      {(remoteRelease.agent_download_url || Object.keys(remoteRelease.agent_assets ?? {}).length > 0) &&
+                        (sysVer?.agents || []).some((ag: any) => !ag.is_standalone && ag.online) && (
                         <button
                           type="button"
                           disabled={updatingAgents}

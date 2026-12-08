@@ -235,6 +235,7 @@ export const DroolModePage: React.FC<{
         return onlineProxy?.id || anyProxy?.id || online?.id || list[0]?.id || 0
       })
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       if (mountedRef.current) {
         notify(err.message || '加载节点信息失败', 'err')
       }

@@ -78,6 +78,7 @@ export const SecurityAuditPanel: React.FC<SecurityAuditPanelProps> = ({
       setLogs(res?.items || [])
       setTotal(res?.total || 0)
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message || '加载审计日志失败', 'err')
     } finally {
       setLoadingLogs(false)

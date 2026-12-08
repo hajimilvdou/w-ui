@@ -62,6 +62,20 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
 	var updateOpMu sync.Mutex
+	restartPending := false // 由 updateOpMu 保护。
+
+	beginUpdate := func(w http.ResponseWriter) bool {
+		if !updateOpMu.TryLock() {
+			writeErr(w, http.StatusConflict, "已有升级或回滚任务正在进行中")
+			return false
+		}
+		if restartPending {
+			updateOpMu.Unlock()
+			writeErr(w, http.StatusConflict, "Master 正在重启，请稍后再试")
+			return false
+		}
+		return true
+	}
 
 	// ---- Plan Node & Chain Catalog (for 6-section Plan Editor) ----
 	pr.Get("/api/plans/catalog", func(w http.ResponseWriter, r *http.Request) {
@@ -152,28 +166,33 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		_, bakErr := os.Stat(execPath + ".bak")
 
-		var nodes []store.Node
 		const defaultUpdateRepo = "hajimilvdou/w-ui"
-		_ = st.ReadDB().WithContext(ctx).Order("id asc").Find(&nodes).Error
-		liveMap, _ := h.LiveSummarySnapshot(false)
+		var nodes []struct {
+			ID           uint
+			Name         string
+			Arch         string
+			IsStandalone bool
+		}
+		if err := st.ReadDB().WithContext(ctx).Model(&store.Node{}).
+			Select("id", "name", "arch", "is_standalone").Order("id asc").Find(&nodes).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取节点版本信息失败")
+			return
+		}
+
+		live := h.LiveAgentVersions()
 		agents := make([]map[string]any, 0, len(nodes))
-		for _, n := range nodes {
-			stLive := liveMap[n.ID]
-			online := stLive != nil && stLive.Online
-			ver := ""
-			arch := strings.TrimSpace(n.Arch)
-			if stLive != nil {
-				ver = stLive.LastTelemetry.AgentVersion
-				if strings.TrimSpace(stLive.LastTelemetry.Arch) != "" {
-					arch = strings.TrimSpace(stLive.LastTelemetry.Arch)
-				}
+		for _, node := range nodes {
+			state := live[node.ID]
+			arch := strings.TrimSpace(state.Arch)
+			if arch == "" {
+				arch = strings.TrimSpace(node.Arch)
 			}
 			agents = append(agents, map[string]any{
-				"id":            n.ID,
-				"name":          n.Name,
-				"online":        online,
-				"is_standalone": n.IsStandalone,
-				"agent_version": ver,
+				"id":            node.ID,
+				"name":          node.Name,
+				"online":        state.Online,
+				"is_standalone": node.IsStandalone,
+				"agent_version": state.Version,
 				"arch":          arch,
 			})
 		}
@@ -229,13 +248,12 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Post("/api/system/update/apply", func(w http.ResponseWriter, r *http.Request) {
-		if !updateOpMu.TryLock() {
-			writeErr(w, http.StatusConflict, "已有升级或回滚任务正在进行中，请稍候")
+		if !beginUpdate(w) {
 			return
 		}
 		defer updateOpMu.Unlock()
 
-		execPath, err := resolveExecutablePath()
+		execPath, err := resolveExecutablePathFn()
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "定位主程序路径失败: "+err.Error())
 			return
@@ -257,7 +275,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				}
 			}()
 			expectedSHA = strings.TrimSpace(r.FormValue("sha256"))
-			if err := writeAndVerifyBinary(f, newPath, expectedSHA); err != nil {
+			if _, err := writeAndVerifyBinary(f, newPath, expectedSHA); err != nil {
 				_ = os.Remove(newPath)
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return
@@ -306,6 +324,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		sysenv.RestoreSELinuxContext(execPath)
+		restartPending = deps.RequestHotRestart != nil
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
@@ -325,13 +344,12 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Post("/api/system/update/rollback", func(w http.ResponseWriter, r *http.Request) {
-		if !updateOpMu.TryLock() {
-			writeErr(w, http.StatusConflict, "已有升级或回滚任务正在进行中，请稍候")
+		if !beginUpdate(w) {
 			return
 		}
 		defer updateOpMu.Unlock()
 
-		execPath, err := resolveExecutablePath()
+		execPath, err := resolveExecutablePathFn()
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "定位主程序路径失败: "+err.Error())
 			return
@@ -357,6 +375,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		sysenv.RestoreSELinuxContext(execPath)
+		restartPending = deps.RequestHotRestart != nil
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":               true,
 			"restored_version": bakVer,
@@ -374,8 +393,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Post("/api/system/update/agents", func(w http.ResponseWriter, r *http.Request) {
-		if !updateOpMu.TryLock() {
-			writeErr(w, http.StatusConflict, "已有升级任务正在进行中，请稍候")
+		if !beginUpdate(w) {
 			return
 		}
 		defer updateOpMu.Unlock()
@@ -404,15 +422,10 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			cacheDir := filepath.Join(deps.DataDir, "update-cache")
 			_ = os.MkdirAll(cacheDir, 0o750)
 			dst := filepath.Join(cacheDir, "w-ui-agent-"+tok[:8]+".staged")
-			if err := writeAndVerifyBinary(f, dst, strings.TrimSpace(r.FormValue("sha256"))); err != nil {
-				_ = os.Remove(dst)
-				writeErr(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			sum, err := fileSHA256(dst)
+			sum, err := writeAndVerifyBinary(f, dst, strings.TrimSpace(r.FormValue("sha256")))
 			if err != nil {
 				_ = os.Remove(dst)
-				writeErr(w, http.StatusInternalServerError, err.Error())
+				writeErr(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			hostedAgentBin.mu.Lock()
@@ -451,7 +464,11 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			targetIDs = req.NodeIDs
 
 			var nodes []store.Node
-			_ = st.ReadDB().WithContext(ctx).Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error
+			if err := st.ReadDB().WithContext(ctx).
+				Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error; err != nil {
+				writeErr(w, http.StatusInternalServerError, "读取待更新节点失败")
+				return
+			}
 			var liveArch map[uint]string
 			if len(req.AgentAssets) != 0 {
 				liveArch = h.LiveArchitectures()
@@ -482,10 +499,15 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 					} else if nodeArch == "aarch64" {
 						nodeArch = "arm64"
 					}
-					if matched, ok := req.AgentAssets[nodeArch]; ok && strings.TrimSpace(matched.URL) != "" {
-						nodeURL = strings.TrimSpace(matched.URL)
-						nodeSHA = strings.TrimSpace(matched.SHA256)
+					matched, ok := req.AgentAssets[nodeArch]
+					if !ok || strings.TrimSpace(matched.URL) == "" {
+						results = append(results, map[string]any{
+							"node_id": n.ID, "name": n.Name, "ok": false,
+							"error": "未匹配到该节点架构的更新包",
+						})
+						continue
 					}
+					nodeURL, nodeSHA = strings.TrimSpace(matched.URL), strings.TrimSpace(matched.SHA256)
 				}
 				if nodeURL == "" {
 					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": "未匹配到该节点架构的更新包"})
@@ -551,6 +573,8 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 	_ = hub.NewHub
 }
 
+var resolveExecutablePathFn = resolveExecutablePath
+
 func resolveExecutablePath() (string, error) {
 	p, err := os.Executable()
 	if err != nil {
@@ -609,27 +633,28 @@ func downloadAndVerifyBinary(ctx context.Context, rawURL, dstPath, expectedSHA s
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("远端返回 HTTP %d", resp.StatusCode)
 	}
-	return writeAndVerifyBinary(resp.Body, dstPath, expectedSHA)
+	_, err = writeAndVerifyBinary(resp.Body, dstPath, expectedSHA)
+	return err
 }
 
-func writeAndVerifyBinary(r io.Reader, dstPath, expectedSHA string) error {
+func writeAndVerifyBinary(r io.Reader, dstPath, expectedSHA string) (string, error) {
 	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
-		return fmt.Errorf("创建临时二进制失败: %w", err)
+		return "", fmt.Errorf("创建临时二进制失败: %w", err)
 	}
-	hasher := sha256.New()
-	if err := protocol.CopyUpdateBinary(io.MultiWriter(f, hasher), r); err != nil {
+	digest := sha256.New()
+	if err := protocol.CopyUpdateBinary(io.MultiWriter(f, digest), r); err != nil {
 		_ = f.Close()
-		return err
+		return "", err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return "", err
 	}
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if expectedSHA != "" && !strings.EqualFold(expectedSHA, actualSHA) {
-		return fmt.Errorf("SHA-256 校验失败: 期望 %s，实际 %s", expectedSHA, actualSHA)
+	actual := hex.EncodeToString(digest.Sum(nil))
+	if expectedSHA != "" && !strings.EqualFold(expectedSHA, actual) {
+		return "", fmt.Errorf("SHA-256 校验失败: 期望 %s，实际 %s", expectedSHA, actual)
 	}
-	return nil
+	return actual, nil
 }
 
 func probeMasterBinaryVersion(binPath string) (string, error) {
@@ -644,19 +669,6 @@ func probeMasterBinaryVersion(binPath string) (string, error) {
 		return "", fmt.Errorf("输出不匹配 w-ui-master (%q)", text)
 	}
 	return text, nil
-}
-
-func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func matchesReleaseBinaryAsset(name, prefix string) bool {
@@ -718,6 +730,13 @@ func checkRemoteRelease(ctx context.Context, repo, manifestURL string) (map[stri
 			masterAsset = doc.Assets["master-"+archKey]
 		}
 		agentAsset := doc.Assets["agent-"+archKey]
+		agentAssets := make(map[string]map[string]string, 2)
+		for _, arch := range []string{"amd64", "arm64"} {
+			asset := doc.Assets["agent-linux-"+arch]
+			if strings.TrimSpace(asset.URL) != "" {
+				agentAssets[arch] = map[string]string{"url": asset.URL, "sha256": asset.SHA256}
+			}
+		}
 		return map[string]any{
 			"current_version":    version.Version,
 			"latest_version":     doc.Version,
@@ -729,6 +748,7 @@ func checkRemoteRelease(ctx context.Context, repo, manifestURL string) (map[stri
 			"sha256":             masterAsset.SHA256,
 			"agent_download_url": agentAsset.URL,
 			"agent_sha256":       agentAsset.SHA256,
+			"agent_assets":       agentAssets,
 			"source":             "manifest",
 		}, nil
 	}

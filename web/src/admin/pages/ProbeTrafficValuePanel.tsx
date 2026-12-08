@@ -285,6 +285,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
       setNodes(Array.isArray(list) ? list : [])
       if (clearDrafts) setDrafts({})
     } catch (e: any) {
+      if (e?.name === 'AbortError') return
       notify(e.message || '加载服务器流量与价值列表失败', 'err')
     } finally {
       setLoadingNodes(false)

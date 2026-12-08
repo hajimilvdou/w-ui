@@ -162,6 +162,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       setCatalogNodes(cat?.nodes || [])
       setChains(cat?.chains || [])
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       notify(err.message, 'err')
     } finally {
       setLoaded(true)
