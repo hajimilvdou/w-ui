@@ -1330,6 +1330,10 @@ export const CertificatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   <pre className="rounded-xl p-3.5 text-[11px] font-mono overflow-x-auto bg-[#1b1714] text-[#f3e9df] leading-relaxed skin-dark-scroll">
                     {proxyTplKind === 'nginx' ? nginxConfigSnippet : caddyConfigSnippet}
                   </pre>
+                  <div className="rounded-xl p-3 text-[11px] m-subtle border m-border leading-relaxed">
+                    <span className="font-semibold">反代可信来源配置：</span>
+                    请在主控环境变量或启动参数中登记直连反代 IP（本机反代模板为 <code className="font-mono">WUI_TRUSTED_HTTPS_PROXIES=127.0.0.1</code>）：systemd 写入 <code className="font-mono">/etc/w-ui/master.env</code>，OpenRC 在 <code className="font-mono">/etc/conf.d/w-ui-master</code> 中 <code className="font-mono">export</code>，Docker Compose 在环境文件中设置。
+                  </div>
                   <button
                     type="button"
                     onClick={() =>

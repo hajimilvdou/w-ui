@@ -487,6 +487,13 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": "未匹配到该节点架构的更新包"})
 					continue
 				}
+				nodeSHA, err := protocol.RequireSHA256(nodeSHA)
+				if err != nil {
+					results = append(results, map[string]any{
+						"node_id": n.ID, "name": n.Name, "ok": false, "error": err.Error(),
+					})
+					continue
+				}
 				res, err := h.SendCommand(ctx, n.ID, "self_update", map[string]any{
 					"download_url": nodeURL,
 					"sha256":       nodeSHA,
@@ -552,6 +559,10 @@ func resolveExecutablePath() (string, error) {
 }
 
 func downloadAndVerifyBinary(ctx context.Context, rawURL, dstPath, expectedSHA string) error {
+	expectedSHA, err := protocol.RequireSHA256(expectedSHA)
+	if err != nil {
+		return err
+	}
 	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
 		return fmt.Errorf("下载地址必须以 http:// 或 https:// 开头")
 	}

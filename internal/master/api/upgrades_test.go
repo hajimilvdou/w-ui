@@ -201,8 +201,28 @@ func TestUpgradesU1U2U3U4U10U11(t *testing.T) {
 		t.Fatalf("expected temp-after-backup to be gone after restore, found %d", cntTemp)
 	}
 
+	// R03: Restore rotates JWT secret -> both pre-restore active session AND previously revoked session MUST return 401!
+	resOldAfterRestore, _ := doJSON(adminSrv.URL, "GET", "/api/audit-logs?limit=50", freshCookie, nil)
+	if resOldAfterRestore.StatusCode != 401 {
+		t.Fatalf("expected pre-restore admin cookie to be invalidated (401), got %d", resOldAfterRestore.StatusCode)
+	}
+	resRevokedAfterRestore, _ := doJSON(adminSrv.URL, "GET", "/api/settings", cookieB, nil)
+	if resRevokedAfterRestore.StatusCode != 401 {
+		t.Fatalf("expected previously revoked cookie to stay invalid (401) after restore, got %d", resRevokedAfterRestore.StatusCode)
+	}
+
+	// Re-login using credentials from restored DB succeeds with the newly rotated JWT secret.
+	resRelogin, rawRelogin := doJSON(adminSrv.URL, "POST", "/api/auth/login", nil, map[string]any{
+		"username": "rootadmin",
+		"password": "NewPassword456!",
+	})
+	if resRelogin.StatusCode != 200 || len(resRelogin.Cookies()) == 0 {
+		t.Fatalf("re-login after restore failed: %d %s", resRelogin.StatusCode, string(rawRelogin))
+	}
+	postRestoreCookie := resRelogin.Cookies()[0]
+
 	// U3: Verify audit logs captured key events
-	resAudit, rawAudit := doJSON(adminSrv.URL, "GET", "/api/audit-logs?limit=50", freshCookie, nil)
+	resAudit, rawAudit := doJSON(adminSrv.URL, "GET", "/api/audit-logs?limit=50", postRestoreCookie, nil)
 	if resAudit.StatusCode != 200 {
 		t.Fatalf("GET /api/audit-logs failed: %d", resAudit.StatusCode)
 	}
@@ -215,12 +235,12 @@ func TestUpgradesU1U2U3U4U10U11(t *testing.T) {
 		t.Fatalf("expected non-empty audit logs, got total=%d", auditResp.Total)
 	}
 
-	// U1: Force revoke all admin sessions -> freshCookie immediately returns 401!
-	resRev, _ := doJSON(adminSrv.URL, "POST", "/api/auth/revoke-sessions", freshCookie, nil)
+	// U1: Force revoke all admin sessions -> postRestoreCookie immediately returns 401!
+	resRev, _ := doJSON(adminSrv.URL, "POST", "/api/auth/revoke-sessions", postRestoreCookie, nil)
 	if resRev.StatusCode != 200 {
 		t.Fatalf("revoke sessions failed: %d", resRev.StatusCode)
 	}
-	resAfterRev, _ := doJSON(adminSrv.URL, "GET", "/api/settings", freshCookie, nil)
+	resAfterRev, _ := doJSON(adminSrv.URL, "GET", "/api/settings", postRestoreCookie, nil)
 	if resAfterRev.StatusCode != 401 {
 		t.Fatalf("expected 401 after revoke-sessions, got %d", resAfterRev.StatusCode)
 	}

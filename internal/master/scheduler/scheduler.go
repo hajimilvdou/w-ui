@@ -193,9 +193,10 @@ func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time) {
 }
 
 func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) {
-	// Only trigger resets once per day, tracked via a lightweight SystemSetting marker.
+	// Only trigger resets once per UTC day, tracked via a lightweight SystemSetting marker.
+	now = now.UTC()
 	today := now.Format("2006-01-02")
-	if s.store.GetSetting(ctx, "scheduler_last_reset_date", "") == today {
+	if s.store.GetSetting(ctx, store.SettingLastTrafficResetDate, "") == today {
 		return
 	}
 
@@ -204,8 +205,7 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 		return
 	}
 
-	lastDayOfMonth := time.Date(now.Year(), now.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
-	dayToday := now.Day()
+	todayAt := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 
 	type renewItem struct {
 		id      uint
@@ -225,30 +225,13 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 			toRenew = append(toRenew, renewItem{id: u.ID, nextExp: now.AddDate(0, 0, days)})
 			continue
 		}
-		if !u.Plan.MonthlyResetEnabled && u.CustomResetDay <= 0 {
-			continue
-		}
-		resetDay := u.CustomResetDay
-		if resetDay <= 0 {
-			if u.Plan.ResetMode == "bind_date" {
-				resetDay = u.CreatedAt.UTC().Day()
-			} else {
-				resetDay = u.Plan.ResetDay
-			}
-		}
-		if resetDay <= 0 {
-			resetDay = 1
-		}
-		effectiveDay := resetDay
-		if effectiveDay > lastDayOfMonth {
-			effectiveDay = lastDayOfMonth
-		}
-		if dayToday == effectiveDay && u.TrafficUsedBytes > 0 {
+		day, enabled := u.TrafficResetDay()
+		if enabled && u.TrafficUsedBytes > 0 && store.TrafficResetDate(now, day).Equal(todayAt) {
 			toResetIDs = append(toResetIDs, u.ID)
 		}
 	}
 
-	marker := map[string]string{"scheduler_last_reset_date": today}
+	marker := map[string]string{store.SettingLastTrafficResetDate: today}
 	err := s.store.UpdateWithSettings(ctx, marker, func(tx *gorm.DB) error {
 		for _, item := range toRenew {
 			exp := item.nextExp

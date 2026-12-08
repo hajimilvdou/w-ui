@@ -3,6 +3,7 @@ package skin
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -56,11 +57,10 @@ var allowedExtensions = map[string]bool{
 
 // ActiveSkin describes the currently mounted custom skin (nil => use embedded built-in probe).
 type ActiveSkin struct {
-	ID          string
-	Kind        string // zip | css
-	DirPath     string
-	resolvedDir string
-	CSSBody     []byte // Populated when Kind == "css"
+	ID      string
+	Kind    string // zip | css
+	DirPath string
+	CSSBody []byte // Populated when Kind == "css"
 }
 
 // Manager validates, extracts, activates, and serves custom user-uploaded probe skins with zero restart.
@@ -99,7 +99,11 @@ func (m *Manager) InstallZip(name string, zipData []byte) (*ActiveSkin, error) {
 	if err != nil {
 		return nil, err
 	}
-	destDir := filepath.Join(m.baseDir, "skin-"+id)
+	relDir, err := skinDirectory(id, "zip")
+	if err != nil {
+		return nil, err
+	}
+	destDir := filepath.Join(m.baseDir, relDir)
 	if err := os.MkdirAll(destDir, 0o750); err != nil {
 		return nil, err
 	}
@@ -204,7 +208,11 @@ func (m *Manager) InstallCSS(cssData []byte) (*ActiveSkin, error) {
 	if err != nil {
 		return nil, err
 	}
-	destDir := filepath.Join(m.baseDir, "css-"+id)
+	relDir, err := skinDirectory(id, "css")
+	if err != nil {
+		return nil, err
+	}
+	destDir := filepath.Join(m.baseDir, relDir)
 	if err := os.MkdirAll(destDir, 0o750); err != nil {
 		return nil, err
 	}
@@ -221,20 +229,65 @@ func (m *Manager) InstallCSS(cssData []byte) (*ActiveSkin, error) {
 	}, nil
 }
 
+func skinDirectory(id, kind string) (string, error) {
+	raw, err := hex.DecodeString(id)
+	if err != nil || len(raw) != 8 || id != hex.EncodeToString(raw) {
+		return "", ErrInvalidSkinPath
+	}
+	switch kind {
+	case "zip":
+		return "skin-" + id, nil
+	case "css":
+		return "css-" + id, nil
+	default:
+		return "", ErrInvalidSkinPath
+	}
+}
+
+// Load loads a custom skin from the current deployment's skin root directory derived strictly from id and kind.
+func (m *Manager) Load(id, kind string) (*ActiveSkin, error) {
+	dir, err := skinDirectory(id, kind)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(m.baseDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	act := &ActiveSkin{ID: id, Kind: kind, DirPath: filepath.Join(m.baseDir, dir)}
+	if kind == "css" {
+		act.CSSBody, err = root.ReadFile(filepath.Join(dir, "custom.css"))
+	} else {
+		var info os.FileInfo
+		info, err = root.Stat(filepath.Join(dir, "index.html"))
+		if err == nil && !info.Mode().IsRegular() {
+			err = ErrMissingIndexHTML
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return act, nil
+}
+
+// Remove deletes only the directory derived from id and kind strictly inside the current skin root.
+func (m *Manager) Remove(id, kind string) error {
+	dir, err := skinDirectory(id, kind)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(m.baseDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return root.RemoveAll(dir)
+}
+
 // Activate atomically swaps the live custom skin without restarting Master.
 // Passing nil immediately rolls back to the built-in Cloudflare Server Monitor probe skin.
 func (m *Manager) Activate(s *ActiveSkin) {
-	if s != nil && s.Kind == "zip" && s.DirPath != "" {
-		cp := *s
-		if absBase, err := filepath.Abs(cp.DirPath); err == nil {
-			if evalBase, eerr := filepath.EvalSymlinks(absBase); eerr == nil {
-				absBase = evalBase
-			}
-			cp.resolvedDir = absBase
-		}
-		m.active.Store(&cp)
-		return
-	}
 	m.active.Store(s)
 }
 
@@ -298,39 +351,44 @@ func (m *Manager) WrapStaticHandler(builtInHandler http.Handler) http.Handler {
 			if clean == "" || clean == "." {
 				clean = "index.html"
 			}
-			absBase := cur.resolvedDir
-			if absBase == "" {
-				var err error
-				absBase, err = filepath.Abs(cur.DirPath)
-				if err != nil {
-					http.NotFound(w, r)
-					return
-				}
-				if evalBase, eerr := filepath.EvalSymlinks(absBase); eerr == nil {
-					absBase = evalBase
-				}
-			}
-			full, err := filepath.Abs(filepath.Join(absBase, filepath.FromSlash(clean)))
+			dir, err := skinDirectory(cur.ID, cur.Kind)
 			if err != nil {
 				http.NotFound(w, r)
 				return
 			}
-			rel, rerr := filepath.Rel(absBase, full)
-			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			root, err := os.OpenRoot(m.baseDir)
+			if err != nil {
 				http.NotFound(w, r)
 				return
 			}
-			if st, statErr := os.Stat(full); statErr == nil && !st.IsDir() {
-				if evalFull, serr := filepath.EvalSymlinks(full); serr == nil {
-					if rel2, rerr2 := filepath.Rel(absBase, evalFull); rerr2 == nil && rel2 != ".." && !strings.HasPrefix(rel2, ".."+string(os.PathSeparator)) {
-						http.ServeFile(w, r, evalFull)
-						return
-					}
+			defer func() { _ = root.Close() }()
+
+			serve := func(name string) error {
+				file, err := root.Open(filepath.Join(dir, filepath.FromSlash(name)))
+				if err != nil {
+					return err
 				}
-				http.NotFound(w, r)
-				return
+				defer func() { _ = file.Close() }()
+				info, err := file.Stat()
+				if err != nil {
+					return err
+				}
+				if !info.Mode().IsRegular() {
+					return os.ErrNotExist
+				}
+				if !allowedExtensions[strings.ToLower(filepath.Ext(name))] {
+					return ErrDisallowedExtension
+				}
+				http.ServeContent(w, r, name, info.ModTime(), file)
+				return nil
 			}
-			http.ServeFile(w, r, filepath.Join(absBase, "index.html"))
+			err = serve(clean)
+			if errors.Is(err, os.ErrNotExist) && clean != "index.html" {
+				err = serve("index.html")
+			}
+			if err != nil {
+				http.NotFound(w, r)
+			}
 			return
 		}
 		builtInHandler.ServeHTTP(w, r)

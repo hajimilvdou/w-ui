@@ -129,6 +129,27 @@ func (u *User) IsBlockedAt(now time.Time) bool {
 	return false
 }
 
+// TrafficResetDay returns the user's effective monthly traffic reset day (1..31) and whether reset is enabled.
+func (u *User) TrafficResetDay() (int, bool) {
+	if u.CustomResetDay > 0 {
+		return min(31, u.CustomResetDay), true
+	}
+	if !u.Plan.MonthlyResetEnabled {
+		return 0, false
+	}
+	if u.Plan.ResetMode == "bind_date" {
+		return u.CreatedAt.UTC().Day(), true
+	}
+	return min(31, max(1, u.Plan.ResetDay)), true
+}
+
+// TrafficResetDate returns the UTC reset execution date for the given month, clamping short months to month-end.
+func TrafficResetDate(month time.Time, day int) time.Time {
+	month = month.UTC()
+	last := time.Date(month.Year(), month.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	return time.Date(month.Year(), month.Month(), min(day, last), 0, 0, 0, 0, time.UTC)
+}
+
 // Node represents a managed VPS running w-ui-agent (or local standalone agent).
 type Node struct {
 	ID                uint       `gorm:"primaryKey"`

@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -24,7 +22,7 @@ import (
 const (
 	AdminCookieName = "wui_admin_sess"
 	UserCookieName  = "wui_user_sess"
-	jwtSettingKey   = "internal_jwt_secret"
+	jwtSettingKey   = store.SettingJWTSecret
 )
 
 type AuthClaims struct {
@@ -38,8 +36,7 @@ type AuthClaims struct {
 // AuthService handles bcrypt passwords, JWT session cookies with strict Path isolation,
 // session epoch revocation, and in-memory IP brute-force / subscription rate limiting honoring NeverBanLocalIP.
 type AuthService struct {
-	store     *store.Store
-	jwtSecret atomic.Pointer[[]byte]
+	store *store.Store
 
 	mu            sync.Mutex
 	loginFailures map[string][]time.Time
@@ -60,33 +57,23 @@ func NewAuthService(st *store.Store) (*AuthService, error) {
 			return nil, err
 		}
 	}
-	svc := &AuthService{
+	return &AuthService{
 		store:         st,
 		loginFailures: make(map[string][]time.Time),
 		lockedUntil:   make(map[string]time.Time),
 		subHits:       make(map[string][]time.Time),
-	}
-	secBytes := []byte(sec)
-	svc.jwtSecret.Store(&secBytes)
-	return svc, nil
+	}, nil
 }
 
-// ReloadSecret reloads the JWT signing secret from SQLite (e.g. after a live backup restore).
-func (a *AuthService) ReloadSecret(ctx context.Context) {
+func (a *AuthService) getSecret() ([]byte, error) {
 	if a.store == nil {
-		return
+		return nil, errors.New("JWT 签名密钥未初始化")
 	}
-	if sec := strings.TrimSpace(a.store.GetSetting(ctx, jwtSettingKey, "")); sec != "" {
-		secBytes := []byte(sec)
-		a.jwtSecret.Store(&secBytes)
+	key := a.store.GetSetting(context.Background(), jwtSettingKey, "")
+	if key == "" {
+		return nil, errors.New("JWT 签名密钥未初始化")
 	}
-}
-
-func (a *AuthService) getSecret() []byte {
-	if p := a.jwtSecret.Load(); p != nil {
-		return *p
-	}
-	return nil
+	return []byte(key), nil
 }
 
 // AdminSessionEpoch returns the current monotonically increasing session epoch for admin JWT validation.
@@ -111,9 +98,15 @@ func (a *AuthService) BumpAdminSessionEpoch(ctx context.Context) (int64, error) 
 	return next, nil
 }
 
-// ClientIP extracts the real client IP address respecting trusted proxy hops.
+// ClientIP returns the verified request source IP for audit logging.
 func ClientIP(r *http.Request) string {
-	return extractClientIP(r)
+	ip, _ := gateway.RequestClientIP(r)
+	return ip
+}
+
+func (a *AuthService) limitKey(ctx context.Context, r *http.Request) (string, bool) {
+	ip, missing := gateway.RequestClientIP(r)
+	return ip, !missing && a.isExemptLocalIP(ctx, ip)
 }
 
 func HashPassword(plain string) (string, error) {
@@ -141,11 +134,18 @@ func (a *AuthService) IssueToken(id uint, username, role string, ttl time.Durati
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 		},
 	}
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(a.getSecret())
+	key, err := a.getSecret()
+	if err != nil {
+		return "", err
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
 }
 
 func (a *AuthService) ParseToken(tokenStr, expectedRole string) (*AuthClaims, error) {
-	secret := a.getSecret()
+	secret, err := a.getSecret()
+	if err != nil {
+		return nil, err
+	}
 	tok, err := jwt.ParseWithClaims(tokenStr, &AuthClaims{}, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, errors.New("unexpected signing method")
@@ -224,8 +224,8 @@ func (a *AuthService) evictExpiredLocked(now time.Time) {
 }
 
 func (a *AuthService) CheckLoginAllowed(ctx context.Context, r *http.Request) error {
-	ip := extractClientIP(r)
-	if a.isExemptLocalIP(ctx, ip) {
+	ip, exempt := a.limitKey(ctx, r)
+	if exempt {
 		return nil
 	}
 	now := time.Now()
@@ -241,8 +241,8 @@ func (a *AuthService) CheckLoginAllowed(ctx context.Context, r *http.Request) er
 }
 
 func (a *AuthService) RecordLoginFailure(ctx context.Context, r *http.Request) {
-	ip := extractClientIP(r)
-	if a.isExemptLocalIP(ctx, ip) {
+	ip, exempt := a.limitKey(ctx, r)
+	if exempt {
 		return
 	}
 	maxAttempts, _ := strconv.Atoi(a.store.GetSetting(ctx, store.SettingLoginMaxAttempts, "5"))
@@ -276,7 +276,7 @@ func (a *AuthService) RecordLoginFailure(ctx context.Context, r *http.Request) {
 }
 
 func (a *AuthService) ClearLoginFailures(r *http.Request) {
-	ip := extractClientIP(r)
+	ip := ClientIP(r)
 	a.mu.Lock()
 	delete(a.loginFailures, ip)
 	delete(a.lockedUntil, ip)
@@ -285,8 +285,8 @@ func (a *AuthService) ClearLoginFailures(r *http.Request) {
 
 // AllowSubscriptionPull enforces per-IP per-minute subscription pull rate limits.
 func (a *AuthService) AllowSubscriptionPull(ctx context.Context, r *http.Request) bool {
-	ip := extractClientIP(r)
-	if a.isExemptLocalIP(ctx, ip) {
+	ip, exempt := a.limitKey(ctx, r)
+	if exempt {
 		return true
 	}
 	limit, _ := strconv.Atoi(a.store.GetSetting(ctx, store.SettingSubRateLimitPerMin, "60"))
@@ -329,41 +329,6 @@ func isLocalOrPrivateIP(ipStr string) bool {
 	}
 	addr = addr.Unmap()
 	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
-}
-
-func extractClientIP(r *http.Request) string {
-	remote := strings.TrimSpace(r.RemoteAddr)
-	if h, _, err := net.SplitHostPort(remote); err == nil {
-		remote = h
-	}
-	remote = strings.Trim(remote, "[]")
-
-	// Only trust X-Forwarded-For when the immediate peer is a local/private reverse proxy (e.g. Nginx/Caddy).
-	// Walk from right to left so client-spoofed leftmost entries cannot bypass rate limiting or spoof 127.0.0.1.
-	if isLocalOrPrivateIP(remote) {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			var fallback string
-			for i := len(parts) - 1; i >= 0; i-- {
-				cand := strings.Trim(strings.TrimSpace(parts[i]), "[]")
-				addr, err := netip.ParseAddr(cand)
-				if err != nil {
-					continue
-				}
-				addr = addr.Unmap()
-				if fallback == "" {
-					fallback = addr.String()
-				}
-				if !addr.IsLoopback() && !addr.IsPrivate() && !addr.IsLinkLocalUnicast() {
-					return addr.String()
-				}
-			}
-			if fallback != "" {
-				return fallback
-			}
-		}
-	}
-	return remote
 }
 
 // Shared JSON response helpers.

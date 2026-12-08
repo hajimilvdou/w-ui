@@ -14,10 +14,15 @@ import (
 	"strings"
 	"time"
 
+	"w-ui/pkg/protocol"
 	"w-ui/pkg/sysenv"
 )
 
 func performAgentSelfUpdate(ctx context.Context, downloadURL, expectedSHA string) (newVer, execPath string, err error) {
+	expectedSHA, err = protocol.RequireSHA256(expectedSHA)
+	if err != nil {
+		return "", "", err
+	}
 	if !strings.HasPrefix(downloadURL, "https://") && !strings.HasPrefix(downloadURL, "http://") {
 		return "", "", fmt.Errorf("download_url must start with http:// or https://")
 	}

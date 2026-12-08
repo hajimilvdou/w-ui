@@ -17,7 +17,7 @@ import { RegionFlag } from '@shared/Flags'
 import { SleepingCatIllustration } from '@shared/CatArt'
 import { DashboardSkeleton } from '@shared/PageSkeleton'
 import { SkinMeterBar } from '@shared/StatusBlocks'
-import { fetchSwr, readSwrCache } from '@shared/swrCache'
+import { useKeyedSwr } from '@shared/useKeyedSwr'
 import { SubIPCertStatus, SubIPCertWarningModal } from '../components/SubIPCertWarningModal'
 import { DailyBarWithAvgChart, LiveSpeedAreaChart } from '../components/TrafficCharts'
 import { ToastFn } from '../types'
@@ -43,22 +43,20 @@ function analyticsURL(tab: SubTab, rng: RangeOpt): string {
 export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => void }> = ({ notify, onOpenCerts }) => {
   const [subTab, setSubTab] = useState<SubTab>('dashboard')
   const [range, setRange] = useState<RangeOpt>('month')
-  const [loading, setLoading] = useState(false)
-  const url = analyticsURL(subTab, range)
-  const [result, setResult] = useState<{ url: string; data: any } | null>(null)
-  const [failedURL, setFailedURL] = useState<string | null>(null)
-  const data = result?.url === url ? result.data : readSwrCache(url) ?? null
-  const dash = subTab === 'dashboard' ? data : null
-  const usersData = subTab === 'users' ? data : null
-  const nodesData = subTab === 'nodes' ? data : null
-  const serversData = subTab === 'servers' ? data : null
+  const onError = useCallback((err: unknown) => {
+    notify(err instanceof Error ? err.message : '加载流量统计失败', 'err')
+  }, [notify])
+  const { data, loading, failed, load } = useKeyedSwr<any>(analyticsURL(subTab, range), onError)
+  const dash = subTab === 'dashboard' ? data ?? null : null
+  const usersData = subTab === 'users' ? data ?? null : null
+  const nodesData = subTab === 'nodes' ? data ?? null : null
+  const serversData = subTab === 'servers' ? data ?? null : null
   const [onlyOnline, setOnlyOnline] = useState(false)
   const [donutMode, setDonutMode] = useState<'composition' | 'servers'>('composition')
   const [planDonutMode, setPlanDonutMode] = useState<'auto' | 'bytes' | 'users'>('auto')
   const [protoDonutMode, setProtoDonutMode] = useState<'auto' | 'bytes' | 'count'>('auto')
   const [ipCert, setIpCert] = useState<SubIPCertStatus | null>(null)
   const [ipCertModalOpen, setIpCertModalOpen] = useState(false)
-  const abortRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -102,40 +100,10 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
     }
   }, [ipCert?.status])
 
-  const load = useCallback(async (targetURL: string, silent = false) => {
-    if (silent && abortRef.current) return
-    abortRef.current?.abort()
-    const ctrl = new AbortController()
-    abortRef.current = ctrl
-    if (!silent) {
-      setLoading(true)
-      setFailedURL(null)
-    }
-    try {
-      const payload = await fetchSwr(targetURL, { signal: ctrl.signal })
-      if (abortRef.current === ctrl && mountedRef.current && !ctrl.signal.aborted) {
-        setResult({ url: targetURL, data: payload })
-        setFailedURL(null)
-      }
-    } catch (err) {
-      if (abortRef.current !== ctrl || ctrl.signal.aborted || !mountedRef.current) return
-      setFailedURL(targetURL)
-      if (!silent) {
-        notify(err instanceof Error ? err.message : '加载流量统计失败', 'err')
-      }
-    } finally {
-      if (abortRef.current === ctrl) {
-        abortRef.current = null
-        if (mountedRef.current) setLoading(false)
-      }
-    }
-  }, [notify])
-
   useEffect(() => {
-    void load(url)
     const onTick = () => {
       if (document.visibilityState === 'visible') {
-        void load(url, true)
+        void load(true)
       }
     }
     const timer = window.setInterval(onTick, 15000)
@@ -143,10 +111,8 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
     return () => {
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onTick)
-      abortRef.current?.abort()
-      abortRef.current = null
     }
-  }, [url, load])
+  }, [load])
 
   const subTabs: { id: SubTab; label: string }[] = [
     { id: 'dashboard', label: '仪表盘' },
@@ -217,7 +183,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           )}
           <button
             onClick={() => {
-              void load(url)
+              void load()
               loadIpCertStatus()
             }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full m-card text-xs font-medium hover:opacity-80 cursor-pointer"
@@ -237,7 +203,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
         notify={notify}
       />
 
-      {!data && (failedURL === url
+      {!data && (failed
         ? <div className="m-card m-muted p-4 text-xs" role="status">加载流量统计失败，请点击刷新重试。</div>
         : <DashboardSkeleton />)}
 

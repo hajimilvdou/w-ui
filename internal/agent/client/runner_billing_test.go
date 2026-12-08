@@ -3,8 +3,10 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,9 +31,10 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 	if err := os.Mkdir(tmpBlocker, 0o700); err != nil {
 		t.Fatalf("mkdir blocker: %v", err)
 	}
-	r.nicAccum.Store(4096)
-	r.nicRxAccum.Store(1024)
-	r.nicTxAccum.Store(3072)
+	r.nicBillingMu.Lock()
+	r.nicRxAccum = 1024
+	r.nicTxAccum = 3072
+	r.nicBillingMu.Unlock()
 
 	r.snapshotBillingToQueue(42)
 	if r.billingRetry == nil {
@@ -39,18 +42,24 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 	}
 	firstBatchID := r.billingRetry.BatchID
 	firstSeq := r.billingRetry.Seq
-	if r.billingRetry.NICDeltaBytes != 4096 {
-		t.Fatalf("expected NICDeltaBytes=4096 in retry slot, got %d", r.billingRetry.NICDeltaBytes)
+	if r.billingRetry.NICDeltaBytes != 4096 || r.billingRetry.NICRxDeltaBytes != 1024 || r.billingRetry.NICTxDeltaBytes != 3072 {
+		t.Fatalf("unexpected NIC values in retry slot: %+v", r.billingRetry)
 	}
 
 	// Accumulate fresh traffic while first batch is still pending retry; it must stay in counters until retry succeeds.
-	r.nicAccum.Store(2048)
+	r.nicBillingMu.Lock()
+	r.nicRxAccum = 512
+	r.nicTxAccum = 1536
+	r.nicBillingMu.Unlock()
 	r.snapshotBillingToQueue(42)
 	if r.billingRetry == nil || r.billingRetry.BatchID != firstBatchID || r.billingRetry.Seq != firstSeq {
 		t.Fatalf("expected retry slot unchanged while disk still failing")
 	}
-	if r.nicAccum.Load() != 2048 {
-		t.Fatalf("expected new counter delta preserved while retry failing, got %d", r.nicAccum.Load())
+	r.nicBillingMu.Lock()
+	gotSum := r.nicRxAccum + r.nicTxAccum
+	r.nicBillingMu.Unlock()
+	if gotSum != 2048 {
+		t.Fatalf("expected new counter delta preserved while retry failing, got %d", gotSum)
 	}
 
 	// Restore disk writability: next snapshot must persist the original batch with same BatchID/Seq AND enqueue fresh delta.
@@ -71,7 +80,7 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 	if pending[0].BatchID != firstBatchID || pending[0].Seq != firstSeq || pending[0].NICDeltaBytes != 4096 {
 		t.Fatalf("unexpected retried batch: %+v", pending[0])
 	}
-	if pending[1].NICDeltaBytes != 2048 {
+	if pending[1].NICDeltaBytes != 2048 || pending[1].NICRxDeltaBytes != 512 || pending[1].NICTxDeltaBytes != 1536 {
 		t.Fatalf("unexpected fresh batch: %+v", pending[1])
 	}
 
@@ -109,11 +118,11 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 		t.Fatalf("expected only second batch left pending, got %+v", pendingAfterOK)
 	}
 
-	// 4. billingLoop must immediately flush already-persisted pending batches even when fresh traffic delta is 0.
+	// 4. replayBilling must immediately flush already-persisted pending batches even when fresh traffic delta is 0.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sentCh := make(chan protocol.TrafficReportPayload, 4)
-	go r.billingLoop(ctx, 42, func(env *protocol.Envelope) error {
+	go r.replayBilling(ctx, func(env *protocol.Envelope) error {
 		if env.Type == protocol.MsgTrafficReport {
 			var p protocol.TrafficReportPayload
 			if err := json.Unmarshal(env.Payload, &p); err == nil {
@@ -128,6 +137,114 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 			t.Fatalf("unexpected flushed pending batch: %+v", got)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected billingLoop to flush persisted pending batch even with zero fresh traffic")
+		t.Fatal("expected replayBilling to flush persisted pending batch even with zero fresh traffic")
+	}
+}
+
+func TestOfflineBillingQueueFullConcurrentNICAndDuplicateAckNoRewrite(t *testing.T) {
+	dir := t.TempDir()
+	r, err := NewRunner(RunnerConfig{
+		DataDir:      dir,
+		MasterWSURL:  "ws://127.0.0.1:1/ws/agent",
+		TelemetrySec: 1,
+		BillingSec:   10,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	r.nodeID = 7
+
+	// 1. Concurrent NIC sampling and billing snapshot must always produce NICDeltaBytes == Rx + Tx.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			r.nicBillingMu.Lock()
+			r.nicRxAccum += 100
+			r.nicTxAccum += 250
+			r.peakSpeedBps = max(r.peakSpeedBps, int64(i*10))
+			r.nicBillingMu.Unlock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			r.snapshotBillingToQueue(7)
+		}
+	}()
+	wg.Wait()
+	r.snapshotBillingToQueue(7)
+
+	batches, err := r.snapStore.PendingTrafficBatches()
+	if err != nil {
+		t.Fatalf("PendingTrafficBatches: %v", err)
+	}
+	var sumRx, sumTx, sumTotal int64
+	for _, b := range batches {
+		if b.NICDeltaBytes != b.NICRxDeltaBytes+b.NICTxDeltaBytes {
+			t.Fatalf("inconsistent NIC totals in batch %s: total=%d rx=%d tx=%d", b.BatchID, b.NICDeltaBytes, b.NICRxDeltaBytes, b.NICTxDeltaBytes)
+		}
+		sumRx += b.NICRxDeltaBytes
+		sumTx += b.NICTxDeltaBytes
+		sumTotal += b.NICDeltaBytes
+	}
+	if sumRx != 4000 || sumTx != 10000 || sumTotal != 14000 {
+		t.Fatalf("expected rx=4000 tx=10000 total=14000, got rx=%d tx=%d total=%d", sumRx, sumTx, sumTotal)
+	}
+
+	// 2. O02: Duplicate ACK on a missing/already-acked batch must skip rewriting pending_traffic.json.
+	pendingPath := filepath.Join(dir, pendingTrafficFileName)
+	firstID := batches[0].BatchID
+	if err := r.snapStore.AckTrafficBatch(firstID); err != nil {
+		t.Fatalf("first AckTrafficBatch: %v", err)
+	}
+	oldMod := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(pendingPath, oldMod, oldMod); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	if err := r.snapStore.AckTrafficBatch(firstID); err != nil {
+		t.Fatalf("duplicate AckTrafficBatch: %v", err)
+	}
+	stAfter, err := os.Stat(pendingPath)
+	if err != nil {
+		t.Fatalf("Stat pending_traffic.json: %v", err)
+	}
+	if !stAfter.ModTime().Equal(oldMod) {
+		t.Fatalf("duplicate AckTrafficBatch rewrote pending_traffic.json: got modtime %v want %v", stAfter.ModTime(), oldMod)
+	}
+
+	// 3. R02: Queue full must return errTrafficQueueFull and preserve the oldest un-ACKed batch.
+	snap2, err := NewSnapshotStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewSnapshotStore: %v", err)
+	}
+	for i := 0; i < maxPendingBatches; i++ {
+		if err := snap2.EnqueueTrafficBatch(protocol.TrafficReportPayload{
+			NodeID:  7,
+			Seq:     int64(i + 1),
+			BatchID: "batch-" + string(rune('a'+(i%26))) + "-" + time.Duration(i).String(),
+		}); err != nil {
+			t.Fatalf("enqueue #%d failed: %v", i, err)
+		}
+	}
+	beforeFull, _ := snap2.PendingTrafficBatches()
+	oldestID := beforeFull[0].BatchID
+	err = snap2.EnqueueTrafficBatch(protocol.TrafficReportPayload{NodeID: 7, Seq: 999, BatchID: "overflow"})
+	if !errors.Is(err, errTrafficQueueFull) {
+		t.Fatalf("expected errTrafficQueueFull, got %v", err)
+	}
+	afterFull, _ := snap2.PendingTrafficBatches()
+	if len(afterFull) != maxPendingBatches || afterFull[0].BatchID != oldestID {
+		t.Fatalf("expected oldest batch %q preserved when queue full, got len=%d first=%q", oldestID, len(afterFull), afterFull[0].BatchID)
+	}
+}
+
+func TestPerformAgentSelfUpdateRequiresValidSHA256(t *testing.T) {
+	if _, _, err := performAgentSelfUpdate(context.Background(), "https://127.0.0.1:1/w-ui-agent", ""); err == nil {
+		t.Fatal("expected empty SHA-256 to be rejected before downloading")
+	}
+	if _, _, err := performAgentSelfUpdate(context.Background(), "https://127.0.0.1:1/w-ui-agent", "not-a-valid-sha"); err == nil {
+		t.Fatal("expected malformed SHA-256 to be rejected before downloading")
 	}
 }

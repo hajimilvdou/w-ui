@@ -1484,9 +1484,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <span className={`px-2 py-0.5 rounded-full text-[10px] ${remoteRelease.has_update ? 'm-rose-pill' : 'm-teal-pill'}`}>
                         {remoteRelease.has_update ? '有新版本可更新' : '已是最新'}
                       </span>
-                      {remoteRelease.sha256 && (
+                      {remoteRelease.sha256 ? (
                         <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-mono" title={`SHA-256: ${remoteRelease.sha256}`}>
                           SHA-256 已自动匹配
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill" title="缺少发布清单校验值，请从可信发布源补齐 64 位 SHA-256 后再通过下方直链更新">
+                          缺少 SHA-256 · 请从可信发布源补齐校验值
                         </span>
                       )}
                       {remoteRelease.release_url && (
@@ -1504,9 +1508,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       {remoteRelease.download_url && (
                         <button
                           type="button"
-                          disabled={updatingMaster}
+                          disabled={updatingMaster || !/^[0-9a-fA-F]{64}$/.test((remoteRelease.sha256 || '').trim())}
+                          title={/^[0-9a-fA-F]{64}$/.test((remoteRelease.sha256 || '').trim()) ? undefined : '当前发布缺少有效 SHA-256，请从可信发布源补齐校验值后使用下方直链更新'}
                           onClick={async () => {
-                            if (!(await confirm({ title: '在线热更新主控', message: `确认从 GitHub Release 拉取 ${remoteRelease.latest_version}（${remoteRelease.sha256 ? '含 SHA-256 强校验' : 'ELF 校验'}）并原地原子热更新主控？`, confirmLabel: '立即热更新' }))) return
+                            if (!(await confirm({ title: '在线热更新主控', message: `确认从 GitHub Release 拉取 ${remoteRelease.latest_version}（含 SHA-256 强校验）并原地原子热更新主控？`, confirmLabel: '立即热更新' }))) return
                             setUpdatingMaster(true)
                             try {
                               const res = await apiFetch('./api/system/update/apply', {
@@ -1596,13 +1601,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   style={{ background: 'var(--m-card)' }}
                   value={manualSha}
                   onChange={(e) => setManualSha(e.target.value)}
-                  placeholder="可选 SHA-256 校验值"
+                  placeholder="直链必填 64 位 SHA-256（本地上传可选）"
                 />
               </div>
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  disabled={updatingMaster || !manualUrl.trim()}
+                  disabled={updatingMaster || !manualUrl.trim() || !/^[0-9a-fA-F]{64}$/.test(manualSha.trim())}
                   onClick={async () => {
                     setUpdatingMaster(true)
                     try {
@@ -1680,7 +1685,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <span>集群 Agent 版本一览与批量远程热更新</span>
                 </div>
                 <div className="text-[11px] m-muted mt-0.5">
-                  通过加密 WSS 通道向所有在线远端 Agent 下发自检热更新指令（支持直链或由主控临时中转分发）。
+                  通过加密 WSS 通道向所有在线远端 Agent 下发自检热更新指令（直链更新需提供 64 位 SHA-256，或直接上传由主控自动计算校验值分发）。
                 </div>
               </div>
             </div>
@@ -1703,14 +1708,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
             <div className="flex flex-wrap items-center gap-2.5">
               <input
-                className="m-input flex-1 min-w-[240px] font-mono"
+                className="m-input flex-1 min-w-[220px] font-mono"
                 value={agentUrl}
                 onChange={(e) => setAgentUrl(e.target.value)}
                 placeholder="远端 w-ui-agent 二进制直链 URL（或直接点击右侧上传由主控分发）"
               />
+              <input
+                className="m-input w-full sm:w-64 font-mono"
+                value={agentSha}
+                onChange={(e) => setAgentSha(e.target.value)}
+                placeholder="直链必填 64 位 SHA-256"
+              />
               <button
                 type="button"
-                disabled={updatingAgents || !agentUrl.trim()}
+                disabled={updatingAgents || !agentUrl.trim() || !/^[0-9a-fA-F]{64}$/.test(agentSha.trim())}
                 onClick={async () => {
                   setUpdatingAgents(true)
                   try {

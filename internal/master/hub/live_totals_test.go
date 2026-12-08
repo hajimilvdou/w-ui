@@ -47,4 +47,16 @@ func TestLiveUserTotalsAggregation(t *testing.T) {
 	if _, exists := got[30]; exists {
 		t.Fatalf("offline-only user 30 must not appear in LiveUserTotals")
 	}
+
+	// O01: Single-user LiveUserTotal must match batch LiveUserTotals across multi-node, offline, and unreported users.
+	for _, uid := range []uint{10, 20, 30, 999} {
+		single := h.LiveUserTotal(uid)
+		expected, exists := got[uid]
+		if !exists {
+			expected = protocol.UserLiveSpeed{UserID: uid}
+		}
+		if single != expected {
+			t.Fatalf("LiveUserTotal(%d) = %+v, want %+v", uid, single, expected)
+		}
+	}
 }

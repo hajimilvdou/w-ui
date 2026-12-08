@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -593,7 +592,7 @@ func (h *Hub) getCached24hSLAMap(ctx context.Context, nodes []store.Node, now ti
 func (h *Hub) probeAccessToken(ctx context.Context, password string) string {
 	serverSalt := ""
 	if h.store != nil {
-		serverSalt = h.store.GetSetting(ctx, "internal_jwt_secret", "")
+		serverSalt = h.store.GetSetting(ctx, store.SettingJWTSecret, "")
 	}
 	mac := hmac.New(sha256.New, []byte("wui-probe-gate-v2:"+serverSalt))
 	mac.Write([]byte(password))
@@ -651,43 +650,6 @@ func (h *Hub) HandleProbeAuthStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func probeClientIP(r *http.Request) string {
-	host := strings.TrimSpace(r.RemoteAddr)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	remoteIP := net.ParseIP(host)
-	if remoteIP != nil && remoteIP.IsLoopback() {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			parts := strings.Split(xff, ",")
-			var fallback string
-			for i := len(parts) - 1; i >= 0; i-- {
-				cand := strings.TrimSpace(parts[i])
-				ip := net.ParseIP(cand)
-				if ip == nil {
-					continue
-				}
-				if fallback == "" {
-					fallback = ip.String()
-				}
-				if !ip.IsLoopback() && !ip.IsPrivate() {
-					return ip.String()
-				}
-			}
-			if fallback != "" {
-				return fallback
-			}
-		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			if ip := net.ParseIP(xri); ip != nil {
-				return ip.String()
-			}
-		}
-	}
-	return host
-}
-
 // HandleProbeAuth serves POST /api/probe/auth to verify visitor access password when probe lock is enabled.
 func (h *Hub) HandleProbeAuth(w http.ResponseWriter, r *http.Request) {
 	if !h.IsProbeEnabled(r.Context()) {
@@ -706,7 +668,7 @@ func (h *Hub) HandleProbeAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := probeClientIP(r)
+	ip, _ := gateway.RequestClientIP(r)
 	now := time.Now()
 	h.probeAuthMu.Lock()
 	if until, locked := h.probeAuthLocked[ip]; locked {

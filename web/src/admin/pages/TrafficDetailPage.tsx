@@ -1,8 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useState } from 'react'
 import { Calendar, Layers, RefreshCw } from 'lucide-react'
 import { formatBytes } from '@shared/format'
 import { DashboardSkeleton } from '@shared/PageSkeleton'
-import { fetchSwr, readSwrCache } from '@shared/swrCache'
+import { useKeyedSwr } from '@shared/useKeyedSwr'
 import { StackedBarChart } from '../components/TrafficCharts'
 import { ToastFn } from '../types'
 
@@ -26,35 +26,11 @@ function formatSharePct(part: number, total: number): string {
 export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [from, setFrom] = useState(() => isoDateOffset(-29))
   const [to, setTo] = useState(() => isoDateOffset(0))
-  const [data, setData] = useState<any>(() => readSwrCache(detailURL(isoDateOffset(-29), isoDateOffset(0))) ?? null)
-  const [loading, setLoading] = useState(false)
-  const abortRef = useRef<AbortController | null>(null)
-  const reqSeqRef = useRef(0)
-
-  const load = async (f = from, t = to) => {
-    const url = detailURL(f, t)
-    const cached = readSwrCache(url)
-    if (cached !== undefined) setData(cached)
-    abortRef.current?.abort()
-    const ctrl = new AbortController()
-    abortRef.current = ctrl
-    const seq = ++reqSeqRef.current
-    setLoading(true)
-    try {
-      const res = await fetchSwr(url, { signal: ctrl.signal })
-      if (seq === reqSeqRef.current) setData(res)
-    } catch (err: any) {
-      if (err?.name === 'AbortError') return
-      notify(err.message || '加载流量明细失败', 'err')
-    } finally {
-      if (seq === reqSeqRef.current) setLoading(false)
-    }
-  }
-
-  useEffect(() => {
-    load(from, to)
-    return () => abortRef.current?.abort()
-  }, [from, to])
+  const url = from && to && from <= to ? detailURL(from, to) : ''
+  const onError = useCallback((err: unknown) => {
+    notify(err instanceof Error ? err.message : '加载流量明细失败', 'err')
+  }, [notify])
+  const { data, loading, failed, load } = useKeyedSwr<any>(url, onError)
 
   const kpi = data?.kpi || {}
   const daily = data?.daily_stacked || []
@@ -113,8 +89,9 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
             近 30 天
           </button>
           <button
-            onClick={() => load()}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl m-cocoa"
+            onClick={() => void load()}
+            disabled={!url}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl m-cocoa disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
@@ -123,7 +100,11 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
       </div>
 
       {!data ? (
-        <DashboardSkeleton />
+        !url
+          ? <div className="m-card m-muted p-4 text-xs" role="status">请选择有效的起止日期。</div>
+          : failed
+            ? <div className="m-card m-muted p-4 text-xs" role="status">加载流量明细失败，请点击刷新重试。</div>
+            : <DashboardSkeleton />
       ) : (
       <>
       {/* 4 Layer KPI Cards */}

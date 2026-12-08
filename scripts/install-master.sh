@@ -208,16 +208,25 @@ mkdir -p "$DATA_DIR" /etc/w-ui /usr/local/bin
 verify_sha256() {
   file="$1"
   expected="$2"
-  [ -z "$expected" ] && return 0
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "$file" | awk '{print $1}')"
-    if [ "$(lower_str "$actual")" != "$(lower_str "$expected")" ]; then
-      echo "ERROR: SHA-256 mismatch! expected=${expected} actual=${actual}" >&2
-      rm -f "$file"
-      exit 1
-    fi
-    echo "SHA-256 verified OK ($(printf '%s' "$actual" | cut -c1-12)...)"
+  if [ "${#expected}" -ne 64 ]; then
+    echo "缺少有效的 SHA-256 校验值，请检查发布清单或提供 --sha256" >&2
+    return 1
   fi
+  case "$expected" in
+    *[!0-9a-fA-F]*) echo "SHA-256 格式错误" >&2; return 1 ;;
+  esac
+  if ! command -v sha256sum >/dev/null 2>&1; then
+    echo "无法校验更新包，系统缺少 sha256sum" >&2
+    return 1
+  fi
+  checksum_line="$(sha256sum "$file")" || return 1
+  actual="$(printf '%s\n' "$checksum_line" | awk '{print $1}')"
+  if [ "$(lower_str "$actual")" != "$(lower_str "$expected")" ]; then
+    echo "SHA-256 校验失败" >&2
+    return 1
+  fi
+  echo "SHA-256 verified OK ($(printf '%s' "$actual" | cut -c1-12)...)"
+  return 0
 }
 
 fetch_from_github_release() {
@@ -242,7 +251,10 @@ fetch_from_github_release() {
     fi
     rm -f "$sums_tmp"
   fi
-  verify_sha256 "${INSTALL_BIN}.new" "$SHA256_EXPECT"
+  if ! verify_sha256 "${INSTALL_BIN}.new" "$SHA256_EXPECT"; then
+    rm -f "${INSTALL_BIN}.new"
+    exit 1
+  fi
 }
 
 if [ -n "$BIN_SRC" ]; then
@@ -250,11 +262,17 @@ if [ -n "$BIN_SRC" ]; then
     http://*|https://*)
       echo "Downloading w-ui-master (${ARCH_TAG}) from ${BIN_SRC} ..."
       download_file "$BIN_SRC" "${INSTALL_BIN}.new"
-      verify_sha256 "${INSTALL_BIN}.new" "$SHA256_EXPECT"
+      if ! verify_sha256 "${INSTALL_BIN}.new" "$SHA256_EXPECT"; then
+        rm -f "${INSTALL_BIN}.new"
+        exit 1
+      fi
       ;;
     *)
       cp "$BIN_SRC" "${INSTALL_BIN}.new"
-      verify_sha256 "${INSTALL_BIN}.new" "$SHA256_EXPECT"
+      if [ -n "$SHA256_EXPECT" ] && ! verify_sha256 "${INSTALL_BIN}.new" "$SHA256_EXPECT"; then
+        rm -f "${INSTALL_BIN}.new"
+        exit 1
+      fi
       ;;
   esac
   chmod +x "${INSTALL_BIN}.new"
@@ -364,6 +382,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EnvironmentFile=-/etc/w-ui/master.env
 ExecStart=${INSTALL_BIN} --data-dir ${DATA_DIR} --listen ${LISTEN_ADDR}${EXTRA_FLAGS}
 Restart=always
 RestartSec=3

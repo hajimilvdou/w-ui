@@ -48,7 +48,9 @@ func main() {
 	standalone := flag.Bool("standalone", false, "enable single-machine all-in-one mode (Mode C: Master + local embedded Xray Agent)")
 	telemetrySec := flag.Int("telemetry-sec", 2, "standalone local agent telemetry interval in seconds")
 	billingSec := flag.Int("billing-sec", 30, "standalone local agent billing report interval in seconds")
-	trustedHTTPSProxyList := flag.String("trusted-https-proxies", "", "comma-separated direct HTTPS reverse proxy peer IPs")
+	trustedHTTPSProxyList := flag.String("trusted-https-proxies",
+		os.Getenv("WUI_TRUSTED_HTTPS_PROXIES"),
+		"comma-separated direct HTTPS reverse proxy peer IPs")
 	setProbe := flag.String("set-probe", "", "one-shot: set optional public probe module 'on' or 'off' in SQLite and exit")
 	purgeProbe := flag.Bool("purge-probe", false, "one-shot: disable probe module and purge all probe latency/metrics history & custom skins, then exit")
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -91,20 +93,29 @@ func main() {
 	}
 	defer closeDBOnce()
 
+	skinMgr, err := skin.NewManager(filepath.Join(*dataDir, "probe-skins"))
+	if err != nil {
+		log.Fatalf("failed to initialize probe skin manager: %v", err)
+	}
+
 	if *purgeProbe {
 		var skins []store.ProbeSkin
 		_ = st.DB().WithContext(ctx).Find(&skins).Error
+		removedSkins := 0
 		for _, sk := range skins {
-			if strings.TrimSpace(sk.DirPath) != "" {
-				_ = os.RemoveAll(sk.DirPath)
+			if err := skinMgr.Remove(sk.ID, sk.Kind); err != nil {
+				log.Printf("[probe-purge] skip deleting skin record %s: %v", sk.ID, err)
+				continue
+			}
+			if err := st.DB().WithContext(ctx).Delete(&store.ProbeSkin{}, "id = ?", sk.ID).Error; err == nil {
+				removedSkins++
 			}
 		}
-		_ = st.DB().WithContext(ctx).Where("1=1").Delete(&store.ProbeSkin{}).Error
 		latRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeLatencyLog{})
 		metRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeMetricsHistory{})
 		_ = st.SetSetting(ctx, store.SettingActiveProbeSkin, "")
 		_ = st.SetSetting(ctx, store.SettingProbeEnabled, "false")
-		fmt.Printf("Probe module disabled and purged (latency_rows=%d, metrics_rows=%d, skins=%d)\n", latRes.RowsAffected, metRes.RowsAffected, len(skins))
+		fmt.Printf("Probe module disabled and purged (latency_rows=%d, metrics_rows=%d, skins=%d/%d)\n", latRes.RowsAffected, metRes.RowsAffected, removedSkins, len(skins))
 		return
 	}
 	if mode := strings.ToLower(strings.TrimSpace(*setProbe)); mode != "" {
@@ -125,10 +136,6 @@ func main() {
 		return
 	}
 
-	skinMgr, err := skin.NewManager(filepath.Join(*dataDir, "probe-skins"))
-	if err != nil {
-		log.Fatalf("failed to initialize probe skin manager: %v", err)
-	}
 	restoreActiveSkin(ctx, st, skinMgr)
 
 	authSvc, err := api.NewAuthService(st)
@@ -384,13 +391,10 @@ func restoreActiveSkin(ctx context.Context, st *store.Store, mgr *skin.Manager) 
 	if err := st.ReadDB().WithContext(ctx).First(&rec, "id = ?", activeID).Error; err != nil {
 		return
 	}
-	act := &skin.ActiveSkin{ID: rec.ID, Kind: rec.Kind, DirPath: rec.DirPath}
-	if rec.Kind == "css" {
-		b, err := os.ReadFile(filepath.Join(rec.DirPath, "custom.css"))
-		if err != nil {
-			return
-		}
-		act.CSSBody = b
+	act, err := mgr.Load(rec.ID, rec.Kind)
+	if err != nil {
+		log.Printf("[master] skip unavailable active probe skin %s: %v", rec.ID, err)
+		return
 	}
 	mgr.Activate(act)
 	log.Printf("[master] restored active custom probe skin: %s (%s)", rec.Name, rec.Kind)

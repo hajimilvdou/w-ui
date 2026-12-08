@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"strconv"
@@ -9,11 +10,11 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"gorm.io/gorm"
 
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
-	"w-ui/pkg/protocol"
 )
 
 type userCtxKey struct{}
@@ -119,20 +120,9 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 
 			// Aggregate live speed, active conns, and online IPs for this user across all online nodes.
-			liveMap, _ := h.LiveSummarySnapshot(false)
-			var upBps, downBps int64
-			var activeConns, onlineIPs int
-			for _, ns := range liveMap {
-				if !ns.Online {
-					continue
-				}
-				if us, ok := ns.UserSpeeds[user.ID]; ok {
-					upBps += us.UpBps
-					downBps += us.DownBps
-					activeConns += us.ActiveConns
-					onlineIPs += us.OnlineIPs
-				}
-			}
+			live := h.LiveUserTotal(user.ID)
+			upBps, downBps := live.UpBps, live.DownBps
+			activeConns, onlineIPs := live.ActiveConns, live.OnlineIPs
 
 			var templates []store.SubTemplate
 			_ = st.ReadDB().WithContext(ctx).Where("user_visible = ?", true).Order("id asc").Find(&templates).Error
@@ -147,19 +137,19 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 
 			subURL := ResolveSubscriptionOrigin(ctx, st, httpsRT, subIPMgr, r) + "/s/" + user.SubToken
 			nodes := BuildUserNodesIR(ctx, st, &user)
-			resetDay := user.Plan.ResetDay
-			if user.CustomResetDay > 0 {
-				resetDay = user.CustomResetDay
-			}
-			if resetDay < 1 {
-				resetDay = 1
-			}
-			if resetDay > 28 {
-				resetDay = 28
-			}
-
 			now := time.Now().UTC()
-			daysUntilReset := computeDaysUntilResetDay(now, resetDay)
+			resetDay, resetEnabled := user.TrafficResetDay()
+			daysUntilReset := 0
+			if resetEnabled {
+				today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+				target := store.TrafficResetDate(now, resetDay)
+				ranToday := st.GetSetting(ctx, store.SettingLastTrafficResetDate, "") == today.Format("2006-01-02")
+				if target.Before(today) || (target.Equal(today) && ranToday) {
+					nextMonth := time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+					target = store.TrafficResetDate(nextMonth, resetDay)
+				}
+				daysUntilReset = int(target.Sub(today) / (24 * time.Hour))
+			}
 			limitBytes := user.EffectiveTrafficLimit()
 			alerts := buildUserPortalAlerts(&user, limitBytes, now)
 
@@ -172,7 +162,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				"speed_limit_kbps":      user.EffectiveSpeedLimitKbps(),
 				"max_connections":       user.Plan.MaxConnections,
 				"max_online_ips":        user.Plan.MaxOnlineIPs,
-				"monthly_reset_enabled": user.Plan.MonthlyResetEnabled,
+				"monthly_reset_enabled": resetEnabled,
 				"reset_day":             resetDay,
 				"days_until_reset":      daysUntilReset,
 				"expire_at":             user.ExpireAt,
@@ -265,14 +255,21 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			ctx := r.Context()
 			uid := ctx.Value(userCtxKey{}).(uint)
 			var user store.User
-			_ = st.ReadDB().WithContext(ctx).Select("id, username").First(&user, uid).Error
-			nextTok, err := protocol.GenerateSecureToken(16)
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "token generation failed")
+			if err := st.ReadDB().WithContext(ctx).Select("id, username").First(&user, uid).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					writeErr(w, http.StatusNotFound, "用户不存在")
+					return
+				}
+				writeErr(w, http.StatusInternalServerError, "读取用户信息失败")
 				return
 			}
-			if err := st.DB().WithContext(ctx).Model(&store.User{}).Where("id = ?", uid).Update("sub_token", nextTok).Error; err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
+			nextTok, err := st.ResetUserSubscriptionToken(ctx, uid)
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErr(w, http.StatusNotFound, "用户不存在")
+				return
+			}
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "重置订阅令牌失败")
 				return
 			}
 			st.RecordAudit(ctx, user.Username, "user", "user.reset_sub_token", user.Username, "用户自助重置订阅链接", ClientIP(r), "ok")
@@ -284,21 +281,6 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 	})
 
 	return r
-}
-
-func computeDaysUntilResetDay(now time.Time, resetDay int) int {
-	if resetDay < 1 {
-		resetDay = 1
-	}
-	if resetDay > 28 {
-		resetDay = 28
-	}
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	target := time.Date(now.Year(), now.Month(), resetDay, 0, 0, 0, 0, time.UTC)
-	if !target.After(today) {
-		target = target.AddDate(0, 1, 0)
-	}
-	return int(target.Sub(today).Hours() / 24)
 }
 
 func buildUserPortalAlerts(u *store.User, limitBytes int64, now time.Time) []map[string]any {

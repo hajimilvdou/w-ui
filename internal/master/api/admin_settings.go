@@ -141,10 +141,10 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusNotFound, "skin not found")
 			return
 		}
-		act := &skin.ActiveSkin{ID: rec.ID, Kind: rec.Kind, DirPath: rec.DirPath}
-		if rec.Kind == "css" {
-			b, _ := os.ReadFile(filepath.Join(rec.DirPath, "custom.css"))
-			act.CSSBody = b
+		act, err := deps.Skins.Load(rec.ID, rec.Kind)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "当前数据目录中找不到可用的皮肤文件")
+			return
 		}
 		deps.Skins.Activate(act)
 		_ = st.DB().Model(&store.ProbeSkin{}).Where("1=1").Update("active", false).Error
@@ -162,11 +162,14 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		id := chi.URLParam(r, "id")
 		var rec store.ProbeSkin
 		if err := st.ReadDB().WithContext(r.Context()).First(&rec, "id = ?", id).Error; err == nil {
+			if err := deps.Skins.Remove(rec.ID, rec.Kind); err != nil {
+				writeErr(w, http.StatusInternalServerError, "清理皮肤文件失败: "+err.Error())
+				return
+			}
 			if rec.Active {
 				deps.Skins.Activate(nil)
 				_ = st.SetSetting(r.Context(), store.SettingActiveProbeSkin, "")
 			}
-			_ = os.RemoveAll(rec.DirPath)
 			_ = st.DB().Delete(&store.ProbeSkin{}, "id = ?", id).Error
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -303,15 +306,21 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		ctx := r.Context()
 		var skins []store.ProbeSkin
 		_ = st.ReadDB().WithContext(ctx).Find(&skins).Error
-		for _, sk := range skins {
-			if strings.TrimSpace(sk.DirPath) != "" {
-				_ = os.RemoveAll(sk.DirPath)
-			}
-		}
 		if deps.Skins != nil {
 			deps.Skins.Activate(nil)
 		}
-		_ = st.DB().WithContext(ctx).Where("1=1").Delete(&store.ProbeSkin{}).Error
+		removedSkins := 0
+		for _, sk := range skins {
+			if deps.Skins != nil {
+				if err := deps.Skins.Remove(sk.ID, sk.Kind); err != nil {
+					log.Printf("[probe.purge] skip deleting skin record %s: %v", sk.ID, err)
+					continue
+				}
+			}
+			if err := st.DB().WithContext(ctx).Delete(&store.ProbeSkin{}, "id = ?", sk.ID).Error; err == nil {
+				removedSkins++
+			}
+		}
 		latRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeLatencyLog{})
 		metRes := st.DB().WithContext(ctx).Where("1=1").Delete(&store.NodeMetricsHistory{})
 		_ = st.SetSettings(ctx, map[string]string{
@@ -334,13 +343,13 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			go h.BroadcastConfigSync(context.Background())
 		}
 
-		auditAdmin(r, st, "probe.purge", "probe_module", fmt.Sprintf("已关闭探针并清理延迟记录 %d 条、趋势记录 %d 条、自定义皮肤 %d 套", latRes.RowsAffected, metRes.RowsAffected, len(skins)))
+		auditAdmin(r, st, "probe.purge", "probe_module", fmt.Sprintf("已关闭探针并清理延迟记录 %d 条、趋势记录 %d 条、自定义皮肤 %d 套", latRes.RowsAffected, metRes.RowsAffected, removedSkins))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":              true,
 			"probe_enabled":   false,
 			"deleted_latency": latRes.RowsAffected,
 			"deleted_metrics": metRes.RowsAffected,
-			"deleted_skins":   len(skins),
+			"deleted_skins":   removedSkins,
 		})
 	})
 
@@ -402,7 +411,11 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 
 		actor := currentAdminName(r)
 		clientIP := ClientIP(r)
-		preBackupPath, err := st.RestoreFromFile(r.Context(), uploadPath, backupDir)
+		var pause func() func()
+		if h != nil {
+			pause = h.PauseAgentsForRestore
+		}
+		preBackupPath, err := st.RestoreFromFileWithCutover(r.Context(), uploadPath, backupDir, pause)
 		if err != nil {
 			if st.DB() == nil {
 				log.Printf("[restore] active database unavailable; backup=%q: %v", preBackupPath, err)
@@ -414,11 +427,9 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		// Reload JWT signing secret, TLS custom certs, Sub-IP cert, active probe skin, and Gateway/Probe caches.
+		// Reload TLS custom certs, Sub-IP cert, active probe skin, and Gateway/Probe caches.
+		// JWT secret was rotated atomically in the restored candidate DB, invalidating pre-restore Web sessions.
 		ctx := r.Context()
-		if auth != nil {
-			auth.ReloadSecret(ctx)
-		}
 		probeEnabled := st.IsProbeEnabled(ctx)
 		if deps.Gateway != nil {
 			deps.Gateway.UpdateConfig(&gateway.DomainConfig{
@@ -441,11 +452,10 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			if activeSkinID != "" {
 				var rec store.ProbeSkin
 				if err := st.ReadDB().WithContext(ctx).First(&rec, "id = ?", activeSkinID).Error; err == nil {
-					if _, statErr := os.Stat(rec.DirPath); statErr == nil {
-						act = &skin.ActiveSkin{ID: rec.ID, Kind: rec.Kind, DirPath: rec.DirPath}
-						if rec.Kind == "css" {
-							act.CSSBody, _ = os.ReadFile(filepath.Join(rec.DirPath, "custom.css"))
-						}
+					if loaded, loadErr := deps.Skins.Load(rec.ID, rec.Kind); loadErr == nil {
+						act = loaded
+					} else {
+						log.Printf("[restore] skip unavailable active probe skin %s: %v", rec.ID, loadErr)
 					}
 				}
 			}
@@ -453,12 +463,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		if h != nil {
 			h.ClearProbeCaches()
-			if !probeEnabled {
-				h.DisconnectProbeViewers()
-			} else {
-				go h.BroadcastProbeRefresh(context.Background())
-			}
-			go h.BroadcastConfigSync(context.Background())
+			h.DisconnectProbeViewers()
 		}
 
 		st.RecordAudit(ctx, actor, "admin", "backup.restore", header.Filename, "已热恢复数据库并生成恢复前快照 "+filepath.Base(preBackupPath), clientIP, "ok")

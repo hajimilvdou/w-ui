@@ -97,6 +97,7 @@ func appendBounded[T any](s []T, max int, v T) []T {
 type Hub struct {
 	store *store.Store
 
+	agentStoreMu     sync.RWMutex
 	mu               sync.RWMutex
 	agents           map[uint]*agentConn
 	liveStates       map[uint]*NodeLiveState
@@ -152,6 +153,9 @@ func (h *Hub) ServeAgentHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
+	h.agentStoreMu.RLock()
+	defer h.agentStoreMu.RUnlock()
+
 	var req protocol.RegisterRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		http.Error(w, "invalid register payload", http.StatusBadRequest)
@@ -211,7 +215,10 @@ func (h *Hub) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
+func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
+	h.agentStoreMu.RLock()
+	defer h.agentStoreMu.RUnlock()
+
 	nodeIDStr := r.Header.Get(protocol.HeaderNodeID)
 	tsStr := r.Header.Get(protocol.HeaderTimestamp)
 	sig := r.Header.Get(protocol.HeaderSignature)
@@ -219,31 +226,40 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	nid, err := strconv.ParseUint(nodeIDStr, 10, 64)
 	if err != nil || nid == 0 {
 		w.WriteHeader(http.StatusNotFound)
-		return
+		return nil
 	}
 	nodeID := uint(nid)
 
 	var node store.Node
 	if err := h.store.ReadDB().WithContext(r.Context()).First(&node, nodeID).Error; err != nil || node.Secret == "" {
 		w.WriteHeader(http.StatusNotFound)
-		return
+		return nil
 	}
 
 	if err := protocol.VerifyHandshake(nodeID, tsStr, sig, node.Secret, time.Now().UTC()); err != nil {
 		w.WriteHeader(http.StatusNotFound)
-		return
+		return nil
 	}
 
 	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Authenticated strictly via HMAC headers
 	})
 	if err != nil {
-		return
+		return nil
 	}
 	wsConn.SetReadLimit(4 << 20) // 4 MiB ceiling for config/telemetry frames
 
 	ac := &agentConn{nodeID: nodeID, conn: wsConn}
 	h.registerAgent(ac)
+	return ac
+}
+
+func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
+	ac := h.acceptAgent(w, r)
+	if ac == nil {
+		return
+	}
+	wsConn, nodeID := ac.conn, ac.nodeID
 	defer h.unregisterAgent(ac)
 
 	sessCtx, sessCancel := context.WithCancel(r.Context())
@@ -289,7 +305,10 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		h.handleAgentFrame(sessCtx, ac, &env)
+		if err := h.handleCurrentAgentFrame(sessCtx, ac, &env); err != nil {
+			log.Printf("[hub] 节点 %d 的 Agent 会话中断: %v", ac.nodeID, err)
+			return
+		}
 	}
 }
 
@@ -389,7 +408,9 @@ func (h *Hub) registerAgent(ac *agentConn) {
 	}
 
 	now := time.Now().UTC()
-	_ = h.store.DB().Model(&store.Node{}).Where("id = ?", ac.nodeID).Update("last_seen_at", &now).Error
+	if db := h.store.DB(); db != nil {
+		_ = db.Model(&store.Node{}).Where("id = ?", ac.nodeID).Update("last_seen_at", &now).Error
+	}
 }
 
 func (h *Hub) unregisterAgent(ac *agentConn) {
@@ -449,12 +470,47 @@ func (h *Hub) DisconnectProbeViewers() {
 	}
 }
 
-func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol.Envelope) {
+func (h *Hub) handleCurrentAgentFrame(ctx context.Context, ac *agentConn, env *protocol.Envelope) error {
+	h.agentStoreMu.RLock()
+	defer h.agentStoreMu.RUnlock()
+	if !h.isCurrentAgent(ac) {
+		return errors.New("Agent 会话已更换")
+	}
+	return h.handleAgentFrame(ctx, ac, env)
+}
+
+func (h *Hub) isCurrentAgent(ac *agentConn) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.agents[ac.nodeID] == ac
+}
+
+// PauseAgentsForRestore disconnects all authenticated agent sessions and blocks new handshakes
+// or frame processing until the returned unlock function is called after DB cutover completes.
+func (h *Hub) PauseAgentsForRestore() func() {
+	h.agentStoreMu.Lock()
+	h.mu.Lock()
+	previous := h.agents
+	h.agents = make(map[uint]*agentConn)
+	clear(h.liveStates)
+	clear(h.nodeSpecSynced)
+	clear(h.lastObservedMeta)
+	clear(h.metricsBuckets)
+	h.globalSpeedBuf = nil
+	h.mu.Unlock()
+
+	for _, agent := range previous {
+		_ = agent.conn.CloseNow()
+	}
+	return h.agentStoreMu.Unlock
+}
+
+func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol.Envelope) error {
 	switch env.Type {
 	case protocol.MsgConfigAck:
 		var ack protocol.ConfigAckPayload
 		if err := json.Unmarshal(env.Payload, &ack); err != nil {
-			return
+			return nil
 		}
 		h.mu.Lock()
 		if st, exists := h.liveStates[ac.nodeID]; exists {
@@ -472,7 +528,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 	case protocol.MsgTelemetryPush:
 		var tp protocol.TelemetryPushPayload
 		if err := json.Unmarshal(env.Payload, &tp); err != nil {
-			return
+			return nil
 		}
 		tp.NodeID = ac.nodeID
 		h.recordTelemetry(ctx, tp)
@@ -480,7 +536,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 	case protocol.MsgTrafficReport:
 		var tr protocol.TrafficReportPayload
 		if err := json.Unmarshal(env.Payload, &tr); err != nil {
-			return
+			return fmt.Errorf("解码计费上报帧失败: %w", err)
 		}
 		tr.NodeID = ac.nodeID
 		res, err := h.store.IngestTrafficReport(ctx, tr, time.Now().UTC())
@@ -493,10 +549,18 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 		if reply, merr := protocol.NewEnvelope(protocol.MsgTrafficAck, env.ID, ack); merr == nil {
 			_ = ac.send(ctx, reply)
 		}
+		if err != nil {
+			return fmt.Errorf("计费批次 %s 入账或读取策略失败: %w", tr.BatchID, err)
+		}
 		if res != nil && len(res.NewlyBlockedUsers) > 0 {
 			// Fan out user blocks asynchronously so the reporting agent's WS reader loop never stalls.
 			blockedUsers := append([]store.User(nil), res.NewlyBlockedUsers...)
 			go func() {
+				h.agentStoreMu.RLock()
+				defer h.agentStoreMu.RUnlock()
+				if !h.isCurrentAgent(ac) {
+					return
+				}
 				bctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				for i := range blockedUsers {
@@ -514,7 +578,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 	case protocol.MsgCmdResult:
 		var cr protocol.CmdResultPayload
 		if err := json.Unmarshal(env.Payload, &cr); err != nil {
-			return
+			return nil
 		}
 		h.mu.Lock()
 		ch, ok := h.pendingCmds[cr.CmdID]
@@ -529,6 +593,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 			}
 		}
 	}
+	return nil
 }
 
 func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayload) {
@@ -712,6 +777,9 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 
 // PushConfigSync builds and pushes the latest ConfigSyncPayload to one connected Agent.
 func (h *Hub) PushConfigSync(ctx context.Context, nodeID uint) error {
+	h.agentStoreMu.RLock()
+	defer h.agentStoreMu.RUnlock()
+
 	h.mu.RLock()
 	ac := h.agents[nodeID]
 	h.mu.RUnlock()
@@ -1074,6 +1142,27 @@ func (h *Hub) LiveSummarySnapshot(includeGlobalSpeed bool) (map[uint]*NodeLiveSt
 	return out, gbuf
 }
 
+func addLiveSpeed(total *protocol.UserLiveSpeed, sample protocol.UserLiveSpeed) {
+	total.UpBps += sample.UpBps
+	total.DownBps += sample.DownBps
+	total.ActiveConns += sample.ActiveConns
+	total.OnlineIPs += sample.OnlineIPs
+}
+
+// LiveUserTotal aggregates live speeds, active connections, and reported online IPs
+// for a single user across all currently online nodes without cloning node maps.
+func (h *Hub) LiveUserTotal(userID uint) protocol.UserLiveSpeed {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	total := protocol.UserLiveSpeed{UserID: userID}
+	for _, node := range h.liveStates {
+		if node.Online {
+			addLiveSpeed(&total, node.UserSpeeds[userID])
+		}
+	}
+	return total
+}
+
 // LiveUserTotals aggregates per-user live speeds, active connections, and reported online IPs
 // across all currently online nodes in a single read-locked pass without copying node maps.
 func (h *Hub) LiveUserTotals() map[uint]protocol.UserLiveSpeed {
@@ -1087,10 +1176,7 @@ func (h *Hub) LiveUserTotals() map[uint]protocol.UserLiveSpeed {
 		for userID, speed := range node.UserSpeeds {
 			total := totals[userID]
 			total.UserID = userID
-			total.UpBps += speed.UpBps
-			total.DownBps += speed.DownBps
-			total.ActiveConns += speed.ActiveConns
-			total.OnlineIPs += speed.OnlineIPs
+			addLiveSpeed(&total, speed)
 			totals[userID] = total
 		}
 	}

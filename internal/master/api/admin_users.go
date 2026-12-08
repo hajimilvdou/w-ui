@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -201,22 +202,37 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "days must be > 0")
 			return
 		}
+		ctx := r.Context()
 		var u store.User
-		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "user not found")
+		err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Preload("Plan").First(&u, id).Error; err != nil {
+				return err
+			}
+			base := time.Now().UTC()
+			if u.ExpireAt != nil && u.ExpireAt.After(base) {
+				base = *u.ExpireAt
+			}
+			next := base.AddDate(0, 0, req.Days)
+			if err := tx.Model(&u).Updates(map[string]any{
+				"expire_at": &next,
+				"enabled":   true,
+			}).Error; err != nil {
+				return err
+			}
+			u.ExpireAt, u.Enabled = &next, true
+			return nil
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "用户不存在")
 			return
 		}
-		base := time.Now().UTC()
-		if u.ExpireAt != nil && u.ExpireAt.After(base) {
-			base = *u.ExpireAt
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "续期保存失败")
+			return
 		}
-		next := base.AddDate(0, 0, req.Days)
-		_ = st.DB().WithContext(r.Context()).Model(&u).Updates(map[string]any{"expire_at": &next, "enabled": true}).Error
-		u.ExpireAt = &next
-		u.Enabled = true
-		h.PushPlanScopedUserDelta(r.Context(), &u)
-		syncNodesWithStaticAuthInbounds(r.Context(), st, h)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expire_at": next})
+		h.PushPlanScopedUserDelta(ctx, &u)
+		syncNodesWithStaticAuthInbounds(ctx, st, h)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expire_at": u.ExpireAt})
 	})
 
 	pr.Post("/api/users/{id}/reset-traffic", func(w http.ResponseWriter, r *http.Request) {
@@ -232,8 +248,15 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Post("/api/users/{id}/reset-token", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		tok, _ := protocol.GenerateSecureToken(16)
-		_ = st.DB().WithContext(r.Context()).Model(&store.User{}).Where("id = ?", id).Update("sub_token", tok).Error
+		tok, err := st.ResetUserSubscriptionToken(r.Context(), id)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "用户不存在")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "重置订阅令牌失败")
+			return
+		}
 		auditAdmin(r, st, "user.reset_token", fmt.Sprintf("user#%d", id), "管理员重置订阅令牌")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sub_token": tok})
 	})

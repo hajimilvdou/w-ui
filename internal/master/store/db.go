@@ -82,6 +82,8 @@ const (
 	SettingMetricsRetentionDays  = "probe_metrics_retention_days"
 	SettingAlertConfigJSON       = "alert_config_json"
 	SettingAdminSessionEpoch     = "security_admin_session_epoch"
+	SettingJWTSecret             = "internal_jwt_secret"
+	SettingLastTrafficResetDate  = "scheduler_last_reset_date"
 )
 
 // Store wraps the pure-Go SQLite WAL database with separated writer (1 conn) and concurrent read-only pools.
@@ -353,15 +355,21 @@ func copyFileStreaming(srcPath, dstPath string, perm os.FileMode) error {
 	return dst.Close()
 }
 
-// prepareRestoreCandidate migrates the staged SQLite candidate in isolation, checkpoints WAL,
-// and loads its settings map before touching the active database handles.
+// prepareRestoreCandidate migrates the staged SQLite candidate in isolation, rotates the JWT secret
+// so all pre-restore Web/probe sessions must re-authenticate, checkpoints WAL, and loads its settings map.
 func prepareRestoreCandidate(ctx context.Context, path string) (map[string]string, error) {
 	staged, err := Open(path)
 	if err != nil {
 		return nil, err
 	}
 	var rows []SystemSetting
-	prepareErr := staged.ReadDB().WithContext(ctx).Find(&rows).Error
+	nextSecret, prepareErr := protocol.GenerateSecureToken(32)
+	if prepareErr == nil {
+		prepareErr = staged.SetSetting(ctx, SettingJWTSecret, nextSecret)
+	}
+	if prepareErr == nil {
+		prepareErr = staged.ReadDB().WithContext(ctx).Find(&rows).Error
+	}
 	if prepareErr == nil {
 		var busy, pages, flushed int
 		prepareErr = staged.DB().WithContext(ctx).
@@ -384,6 +392,14 @@ func prepareRestoreCandidate(ctx context.Context, path string) (map[string]strin
 // RestoreFromFile validates uploadedPath, stages and migrates the candidate DB in an isolated temp
 // directory on the same filesystem, snapshots the checkpointed active DB, and atomically swaps handles.
 func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir string) (string, error) {
+	return s.RestoreFromFileWithCutover(ctx, uploadedPath, backupDir, nil)
+}
+
+// RestoreFromFileWithCutover performs a live SQLite restore while invoking pause (if non-nil)
+// right before acquiring dbMu for cutover, releasing the returned resume callback after dbMu unlocks.
+func (s *Store) RestoreFromFileWithCutover(
+	ctx context.Context, uploadedPath, backupDir string, pause func() func(),
+) (string, error) {
 	if s.dbPath == ":memory:" {
 		return "", errors.New("in-memory database cannot be restored from file")
 	}
@@ -397,7 +413,7 @@ func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir str
 		backupDir = filepath.Join(filepath.Dir(s.dbPath), "backups")
 	}
 
-	// Stage, migrate, and WAL-checkpoint the candidate database before closing the active store.
+	// Stage, migrate, rotate JWT secret, and WAL-checkpoint the candidate database before closing the active store.
 	stageDir, err := os.MkdirTemp(filepath.Dir(s.dbPath), ".wui-restore-")
 	if err != nil {
 		return "", fmt.Errorf("建立恢复暂存目录: %w", err)
@@ -417,6 +433,11 @@ func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir str
 		time.Now().UTC().Format("20060102-150405"), suffix))
 	if err := os.MkdirAll(backupDir, 0o750); err != nil {
 		return "", fmt.Errorf("建立恢复前快照目录: %w", err)
+	}
+
+	if pause != nil {
+		resume := pause()
+		defer resume()
 	}
 
 	// Atomically close active DB, snapshot it, swap candidate in, and reopen handles.
@@ -477,6 +498,23 @@ func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir str
 	s.settingsLoaded = true
 	s.settingsMu.Unlock()
 	return preBackup, nil
+}
+
+// ResetUserSubscriptionToken rotates a user's subscription token and returns it only after SQLite confirms the update.
+func (s *Store) ResetUserSubscriptionToken(ctx context.Context, userID uint) (string, error) {
+	token, err := protocol.GenerateSecureToken(16)
+	if err != nil {
+		return "", err
+	}
+	res := s.DB().WithContext(ctx).Model(&User{}).Where("id = ?", userID).
+		Update("sub_token", token)
+	if res.Error != nil {
+		return "", res.Error
+	}
+	if res.RowsAffected == 0 {
+		return "", gorm.ErrRecordNotFound
+	}
+	return token, nil
 }
 
 // AllSettings returns a snapshot copy of all SystemSetting key-value pairs directly from RAM cache.

@@ -76,10 +76,10 @@ type Runner struct {
 	lastCarriers    []protocol.CarrierSample
 	lastProxyHash   string
 	hadPortHopRules bool
-	nicAccum        atomic.Int64
-	nicRxAccum      atomic.Int64
-	nicTxAccum      atomic.Int64
-	peakSpeedBps    atomic.Int64
+	nicBillingMu    sync.Mutex
+	nicRxAccum      int64
+	nicTxAccum      int64
+	peakSpeedBps    int64
 	watchLive       atomic.Bool
 	monitorOnly     atomic.Bool
 	telemetrySec    atomic.Int64
@@ -89,6 +89,7 @@ type Runner struct {
 	carriersRunning atomic.Bool
 	selfUpdating    atomic.Bool
 	urgentBillingCh chan struct{}
+	trafficReady    chan struct{}
 	billingMu       sync.Mutex
 	billingRetry    *protocol.TrafficReportPayload
 }
@@ -147,6 +148,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		fwMgr:           firewall.NewManager(),
 		processBootID:   "proc-" + uuid.NewString(),
 		urgentBillingCh: make(chan struct{}, 1),
+		trafficReady:    make(chan struct{}, 1),
 	}
 	r.monitorOnly.Store(cfg.MonitorOnly)
 	r.telemetrySec.Store(int64(cfg.TelemetrySec))
@@ -218,6 +220,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.mu.Lock()
 	r.nodeID = creds.NodeID
 	r.mu.Unlock()
+
+	billingCtx, stopBilling := context.WithCancel(ctx)
+	billingDone := make(chan struct{})
+	go func() {
+		defer close(billingDone)
+		r.billingLoop(billingCtx, creds.NodeID)
+	}()
+	defer func() {
+		stopBilling()
+		<-billingDone
+	}()
 
 	// 3. Resilient WSS reconnect loop with exponential backoff (1s -> 30s max) + jitter.
 	backoff := time.Second
@@ -377,7 +390,6 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
-	defer sessCancel()
 
 	var writeM sync.Mutex
 	sendEnv := func(env *protocol.Envelope) error {
@@ -388,10 +400,17 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 		return wsjson.Write(wc, conn, env)
 	}
 
-	// Background telemetry (every TelemetrySec) + carrier probe (every 30s) + billing (every BillingSec).
-	// Initial pending queue drain happens inside billingLoop once the read loop is active to receive ACKs.
+	// Background telemetry (every TelemetrySec) + carrier probe (every 30s) + persisted billing replay.
 	go r.telemetryLoop(sessCtx, creds.NodeID, sendEnv)
-	go r.billingLoop(sessCtx, creds.NodeID, sendEnv)
+	replayDone := make(chan struct{})
+	go func() {
+		defer close(replayDone)
+		r.replayBilling(sessCtx, sendEnv)
+	}()
+	defer func() {
+		sessCancel()
+		<-replayDone
+	}()
 
 	for {
 		var env protocol.Envelope
@@ -1041,22 +1060,15 @@ func (r *Runner) telemetryLoop(ctx context.Context, nodeID uint, send func(*prot
 				ticker.Reset(time.Duration(curTelSec) * time.Second)
 			}
 			tp, rxDelta, txDelta := r.collector.SampleHardwareDetailed(nodeID, r.cfg.AgentVersion)
+			r.nicBillingMu.Lock()
 			if rxDelta > 0 {
-				r.nicRxAccum.Add(rxDelta)
+				r.nicRxAccum += rxDelta
 			}
 			if txDelta > 0 {
-				r.nicTxAccum.Add(txDelta)
+				r.nicTxAccum += txDelta
 			}
-			if nicDelta := rxDelta + txDelta; nicDelta > 0 {
-				r.nicAccum.Add(nicDelta)
-			}
-			curSpeed := tp.NetUpBps + tp.NetDownBps
-			for {
-				old := r.peakSpeedBps.Load()
-				if curSpeed <= old || r.peakSpeedBps.CompareAndSwap(old, curSpeed) {
-					break
-				}
-			}
+			r.peakSpeedBps = max(r.peakSpeedBps, tp.NetUpBps+tp.NetDownBps)
+			r.nicBillingMu.Unlock()
 
 			if !r.monitorOnly.Load() {
 				rt := r.engine.ActiveStats(true)
@@ -1118,10 +1130,11 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) {
 	}
 
 	bootID, deltas, proxyBytes, chainBytes := r.engine.SnapshotFullBilling()
-	nicBytes := r.nicAccum.Swap(0)
-	nicRxBytes := r.nicRxAccum.Swap(0)
-	nicTxBytes := r.nicTxAccum.Swap(0)
-	peak := r.peakSpeedBps.Swap(0)
+	r.nicBillingMu.Lock()
+	nicRxBytes, nicTxBytes, peak := r.nicRxAccum, r.nicTxAccum, r.peakSpeedBps
+	r.nicRxAccum, r.nicTxAccum, r.peakSpeedBps = 0, 0, 0
+	r.nicBillingMu.Unlock()
+	nicBytes := nicRxBytes + nicTxBytes
 
 	if nicBytes == 0 && proxyBytes == 0 && chainBytes == 0 && len(deltas) == 0 {
 		return
@@ -1169,7 +1182,7 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) {
 	}
 }
 
-func (r *Runner) billingLoop(ctx context.Context, nodeID uint, send func(*protocol.Envelope) error) {
+func (r *Runner) billingLoop(ctx context.Context, nodeID uint) {
 	curRepSec := r.billingSec.Load()
 	if curRepSec < 10 {
 		curRepSec = 30
@@ -1179,7 +1192,10 @@ func (r *Runner) billingLoop(ctx context.Context, nodeID uint, send func(*protoc
 
 	flush := func() {
 		r.snapshotBillingToQueue(nodeID)
-		r.flushPendingTraffic(send)
+		select {
+		case r.trafficReady <- struct{}{}:
+		default:
+		}
 	}
 	flush()
 
@@ -1200,6 +1216,18 @@ func (r *Runner) billingLoop(ctx context.Context, nodeID uint, send func(*protoc
 				ticker.Reset(time.Duration(curRepSec) * time.Second)
 			}
 			flush()
+		}
+	}
+}
+
+func (r *Runner) replayBilling(ctx context.Context, send func(*protocol.Envelope) error) {
+	r.flushPendingTraffic(send)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.trafficReady:
+			r.flushPendingTraffic(send)
 		}
 	}
 }

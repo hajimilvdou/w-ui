@@ -54,7 +54,11 @@ func GenerateSS2022Key(bits int) (string, error) {
 // BuildNodeConfig compiles the complete authoritative ConfigSyncPayload for nodeID from SQLite.
 func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protocol.ConfigSyncPayload, error) {
 	now := time.Now().UTC()
-	rdb := st.ReadDB().WithContext(ctx)
+	rawReadDB := st.ReadDB()
+	if rawReadDB == nil {
+		return nil, fmt.Errorf("load node %d: database unavailable", nodeID)
+	}
+	rdb := rawReadDB.WithContext(ctx)
 
 	var node store.Node
 	if err := rdb.First(&node, nodeID).Error; err != nil {

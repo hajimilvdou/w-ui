@@ -62,6 +62,8 @@ func (s *SnapshotStore) LoadConfig() (*protocol.ConfigSyncPayload, error) {
 	return &cfg, nil
 }
 
+var errTrafficQueueFull = errors.New("计费队列已满，等待主控确认")
+
 // EnqueueTrafficBatch appends an un-ACKed TrafficReport to the bounded offline replay queue.
 func (s *SnapshotStore) EnqueueTrafficBatch(batch protocol.TrafficReportPayload) error {
 	s.mu.Lock()
@@ -71,11 +73,10 @@ func (s *SnapshotStore) EnqueueTrafficBatch(batch protocol.TrafficReportPayload)
 	if err != nil {
 		return err
 	}
-	queue = append(queue, batch)
-	if len(queue) > maxPendingBatches {
-		queue = queue[len(queue)-maxPendingBatches:]
+	if len(queue) >= maxPendingBatches {
+		return errTrafficQueueFull
 	}
-	return s.writePendingLocked(queue)
+	return s.writePendingLocked(append(queue, batch))
 }
 
 // PendingTrafficBatches returns a copy of all un-ACKed TrafficReport batches in FIFO order.
@@ -99,6 +100,9 @@ func (s *SnapshotStore) AckTrafficBatch(batchID string) error {
 		if b.BatchID != batchID {
 			filtered = append(filtered, b)
 		}
+	}
+	if len(filtered) == len(queue) {
+		return nil
 	}
 	return s.writePendingLocked(filtered)
 }

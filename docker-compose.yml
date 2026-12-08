@@ -10,6 +10,7 @@ services:
       - wui_data:/var/lib/w-ui
     environment:
       - TZ=Asia/Shanghai
+      - WUI_TRUSTED_HTTPS_PROXIES=${WUI_TRUSTED_HTTPS_PROXIES:-}
     command:
       - --data-dir
       - /var/lib/w-ui
