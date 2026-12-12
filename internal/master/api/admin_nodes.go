@@ -42,7 +42,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			inbCounts[row.NodeID] = row.Cnt
 		}
 
-		liveMap, _ := h.LiveSummarySnapshot(false)
+		liveMap := h.LiveNodeSnapshot(false)
 		cycleTraffic := hub.QueryNodesCycleTraffic(r.Context(), st, nodes, now)
 		fxRates := hub.LoadFXRates(r.Context(), st)
 		out := make([]map[string]any, 0, len(nodes))

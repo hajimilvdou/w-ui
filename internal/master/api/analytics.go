@@ -9,13 +9,21 @@ import (
 
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
 )
+
+// --- 流量页只读取快照，统计逻辑无需依赖在线连接 ---
+type analyticsLiveSource interface {
+	LiveDashboardSnapshot([]store.Node) hub.DashboardLive
+	LiveNodeSnapshot(bool) map[uint]*hub.NodeLiveState
+	LiveUserTotals() map[uint]protocol.UserLiveSpeed
+}
 
 // AnalyticsHandler aggregates SQLite daily ledgers and live Hub ring buffers for
 // the complete 4-tab 流量信息 views and 3-layer 流量明细 reconciliation view.
 type AnalyticsHandler struct {
 	store *store.Store
-	hub   *hub.Hub
+	hub   analyticsLiveSource
 }
 
 func NewAnalyticsHandler(st *store.Store, h *hub.Hub) *AnalyticsHandler {
@@ -60,25 +68,9 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	_ = rdb.Preload("Plan").Order("id asc").Find(&users).Error
 	_ = rdb.Select("id, node_id, name, protocol").Order("id asc").Find(&inbounds).Error
 
-	liveMap, globalSpeedBuf := a.hub.LiveSummarySnapshot(true)
-
-	// Live speed & online counts.
-	var totalUpBps, totalDownBps, peakSpeedBps int64
-	var onlineServers, totalConns, onlineUsers int
-	onlineIPSet := 0
-	for _, n := range nodes {
-		if st, ok := liveMap[n.ID]; ok && st.Online {
-			onlineServers++
-			totalUpBps += st.LastTelemetry.NetUpBps
-			totalDownBps += st.LastTelemetry.NetDownBps
-			totalConns += st.LastTelemetry.ActiveConns
-			onlineUsers += st.LastTelemetry.OnlineUsers
-			for _, us := range st.UserSpeeds {
-				onlineIPSet += us.OnlineIPs
-			}
-		}
-	}
-	for _, pt := range globalSpeedBuf {
+	live := a.hub.LiveDashboardSnapshot(nodes)
+	var peakSpeedBps int64
+	for _, pt := range live.SpeedHistory {
 		if sp := pt.UpBps + pt.DownBps; sp > peakSpeedBps {
 			peakSpeedBps = sp
 		}
@@ -363,12 +355,8 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 				})
 			}
 		}
-		var downBps int64
-		online := false
-		if st, ok := liveMap[n.ID]; ok && st.Online {
-			online = true
-			downBps = st.LastTelemetry.NetDownBps
-		} else {
+		downBps, online := live.OnlineDownBps[n.ID]
+		if !online {
 			alerts = append(alerts, map[string]any{
 				"severity": "high",
 				"kind":     "server_offline",
@@ -416,13 +404,13 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 			"period_node_bytes":  periodNodeBytes,
 			"deleted_user_bytes": deletedUserTotal,
 			"counted_servers":    len(nodes),
-			"live_up_bps":        totalUpBps,
-			"live_down_bps":      totalDownBps,
+			"live_up_bps":        live.UpBps,
+			"live_down_bps":      live.DownBps,
 			"peak_speed_bps":     peakSpeedBps,
-			"online_users":       onlineUsers,
-			"active_conns":       totalConns,
-			"online_ips":         onlineIPSet,
-			"online_servers":     onlineServers,
+			"online_users":       live.OnlineUsers,
+			"active_conns":       live.ActiveConns,
+			"online_ips":         live.OnlineIPs,
+			"online_servers":     len(live.OnlineDownBps),
 			"total_servers":      len(nodes),
 			"limited_quota_pct":  limitedQuotaPct,
 			"over_limit_users":   overLimitUsers,
@@ -430,7 +418,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 			"total_users":        len(users),
 		},
 		"daily_30d":         dailySeries,
-		"live_speed_series": globalSpeedBuf,
+		"live_speed_series": live.SpeedHistory,
 		"top_users":         topUsers,
 		"top_nodes":         topNodes,
 		"server_dest":       serverDest,
@@ -696,7 +684,7 @@ func (a *AnalyticsHandler) HandleServersAnalytics(w http.ResponseWriter, r *http
 	cycleTraffic := hub.QueryNodesCycleTraffic(ctx, a.store, nodes, now)
 	fxRates := hub.LoadFXRates(ctx, a.store)
 
-	liveMap, _ := a.hub.LiveSummarySnapshot(false)
+	liveMap := a.hub.LiveNodeSnapshot(true)
 	var onlineCount, totalConns, tightCount int
 	var totalUp, totalDown, totalUsed int64
 	var thisMonthDueCNY, nextMonthDueCNY float64

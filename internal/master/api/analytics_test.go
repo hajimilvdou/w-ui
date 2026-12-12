@@ -11,6 +11,78 @@ import (
 	"w-ui/internal/master/store"
 )
 
+type chartTestSource struct {
+	*hub.Hub
+	nodeID uint
+	point  hub.LiveSpeedPoint
+}
+
+func (s chartTestSource) LiveDashboardSnapshot(nodes []store.Node) hub.DashboardLive {
+	return hub.DashboardLive{
+		OnlineDownBps: map[uint]int64{s.nodeID: s.point.DownBps},
+		SpeedHistory:  []hub.LiveSpeedPoint{s.point},
+		UpBps:         s.point.UpBps, DownBps: s.point.DownBps, OnlineUsers: 2, ActiveConns: 3, OnlineIPs: 4,
+	}
+}
+
+func (s chartTestSource) LiveNodeSnapshot(includeSpeedHistory bool) map[uint]*hub.NodeLiveState {
+	st := &hub.NodeLiveState{Online: true}
+	if includeSpeedHistory {
+		st.SpeedHistory = []hub.LiveSpeedPoint{s.point}
+	}
+	return map[uint]*hub.NodeLiveState{s.nodeID: st}
+}
+
+func TestAnalyticsLiveCharts(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	node := store.Node{Name: "chart"}
+	if err := st.DB().Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	point := hub.LiveSpeedPoint{Timestamp: 100, UpBps: 20, DownBps: 30}
+	ah := &AnalyticsHandler{store: st, hub: chartTestSource{Hub: hub.NewHub(st), nodeID: node.ID, point: point}}
+	read := func(path string, handle http.HandlerFunc, result any) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handle(rec, httptest.NewRequest(http.MethodGet, "/api/analytics/"+path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s 状态码 %d", path, rec.Code)
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var dashboard struct {
+		KPI    map[string]float64   `json:"kpi"`
+		Series []hub.LiveSpeedPoint `json:"live_speed_series"`
+	}
+	read("dashboard", ah.HandleDashboard, &dashboard)
+	for key, want := range map[string]float64{
+		"online_users": 2, "active_conns": 3, "online_ips": 4, "online_servers": 1,
+		"live_up_bps": 20, "live_down_bps": 30, "peak_speed_bps": 50,
+	} {
+		if dashboard.KPI[key] != want {
+			t.Fatalf("%s = %v，预期 %v", key, dashboard.KPI[key], want)
+		}
+	}
+	if len(dashboard.Series) != 1 || dashboard.Series[0] != point {
+		t.Fatal("仪表盘没有返回全局速率曲线")
+	}
+	var servers struct {
+		Servers []struct {
+			History []hub.LiveSpeedPoint `json:"speed_history"`
+		} `json:"servers"`
+	}
+	read("servers", ah.HandleServersAnalytics, &servers)
+	if len(servers.Servers) != 1 || len(servers.Servers[0].History) != 1 || servers.Servers[0].History[0] != point {
+		t.Fatal("服务器卡片没有返回节点速率曲线")
+	}
+}
+
 func TestAnalyticsThreeLayerReconciliationAndWindowIsolation(t *testing.T) {
 	st, err := store.Open(":memory:")
 	if err != nil {

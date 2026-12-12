@@ -471,11 +471,15 @@ func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
 		}
 	}
 	// --- 保留历史曲线，避免把上条连接的流量和用户数当作新数据 ---
+	wasOnline := st.Online
 	st.LastTelemetry = protocol.TelemetryPushPayload{NodeID: ac.nodeID}
 	st.UserSpeeds = nil
 	st.Online = true
 	st.OfflineSince = nil
 	st.LastUpdated = time.Now().UTC()
+	if wasOnline {
+		h.updateGlobalSpeedLocked(st.LastUpdated.Unix())
+	}
 	h.mu.Unlock()
 
 	// Close replaced WebSocket connection OUTSIDE h.mu to prevent blocking all Hub operations.
@@ -498,7 +502,12 @@ func (h *Hub) detachAgentLocked(ac *agentConn, now time.Time) bool {
 	if state := h.liveStates[ac.nodeID]; state != nil {
 		state.Online = false
 		state.OfflineSince = &now
-		state.UserSpeeds = make(map[uint]protocol.UserLiveSpeed)
+		state.UserSpeeds = nil
+		last := &state.LastTelemetry
+		last.UserSpeeds, last.Carriers = nil, nil
+		last.NetUpBps, last.NetDownBps = 0, 0
+		last.ActiveConns, last.OnlineUsers = 0, 0
+		h.updateGlobalSpeedLocked(now.Unix())
 	}
 	return true
 }
@@ -532,6 +541,9 @@ func (h *Hub) RemoveNode(nodeID uint, deleteDB func() error) error {
 		delete(h.agents, nodeID)
 		delete(h.liveStates, nodeID)
 		delete(h.metricsBuckets, nodeID)
+		if active != nil {
+			h.updateGlobalSpeedLocked(time.Now().Unix())
+		}
 		return active, nil
 	}()
 	if err != nil {
@@ -723,8 +735,15 @@ func (h *Hub) handleTrafficReport(ctx context.Context, ac *agentConn, env *proto
 
 func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.TelemetryPushPayload) {
 	probeEnabled := h.IsProbeEnabled(ctx)
-	now := time.Now().UTC()
-	nowUnix := now.Unix()
+
+	// --- 在锁外建立用户索引，发布后只读，下一帧整表替换 ---
+	var next map[uint]protocol.UserLiveSpeed
+	if len(tp.UserSpeeds) != 0 {
+		next = make(map[uint]protocol.UserLiveSpeed, len(tp.UserSpeeds))
+		for _, us := range tp.UserSpeeds {
+			next[us.UserID] = us
+		}
+	}
 
 	h.mu.Lock()
 	// --- 读取探针设置期间可能发生连接替换，提交实时数据前再次确认 ---
@@ -732,6 +751,8 @@ func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.Te
 		h.mu.Unlock()
 		return
 	}
+	now := time.Now().UTC()
+	nowUnix := now.Unix()
 	st, ok := h.liveStates[tp.NodeID]
 	if !ok {
 		st = &NodeLiveState{
@@ -771,10 +792,6 @@ func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.Te
 	pt := LiveSpeedPoint{Timestamp: nowUnix, UpBps: tp.NetUpBps, DownBps: tp.NetDownBps}
 	st.SpeedHistory = appendBounded(st.SpeedHistory, maxSpeedHistoryPoints, pt)
 
-	next := make(map[uint]protocol.UserLiveSpeed, len(tp.UserSpeeds))
-	for _, us := range tp.UserSpeeds {
-		next[us.UserID] = us
-	}
 	st.UserSpeeds = next
 
 	if probeEnabled {
@@ -802,20 +819,7 @@ func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.Te
 		}
 	}
 
-	// Recompute aggregate global speed point across all online nodes, coalescing sub-2s multi-node bursts.
-	var totalUp, totalDown int64
-	for _, s := range h.liveStates {
-		if s.Online {
-			totalUp += s.LastTelemetry.NetUpBps
-			totalDown += s.LastTelemetry.NetDownBps
-		}
-	}
-	gPt := LiveSpeedPoint{Timestamp: nowUnix, UpBps: totalUp, DownBps: totalDown}
-	if n := len(h.globalSpeedBuf); n > 0 && nowUnix-h.globalSpeedBuf[n-1].Timestamp < 2 {
-		h.globalSpeedBuf[n-1] = gPt
-	} else {
-		h.globalSpeedBuf = appendBounded(h.globalSpeedBuf, maxSpeedHistoryPoints, gPt)
-	}
+	h.updateGlobalSpeedLocked(nowUnix)
 	h.mu.Unlock()
 
 	// Fold 2s telemetry into 1-minute aggregated NodeMetricsHistory rows only when probe module is enabled.
@@ -1310,15 +1314,10 @@ func (h *Hub) LiveSnapshot() (map[uint]*NodeLiveState, []LiveSpeedPoint) {
 	defer h.mu.RUnlock()
 	out := make(map[uint]*NodeLiveState, len(h.liveStates))
 	for id, st := range h.liveStates {
-		cp := *st
-		if st.OfflineSince != nil {
-			t := *st.OfflineSince
-			cp.OfflineSince = &t
-		}
-		cp.SpeedHistory = append([]LiveSpeedPoint(nil), st.SpeedHistory...)
-		cp.UserSpeeds = make(map[uint]protocol.UserLiveSpeed, len(st.UserSpeeds))
-		for uid, us := range st.UserSpeeds {
-			cp.UserSpeeds[uid] = us
+		cp := st.summary(true)
+		cp.SpeedHistory = slices.Clone(st.SpeedHistory)
+		if cp.UserSpeeds == nil {
+			cp.UserSpeeds = make(map[uint]protocol.UserLiveSpeed)
 		}
 		cp.CarrierHistory = make(map[uint][]float64, len(st.CarrierHistory))
 		for k, s := range st.CarrierHistory {
@@ -1328,7 +1327,7 @@ func (h *Hub) LiveSnapshot() (map[uint]*NodeLiveState, []LiveSpeedPoint) {
 		for k, s := range st.CarrierHistoryTS {
 			cp.CarrierHistoryTS[k] = append([]int64(nil), s...)
 		}
-		out[id] = &cp
+		out[id] = cp
 	}
 	gbuf := append([]LiveSpeedPoint(nil), h.globalSpeedBuf...)
 	return out, gbuf
@@ -1341,23 +1340,7 @@ func (h *Hub) LiveSummarySnapshot(includeGlobalSpeed bool) (map[uint]*NodeLiveSt
 	defer h.mu.RUnlock()
 	out := make(map[uint]*NodeLiveState, len(h.liveStates))
 	for id, st := range h.liveStates {
-		cp := &NodeLiveState{
-			Online:          st.Online,
-			LastTelemetry:   st.LastTelemetry,
-			LastUpdated:     st.LastUpdated,
-			LastConfigError: st.LastConfigError,
-		}
-		if st.OfflineSince != nil {
-			t := *st.OfflineSince
-			cp.OfflineSince = &t
-		}
-		if len(st.UserSpeeds) > 0 {
-			cp.UserSpeeds = make(map[uint]protocol.UserLiveSpeed, len(st.UserSpeeds))
-			for uid, us := range st.UserSpeeds {
-				cp.UserSpeeds[uid] = us
-			}
-		}
-		out[id] = cp
+		out[id] = st.summary(true)
 	}
 	var gbuf []LiveSpeedPoint
 	if includeGlobalSpeed && len(h.globalSpeedBuf) > 0 {
