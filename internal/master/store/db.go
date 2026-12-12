@@ -279,17 +279,64 @@ func (s *Store) closeLocked() error {
 	return firstErr
 }
 
-// BackupTo writes a consistent hot snapshot of the SQLite database using VACUUM INTO.
-func (s *Store) BackupTo(ctx context.Context, destPath string) error {
+// CreateTempBackup 生成已刷盘的独立快照。调用方使用后需删除返回的文件。
+func (s *Store) CreateTempBackup(ctx context.Context, dir string) (string, error) {
 	if s.dbPath == ":memory:" {
-		return errors.New("cannot backup in-memory database with VACUUM INTO")
+		return "", errors.New("cannot backup in-memory database with VACUUM INTO")
 	}
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o750); err != nil {
-		return fmt.Errorf("create backup directory: %w", err)
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	_ = os.Remove(destPath)
-	escaped := strings.ReplaceAll(destPath, "'", "''")
-	return s.DB().WithContext(ctx).Exec(fmt.Sprintf("VACUUM INTO '%s';", escaped)).Error
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("建立备份目录: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".wui-backup-*.db")
+	if err != nil {
+		return "", fmt.Errorf("建立临时备份: %w", err)
+	}
+
+	// --- 导出期间固定当前数据库，查询结束后不再阻塞热恢复 ---
+	s.dbMu.RLock()
+	if s.db == nil {
+		err = errors.New("活动数据库不可用")
+	} else {
+		err = s.db.WithContext(ctx).Exec("VACUUM INTO ?", tmp.Name()).Error
+	}
+	s.dbMu.RUnlock()
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err := errors.Join(err, tmp.Close(), ctx.Err()); err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", fmt.Errorf("生成数据库备份: %w", err)
+	}
+	return tmp.Name(), nil
+}
+
+// BackupTo 在目标目录生成快照，成功后再替换同名旧备份。
+func (s *Store) BackupTo(ctx context.Context, destPath string) error {
+	if dest, err := os.Stat(destPath); err == nil {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			active, statErr := os.Stat(s.dbPath + suffix)
+			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+				return fmt.Errorf("检查活动库文件: %w", statErr)
+			}
+			if statErr == nil && os.SameFile(active, dest) {
+				return errors.New("备份目标与活动数据库文件冲突")
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("检查备份目标: %w", err)
+	}
+	tmp, err := s.CreateTempBackup(ctx, filepath.Dir(destPath))
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, destPath); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("提交数据库备份: %w", err)
+	}
+	return nil
 }
 
 // ValidateBackupFile verifies SQLite file magic, PRAGMA integrity_check, and core W-UI tables.
@@ -340,27 +387,28 @@ func ValidateBackupFile(ctx context.Context, candidatePath string) error {
 	return nil
 }
 
-func copyFileStreaming(srcPath, dstPath string, perm os.FileMode) error {
+func copyFileStreaming(srcPath, dstPath string) error {
 	src, err := os.Open(srcPath)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = src.Close() }()
+	return writeSnapshot(src, dstPath)
+}
 
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+func writeSnapshot(src io.Reader, dstPath string) error {
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(dst, src); err != nil {
-		_ = dst.Close()
+	if _, err = io.Copy(dst, src); err == nil {
+		err = dst.Sync()
+	}
+	if err := errors.Join(err, dst.Close()); err != nil {
 		_ = os.Remove(dstPath)
 		return err
 	}
-	if err := dst.Sync(); err != nil {
-		_ = dst.Close()
-		return err
-	}
-	return dst.Close()
+	return nil
 }
 
 // prepareRestoreCandidate migrates the staged SQLite candidate in isolation, rotates the JWT secret
@@ -408,13 +456,26 @@ func (s *Store) RestoreFromFile(ctx context.Context, uploadedPath, backupDir str
 func (s *Store) RestoreFromFileWithCutover(
 	ctx context.Context, uploadedPath, backupDir string, pause func() func(),
 ) (string, error) {
+	src, err := os.Open(uploadedPath)
+	if err != nil {
+		return "", fmt.Errorf("无法读取备份文件: %w", err)
+	}
+	defer func() { _ = src.Close() }()
+	return s.RestoreFromReaderWithCutover(ctx, src, backupDir, pause)
+}
+
+// RestoreFromReaderWithCutover 直接暂存上传流，校验和迁移同一份副本。
+// 调用方负责关闭输入流，只有候选库准备成功后才暂停业务。
+func (s *Store) RestoreFromReaderWithCutover(
+	ctx context.Context, src io.Reader, backupDir string, pause func() func(),
+) (string, error) {
 	if s.dbPath == ":memory:" {
 		return "", errors.New("in-memory database cannot be restored from file")
 	}
 	s.restoreMu.Lock()
 	defer s.restoreMu.Unlock()
 
-	if err := ValidateBackupFile(ctx, uploadedPath); err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if backupDir == "" {
@@ -428,8 +489,11 @@ func (s *Store) RestoreFromFileWithCutover(
 	}
 	defer func() { _ = os.RemoveAll(stageDir) }()
 	stagedPath := filepath.Join(stageDir, "candidate.db")
-	if err := copyFileStreaming(uploadedPath, stagedPath, 0o600); err != nil {
+	if err := writeSnapshot(src, stagedPath); err != nil {
 		return "", fmt.Errorf("写入候选库: %w", err)
+	}
+	if err := ValidateBackupFile(ctx, stagedPath); err != nil {
+		return "", err
 	}
 	fresh, err := prepareRestoreCandidate(ctx, stagedPath)
 	if err != nil {
@@ -445,6 +509,9 @@ func (s *Store) RestoreFromFileWithCutover(
 
 	s.userPortalMu.Lock()
 	defer s.userPortalMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
 	if pause != nil {
 		resume := pause()
@@ -454,6 +521,9 @@ func (s *Store) RestoreFromFileWithCutover(
 	// Atomically close active DB, snapshot it, swap candidate in, and reopen handles.
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	var preBackup string
 	reopen := func(cause error) (string, error) {
 		writeDB, readDB, err := openSQLiteHandles(s.dbPath)
@@ -475,14 +545,18 @@ func (s *Store) RestoreFromFileWithCutover(
 		}
 	}
 	backupTemp := backupPath + ".tmp"
-	defer func() { _ = os.Remove(backupTemp) }()
-	if err := copyFileStreaming(s.dbPath, backupTemp, 0o600); err != nil {
+	if err := copyFileStreaming(s.dbPath, backupTemp); err != nil {
 		return reopen(fmt.Errorf("生成恢复前快照: %w", err))
 	}
 	if err := os.Rename(backupTemp, backupPath); err != nil {
+		_ = os.Remove(backupTemp)
 		return reopen(fmt.Errorf("提交恢复前快照: %w", err))
 	}
 	preBackup = backupPath
+	// --- 替换前最后一次检查取消状态，替换后必须完成重开或回滚 ---
+	if err := ctx.Err(); err != nil {
+		return reopen(err)
+	}
 	if err := os.Rename(stagedPath, s.dbPath); err != nil {
 		return reopen(fmt.Errorf("替换数据库文件: %w", err))
 	}
@@ -490,7 +564,7 @@ func (s *Store) RestoreFromFileWithCutover(
 	if err != nil {
 		cause := fmt.Errorf("打开候选库失败: %w", err)
 		rollbackPath := filepath.Join(stageDir, "rollback.db")
-		if copyErr := copyFileStreaming(preBackup, rollbackPath, 0o600); copyErr != nil {
+		if copyErr := copyFileStreaming(preBackup, rollbackPath); copyErr != nil {
 			return preBackup, errors.Join(cause, fmt.Errorf("准备回滚文件: %w", copyErr))
 		}
 		for _, walSuffix := range []string{"-wal", "-shm"} {
