@@ -396,35 +396,20 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	conn.SetReadLimit(4 << 20)
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 
-	sessCtx, sessCancel := context.WithCancel(ctx)
-
-	var writeM sync.Mutex
-	sendEnv := func(env *protocol.Envelope) error {
-		writeM.Lock()
-		defer writeM.Unlock()
-		wc, wcancel := context.WithTimeout(sessCtx, 10*time.Second)
-		defer wcancel()
+	session := newControlSession(ctx, func(wc context.Context, env *protocol.Envelope) error {
 		return wsjson.Write(wc, conn, env)
-	}
+	})
+	defer session.stop()
 
-	// Background telemetry (every TelemetrySec) + carrier probe (every 30s) + persisted billing replay.
-	go r.telemetryLoop(sessCtx, creds.NodeID, sendEnv)
-	replayDone := make(chan struct{})
-	go func() {
-		defer close(replayDone)
-		r.replayBilling(sessCtx, sendEnv)
-	}()
-	defer func() {
-		sessCancel()
-		<-replayDone
-	}()
-
+	session.workers.Go(func() { r.telemetryLoop(session, creds.NodeID) })
+	session.workers.Go(func() { replayBilling(session.ctx, r.snapStore, r.trafficReady, session.send) })
 	for {
 		var env protocol.Envelope
-		if err := wsjson.Read(sessCtx, conn, &env); err != nil {
-			return err
+		if err := wsjson.Read(session.ctx, conn, &env); err != nil {
+			session.cancel(err)
+			return context.Cause(session.ctx)
 		}
-		r.handleMasterFrame(sessCtx, &env, sendEnv)
+		r.handleMasterFrame(session.ctx, &env, session.send)
 	}
 }
 
@@ -1089,7 +1074,11 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) p
 	return res
 }
 
-func (r *Runner) telemetryLoop(ctx context.Context, nodeID uint, send func(*protocol.Envelope) error) {
+func (r *Runner) telemetryLoop(session *controlSession, nodeID uint) {
+	ctx := session.ctx
+	if ctx.Err() != nil {
+		return
+	}
 	curTelSec := r.telemetrySec.Load()
 	if curTelSec <= 0 {
 		curTelSec = 2
@@ -1103,11 +1092,11 @@ func (r *Runner) telemetryLoop(ctx context.Context, nodeID uint, send func(*prot
 	r.refreshCarriers(ctx)
 	var detectedIPs atomic.Pointer[checker.PublicIPInfo]
 	var ipOnce sync.Once
-	go func() {
+	session.workers.Go(func() {
 		info := checker.DetectPublicIPs(ctx)
 		info.CountryCode = checker.DetectCountryCode(ctx)
 		detectedIPs.Store(&info)
-	}()
+	})
 
 	for {
 		select {
@@ -1154,15 +1143,22 @@ func (r *Runner) telemetryLoop(ctx context.Context, nodeID uint, send func(*prot
 				})
 			}
 
-			r.mu.Lock()
-			if len(r.lastCarriers) > 0 {
-				tp.Carriers = r.lastCarriers
-				r.lastCarriers = nil // Only ship fresh carrier batch once to avoid duplicate DB rows
+			// --- 不持锁等待网络，发送失败时保留测点样本供下次连接使用 ---
+			r.mu.RLock()
+			tp.Carriers = slices.Clone(r.lastCarriers)
+			r.mu.RUnlock()
+			env, err := protocol.NewEnvelope(protocol.MsgTelemetryPush, "", tp)
+			if err != nil {
+				log.Printf("[agent] 编码遥测数据失败: %v", err)
+				continue
 			}
-			r.mu.Unlock()
-
-			if env, err := protocol.NewEnvelope(protocol.MsgTelemetryPush, "", tp); err == nil {
-				_ = send(env)
+			if err := session.send(env); err != nil {
+				return
+			}
+			if len(tp.Carriers) > 0 {
+				r.mu.Lock()
+				r.lastCarriers = pendingAfterSend(r.lastCarriers, tp.Carriers)
+				r.mu.Unlock()
 			}
 		}
 	}
@@ -1279,37 +1275,6 @@ func (r *Runner) billingLoop(ctx context.Context, nodeID uint) {
 				ticker.Reset(time.Duration(curRepSec) * time.Second)
 			}
 			flush()
-		}
-	}
-}
-
-func (r *Runner) replayBilling(ctx context.Context, send func(*protocol.Envelope) error) {
-	r.flushPendingTraffic(send)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-r.trafficReady:
-			r.flushPendingTraffic(send)
-		}
-	}
-}
-
-func (r *Runner) flushPendingTraffic(send func(*protocol.Envelope) error) {
-	batches, err := r.snapStore.PendingTrafficBatches()
-	if err != nil {
-		log.Printf("[agent] 读取待重放的计费队列失败: %v", err)
-		return
-	}
-	for _, b := range batches {
-		env, err := protocol.NewEnvelope(protocol.MsgTrafficReport, b.BatchID, b)
-		if err != nil {
-			// --- 不跳过失败批次，否则主控会把较早的序号判为重复 ---
-			log.Printf("[agent] 编码待重放的计费批次失败: %v", err)
-			return
-		}
-		if err := send(env); err != nil {
-			return // Stop draining on disconnect; remaining batches stay persisted for next reconnect.
 		}
 	}
 }

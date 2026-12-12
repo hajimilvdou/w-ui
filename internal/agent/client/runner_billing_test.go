@@ -122,7 +122,7 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sentCh := make(chan protocol.TrafficReportPayload, 4)
-	go r.replayBilling(ctx, func(env *protocol.Envelope) error {
+	go replayBilling(ctx, r.snapStore, r.trafficReady, func(env *protocol.Envelope) error {
 		if env.Type == protocol.MsgTrafficReport {
 			var p protocol.TrafficReportPayload
 			if err := json.Unmarshal(env.Payload, &p); err == nil {
