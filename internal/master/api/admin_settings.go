@@ -483,15 +483,14 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		tmpDir := os.TempDir()
 		if strings.TrimSpace(deps.DataDir) != "" {
 			tmpDir = filepath.Join(deps.DataDir, "tmp")
-			_ = os.MkdirAll(tmpDir, 0o700)
 		}
 		auditAdmin(r, st, "backup.download", "w-ui.db", "导出 SQLite 热备份")
-		tmpPath := filepath.Join(tmpDir, fmt.Sprintf("w-ui-backup-%d.db", time.Now().UnixNano()))
-		if err := st.BackupTo(r.Context(), tmpPath); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+		tmpPath, err := st.CreateTempBackup(r.Context(), tmpDir)
+		if err != nil {
+			log.Printf("[backup] 导出数据库失败: %v", err)
+			writeErr(w, http.StatusInternalServerError, "导出数据库失败，请检查存储空间和服务日志")
 			return
 		}
-		_ = os.Chmod(tmpPath, 0o600)
 		defer func() { _ = os.Remove(tmpPath) }()
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="w-ui-backup-%s.db"`, time.Now().Format("20060102-1504")))
@@ -502,8 +501,13 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Post("/api/backup/restore", func(w http.ResponseWriter, r *http.Request) {
 		const maxBackupUpload = 200 << 20 // 200 MiB ceiling
 		r.Body = http.MaxBytesReader(w, r.Body, maxBackupUpload+1024*64)
-		if err := r.ParseMultipartForm(32 << 20); err != nil {
-			writeErr(w, http.StatusBadRequest, "上传备份文件过大（最大 200MB）或请求格式错误")
+		if err := r.ParseMultipartForm(4 << 20); err != nil {
+			var limitErr *http.MaxBytesError
+			if errors.As(err, &limitErr) {
+				writeErr(w, http.StatusRequestEntityTooLarge, "备份文件超过 200 MiB")
+			} else {
+				writeErr(w, http.StatusBadRequest, "上传备份文件格式错误")
+			}
 			return
 		}
 		file, header, err := r.FormFile("file")
@@ -513,27 +517,15 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		defer func() { _ = file.Close() }()
 
-		tmpDir := os.TempDir()
+		// --- 表单额外空间只留给边界和字段名，文件本身仍受独立限制 ---
+		if header.Size > maxBackupUpload {
+			writeErr(w, http.StatusRequestEntityTooLarge, "备份文件超过 200 MiB")
+			return
+		}
 		backupDir := ""
 		if strings.TrimSpace(deps.DataDir) != "" {
-			tmpDir = filepath.Join(deps.DataDir, "tmp")
 			backupDir = filepath.Join(deps.DataDir, "backups")
-			_ = os.MkdirAll(tmpDir, 0o700)
 		}
-		uploadPath := filepath.Join(tmpDir, fmt.Sprintf("w-ui-restore-upload-%d.db", time.Now().UnixNano()))
-		dst, err := os.OpenFile(uploadPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "无法创建临时恢复文件")
-			return
-		}
-		if _, err := io.Copy(dst, io.LimitReader(file, maxBackupUpload+1)); err != nil {
-			_ = dst.Close()
-			_ = os.Remove(uploadPath)
-			writeErr(w, http.StatusBadRequest, "保存上传文件失败")
-			return
-		}
-		_ = dst.Close()
-		defer func() { _ = os.Remove(uploadPath) }()
 
 		actor := currentAdminName(r)
 		clientIP := ClientIP(r)
@@ -542,7 +534,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			pause = h.PauseAgentsForRestore
 		}
 		probeSkinMu.Lock()
-		preBackupPath, err := st.RestoreFromFileWithCutover(r.Context(), uploadPath, backupDir, pause)
+		preBackupPath, err := st.RestoreFromReaderWithCutover(r.Context(), file, backupDir, pause)
 		if err != nil {
 			probeSkinMu.Unlock()
 			if st.DB() == nil {
