@@ -25,7 +25,10 @@ type InboundUserCounter struct {
 	down     atomic.Int64
 	billedUp atomic.Int64
 	billedDn atomic.Int64
-	_        [32]byte
+	// --- 采样基线由 TrafficTracker.mu 保护，复用缓存行内的填充空间 ---
+	sampledUp int64
+	sampledDn int64
+	_         [16]byte
 }
 
 // AddUp records n uploaded bytes (client -> proxy -> target) with a single lock-free atomic add.
@@ -44,10 +47,8 @@ func (c *InboundUserCounter) AddDown(n int64) {
 
 // TrafficTracker manages lock-free atomic byte counters across all users and inbounds.
 type TrafficTracker struct {
-	mu           sync.RWMutex
-	counters     map[counterKey]*InboundUserCounter
-	lastSampleUp map[uint]int64
-	lastSampleDn map[uint]int64
+	mu       sync.RWMutex
+	counters map[counterKey]*InboundUserCounter
 
 	proxyDelta atomic.Int64
 	chainDelta atomic.Int64
@@ -56,9 +57,7 @@ type TrafficTracker struct {
 // NewTrafficTracker initializes an empty TrafficTracker.
 func NewTrafficTracker() *TrafficTracker {
 	return &TrafficTracker{
-		counters:     make(map[counterKey]*InboundUserCounter),
-		lastSampleUp: make(map[uint]int64),
-		lastSampleDn: make(map[uint]int64),
+		counters: make(map[counterKey]*InboundUserCounter),
 	}
 }
 
@@ -168,40 +167,32 @@ func (t *TrafficTracker) SampleUserSpeeds(elapsedSeconds float64) map[uint][2]in
 		elapsedSeconds = 1
 	}
 
-	// Aggregate current monotonic totals per user across all inbounds.
-	curUp := make(map[uint]int64)
-	curDn := make(map[uint]int64)
-
-	t.mu.RLock()
+	// --- 读取计数和推进基线必须同序，避免并发采样用旧值覆盖新基线 ---
+	speeds := make(map[uint][2]int64)
+	t.mu.Lock()
 	for k, c := range t.counters {
 		if k.UserID == 0 {
 			continue
 		}
-		curUp[k.UserID] += c.up.Load()
-		curDn[k.UserID] += c.down.Load()
+		up, dn := c.up.Load(), c.down.Load()
+		du, dd := up-c.sampledUp, dn-c.sampledDn
+		if du == 0 && dd == 0 {
+			continue
+		}
+		c.sampledUp, c.sampledDn = up, dn
+		total := speeds[k.UserID]
+		speeds[k.UserID] = [2]int64{total[0] + du, total[1] + dd}
 	}
-	t.mu.RUnlock()
+	t.mu.Unlock()
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	speeds := make(map[uint][2]int64, len(curUp))
-	for uid, uTot := range curUp {
-		dTot := curDn[uid]
-		du := uTot - t.lastSampleUp[uid]
-		dd := dTot - t.lastSampleDn[uid]
-		t.lastSampleUp[uid] = uTot
-		t.lastSampleDn[uid] = dTot
-		if du < 0 {
-			du = 0
-		}
-		if dd < 0 {
-			dd = 0
-		}
-		upBps := int64(float64(du) / elapsedSeconds)
-		dnBps := int64(float64(dd) / elapsedSeconds)
-		if upBps > 0 || dnBps > 0 {
-			speeds[uid] = [2]int64{upBps, dnBps}
+	// --- 仅对本轮活跃用户换算速率，跨入站汇总后再取整 ---
+	for uid, total := range speeds {
+		up := int64(float64(total[0]) / elapsedSeconds)
+		dn := int64(float64(total[1]) / elapsedSeconds)
+		if up == 0 && dn == 0 {
+			delete(speeds, uid)
+		} else {
+			speeds[uid] = [2]int64{up, dn}
 		}
 	}
 	return speeds

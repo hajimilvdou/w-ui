@@ -658,7 +658,8 @@ func (e *PolicyEnforcer) ActiveSummary() (totalConns int, onlineUsers int, perUs
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	perUser = make(map[uint][2]int, len(e.usersByID))
+	// --- 只为在线用户分配条目，避免按全部配置用户预留空间 ---
+	perUser = make(map[uint][2]int)
 	for uid, st := range e.usersByID {
 		st.mu.Lock()
 		pruneExpiredIPs(st, now)

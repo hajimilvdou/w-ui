@@ -4,10 +4,28 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"w-ui/internal/agent/brutal"
 	"w-ui/pkg/protocol"
 )
+
+func TestActiveStatsKeepsTrafficWithoutLiveSessions(t *testing.T) {
+	// --- 全程只使用内存计数器，不启动内核或监听端口 ---
+	eng := NewEngine()
+	eng.lastSample = time.Now().Add(-time.Second)
+	eng.tracker.Counter(42, 1).AddUp(10000)
+	if stats := eng.ActiveStats(false); len(stats.UserSpeeds) != 0 {
+		t.Fatal("关闭速率采样时不应返回速率")
+	}
+	stats := eng.ActiveStats(true)
+	if len(stats.UserSpeeds) != 1 || stats.UserSpeeds[0].UserID != 42 || stats.UserSpeeds[0].UpBps <= 0 || stats.OnlineUsers != 0 {
+		t.Fatalf("末次流量应保留且不计入在线人数: %+v", stats)
+	}
+	if got := eng.ActiveStats(true); len(got.UserSpeeds) != 0 {
+		t.Fatal("末次流量不得重复上报")
+	}
+}
 
 func TestCompileConfigDeduplicatesChainOutboundsWithBrutalSSCompanion(t *testing.T) {
 	ssSettings, _ := json.Marshal(map[string]any{

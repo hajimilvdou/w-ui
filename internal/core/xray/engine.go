@@ -826,9 +826,11 @@ func (e *Engine) SnapshotFullBilling() (bootID string, deltas []core.TrafficDelt
 func (e *Engine) ActiveStats(includeUserSpeeds bool) core.RuntimeStats {
 	e.mu.Lock()
 	bootID := e.bootID
-	now := time.Now()
-	elapsed := now.Sub(e.lastSample).Seconds()
+	var speeds map[uint][2]int64
 	if includeUserSpeeds {
+		// --- 时间窗口与流量基线一起推进，防止重连时两次采样顺序颠倒 ---
+		now := time.Now()
+		speeds = e.tracker.SampleUserSpeeds(now.Sub(e.lastSample).Seconds())
 		e.lastSample = now
 	}
 	e.mu.Unlock()
@@ -841,17 +843,15 @@ func (e *Engine) ActiveStats(includeUserSpeeds bool) core.RuntimeStats {
 	}
 
 	if includeUserSpeeds {
-		speeds := e.tracker.SampleUserSpeeds(elapsed)
-		seen := make(map[uint]struct{}, len(perUser)+len(speeds))
-		for uid := range perUser {
-			seen[uid] = struct{}{}
-		}
+		// --- 已断开的用户可能仍有本轮流量，复用本次统计的独立结果表 ---
 		for uid := range speeds {
-			seen[uid] = struct{}{}
+			if _, ok := perUser[uid]; !ok {
+				perUser[uid] = [2]int{}
+			}
 		}
-		for uid := range seen {
+		stats.UserSpeeds = make([]protocol.UserLiveSpeed, 0, len(perUser))
+		for uid, pu := range perUser {
 			sp := speeds[uid]
-			pu := perUser[uid]
 			stats.UserSpeeds = append(stats.UserSpeeds, protocol.UserLiveSpeed{
 				UserID:      uid,
 				UpBps:       sp[0],
