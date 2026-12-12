@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 	"sync"
@@ -94,6 +95,18 @@ func (s *Scheduler) runDailyCertRenewal(ctx context.Context, now time.Time) {
 	s.onRenewCerts(ctx)
 }
 
+// --- 到期巡检和月度补算共用续期规则，重置时间与续期时间一致 ---
+func renewExpiredUser(tx *gorm.DB, u *store.User, now time.Time) error {
+	days := u.Plan.DefaultExpireDays
+	if days <= 0 {
+		days = 30
+	}
+	patch := store.QuotaResetStamp(now)
+	patch["expire_at"] = now.AddDate(0, 0, days)
+	patch["traffic_used_bytes"] = 0
+	return tx.Model(u).Updates(patch).Error
+}
+
 // EnforceExpiredUsers immediately kicks newly expired users (or rolls over auto_renew plans) every 5 minutes.
 func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 	now = now.UTC()
@@ -115,14 +128,7 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 			}
 			switch u.Plan.ExpireAction {
 			case "auto_renew":
-				days := u.Plan.DefaultExpireDays
-				if days <= 0 {
-					days = 30
-				}
-				patch := store.QuotaResetStamp(now)
-				patch["expire_at"] = now.AddDate(0, 0, days)
-				patch["traffic_used_bytes"] = 0
-				if err := tx.Model(u).Updates(patch).Error; err != nil {
+				if err := renewExpiredUser(tx, u, now); err != nil {
 					return err
 				}
 				renewed = true
@@ -193,6 +199,23 @@ func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time, allowUserTr
 	_ = s.store.DB().WithContext(ctx).Where("stat_date < ?", cutoffDate).Delete(&store.NodeTrafficDaily{}).Error
 }
 
+// --- 同一重置日共用一条更新语句，按外层用户 ID 独立汇总当期用量 ---
+func rebuildMonthlyUsage(tx *gorm.DB, ids []uint, due time.Time, today string) error {
+	usage := tx.Model(&store.TrafficDaily{}).
+		Select("COALESCE(SUM(billed_bytes), 0)").
+		Where("user_id = users.id AND stat_date BETWEEN ? AND ?", due.Format(time.DateOnly), today)
+	patch := store.QuotaResetStamp(due)
+	patch["traffic_used_bytes"] = gorm.Expr("(?)", usage)
+	result := tx.Model(&store.User{}).Where("id IN ?", ids).Updates(patch)
+	if result.Error != nil {
+		return fmt.Errorf("重建月度用量: %w", result.Error)
+	}
+	if result.RowsAffected != int64(len(ids)) {
+		return fmt.Errorf("月度重置不完整: 实际 %d，预期 %d", result.RowsAffected, len(ids))
+	}
+	return nil
+}
+
 func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) error {
 	now = now.UTC()
 	todayAt := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
@@ -218,52 +241,49 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 			return nil
 		}
 
+		// --- 按主键分批读取，限制套餐预加载与用量更新的参数数量 ---
+		const resetBatchSize = 500
 		var users []store.User
-		if err := tx.Preload("Plan").Find(&users).Error; err != nil {
-			return err
-		}
-		for i := range users {
-			u := &users[i]
-			if u.ExpireAt != nil && now.After(*u.ExpireAt) && u.Plan.ExpireAction == "auto_renew" {
-				days := u.Plan.DefaultExpireDays
-				if days <= 0 {
-					days = 30
+		err = tx.Select("id", "plan_id", "expire_at", "created_at", "quota_reset_utc_date", "custom_reset_day").
+			Preload("Plan", func(plan *gorm.DB) *gorm.DB {
+				return plan.Select("id", "expire_action", "default_expire_days", "monthly_reset_enabled", "reset_day", "reset_mode")
+			}).FindInBatches(&users, resetBatchSize, func(_ *gorm.DB, _ int) error {
+			groups := make(map[time.Time][]uint)
+			for i := range users {
+				u := &users[i]
+				if u.ExpireAt != nil && now.After(*u.ExpireAt) && u.Plan.ExpireAction == "auto_renew" {
+					if err := renewExpiredUser(tx, u, now); err != nil {
+						return err
+					}
+					changed = true
+					continue
 				}
-				patch := store.QuotaResetStamp(now)
-				patch["expire_at"] = now.AddDate(0, 0, days)
-				patch["traffic_used_bytes"] = 0
-				if err := tx.Model(u).Updates(patch).Error; err != nil {
+				day, enabled := u.TrafficResetDay()
+				if !enabled {
+					continue
+				}
+				due := store.TrafficResetDate(todayAt, day)
+				if due.After(todayAt) {
+					previousMonth := time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, time.UTC)
+					due = store.TrafficResetDate(previousMonth, day)
+				}
+				cutoff := due.Format(time.DateOnly)
+				if !due.After(last) || u.QuotaResetUTCDate >= cutoff ||
+					u.CreatedAt.UTC().Format(time.DateOnly) > cutoff {
+					continue
+				}
+				groups[due] = append(groups[due], u.ID)
+			}
+			for due, ids := range groups {
+				if err := rebuildMonthlyUsage(tx, ids, due, today); err != nil {
 					return err
 				}
 				changed = true
-				continue
 			}
-			day, enabled := u.TrafficResetDay()
-			if !enabled {
-				continue
-			}
-			due := store.TrafficResetDate(todayAt, day)
-			if due.After(todayAt) {
-				previousMonth := time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, time.UTC)
-				due = store.TrafficResetDate(previousMonth, day)
-			}
-			cutoff := due.Format(time.DateOnly)
-			if !due.After(last) || u.QuotaResetUTCDate >= cutoff ||
-				u.CreatedAt.UTC().Format(time.DateOnly) > cutoff {
-				continue
-			}
-			var used int64
-			if err := tx.Model(&store.TrafficDaily{}).
-				Where("user_id = ? AND stat_date >= ? AND stat_date <= ?", u.ID, cutoff, today).
-				Select("COALESCE(SUM(billed_bytes), 0)").Scan(&used).Error; err != nil {
-				return err
-			}
-			patch := store.QuotaResetStamp(due)
-			patch["traffic_used_bytes"] = used
-			if err := tx.Model(u).Updates(patch).Error; err != nil {
-				return err
-			}
-			changed = true
+			return nil
+		}).Error
+		if err != nil {
+			return err
 		}
 		marker[store.SettingLastTrafficResetDate] = today
 		return nil
