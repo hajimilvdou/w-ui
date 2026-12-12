@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"time"
 )
 
@@ -116,16 +117,32 @@ func (u *User) EffectiveSpeedLimitKbps() int {
 	return u.Plan.SpeedLimitKbps
 }
 
+// ErrInvalidExpiry 表示有效期无法用接口支持的日期表示。
+var ErrInvalidExpiry = errors.New("有效天数不能为负数，到期年份不能超过 9999")
+
+// ExpiryAfterDays 按 UTC 日延长有效期。零天表示永久，先校验再相加，防止日期溢出。
+func ExpiryAfterDays(base time.Time, days int) (*time.Time, error) {
+	if days == 0 {
+		return nil, nil
+	}
+	base = base.UTC()
+	last := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	if days < 0 || int64(days) > (last.Unix()-base.Unix())/86400 {
+		return nil, ErrInvalidExpiry
+	}
+	next := base.AddDate(0, 0, days)
+	return &next, nil
+}
+
+// ExpiredAt 从到期时刻起失效，未设置到期时间表示永久有效。
+func (u *User) ExpiredAt(now time.Time) bool {
+	return u.ExpireAt != nil && !now.Before(*u.ExpireAt)
+}
+
 // ProxyEnabledAt reports whether the user's account itself is authorized for proxy credentials
 // (enabled and not expired), independent of transient traffic-quota exhaustion.
 func (u *User) ProxyEnabledAt(now time.Time) bool {
-	if !u.Enabled {
-		return false
-	}
-	if u.ExpireAt != nil && now.After(*u.ExpireAt) {
-		return false
-	}
-	return true
+	return u.Enabled && !u.ExpiredAt(now)
 }
 
 // IsBlockedAt checks whether the user must be disconnected/rejected at time now.

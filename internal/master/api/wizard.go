@@ -602,16 +602,10 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 			return
 		}
 
-		var expAt *time.Time
-		if !req.NeverExpire {
-			days := req.ExpireDays
-			if days == 0 {
-				days = plan.DefaultExpireDays
-			}
-			if days > 0 {
-				t := time.Now().UTC().AddDate(0, 0, days)
-				expAt = &t
-			}
+		expAt, err := initialUserExpiry(plan.DefaultExpireDays, req.ExpireDays, req.NeverExpire)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
 		}
 
 		// Pre-generate credentials & bcrypt hashes OUTSIDE the SQLite transaction so we never
@@ -656,7 +650,7 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 		}
 		created := make([]createdItem, 0, req.Count)
 
-		err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err = st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var existingNames []string
 			_ = tx.Model(&store.User{}).Where("username LIKE ?", prefix+"%").Pluck("username", &existingNames).Error
 			used := make(map[string]bool, len(existingNames))

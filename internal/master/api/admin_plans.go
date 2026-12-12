@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -26,12 +27,20 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		var payload struct {
 			store.Plan
 			MonthlyResetEnabled *bool `json:"MonthlyResetEnabled"`
+			DefaultExpireDays   *int  `json:"DefaultExpireDays"`
 		}
 		if err := readJSON(r, &payload); err != nil || strings.TrimSpace(payload.Name) == "" {
 			writeErr(w, http.StatusBadRequest, "套餐名称不能为空")
 			return
 		}
 		p := payload.Plan
+		if payload.DefaultExpireDays != nil {
+			if _, err := store.ExpiryAfterDays(time.Now(), *payload.DefaultExpireDays); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			p.DefaultExpireDays = *payload.DefaultExpireDays
+		}
 		wantReset := true
 		if payload.MonthlyResetEnabled != nil {
 			wantReset = *payload.MonthlyResetEnabled
@@ -67,15 +76,22 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		if p.NodeOverridesJSON == "" {
 			p.NodeOverridesJSON = "{}"
 		}
-		var overrides map[string]any
+		// --- 省略天数时沿用表默认值，明确传 0 时保留永久有效的语义 ---
+		overrides := make(map[string]any, 2)
 		if !wantReset {
-			overrides = map[string]any{"monthly_reset_enabled": false}
+			overrides["monthly_reset_enabled"] = false
+		}
+		if payload.DefaultExpireDays != nil && *payload.DefaultExpireDays == 0 {
+			overrides["default_expire_days"] = 0
 		}
 		if err := createWithOverrides(st.DB().WithContext(r.Context()), &p, overrides); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		p.MonthlyResetEnabled = wantReset
+		if payload.DefaultExpireDays != nil {
+			p.DefaultExpireDays = *payload.DefaultExpireDays
+		}
 		auditAdmin(r, st, "plan.create", p.Name, fmt.Sprintf("创建套餐 id=%d", p.ID))
 		writeJSON(w, http.StatusCreated, p)
 	})
@@ -87,6 +103,21 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		stripProtectedKeys(patch, "id", "created_at", "updated_at")
+		for _, key := range []string{"default_expire_days", "DefaultExpireDays"} {
+			raw, exists := patch[key]
+			if !exists {
+				continue
+			}
+			value, ok := raw.(float64)
+			if !ok || value != float64(int(value)) {
+				writeErr(w, http.StatusBadRequest, "套餐有效天数必须是整数")
+				return
+			}
+			if _, err := store.ExpiryAfterDays(time.Now(), int(value)); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		if err := st.DB().WithContext(r.Context()).Model(&store.Plan{}).Where("id = ?", id).Updates(patch).Error; err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

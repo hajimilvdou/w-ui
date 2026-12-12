@@ -98,16 +98,52 @@ func (s *Scheduler) runDailyCertRenewal(ctx context.Context, now time.Time) {
 	s.onRenewCerts(ctx)
 }
 
-// --- 到期巡检和月度补算共用续期规则，重置时间与续期时间一致 ---
-func renewExpiredUser(tx *gorm.DB, u *store.User, now time.Time) error {
+// --- 统一限制预加载套餐数和每条更新语句的用户数量 ---
+const userBatchSize = 500
+
+func updateUserBatch(tx *gorm.DB, ids []uint, patch map[string]any) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	result := tx.Model(&store.User{}).Where("id IN ?", ids).Updates(patch)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != int64(len(ids)) {
+		return fmt.Errorf("用户更新不完整: 实际 %d，预期 %d", result.RowsAffected, len(ids))
+	}
+	return nil
+}
+
+// --- 两次巡检共享续期判断。同一周期统一更新，避免再进入月度补算 ---
+type renewalGroups map[int][]uint
+
+func (groups renewalGroups) collect(u *store.User, now time.Time) bool {
+	if u.Plan.ExpireAction != "auto_renew" || !u.ExpiredAt(now) {
+		return false
+	}
 	days := u.Plan.DefaultExpireDays
 	if days <= 0 {
 		days = 30
 	}
-	patch := store.QuotaResetStamp(now)
-	patch["expire_at"] = now.AddDate(0, 0, days)
-	patch["traffic_used_bytes"] = 0
-	return tx.Model(u).Updates(patch).Error
+	groups[days] = append(groups[days], u.ID)
+	return true
+}
+
+func (groups renewalGroups) apply(tx *gorm.DB, now time.Time) error {
+	for days, ids := range groups {
+		next, err := store.ExpiryAfterDays(now, days)
+		if err != nil {
+			return fmt.Errorf("自动续期 %d 天: %w", days, err)
+		}
+		patch := store.QuotaResetStamp(now)
+		patch["expire_at"] = next
+		patch["traffic_used_bytes"] = 0
+		if err := updateUserBatch(tx, ids, patch); err != nil {
+			return fmt.Errorf("自动续期失败: %w", err)
+		}
+	}
+	return nil
 }
 
 // EnforceExpiredUsers immediately kicks newly expired users (or rolls over auto_renew plans) every 5 minutes.
@@ -124,31 +160,32 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 	}
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var users []store.User
-		if err := tx.Preload("Plan").
-			Where("enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?", true, now).
-			Find(&users).Error; err != nil {
-			return err
-		}
-		for i := range users {
-			u := &users[i]
-			if u.ExpireAt == nil || !now.After(*u.ExpireAt) {
-				continue
-			}
-			switch u.Plan.ExpireAction {
-			case "auto_renew":
-				if err := renewExpiredUser(tx, u, now); err != nil {
+		// --- 旧库可含带时区的日期，SQLite 按文本排序。先按索引多取一天，
+		// 再按实际时刻判断，避免漏掉本地日期已跨日的到期用户。 ---
+		return tx.Select("id", "plan_id", "expire_at").
+			Preload("Plan", func(plan *gorm.DB) *gorm.DB {
+				return plan.Select("id", "expire_action", "default_expire_days")
+			}).
+			Where("enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?", true, now.AddDate(0, 0, 1)).
+			FindInBatches(&users, userBatchSize, func(_ *gorm.DB, _ int) error {
+				renewals := make(renewalGroups)
+				var disable []uint
+				for i := range users {
+					u := &users[i]
+					if renewals.collect(u, now) || !u.ExpiredAt(now) {
+						continue
+					}
+					if u.Plan.ExpireAction == "" || u.Plan.ExpireAction == "disable" {
+						disable = append(disable, u.ID)
+					}
+					expired[u.ID] = u.ExpireAt.UTC().Unix()
+				}
+				if err := renewals.apply(tx, now); err != nil {
 					return err
 				}
-				renewed = true
-				continue
-			case "", "disable":
-				if err := tx.Model(u).Update("enabled", false).Error; err != nil {
-					return err
-				}
-			}
-			expired[u.ID] = u.ExpireAt.UTC().Unix()
-		}
-		return nil
+				renewed = renewed || len(renewals) > 0
+				return updateUserBatch(tx, disable, map[string]any{"enabled": false})
+			}).Error
 	})
 	if err != nil {
 		log.Printf("[scheduler] 到期用户处理失败: %v", err)
@@ -235,12 +272,8 @@ func rebuildMonthlyUsage(tx *gorm.DB, ids []uint, due time.Time, today string) e
 		Where("user_id = users.id AND stat_date BETWEEN ? AND ?", due.Format(time.DateOnly), today)
 	patch := store.QuotaResetStamp(due)
 	patch["traffic_used_bytes"] = gorm.Expr("(?)", usage)
-	result := tx.Model(&store.User{}).Where("id IN ?", ids).Updates(patch)
-	if result.Error != nil {
-		return fmt.Errorf("重建月度用量: %w", result.Error)
-	}
-	if result.RowsAffected != int64(len(ids)) {
-		return fmt.Errorf("月度重置不完整: 实际 %d，预期 %d", result.RowsAffected, len(ids))
+	if err := updateUserBatch(tx, ids, patch); err != nil {
+		return fmt.Errorf("重建月度用量: %w", err)
 	}
 	return nil
 }
@@ -271,20 +304,16 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 		}
 
 		// --- 按主键分批读取，限制套餐预加载与用量更新的参数数量 ---
-		const resetBatchSize = 500
 		var users []store.User
 		err = tx.Select("id", "plan_id", "expire_at", "created_at", "quota_reset_utc_date", "custom_reset_day").
 			Preload("Plan", func(plan *gorm.DB) *gorm.DB {
 				return plan.Select("id", "expire_action", "default_expire_days", "monthly_reset_enabled", "reset_day", "reset_mode")
-			}).FindInBatches(&users, resetBatchSize, func(_ *gorm.DB, _ int) error {
+			}).FindInBatches(&users, userBatchSize, func(_ *gorm.DB, _ int) error {
+			renewals := make(renewalGroups)
 			groups := make(map[time.Time][]uint)
 			for i := range users {
 				u := &users[i]
-				if u.ExpireAt != nil && now.After(*u.ExpireAt) && u.Plan.ExpireAction == "auto_renew" {
-					if err := renewExpiredUser(tx, u, now); err != nil {
-						return err
-					}
-					changed = true
+				if renewals.collect(u, now) {
 					continue
 				}
 				day, enabled := u.TrafficResetDay()
@@ -303,6 +332,10 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 				}
 				groups[due] = append(groups[due], u.ID)
 			}
+			if err := renewals.apply(tx, now); err != nil {
+				return err
+			}
+			changed = changed || len(renewals) > 0
 			for due, ids := range groups {
 				if err := rebuildMonthlyUsage(tx, ids, due, today); err != nil {
 					return err

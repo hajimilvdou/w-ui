@@ -92,6 +92,11 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "所选套餐不存在")
 			return
 		}
+		expAt, err := initialUserExpiry(plan.DefaultExpireDays, req.ExpireDays, req.NeverExpire)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if req.Password == "" {
 			req.Password, _ = protocol.GenerateSecureToken(8)
 		}
@@ -109,17 +114,6 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		subTok, _ := protocol.GenerateSecureToken(16)
-		var expAt *time.Time
-		if !req.NeverExpire {
-			days := req.ExpireDays
-			if days == 0 {
-				days = plan.DefaultExpireDays
-			}
-			if days > 0 {
-				t := time.Now().UTC().AddDate(0, 0, days)
-				expAt = &t
-			}
-		}
 
 		u := store.User{
 			Username:     strings.TrimSpace(req.Username),
@@ -185,13 +179,16 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				if s == "" {
 					patch["expire_at"] = nil
 				} else if t, err := time.Parse(time.RFC3339, s); err == nil {
-					patch["expire_at"] = t
+					patch["expire_at"] = t.UTC()
 				} else if t, err := time.Parse("2006-01-02", s); err == nil {
 					patch["expire_at"] = t
 				} else {
 					writeErr(w, http.StatusBadRequest, "无效的到期时间格式")
 					return
 				}
+			default:
+				writeErr(w, http.StatusBadRequest, "无效的到期时间格式")
+				return
 			}
 		}
 		var u store.User
@@ -240,6 +237,10 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			}
 			return renewUserExpiry(tx, &u, time.Now().UTC(), req.Days)
 		})
+		if errors.Is(err, store.ErrInvalidExpiry) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "用户不存在")
 			return
@@ -437,6 +438,10 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			}
 			return nil
 		}); err != nil {
+			if errors.Is(err, store.ErrInvalidExpiry) {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				writeErr(w, http.StatusNotFound, "未找到匹配的用户")
 				return
@@ -453,18 +458,32 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	})
 }
 
+// --- 单人和批量开户共用优先级：指定永久、指定天数、继承套餐 ---
+func initialUserExpiry(planDays, days int, permanent bool) (*time.Time, error) {
+	if permanent {
+		return nil, nil
+	}
+	if days == 0 {
+		days = planDays
+	}
+	return store.ExpiryAfterDays(time.Now(), days)
+}
+
 func renewUserExpiry(tx *gorm.DB, user *store.User, now time.Time, days int) error {
 	base := now
 	if user.ExpireAt != nil && user.ExpireAt.After(now) {
 		base = *user.ExpireAt
 	}
-	next := base.AddDate(0, 0, days)
+	next, err := store.ExpiryAfterDays(base, days)
+	if err != nil {
+		return err
+	}
 	if err := tx.Model(user).Updates(map[string]any{
-		"expire_at": &next,
+		"expire_at": next,
 		"enabled":   true,
 	}).Error; err != nil {
 		return err
 	}
-	user.ExpireAt, user.Enabled = &next, true
+	user.ExpireAt, user.Enabled = next, true
 	return nil
 }
