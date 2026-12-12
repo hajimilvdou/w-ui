@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strconv"
 	"sync"
 	"time"
 
@@ -76,7 +75,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 func (s *Scheduler) RunOnce(ctx context.Context, now time.Time) {
 	s.EnforceExpiredUsers(ctx, now)
 	quotaErr := s.resetMonthlyUserTraffic(ctx, now)
-	s.pruneOldLogs(ctx, now, quotaErr == nil)
+	if err := s.pruneOldLogs(ctx, now, quotaErr == nil); err != nil && ctx.Err() == nil {
+		log.Printf("[scheduler] 历史清理未完成: %v", err)
+	}
 	s.runDailyCertRenewal(ctx, now)
 	if s.onSubIPCertRenew != nil {
 		s.onSubIPCertRenew(ctx)
@@ -163,40 +164,46 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 	}
 }
 
-func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time, allowUserTrafficPrune bool) {
-	latDays, _ := strconv.Atoi(s.store.GetSetting(ctx, store.SettingLatencyRetentionDays, "7"))
-	if latDays <= 0 {
-		latDays = 7
-	}
-	if n, err := s.store.PruneOldLatencyLogs(ctx, time.Duration(latDays)*24*time.Hour); err == nil && n > 0 {
-		log.Printf("[scheduler] pruned %d old latency logs (>%dd)", n, latDays)
-	}
-
-	metricsDays, _ := strconv.Atoi(s.store.GetSetting(ctx, store.SettingMetricsRetentionDays, "7"))
-	if metricsDays <= 0 {
-		metricsDays = 7
-	}
-	if n, err := s.store.PruneOldMetricsHistory(ctx, time.Duration(metricsDays)*24*time.Hour); err == nil && n > 0 {
-		log.Printf("[scheduler] pruned %d old metrics history points (>%dd)", n, metricsDays)
+func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time, allowUserTrafficPrune bool) error {
+	var failures []error
+	report := func(name string, n int64, err error) {
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s已清理 %d 条: %w", name, n, err))
+		} else if n > 0 {
+			log.Printf("[scheduler] %s已清理 %d 条", name, n)
+		}
 	}
 
-	if n, err := s.store.PruneOldAlertEvents(ctx, 30*24*time.Hour); err == nil && n > 0 {
-		log.Printf("[scheduler] pruned %d old alert events (>30d)", n)
+	// --- 各类数据独立清理，旧配置损坏时跳过该项，避免按更短的默认值误删 ---
+	for _, job := range []struct {
+		key   string
+		name  string
+		prune func(context.Context, time.Duration) (int64, error)
+	}{
+		{store.SettingLatencyRetentionDays, "延迟记录", s.store.PruneOldLatencyLogs},
+		{store.SettingMetricsRetentionDays, "分钟统计", s.store.PruneOldMetricsHistory},
+	} {
+		days, err := store.ParseRetentionDays(s.store.GetSetting(ctx, job.key, ""))
+		if err != nil {
+			report(job.name, 0, err)
+			continue
+		}
+		n, err := job.prune(ctx, time.Duration(days)*24*time.Hour)
+		report(job.name, n, err)
 	}
 
-	if n, err := s.store.PruneOldAuditLogs(ctx, 90*24*time.Hour, 10000); err == nil && n > 0 {
-		log.Printf("[scheduler] pruned %d old audit logs (>90d or >10000 rows)", n)
-	}
+	n, err := s.store.PruneOldAlertEvents(ctx, 30*24*time.Hour)
+	report("告警记录", n, err)
+	n, err = s.store.PruneOldAuditLogs(ctx, 90*24*time.Hour, 10000)
+	report("审计日志", n, err)
 
-	trafficDays, _ := strconv.Atoi(s.store.GetSetting(ctx, store.SettingTrafficRetentionDays, "90"))
-	if trafficDays <= 0 {
-		trafficDays = 90
+	days, err := store.ParseRetentionDays(s.store.GetSetting(ctx, store.SettingTrafficRetentionDays, ""))
+	n = 0
+	if err == nil {
+		n, err = s.store.PruneOldTraffic(ctx, now.UTC().AddDate(0, 0, -days), allowUserTrafficPrune)
 	}
-	cutoffDate := now.AddDate(0, 0, -trafficDays).Format("2006-01-02")
-	if allowUserTrafficPrune {
-		_ = s.store.DB().WithContext(ctx).Where("stat_date < ?", cutoffDate).Delete(&store.TrafficDaily{}).Error
-	}
-	_ = s.store.DB().WithContext(ctx).Where("stat_date < ?", cutoffDate).Delete(&store.NodeTrafficDaily{}).Error
+	report("每日流量", n, err)
+	return errors.Join(failures...)
 }
 
 // --- 同一重置日共用一条更新语句，按外层用户 ID 独立汇总当期用量 ---

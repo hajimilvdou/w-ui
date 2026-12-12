@@ -341,6 +341,18 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		delete(req, store.SettingSubIPCertPEM)
 		delete(req, store.SettingActiveProbeSkin)
 
+		// --- 写入前统一校验，避免部分设置生效或定时任务读到无效天数 ---
+		for _, key := range []string{store.SettingLatencyRetentionDays, store.SettingMetricsRetentionDays, store.SettingTrafficRetentionDays} {
+			if raw, ok := req[key]; ok {
+				days, err := store.ParseRetentionDays(raw)
+				if err != nil {
+					writeErr(w, http.StatusBadRequest, key+" "+err.Error())
+					return
+				}
+				req[key] = strconv.Itoa(days)
+			}
+		}
+
 		nextAdminPath := oldAdminPath
 		nextUserPath := oldUserPath
 		if rawAP, ok := req[store.SettingAdminPath]; ok {

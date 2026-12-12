@@ -754,48 +754,6 @@ func (s *Store) IsProbeEnabled(ctx context.Context) bool {
 	return strings.EqualFold(strings.TrimSpace(s.GetSetting(ctx, SettingProbeEnabled, "false")), "true")
 }
 
-// PruneOldLatencyLogs deletes latency samples older than retention to keep SQLite compact.
-func (s *Store) PruneOldLatencyLogs(ctx context.Context, retention time.Duration) (int64, error) {
-	cutoff := time.Now().UTC().Add(-retention)
-	res := s.DB().WithContext(ctx).Where("sampled_at < ?", cutoff).Delete(&NodeLatencyLog{})
-	return res.RowsAffected, res.Error
-}
-
-// PruneOldMetricsHistory deletes 1-minute hardware history points older than retention.
-func (s *Store) PruneOldMetricsHistory(ctx context.Context, retention time.Duration) (int64, error) {
-	cutoff := time.Now().UTC().Add(-retention)
-	res := s.DB().WithContext(ctx).Where("sampled_at < ?", cutoff).Delete(&NodeMetricsHistory{})
-	return res.RowsAffected, res.Error
-}
-
-// PruneOldAlertEvents deletes alert notification logs older than retention.
-func (s *Store) PruneOldAlertEvents(ctx context.Context, retention time.Duration) (int64, error) {
-	cutoff := time.Now().UTC().Add(-retention)
-	res := s.DB().WithContext(ctx).Where("created_at < ?", cutoff).Delete(&AlertEvent{})
-	return res.RowsAffected, res.Error
-}
-
-// PruneOldAuditLogs deletes audit log entries older than retention and caps total row count.
-func (s *Store) PruneOldAuditLogs(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
-	cutoff := time.Now().UTC().Add(-retention)
-	res := s.DB().WithContext(ctx).Where("created_at < ?", cutoff).Delete(&AuditLog{})
-	deleted := res.RowsAffected
-	if res.Error != nil {
-		return deleted, res.Error
-	}
-	if maxRows > 0 {
-		var total int64
-		_ = s.DB().WithContext(ctx).Model(&AuditLog{}).Count(&total).Error
-		if total > int64(maxRows) {
-			excess := total - int64(maxRows)
-			sub := s.DB().WithContext(ctx).Model(&AuditLog{}).Select("id").Order("id asc").Limit(int(excess))
-			r2 := s.DB().WithContext(ctx).Where("id IN (?)", sub).Delete(&AuditLog{})
-			deleted += r2.RowsAffected
-		}
-	}
-	return deleted, nil
-}
-
 func (s *Store) migrateAndSeed() error {
 	return s.migrateAndSeedLocked()
 }
