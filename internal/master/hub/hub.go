@@ -47,6 +47,7 @@ type NodeLiveState struct {
 	LastUpdated      time.Time
 	CarrierHistory   map[uint][]float64 // targetID -> last 28 RTT samples (-1 = loss)
 	CarrierHistoryTS map[uint][]int64   // targetID -> last 28 sample unix timestamps
+	activeCarriers   carrierIDs         // 最近一次完整读取的测点集合，受 h.mu 保护
 	SpeedHistory     []LiveSpeedPoint
 	UserSpeeds       map[uint]protocol.UserLiveSpeed
 }
@@ -407,19 +408,21 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) loadRecentCarrierHistory(ctx context.Context, node store.Node) (map[uint][]float64, map[uint][]int64) {
-	histories := make(map[uint][]float64)
-	timestamps := make(map[uint][]int64)
 	if h.store == nil || !h.IsProbeEnabled(ctx) {
-		return histories, timestamps
+		return nil, nil
 	}
 
 	db := h.store.ReadDB().WithContext(ctx)
 	var global []store.ProbeTarget
 	if err := db.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&global).Error; err != nil {
 		log.Printf("[hub] 读取探针目标失败: %v", err)
-		return histories, timestamps
+		return nil, nil
 	}
+	histories := make(map[uint][]float64)
+	timestamps := make(map[uint][]int64)
 	for _, target := range ResolveNodeProbeTargets(node, global) {
+		// --- 历史读取失败也要保留有效测点，允许后续采样 ---
+		histories[target.TargetID], timestamps[target.TargetID] = nil, nil
 		var rows []store.NodeLatencyLog
 		if err := db.Select("rtt_ms", "sampled_at").
 			Where("node_id = ? AND target_id = ?", node.ID, target.TargetID).
@@ -469,6 +472,13 @@ func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
 				st.CarrierHistoryTS[id] = preTS[id]
 			}
 		}
+	}
+	if preHist != nil {
+		active := make(carrierIDs, len(preHist))
+		for id := range preHist {
+			active[id] = struct{}{}
+		}
+		st.retainCarriers(active)
 	}
 	// --- 保留历史曲线，避免把上条连接的流量和用户数当作新数据 ---
 	wasOnline := st.Online
@@ -786,6 +796,7 @@ func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.Te
 
 	st.Online = true
 	st.OfflineSince = nil
+	tp.Carriers = st.activeCarriers.filter(tp.Carriers)
 	st.LastTelemetry = tp
 	st.LastUpdated = now
 
@@ -1492,53 +1503,6 @@ func ComputeMonthlyNodeTraffic(node store.Node, rawTotal, rawRx, rawTx int64) (u
 	return used, rx, tx
 }
 
-// PruneStaleCarriers removes deleted, disabled, or renamed probe targets from in-memory ring buffers
-// across all live nodes and immediately broadcasts a synchronized probe snapshot.
-func (h *Hub) PruneStaleCarriers(ctx context.Context) {
-	if h.store == nil {
-		return
-	}
-	rdb := h.store.ReadDB().WithContext(ctx)
-	var enabledTargets []store.ProbeTarget
-	_ = rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&enabledTargets).Error
-	var nodes []store.Node
-	_ = rdb.Find(&nodes).Error
-	nodeByID := make(map[uint]store.Node, len(nodes))
-	for _, n := range nodes {
-		nodeByID[n.ID] = n
-	}
-
-	h.mu.Lock()
-	for nid, st := range h.liveStates {
-		if st == nil {
-			continue
-		}
-		allowed := make(map[uint]struct{})
-		if node, ok := nodeByID[nid]; ok {
-			for _, target := range ResolveNodeProbeTargets(node, enabledTargets) {
-				allowed[target.TargetID] = struct{}{}
-			}
-		} else {
-			for _, target := range enabledTargets {
-				allowed[target.ID] = struct{}{}
-			}
-		}
-		for id := range st.CarrierHistory {
-			if _, keep := allowed[id]; !keep {
-				delete(st.CarrierHistory, id)
-			}
-		}
-		for id := range st.CarrierHistoryTS {
-			if _, keep := allowed[id]; !keep {
-				delete(st.CarrierHistoryTS, id)
-			}
-		}
-	}
-	h.mu.Unlock()
-
-	h.broadcastProbeSnapshot(ctx)
-}
-
 func normalizeCountryCode(raw string) string {
 	s := strings.ToUpper(strings.TrimSpace(raw))
 	if len(s) != 2 {
@@ -1894,6 +1858,8 @@ func (h *Hub) ClearProbeCaches() {
 	for _, st := range h.liveStates {
 		st.CarrierHistory = make(map[uint][]float64)
 		st.CarrierHistoryTS = make(map[uint][]int64)
+		st.LastTelemetry.Carriers = nil
+		st.activeCarriers = nil
 	}
 	clear(h.metricsBuckets)
 	h.mu.Unlock()

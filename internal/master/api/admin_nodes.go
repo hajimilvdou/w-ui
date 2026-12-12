@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
@@ -765,9 +766,33 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	// ---- Probe Targets & Custom User-Uploaded Probe Skins ----
+	noNewTargets := errors.New("preset already imported")
+	updateTargets := func(w http.ResponseWriter, r *http.Request, change func(*gorm.DB) error) bool {
+		err := h.UpdateProbeTargets(r.Context(), change)
+		switch {
+		case err == nil, errors.Is(err, noNewTargets):
+			return true
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			writeErr(w, http.StatusNotFound, "target not found")
+		case errors.Is(err, gorm.ErrDuplicatedKey), strings.Contains(err.Error(), "UNIQUE constraint"):
+			writeErr(w, http.StatusBadRequest, "target name already exists")
+		default:
+			log.Printf("[api] 更新测点失败: %v", err)
+			writeErr(w, http.StatusInternalServerError, "failed to update probe targets")
+		}
+		return false
+	}
+	maxTargetOrder := func(tx *gorm.DB) (int, error) {
+		var last int
+		err := tx.Model(&store.ProbeTarget{}).Select("COALESCE(MAX(sort_order), 0)").Scan(&last).Error
+		return last, err
+	}
 	pr.Get("/api/probe-targets", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.ProbeTarget
-		_ = st.DB().WithContext(r.Context()).Order("sort_order asc, id asc").Find(&list).Error
+		if err := st.ReadDB().WithContext(r.Context()).Order("sort_order asc, id asc").Find(&list).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to load probe targets")
+			return
+		}
 		writeJSON(w, http.StatusOK, list)
 	})
 	pr.Post("/api/probe-targets", func(w http.ResponseWriter, r *http.Request) {
@@ -787,26 +812,24 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			pt.IntervalSec = 30
 		}
 		pt.Enabled = true
-		if pt.SortOrder == 0 {
-			var maxOrd int
-			_ = st.DB().WithContext(r.Context()).Model(&store.ProbeTarget{}).Select("COALESCE(MAX(sort_order), 0)").Scan(&maxOrd).Error
-			pt.SortOrder = maxOrd + 1
-		}
-		if err := st.DB().WithContext(r.Context()).Create(&pt).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		pt.ID = 0
+		if !updateTargets(w, r, func(tx *gorm.DB) error {
+			if pt.SortOrder == 0 {
+				last, err := maxTargetOrder(tx)
+				if err != nil {
+					return err
+				}
+				pt.SortOrder = last + 1
+			}
+			return tx.Create(&pt).Error
+		}) {
 			return
 		}
-		h.BroadcastConfigSync(r.Context())
-		h.PruneStaleCarriers(r.Context())
 		writeJSON(w, http.StatusCreated, pt)
 	})
 	pr.Put("/api/probe-targets/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var pt store.ProbeTarget
-		if err := st.DB().WithContext(r.Context()).First(&pt, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "target not found")
-			return
-		}
 		var req struct {
 			Name        *string `json:"Name"`
 			HostPort    *string `json:"HostPort"`
@@ -819,34 +842,36 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-			pt.Name = strings.TrimSpace(*req.Name)
-		}
-		if req.HostPort != nil && strings.TrimSpace(*req.HostPort) != "" {
-			pt.HostPort = strings.TrimSpace(*req.HostPort)
-		}
-		if req.ProbeType != nil {
-			if strings.EqualFold(strings.TrimSpace(*req.ProbeType), "icmp") {
-				pt.ProbeType = "icmp"
-			} else {
-				pt.ProbeType = "tcping"
+		if !updateTargets(w, r, func(tx *gorm.DB) error {
+			if err := tx.First(&pt, id).Error; err != nil {
+				return err
 			}
-		}
-		if req.IntervalSec != nil && *req.IntervalSec > 0 {
-			pt.IntervalSec = *req.IntervalSec
-		}
-		if req.SortOrder != nil {
-			pt.SortOrder = *req.SortOrder
-		}
-		if req.Enabled != nil {
-			pt.Enabled = *req.Enabled
-		}
-		if err := st.DB().WithContext(r.Context()).Save(&pt).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+				pt.Name = strings.TrimSpace(*req.Name)
+			}
+			if req.HostPort != nil && strings.TrimSpace(*req.HostPort) != "" {
+				pt.HostPort = strings.TrimSpace(*req.HostPort)
+			}
+			if req.ProbeType != nil {
+				if strings.EqualFold(strings.TrimSpace(*req.ProbeType), "icmp") {
+					pt.ProbeType = "icmp"
+				} else {
+					pt.ProbeType = "tcping"
+				}
+			}
+			if req.IntervalSec != nil && *req.IntervalSec > 0 {
+				pt.IntervalSec = *req.IntervalSec
+			}
+			if req.SortOrder != nil {
+				pt.SortOrder = *req.SortOrder
+			}
+			if req.Enabled != nil {
+				pt.Enabled = *req.Enabled
+			}
+			return tx.Save(&pt).Error
+		}) {
 			return
 		}
-		h.BroadcastConfigSync(r.Context())
-		h.PruneStaleCarriers(r.Context())
 		writeJSON(w, http.StatusOK, pt)
 	})
 	pr.Post("/api/probe-targets/reorder", func(w http.ResponseWriter, r *http.Request) {
@@ -857,11 +882,28 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "ids required")
 			return
 		}
-		for idx, tid := range req.IDs {
-			_ = st.DB().WithContext(r.Context()).Model(&store.ProbeTarget{}).Where("id = ?", tid).Update("sort_order", idx+1).Error
+		seen := make(map[uint]bool, len(req.IDs))
+		for _, id := range req.IDs {
+			if id == 0 || seen[id] {
+				writeErr(w, http.StatusBadRequest, "invalid or duplicate target id")
+				return
+			}
+			seen[id] = true
 		}
-		h.BroadcastConfigSync(r.Context())
-		h.PruneStaleCarriers(r.Context())
+		if !updateTargets(w, r, func(tx *gorm.DB) error {
+			for idx, tid := range req.IDs {
+				result := tx.Model(&store.ProbeTarget{}).Where("id = ?", tid).Update("sort_order", idx+1)
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected == 0 {
+					return gorm.ErrRecordNotFound
+				}
+			}
+			return nil
+		}) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	pr.Post("/api/probe-targets/presets", func(w http.ResponseWriter, r *http.Request) {
@@ -910,32 +952,45 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			}
 		}
 		added := 0
-		var maxOrd int
-		_ = st.DB().WithContext(r.Context()).Model(&store.ProbeTarget{}).Select("COALESCE(MAX(sort_order), 0)").Scan(&maxOrd).Error
-		for _, it := range items {
-			var cnt int64
-			st.DB().Model(&store.ProbeTarget{}).Where("name = ?", it.Name).Count(&cnt)
-			if cnt > 0 {
-				continue
+		if !updateTargets(w, r, func(tx *gorm.DB) error {
+			last, err := maxTargetOrder(tx)
+			if err != nil {
+				return err
 			}
-			maxOrd++
-			it.SortOrder = maxOrd
-			if err := st.DB().WithContext(r.Context()).Create(&it).Error; err == nil {
-				added++
+			// --- 只跳过已存在的同名预设，其余错误均回滚整批导入 ---
+			conflict := clause.OnConflict{Columns: []clause.Column{{Name: "name"}}, DoNothing: true}
+			for _, it := range items {
+				it.SortOrder = last + added + 1
+				result := tx.Clauses(conflict).Create(&it)
+				if result.Error != nil {
+					return result.Error
+				}
+				added += int(result.RowsAffected)
 			}
-		}
-		if added > 0 {
-			h.BroadcastConfigSync(r.Context())
-			h.PruneStaleCarriers(r.Context())
+			// --- 全部重复时撤销自增计数变化，也无需重发配置 ---
+			if added == 0 {
+				return noNewTargets
+			}
+			return nil
+		}) {
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "added": added})
 	})
 	pr.Delete("/api/probe-targets/{id}", func(w http.ResponseWriter, r *http.Request) {
 		tid := parseID(chi.URLParam(r, "id"))
-		_ = st.DB().WithContext(r.Context()).Where("target_id = ?", tid).Delete(&store.NodeLatencyLog{}).Error
-		_ = st.DB().WithContext(r.Context()).Delete(&store.ProbeTarget{}, tid).Error
-		h.BroadcastConfigSync(r.Context())
-		h.PruneStaleCarriers(r.Context())
+		if !updateTargets(w, r, func(tx *gorm.DB) error {
+			result := tx.Delete(&store.ProbeTarget{}, tid)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return tx.Where("target_id = ?", tid).Delete(&store.NodeLatencyLog{}).Error
+		}) {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
