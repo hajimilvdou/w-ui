@@ -417,7 +417,7 @@ func TestZ07CustomTargetStableIDsAndLegacyMigration(t *testing.T) {
 	h := NewHub(st)
 	// Record distinct histories for A (15ms) and B (240ms).
 	for i := range 3 {
-		h.recordTelemetry(ctx, protocol.TelemetryPushPayload{
+		h.recordTelemetry(ctx, nil, protocol.TelemetryPushPayload{
 			NodeID: node.ID,
 			Carriers: []protocol.CarrierSample{
 				{TargetID: 100001, Name: "TargetA", RTTMs: float64(15 + i)},

@@ -344,7 +344,7 @@ func TestY08DuplicateNamedProbeTargetsIsolatedAndRenameRetainsHistory(t *testing
 	h := NewHub(st)
 	// Record 3 telemetry ticks with sharply different RTTs (15ms vs 220ms).
 	for i := 0; i < 3; i++ {
-		h.recordTelemetry(ctx, protocol.TelemetryPushPayload{
+		h.recordTelemetry(ctx, nil, protocol.TelemetryPushPayload{
 			NodeID: nodeCustom.ID,
 			Carriers: []protocol.CarrierSample{
 				{TargetID: specs[0].TargetID, Name: "同名线路", RTTMs: float64(15 + i)},
@@ -385,7 +385,7 @@ func TestY08DuplicateNamedProbeTargetsIsolatedAndRenameRetainsHistory(t *testing
 	nodeGlobal := store.Node{Name: "global-rename-node", PublicVisible: true, HasIPv4: true}
 	st.DB().Create(&nodeGlobal)
 
-	h.recordTelemetry(ctx, protocol.TelemetryPushPayload{
+	h.recordTelemetry(ctx, nil, protocol.TelemetryPushPayload{
 		NodeID: nodeGlobal.ID,
 		Carriers: []protocol.CarrierSample{
 			{TargetID: gTarget.ID, Name: "电信-旧名称", RTTMs: 42.5},

@@ -60,6 +60,7 @@ type agentConn struct {
 	writeGate        chan struct{}
 	deltaRepairID    string // 由 h.mu 保护，同一连接只等待一次增量修复回执。
 	deltaRepairUntil time.Time
+	metadata         nodeMetadataSync // 当前连接的读循环串行维护，重连后从首帧重新确认。
 }
 
 type pendingAgentCommand struct {
@@ -137,12 +138,6 @@ type probeViewer struct {
 	done   chan struct{}
 }
 
-type observedNodeMeta struct {
-	ipv4 string
-	ipv6 string
-	cc   string
-}
-
 func appendBounded[T any](s []T, max int, v T) []T {
 	if max <= 0 {
 		return s[:0]
@@ -165,16 +160,14 @@ func appendBounded[T any](s []T, max int, v T) []T {
 type Hub struct {
 	store *store.Store
 
-	agentStoreMu     sync.RWMutex
-	mu               sync.RWMutex
-	agents           map[uint]*agentConn
-	liveStates       map[uint]*NodeLiveState
-	metricsBuckets   map[uint]*minuteMetricsBucket
-	nodeSpecSynced   map[uint]bool
-	lastObservedMeta map[uint]observedNodeMeta
-	globalSpeedBuf   []LiveSpeedPoint
-	pendingCmds      map[string]pendingAgentCommand
-	probeViewers     map[*probeViewer]struct{}
+	agentStoreMu   sync.RWMutex
+	mu             sync.RWMutex
+	agents         map[uint]*agentConn
+	liveStates     map[uint]*NodeLiveState
+	metricsBuckets map[uint]*minuteMetricsBucket
+	globalSpeedBuf []LiveSpeedPoint
+	pendingCmds    map[string]pendingAgentCommand
+	probeViewers   map[*probeViewer]struct{}
 
 	broadcastMu        sync.Mutex
 	lastBroadcastAt    time.Time
@@ -202,16 +195,14 @@ func (h *Hub) agentPushTimeout() time.Duration {
 // NewHub constructs the Master WebSocket & Telemetry Hub.
 func NewHub(st *store.Store) *Hub {
 	return &Hub{
-		store:            st,
-		agents:           make(map[uint]*agentConn),
-		liveStates:       make(map[uint]*NodeLiveState),
-		metricsBuckets:   make(map[uint]*minuteMetricsBucket),
-		nodeSpecSynced:   make(map[uint]bool),
-		lastObservedMeta: make(map[uint]observedNodeMeta),
-		pendingCmds:      make(map[string]pendingAgentCommand),
-		probeViewers:     make(map[*probeViewer]struct{}),
-		probeAuthFails:   make(map[string][]time.Time),
-		probeAuthLocked:  make(map[string]time.Time),
+		store:           st,
+		agents:          make(map[uint]*agentConn),
+		liveStates:      make(map[uint]*NodeLiveState),
+		metricsBuckets:  make(map[uint]*minuteMetricsBucket),
+		pendingCmds:     make(map[string]pendingAgentCommand),
+		probeViewers:    make(map[*probeViewer]struct{}),
+		probeAuthFails:  make(map[string][]time.Time),
+		probeAuthLocked: make(map[string]time.Time),
 	}
 }
 
@@ -463,7 +454,6 @@ func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
 		st = &NodeLiveState{
 			CarrierHistory:   preHist,
 			CarrierHistoryTS: preTS,
-			UserSpeeds:       make(map[uint]protocol.UserLiveSpeed),
 		}
 		h.liveStates[ac.nodeID] = st
 	} else {
@@ -480,6 +470,9 @@ func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
 			}
 		}
 	}
+	// --- 保留历史曲线，避免把上条连接的流量和用户数当作新数据 ---
+	st.LastTelemetry = protocol.TelemetryPushPayload{NodeID: ac.nodeID}
+	st.UserSpeeds = nil
 	st.Online = true
 	st.OfflineSince = nil
 	st.LastUpdated = time.Now().UTC()
@@ -502,8 +495,6 @@ func (h *Hub) detachAgentLocked(ac *agentConn, now time.Time) bool {
 	}
 	ac.markRetired()
 	delete(h.agents, ac.nodeID)
-	delete(h.nodeSpecSynced, ac.nodeID)
-	delete(h.lastObservedMeta, ac.nodeID)
 	if state := h.liveStates[ac.nodeID]; state != nil {
 		state.Online = false
 		state.OfflineSince = &now
@@ -541,8 +532,6 @@ func (h *Hub) RemoveNode(nodeID uint, deleteDB func() error) error {
 		delete(h.agents, nodeID)
 		delete(h.liveStates, nodeID)
 		delete(h.metricsBuckets, nodeID)
-		delete(h.nodeSpecSynced, nodeID)
-		delete(h.lastObservedMeta, nodeID)
 		return active, nil
 	}()
 	if err != nil {
@@ -613,8 +602,6 @@ func (h *Hub) PauseAgentsForRestore() func() {
 	}
 	h.agents = make(map[uint]*agentConn)
 	clear(h.liveStates)
-	clear(h.nodeSpecSynced)
-	clear(h.lastObservedMeta)
 	clear(h.metricsBuckets)
 	h.globalSpeedBuf = nil
 	h.mu.Unlock()
@@ -679,7 +666,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 			return nil
 		}
 		tp.NodeID = ac.nodeID
-		h.recordTelemetry(ctx, tp)
+		h.recordTelemetry(ctx, ac, tp)
 
 	case protocol.MsgTrafficReport:
 		return h.handleTrafficReport(ctx, ac, env)
@@ -734,23 +721,22 @@ func (h *Hub) handleTrafficReport(ctx context.Context, ac *agentConn, env *proto
 	return nil
 }
 
-func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayload) {
+func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.TelemetryPushPayload) {
 	probeEnabled := h.IsProbeEnabled(ctx)
 	now := time.Now().UTC()
 	nowUnix := now.Unix()
-	obsMeta := observedNodeMeta{
-		ipv4: tp.PublicIPv4,
-		ipv6: tp.PublicIPv6,
-		cc:   normalizeCountryCode(tp.CountryCode),
-	}
 
 	h.mu.Lock()
+	// --- 读取探针设置期间可能发生连接替换，提交实时数据前再次确认 ---
+	if h.agents[tp.NodeID] != ac {
+		h.mu.Unlock()
+		return
+	}
 	st, ok := h.liveStates[tp.NodeID]
 	if !ok {
 		st = &NodeLiveState{
 			CarrierHistory:   make(map[uint][]float64),
 			CarrierHistoryTS: make(map[uint][]int64),
-			UserSpeeds:       make(map[uint]protocol.UserLiveSpeed),
 		}
 		h.liveStates[tp.NodeID] = st
 	}
@@ -781,18 +767,6 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 	st.OfflineSince = nil
 	st.LastTelemetry = tp
 	st.LastUpdated = now
-
-	needSpecPersist := false
-	if (tp.OS != "" || tp.CPUModel != "") && !h.nodeSpecSynced[tp.NodeID] {
-		h.nodeSpecSynced[tp.NodeID] = true
-		needSpecPersist = true
-	}
-
-	needMetaCheck := false
-	if (obsMeta.ipv4 != "" || obsMeta.ipv6 != "" || obsMeta.cc != "") && h.lastObservedMeta[tp.NodeID] != obsMeta {
-		h.lastObservedMeta[tp.NodeID] = obsMeta
-		needMetaCheck = true
-	}
 
 	pt := LiveSpeedPoint{Timestamp: nowUnix, UpBps: tp.NetUpBps, DownBps: tp.NetDownBps}
 	st.SpeedHistory = appendBounded(st.SpeedHistory, maxSpeedHistoryPoints, pt)
@@ -849,47 +823,8 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 		h.foldMetricsBucket(ctx, tp, now)
 	}
 
-	if needSpecPersist && h.store != nil {
-		patch := map[string]any{}
-		if tp.OS != "" {
-			patch["os_info"] = tp.OS
-		}
-		if tp.Arch != "" {
-			patch["arch"] = tp.Arch
-		}
-		if tp.Kernel != "" {
-			patch["kernel_version"] = tp.Kernel
-		}
-		if tp.CPUModel != "" {
-			patch["cpu_model"] = tp.CPUModel
-		}
-		if tp.Virtualization != "" {
-			patch["virtualization"] = tp.Virtualization
-		}
-		if len(patch) > 0 {
-			_ = h.store.DB().WithContext(ctx).Model(&store.Node{}).Where("id = ?", tp.NodeID).Updates(patch).Error
-		}
-	}
-
-	if needMetaCheck && h.store != nil {
-		var node store.Node
-		if err := h.store.ReadDB().WithContext(ctx).Select("id, public_ipv4, public_ipv6, region_code").First(&node, tp.NodeID).Error; err == nil {
-			patch := map[string]any{}
-			if obsMeta.ipv4 != "" && (node.PublicIPv4 == "" || node.PublicIPv4 == "127.0.0.1") {
-				patch["public_ipv4"] = obsMeta.ipv4
-				patch["has_ipv4"] = true
-			}
-			if obsMeta.ipv6 != "" && (node.PublicIPv6 == "" || node.PublicIPv6 == "::1") {
-				patch["public_ipv6"] = obsMeta.ipv6
-				patch["has_ipv6"] = true
-			}
-			if obsMeta.cc != "" && (strings.TrimSpace(node.RegionCode) == "" || strings.EqualFold(strings.TrimSpace(node.RegionCode), "AUTO")) {
-				patch["region_code"] = obsMeta.cc
-			}
-			if len(patch) > 0 {
-				_ = h.store.DB().WithContext(ctx).Model(&store.Node{}).Where("id = ?", tp.NodeID).Updates(patch).Error
-			}
-		}
+	if ac != nil && h.store != nil {
+		h.syncNodeMetadata(ctx, ac, tp)
 	}
 
 	// Persist periodic carrier latency samples into SQLite only when probe module is enabled.
