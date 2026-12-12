@@ -1,5 +1,14 @@
 .git
 .gitignore
+data/
+data-agent/
+**/agent_auth.json*
+**/snapshot.json*
+**/pending_traffic.json*
+.env
+.env.*
+*.pem
+*.key
 dist/
 web/node_modules/
 *.db

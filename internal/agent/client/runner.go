@@ -1296,12 +1296,15 @@ func (r *Runner) replayBilling(ctx context.Context, send func(*protocol.Envelope
 func (r *Runner) flushPendingTraffic(send func(*protocol.Envelope) error) {
 	batches, err := r.snapStore.PendingTrafficBatches()
 	if err != nil {
+		log.Printf("[agent] 读取待重放的计费队列失败: %v", err)
 		return
 	}
 	for _, b := range batches {
 		env, err := protocol.NewEnvelope(protocol.MsgTrafficReport, b.BatchID, b)
 		if err != nil {
-			continue
+			// --- 不跳过失败批次，否则主控会把较早的序号判为重复 ---
+			log.Printf("[agent] 编码待重放的计费批次失败: %v", err)
+			return
 		}
 		if err := send(env); err != nil {
 			return // Stop draining on disconnect; remaining batches stay persisted for next reconnect.

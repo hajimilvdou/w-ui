@@ -1,6 +1,9 @@
 bin/
 data/
 data-agent/
+agent_auth.json*
+snapshot.json*
+pending_traffic.json*
 dist/
 *.db
 *.db-wal

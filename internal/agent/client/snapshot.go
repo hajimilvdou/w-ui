@@ -1,9 +1,13 @@
 package client
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -64,8 +68,15 @@ func (s *SnapshotStore) LoadConfig() (*protocol.ConfigSyncPayload, error) {
 
 var errTrafficQueueFull = errors.New("计费队列已满，等待主控确认")
 
+func hasBatchIdentity(batch *protocol.TrafficReportPayload) bool {
+	return batch.BatchID != "" && batch.Seq > 0
+}
+
 // EnqueueTrafficBatch appends an un-ACKed TrafficReport to the bounded offline replay queue.
 func (s *SnapshotStore) EnqueueTrafficBatch(batch protocol.TrafficReportPayload) error {
+	if !hasBatchIdentity(&batch) {
+		return errors.New("计费批次缺少标识或序号")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -118,9 +129,54 @@ func (s *SnapshotStore) readPendingLocked() ([]protocol.TrafficReportPayload, er
 	}
 	var queue []protocol.TrafficReportPayload
 	if err := json.Unmarshal(b, &queue); err != nil {
-		_ = os.Rename(p, p+".corrupt")
-		return nil, nil
+		var syntaxErr *json.SyntaxError
+		if !errors.As(err, &syntaxErr) {
+			return nil, fmt.Errorf("计费队列格式不兼容: %w", err)
+		}
+		return s.recoverTruncatedQueueLocked(p, b)
 	}
+	if queue == nil {
+		return nil, errors.New("计费队列必须是 JSON 数组")
+	}
+	for i := range queue {
+		if !hasBatchIdentity(&queue[i]) {
+			return nil, fmt.Errorf("计费队列第 %d 项缺少标识或序号", i+1)
+		}
+	}
+	return queue, nil
+}
+
+// recoverTruncatedQueueLocked 只恢复截断前完整的批次，避免跳过损坏记录后推进主控计费水位。
+func (s *SnapshotStore) recoverTruncatedQueueLocked(path string, data []byte) ([]protocol.TrafficReportPayload, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if token, err := dec.Token(); err != nil || token != json.Delim('[') {
+		return nil, errors.New("计费队列缺少数组起始标记，已保留原文件")
+	}
+	queue := make([]protocol.TrafficReportPayload, 0)
+	for {
+		var batch protocol.TrafficReportPayload
+		err := dec.Decode(&batch)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("计费队列中段损坏，已保留原文件: %w", err)
+		}
+		if batch.NodeID == 0 || batch.XrayBootID == "" || !hasBatchIdentity(&batch) {
+			return nil, errors.New("计费批次标识不完整，已保留原文件")
+		}
+		queue = append(queue, batch)
+	}
+
+	// --- 先备份再原子替换。同一份损坏数据重试时复用备份名 ---
+	backup := fmt.Sprintf("%s.corrupt-%x", path, sha256.Sum256(data))
+	if err := atomicWriteFile(backup, data); err != nil {
+		return nil, fmt.Errorf("备份截断的计费队列: %w", err)
+	}
+	if err := s.writePendingLocked(queue); err != nil {
+		return nil, fmt.Errorf("写回恢复的计费队列: %w", err)
+	}
+	log.Printf("[agent] 计费队列被截断，已恢复 %d 个完整批次，原件备份为 %s", len(queue), filepath.Base(backup))
 	return queue, nil
 }
 
@@ -152,5 +208,9 @@ func atomicWriteFile(path string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
