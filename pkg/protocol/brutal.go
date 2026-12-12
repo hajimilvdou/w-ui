@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -66,14 +67,14 @@ type NodeBrutalConfig struct {
 	Enabled           bool               `json:"enabled"`
 	DefaultEngine     BrutalEngineMode   `json:"default_engine,omitempty"`
 	Strategy          BrutalStrategy     `json:"strategy,omitempty"`
-	AutoProtect       *bool              `json:"auto_protect,omitempty"`       // nil => true (triple-trigger anti-collapse guard)
-	TotalRateMbps     int                `json:"total_rate_mbps"`              // Total VPS pool ceiling in Mbps (default 200)
+	AutoProtect       *bool              `json:"auto_protect,omitempty"`        // nil => true (triple-trigger anti-collapse guard)
+	TotalRateMbps     int                `json:"total_rate_mbps"`               // Total VPS pool ceiling in Mbps (default 200)
 	PerClientMaxMbps  int                `json:"per_client_max_mbps,omitempty"` // 0 = allow single client to use full TotalRateMbps
-	CwndGain          int                `json:"cwnd_gain"`                    // Base tenths: 15=1.5x, 20=2.0x, 25=2.5x (range 5..80)
-	OverbookPct       int                `json:"overbook_pct,omitempty"`       // Retained for config backward compatibility (auto-adapted in smart_auto)
-	KernelProfile     string             `json:"kernel_profile,omitempty"`     // standard (80% ack / 1.25x) | extreme (55% ack / 1.82x)
-	SkylinePreset     string             `json:"skyline_preset,omitempty"`     // default | aggressive | high_loss
-	SkylineRedundancy *bool              `json:"skyline_redundancy,omitempty"` // First 64KiB 10ms dual-send (nil => true)
+	CwndGain          int                `json:"cwnd_gain"`                     // Base tenths: 15=1.5x, 20=2.0x, 25=2.5x (range 5..80)
+	OverbookPct       int                `json:"overbook_pct,omitempty"`        // Retained for config backward compatibility (auto-adapted in smart_auto)
+	KernelProfile     string             `json:"kernel_profile,omitempty"`      // standard (80% ack / 1.25x) | extreme (55% ack / 1.82x)
+	SkylinePreset     string             `json:"skyline_preset,omitempty"`      // default | aggressive | high_loss
+	SkylineRedundancy *bool              `json:"skyline_redundancy,omitempty"`  // First 64KiB 10ms dual-send (nil => true)
 	CustomPorts       []CustomBrutalPort `json:"custom_ports,omitempty"`
 }
 
@@ -89,20 +90,31 @@ type InboundBrutalSpec struct {
 
 // DefaultNodeBrutalConfig returns opinionated extreme-performance defaults (smart_auto fused engine + triple-trigger guard).
 func DefaultNodeBrutalConfig() NodeBrutalConfig {
-	t := true
 	return NodeBrutalConfig{
 		Enabled:           false,
 		DefaultEngine:     BrutalEngineBrutal,
 		Strategy:          BrutalStrategySmartAuto,
-		AutoProtect:       &t,
+		AutoProtect:       new(true),
 		TotalRateMbps:     200,
 		PerClientMaxMbps:  0,
 		CwndGain:          20,
 		OverbookPct:       112,
 		KernelProfile:     "standard",
 		SkylinePreset:     "aggressive",
-		SkylineRedundancy: &t,
+		SkylineRedundancy: new(true),
 	}
+}
+
+// Clone 复制可变字段，让运行配置、回滚快照与调用方各自独立。
+func (c NodeBrutalConfig) Clone() NodeBrutalConfig {
+	if c.AutoProtect != nil {
+		c.AutoProtect = new(*c.AutoProtect)
+	}
+	if c.SkylineRedundancy != nil {
+		c.SkylineRedundancy = new(*c.SkylineRedundancy)
+	}
+	c.CustomPorts = slices.Clone(c.CustomPorts)
+	return c
 }
 
 // Normalize clamps out-of-range values and fills safe defaults while preserving explicit toggles.
@@ -120,12 +132,10 @@ func (c *NodeBrutalConfig) Normalize() {
 	}
 	c.Strategy = NormalizeBrutalStrategy(string(c.Strategy), false)
 	if c.AutoProtect == nil {
-		t := true
-		c.AutoProtect = &t
+		c.AutoProtect = new(true)
 	}
 	if c.SkylineRedundancy == nil {
-		t := true
-		c.SkylineRedundancy = &t
+		c.SkylineRedundancy = new(true)
 	}
 	if c.TotalRateMbps <= 0 {
 		c.TotalRateMbps = 200

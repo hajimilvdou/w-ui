@@ -15,6 +15,27 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+func TestControllerConfigIsolation(t *testing.T) {
+	ctrl := NewController()
+	defer ctrl.Stop()
+	cfg := protocol.DefaultNodeBrutalConfig()
+	cfg.CustomPorts = []protocol.CustomBrutalPort{{Name: " example "}}
+	ctrl.UpdateConfig(&cfg)
+	if cfg.CustomPorts[0].Name != " example " {
+		t.Error("规范化修改了调用方传入的配置")
+	}
+	cfg.CustomPorts[0].Name = "changed"
+	*cfg.AutoProtect = false
+	got := ctrl.Config()
+	if got.CustomPorts[0].Name != "example" || !got.AutoProtectEnabled() {
+		t.Error("外部修改影响了运行配置")
+	}
+	*got.SkylineRedundancy = false
+	if !*ctrl.Config().SkylineRedundancy {
+		t.Error("读取结果与运行配置共享开关")
+	}
+}
+
 func TestComputeGroupID(t *testing.T) {
 	// Global pool shares group_id=1 across distinct clients.
 	g1 := computeGroupID(protocol.BrutalStrategyGlobalPool, "inb-1", "1.1.1.1", false)
@@ -482,4 +503,3 @@ func TestBuildDepsInstallScriptPOSIXSyntax(t *testing.T) {
 		}
 	}
 }
-

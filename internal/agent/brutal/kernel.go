@@ -21,12 +21,12 @@ import (
 )
 
 const (
-	brutalRepoURL     = "https://github.com/HyNetworks/tcp-brutal.git"
-	brutalTarballURL  = "https://github.com/HyNetworks/tcp-brutal/archive/refs/heads/master.tar.gz"
-	skylineBootstrap  = "https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh"
-	profileMetaPath   = "/etc/w-ui/brutal_profile.json"
-	modulesLoadPath   = "/etc/modules-load.d/brutal.conf"
-	maxTaskLogLines   = 250
+	brutalRepoURL    = "https://github.com/HyNetworks/tcp-brutal.git"
+	brutalTarballURL = "https://github.com/HyNetworks/tcp-brutal/archive/refs/heads/master.tar.gz"
+	skylineBootstrap = "https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh"
+	profileMetaPath  = "/etc/w-ui/brutal_profile.json"
+	modulesLoadPath  = "/etc/modules-load.d/brutal.conf"
+	maxTaskLogLines  = 250
 )
 
 type profileMeta struct {
@@ -71,7 +71,9 @@ func (m *Manager) SetSuggestedRateProvider(fn func() (int, string)) {
 // ApplyConfig hot-updates the controller policy and reconciles external custom transparent ports.
 func (m *Manager) ApplyConfig(ctx context.Context, cfg *protocol.NodeBrutalConfig) error {
 	m.controller.UpdateConfig(cfg)
-	return m.customPorts.Sync(ctx, cfg)
+	// --- 端口规则与控制器使用同一份规范化结果 ---
+	normalized := m.controller.Config()
+	return m.customPorts.Sync(ctx, &normalized)
 }
 
 // Stop shuts down custom port wrappers and the controller ticker.
@@ -94,12 +96,12 @@ func (m *Manager) TaskStatus() InstallTaskState {
 func (m *Manager) Detect() HostStatus {
 	cfg := m.controller.Config()
 	st := HostStatus{
-		OS:        detectOSPretty(),
-		IsRoot:    os.Geteuid() == 0,
-		Config:    &cfg,
-		Runtime:   m.controller.Snapshot(),
-		VirtType:  detectVirtType(),
-		HasBTF:    fileExists("/sys/kernel/btf/vmlinux"),
+		OS:       detectOSPretty(),
+		IsRoot:   os.Geteuid() == 0,
+		Config:   &cfg,
+		Runtime:  m.controller.Snapshot(),
+		VirtType: detectVirtType(),
+		HasBTF:   fileExists("/sys/kernel/btf/vmlinux"),
 	}
 	st.KernelVersion, st.KernelMajor, st.KernelMinor = detectKernelVersion()
 	st.IsContainer = isContainerVirt(st.VirtType)

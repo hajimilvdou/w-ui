@@ -169,7 +169,7 @@ func (c *Controller) Stop() {
 func (c *Controller) UpdateConfig(cfg *protocol.NodeBrutalConfig) {
 	next := protocol.DefaultNodeBrutalConfig()
 	if cfg != nil {
-		next = *cfg
+		next = cfg.Clone()
 	}
 	next.Normalize()
 
@@ -251,9 +251,7 @@ func (c *Controller) UpdatePortPolicy(portKey, engine, strategy string, rateMbps
 func (c *Controller) Config() protocol.NodeBrutalConfig {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cp := c.cfg
-	cp.CustomPorts = append([]protocol.CustomBrutalPort(nil), c.cfg.CustomPorts...)
-	return cp
+	return c.cfg.Clone()
 }
 
 // RegisterPort records a taken-over port so it appears in RuntimeSnapshot even with 0 active connections.
