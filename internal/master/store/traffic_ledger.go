@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -13,6 +16,37 @@ import (
 
 	"w-ui/pkg/protocol"
 )
+
+// --- 限制单条 SQL 的绑定参数数量，用户更新每行需要三个参数 ---
+const (
+	trafficReadBatchSize  = 500
+	trafficWriteBatchSize = 100
+)
+
+// incrementTraffic 在调用方的入账事务中分批累加每位用户的实际扣量。
+func incrementTraffic(tx *gorm.DB, totals map[uint]int64) error {
+	ids := make([]uint, 0, len(totals))
+	for id, billed := range totals {
+		if billed > 0 {
+			ids = append(ids, id)
+		}
+	}
+	for batch := range slices.Chunk(ids, trafficWriteBatchSize) {
+		args := make([]any, 0, 2*len(batch))
+		for _, id := range batch {
+			args = append(args, id, totals[id])
+		}
+		change := gorm.Expr("traffic_used_bytes + CASE id"+strings.Repeat(" WHEN ? THEN ?", len(batch))+" ELSE 0 END", args...)
+		result := tx.Model(&User{}).Where("id IN ?", batch).Update("traffic_used_bytes", change)
+		if result.Error != nil {
+			return fmt.Errorf("批量累加用户流量: %w", result.Error)
+		}
+		if result.RowsAffected != int64(len(batch)) {
+			return fmt.Errorf("用户流量更新不完整: 实际 %d，预期 %d", result.RowsAffected, len(batch))
+		}
+	}
+	return nil
+}
 
 // IngestTrafficResult describes the idempotent outcome of processing one Agent TrafficReport.
 type IngestTrafficResult struct {
@@ -149,13 +183,13 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 					userIDSet[d.UserID] = struct{}{}
 				}
 			}
-			userPlanMap := make(map[uint]Plan, len(userIDSet))
-			quotaEligible := make(map[uint]bool, len(userIDSet))
-			if len(userIDSet) > 0 {
-				uids := make([]uint, 0, len(userIDSet))
-				for uid := range userIDSet {
-					uids = append(uids, uid)
-				}
+			type billingPolicy struct {
+				planID          uint
+				mode, overrides string
+				quotaEligible   bool
+			}
+			policies := make(map[uint]billingPolicy, len(userIDSet))
+			for uids := range slices.Chunk(slices.Collect(maps.Keys(userIDSet)), trafficReadBatchSize) {
 				var urows []User
 				if err := tx.Select("id", "plan_id", "quota_reset_utc_date", "quota_reset_utc_at", "enabled", "expire_at",
 					"traffic_used_bytes", "traffic_limit_override").
@@ -166,11 +200,13 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				}
 				for i := range urows {
 					u := &urows[i]
-					userPlanMap[u.ID] = u.Plan
 					dateOK := u.QuotaResetUTCDate == "" || statDate >= u.QuotaResetUTCDate
 					timeOK := capturedAt.IsZero() || u.QuotaResetUTCAt == nil ||
 						capturedAt.UnixMilli() >= u.QuotaResetUTCAt.UnixMilli()
-					quotaEligible[u.ID] = dateOK && timeOK
+					policies[u.ID] = billingPolicy{
+						planID: u.Plan.ID, mode: u.Plan.TrafficCalcMode,
+						overrides: u.Plan.NodeOverridesJSON, quotaEligible: dateOK && timeOK,
+					}
 					wasBlocked[u.ID] = u.IsBlockedAt(now)
 				}
 			}
@@ -196,22 +232,22 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 					continue
 				}
 				effMult := mult
-				calcMode := "both"
-				if pl, ok := userPlanMap[d.UserID]; ok {
-					if pl.TrafficCalcMode != "" {
-						calcMode = pl.TrafficCalcMode
-					}
-					ov, cached := planOverrides[pl.ID]
+				policy := policies[d.UserID]
+				if policy.overrides != "" {
+					ov, cached := planOverrides[policy.planID]
 					if !cached {
-						_ = json.Unmarshal([]byte(pl.NodeOverridesJSON), &ov)
-						planOverrides[pl.ID] = ov
+						// --- 沿用旧套餐的解析规则，保留可解析的入口倍率 ---
+						_ = json.Unmarshal([]byte(policy.overrides), &ov)
+						planOverrides[policy.planID] = ov
 					}
-					if item, ok := ov.Items[fmt.Sprintf("inb:%d", d.InboundID)]; ok && item.Multiplier != nil && *item.Multiplier >= 0 {
-						effMult = *item.Multiplier
+					if len(ov.Items) > 0 {
+						if item, ok := ov.Items[fmt.Sprintf("inb:%d", d.InboundID)]; ok && item.Multiplier != nil && *item.Multiplier >= 0 {
+							effMult = *item.Multiplier
+						}
 					}
 				}
 				var baseBytes int64
-				switch calcMode {
+				switch policy.mode {
 				case "down_only":
 					baseBytes = down
 				case "up_only":
@@ -222,7 +258,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 					baseBytes = up + down
 				}
 				billed := int64(math.Round(float64(baseBytes) * effMult))
-				if quotaEligible[d.UserID] {
+				if policy.quotaEligible {
 					userBilledTotals[d.UserID] += billed
 				}
 
@@ -247,7 +283,6 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 
 			// Bounded 100-row batch upsert for TrafficDaily (unique per stat_date, user_id, node_id, inbound_id).
 			if len(trafficRows) > 0 {
-				const trafficWriteBatchSize = 100
 				if err := tx.Clauses(clause.OnConflict{
 					Columns: []clause.Column{
 						{Name: "stat_date"},
@@ -266,14 +301,8 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 			}
 
 			billedByUser = userBilledTotals
-			for uid, billed := range userBilledTotals {
-				if billed <= 0 {
-					continue
-				}
-				if err := tx.Model(&User{}).Where("id = ?", uid).
-					Update("traffic_used_bytes", gorm.Expr("traffic_used_bytes + ?", billed)).Error; err != nil {
-					return fmt.Errorf("increment user %d traffic: %w", uid, err)
-				}
+			if err := incrementTraffic(tx, userBilledTotals); err != nil {
+				return err
 			}
 
 			// 4. Persist per-(node_id, xray_boot_id) watermark inside the same transaction so restarts/replays cannot double-count.
@@ -301,26 +330,28 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 		// 6. Compute authoritative blocked_clients fallback list & per-user remaining quota thresholds
 		//    inside the write transaction so a policy read failure rolls back the ledger and watermark atomically.
 		var users []User
+		blocked := make([]string, 0)
+		remaining := make(map[uint]int64)
 		if err := tx.Select("id", "uuid", "username", "enabled", "expire_at",
 			"plan_id", "traffic_used_bytes", "traffic_limit_override").
 			Preload("Plan", func(plan *gorm.DB) *gorm.DB {
 				return plan.Select("id", "traffic_limit_bytes", "traffic_calc_mode")
-			}).Find(&users).Error; err != nil {
-			return fmt.Errorf("准备计费回执策略: %w", err)
-		}
-		blocked := make([]string, 0)
-		remaining := make(map[uint]int64)
-		for i := range users {
-			u := &users[i]
-			if u.IsBlockedAt(now) {
-				blocked = append(blocked, u.UUID)
-				if !result.Duplicate && billedByUser[u.ID] > 0 && !wasBlocked[u.ID] {
-					result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, *u)
+			}).FindInBatches(&users, trafficReadBatchSize, func(_ *gorm.DB, _ int) error {
+			for i := range users {
+				u := &users[i]
+				if u.IsBlockedAt(now) {
+					blocked = append(blocked, u.UUID)
+					if !result.Duplicate && billedByUser[u.ID] > 0 && !wasBlocked[u.ID] {
+						result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, *u)
+					}
+				}
+				if rem := ComputeQuotaRemainingBytes(u, nodeMult, now); rem != 0 {
+					remaining[u.ID] = rem
 				}
 			}
-			if rem := ComputeQuotaRemainingBytes(u, nodeMult, now); rem != 0 {
-				remaining[u.ID] = rem
-			}
+			return nil
+		}).Error; err != nil {
+			return fmt.Errorf("准备计费回执策略: %w", err)
 		}
 		result.BlockedClients = blocked
 		if len(remaining) != 0 {
