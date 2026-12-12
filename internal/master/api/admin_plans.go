@@ -202,7 +202,11 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		// Render against current live nodes using a synthetic preview user.
 		previewUser := &store.User{Username: "preview", UUID: "00000000-0000-0000-0000-000000000000"}
-		nodes := BuildUserNodesIR(r.Context(), st, previewUser)
+		nodes, err := loadUserNodes(r.Context(), st, previewUser, nil)
+		if err != nil {
+			writeSubscriptionReadError(w, err)
+			return
+		}
 		format := sub.SniffClientFormat(req.Format, "")
 		if req.Format == "" {
 			format = sub.FormatClash

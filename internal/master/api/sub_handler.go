@@ -3,10 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
+
+	"gorm.io/gorm"
 
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/store"
@@ -75,43 +77,36 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var user store.User
-	if err := h.store.ReadDB().WithContext(ctx).Preload("Plan").First(&user, "sub_token = ?", token).Error; err != nil {
+	opts := sub.RenderOptions{Format: sub.SniffClientFormat(queryFmt, r.UserAgent()), AppendMultLabel: true}
+	nodes, err := loadUserNodes(ctx, h.store, &user, func(tx *gorm.DB) error {
+		if err := tx.Preload("Plan").First(&user, "sub_token = ?", token).Error; err != nil {
+			return err
+		}
+		if !user.Enabled || !user.SubEnabled {
+			return gorm.ErrRecordNotFound
+		}
+		return applySubscriptionTemplate(tx, &user, &opts, queryFmt, r.UserAgent())
+	})
+	if err != nil {
 		release()
-		gateway.Silent404(w)
-		return
-	}
-	if !user.Enabled || !user.SubEnabled {
-		release()
-		gateway.Silent404(w)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			gateway.Silent404(w)
+		} else {
+			http.Error(w, "subscription temporarily unavailable", http.StatusServiceUnavailable)
+		}
 		return
 	}
 
-	nodes := BuildUserNodesIR(ctx, h.store, &user)
-	format := sub.SniffClientFormat(queryFmt, r.UserAgent())
-	groups, ruleSource, cdnMirror, customRules := resolveUserTemplateConfig(ctx, h.store, &user, format, queryFmt, r.UserAgent())
-
-	skipValidCA := strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubSkipValidCAPin, "true"), "true")
-	hardenedSec := strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubHardenedSecurity, "true"), "true")
-	blockQUIC := strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubBlockQUIC, "true"), "true")
-	subOrigin := ResolveSubscriptionOrigin(ctx, h.store, h.httpsRT, h.subIPMgr, r)
+	opts.SkipValidCAPin = strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubSkipValidCAPin, "true"), "true")
+	opts.DisableHardenedSecurity = !strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubHardenedSecurity, "true"), "true")
+	opts.DisableBlockQUIC = !strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubBlockQUIC, "true"), "true")
+	if opts.Format == sub.FormatSurge {
+		origin := ResolveSubscriptionOrigin(ctx, h.store, h.httpsRT, h.subIPMgr, r)
+		opts.SubURL = fmt.Sprintf("%s/s/%s?t=surge", origin, token)
+	}
 	release()
 
-	subURL := fmt.Sprintf("%s/s/%s", subOrigin, token)
-	if format == sub.FormatSurge {
-		subURL += "?t=surge"
-	}
-	ct, body, err := sub.Render(nodes, sub.RenderOptions{
-		Format:                  format,
-		SubURL:                  subURL,
-		SkipValidCAPin:          skipValidCA,
-		AppendMultLabel:         true,
-		DisableHardenedSecurity: !hardenedSec,
-		DisableBlockQUIC:        !blockQUIC,
-		Groups:                  groups,
-		RuleSource:              ruleSource,
-		CDNMirror:               cdnMirror,
-		CustomRules:             customRules,
-	})
+	ct, body, err := sub.Render(nodes, opts)
 	if err != nil {
 		http.Error(w, "render subscription failed", http.StatusInternalServerError)
 		return
@@ -148,19 +143,118 @@ type planNodeOverridesDoc struct {
 // (both server-side Xray single-node chains and client-side dialer-proxy/detour chains),
 // and mixed external nodes for a user, honoring per-plan explicit node selection, ordering, aliases, and multipliers.
 func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []sub.ProxyNodeIR {
-	rdb := st.ReadDB().WithContext(ctx)
-	var dbNodes []store.Node
-	_ = rdb.Find(&dbNodes).Error
-	nodeByID := make(map[uint]store.Node, len(dbNodes))
-	for _, n := range dbNodes {
-		nodeByID[n.ID] = n
+	nodes, err := loadUserNodes(ctx, st, user, nil)
+	if err != nil {
+		return nil
+	}
+	return nodes
+}
+
+// --- 同一读事务内加载用户、模板和节点，渲染前释放连接 ---
+func loadUserNodes(ctx context.Context, st *store.Store, user *store.User, prepare func(*gorm.DB) error) ([]sub.ProxyNodeIR, error) {
+	var nodes []sub.ProxyNodeIR
+	err := st.ReadDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if prepare != nil {
+			if err := prepare(tx); err != nil {
+				return err
+			}
+		}
+		var err error
+		nodes, err = buildUserNodesIR(tx, user)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return nodes, nil
+}
+
+// --- 用户中心和管理端导出共用读取路径，仅用户中心需要可见模板列表 ---
+func loadUserNodesByID(ctx context.Context, st *store.Store, id uint, user *store.User, templates *[]store.SubTemplate) ([]sub.ProxyNodeIR, error) {
+	return loadUserNodes(ctx, st, user, func(tx *gorm.DB) error {
+		if err := tx.Preload("Plan").First(user, id).Error; err != nil {
+			return err
+		}
+		if templates == nil {
+			return nil
+		}
+		return tx.Select("id", "name", "client_family").Where("user_visible = ?", true).Order("id asc").Find(templates).Error
+	})
+}
+
+func writeSubscriptionReadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		writeErr(w, http.StatusNotFound, "user not found")
+		return
+	}
+	writeErr(w, http.StatusServiceUnavailable, "订阅数据暂时不可用，请稍后重试")
+}
+
+// --- 小范围选择先由数据库过滤，大列表沿用内存筛选，避免超过参数上限 ---
+func selectedRows(db *gorm.DB, ids []uint) *gorm.DB {
+	const maxFilterIDs = 500
+	if len(ids) > 0 && len(ids) <= maxFilterIDs {
+		return db.Where("id IN ?", ids)
+	}
+	return db
+}
+
+func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error) {
+	var overrides planNodeOverridesDoc
+	if strings.TrimSpace(user.Plan.NodeOverridesJSON) != "" {
+		_ = json.Unmarshal([]byte(user.Plan.NodeOverridesJSON), &overrides)
+	}
+	explicit := len(overrides.SelectedKeys) > 0
+	if overrides.ExplicitSelection != nil {
+		explicit = *overrides.ExplicitSelection
+	}
+	var inboundIDs []uint
+	selectedSources := make(map[uint]bool)
+	selectedSet := make(map[string]bool, len(overrides.SelectedKeys))
+	if explicit {
+		for _, key := range overrides.SelectedKeys {
+			if selectedSet[key] {
+				continue
+			}
+			selectedSet[key] = true
+			var id uint
+			var idx int
+			if strings.HasPrefix(key, "inb:") {
+				if _, err := fmt.Sscanf(key, "inb:%d", &id); err == nil {
+					inboundIDs = append(inboundIDs, id)
+				}
+			} else if _, err := fmt.Sscanf(key, "ext:%d:%d", &id, &idx); err == nil {
+				selectedSources[id] = true
+			}
+		}
 	}
 
 	var inbounds []store.Inbound
-	_ = rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&inbounds).Error
-
 	var chains []store.ChainRoute
-	_ = rdb.Where("enabled = ?", true).Order("id asc").Find(&chains).Error
+	var dbNodes []store.Node
+	if !explicit || len(inboundIDs) != 0 {
+		q := selectedRows(rdb.Where("enabled = ?", true), inboundIDs)
+		if err := q.Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
+			return nil, fmt.Errorf("读取订阅入站: %w", err)
+		}
+		if len(inbounds) != 0 {
+			nodeIDs := make([]uint, 0, len(inbounds))
+			for i := range inbounds {
+				nodeIDs = append(nodeIDs, inbounds[i].NodeID)
+			}
+			if err := selectedRows(rdb, nodeIDs).Select("ID", "Name", "PublicHost", "PublicIPv4", "PublicIPv6", "TrafficMultiplier").
+				Find(&dbNodes).Error; err != nil {
+				return nil, fmt.Errorf("读取订阅节点: %w", err)
+			}
+			if err := rdb.Where("enabled = ?", true).Order("id asc").Find(&chains).Error; err != nil {
+				return nil, fmt.Errorf("读取订阅链路: %w", err)
+			}
+		}
+	}
+	nodeByID := make(map[uint]*store.Node, len(dbNodes))
+	for i := range dbNodes {
+		nodeByID[dbNodes[i].ID] = &dbNodes[i]
+	}
 
 	serverChainByTransit := make(map[uint]store.ChainRoute)
 	hiddenLandingInb := make(map[uint]bool)
@@ -179,17 +273,6 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 	}
 	planTagSet := buildLowerTagSet(planTags)
 
-	var overrides planNodeOverridesDoc
-	if strings.TrimSpace(user.Plan.NodeOverridesJSON) != "" {
-		_ = json.Unmarshal([]byte(user.Plan.NodeOverridesJSON), &overrides)
-	}
-	explicit := false
-	if overrides.ExplicitSelection != nil {
-		explicit = *overrides.ExplicitSelection
-	} else if len(overrides.SelectedKeys) > 0 {
-		explicit = true
-	}
-
 	applyOverride := func(key string, ir sub.ProxyNodeIR) sub.ProxyNodeIR {
 		if item, ok := overrides.Items[key]; ok {
 			if user.Plan.UsePlanNodeNames && strings.TrimSpace(item.Alias) != "" {
@@ -204,12 +287,7 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 
 	// Prebuild all candidate IRs keyed by stable key ("inb:<id>" or "ext:<subId>:<idx>").
 	irByKey := make(map[string]sub.ProxyNodeIR, len(inbounds))
-	irByInbID := make(map[uint]sub.ProxyNodeIR, len(inbounds))
-	authorizedInbIDs := make(map[uint]bool, len(inbounds))
-	selectedSet := make(map[string]bool, len(overrides.SelectedKeys))
-	for _, k := range overrides.SelectedKeys {
-		selectedSet[k] = true
-	}
+	inboundKey := func(id uint) string { return fmt.Sprintf("inb:%d", id) }
 	defaultOrderKeys := make([]string, 0, len(inbounds))
 
 	matchesTaggedItem := func(tagsJSON, name string) bool {
@@ -225,7 +303,7 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 		if !ok {
 			continue
 		}
-		key := fmt.Sprintf("inb:%d", inb.ID)
+		key := inboundKey(inb.ID)
 		allowed := selectedSet[key]
 		if !explicit {
 			allowed = matchesTaggedItem(inb.TagsJSON, srv.Name)
@@ -238,26 +316,13 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 		if ch, isChained := serverChainByTransit[inb.ID]; isChained && strings.TrimSpace(ch.Name) != "" {
 			ir.Name = ch.Name
 		}
-		finalIR := applyOverride(key, ir)
-		irByKey[key] = finalIR
-		irByInbID[inb.ID] = finalIR
-		authorizedInbIDs[inb.ID] = true
+		irByKey[key] = applyOverride(key, ir)
 		if !explicit && !hiddenLandingInb[inb.ID] {
 			defaultOrderKeys = append(defaultOrderKeys, key)
 		}
 	}
 
 	// Prebuild only authorized external nodes; skip reading/parsing unneeded external subs.
-	selectedSources := make(map[uint]bool)
-	if explicit {
-		for _, key := range overrides.SelectedKeys {
-			var id uint
-			var idx int
-			if n, err := fmt.Sscanf(key, "ext:%d:%d", &id, &idx); err == nil && n == 2 {
-				selectedSources[id] = true
-			}
-		}
-	}
 	if !explicit || len(selectedSources) > 0 {
 		var extSubs []store.ExternalSub
 		q := rdb.Where("enabled = ?", true).Order("id asc")
@@ -266,9 +331,11 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 			for id := range selectedSources {
 				sourceIDs = append(sourceIDs, id)
 			}
-			q = q.Where("id IN ?", sourceIDs)
+			q = selectedRows(q, sourceIDs)
 		}
-		_ = q.Find(&extSubs).Error
+		if err := q.Select("ID", "Name", "TagsJSON", "ParsedNodesJSON").Find(&extSubs).Error; err != nil {
+			return nil, fmt.Errorf("读取外部订阅: %w", err)
+		}
 		for _, es := range extSubs {
 			if explicit {
 				if !selectedSources[es.ID] {
@@ -296,30 +363,13 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 	}
 
 	out := make([]sub.ProxyNodeIR, 0, len(irByKey)+len(chains))
-	emittedInbID := make(map[uint]bool, len(inbounds))
+	order := defaultOrderKeys
 	if explicit {
-		for _, key := range overrides.SelectedKeys {
-			if ir, ok := irByKey[key]; ok {
-				out = append(out, ir)
-				if strings.HasPrefix(key, "inb:") {
-					var id uint
-					if _, err := fmt.Sscanf(key, "inb:%d", &id); err == nil {
-						emittedInbID[id] = true
-					}
-				}
-			}
-		}
-	} else {
-		for _, key := range defaultOrderKeys {
-			if ir, ok := irByKey[key]; ok {
-				out = append(out, ir)
-				if strings.HasPrefix(key, "inb:") {
-					var id uint
-					if _, err := fmt.Sscanf(key, "inb:%d", &id); err == nil {
-						emittedInbID[id] = true
-					}
-				}
-			}
+		order = overrides.SelectedKeys
+	}
+	for _, key := range order {
+		if ir, ok := irByKey[key]; ok {
+			out = append(out, ir)
 		}
 	}
 
@@ -329,11 +379,9 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 		if !strings.EqualFold(ch.DeliveryMode, "client_dialer") {
 			continue
 		}
-		if !authorizedInbIDs[ch.TransitInboundID] || !emittedInbID[ch.TransitInboundID] {
-			continue
-		}
-		transitIR, ok := irByInbID[ch.TransitInboundID]
-		if !ok {
+		// --- 候选表只含套餐已选节点，默认排序下还需跳过隐藏的中转入口 ---
+		transitIR, ok := irByKey[inboundKey(ch.TransitInboundID)]
+		if !ok || (!explicit && hiddenLandingInb[ch.TransitInboundID]) {
 			continue
 		}
 		chainType := strings.ToLower(strings.TrimSpace(ch.ChainType))
@@ -361,10 +409,7 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 				Multiplier:  transitIR.Multiplier,
 			})
 		default: // node_to_node client_dialer
-			if !authorizedInbIDs[ch.LandingInboundID] {
-				continue
-			}
-			landingIR, ok := irByInbID[ch.LandingInboundID]
+			landingIR, ok := irByKey[inboundKey(ch.LandingInboundID)]
 			if !ok {
 				continue
 			}
@@ -375,10 +420,10 @@ func BuildUserNodesIR(ctx context.Context, st *store.Store, user *store.User) []
 		}
 	}
 
-	return out
+	return out, nil
 }
 
-func inboundToNodeIR(srv store.Node, inb store.Inbound, user *store.User) sub.ProxyNodeIR {
+func inboundToNodeIR(srv *store.Node, inb store.Inbound, user *store.User) sub.ProxyNodeIR {
 	extra := map[string]any{}
 	_ = json.Unmarshal([]byte(inb.SettingsJSON), &extra)
 
@@ -590,12 +635,11 @@ func inboundToNodeIR(srv store.Node, inb store.Inbound, user *store.User) sub.Pr
 	return ir
 }
 
-func resolveUserTemplateConfig(ctx context.Context, st *store.Store, user *store.User, format sub.ClientFormat, queryFmt, userAgent string) ([]sub.GroupSpec, string, string, []sub.CustomRuleProvider) {
-	// Priority chain:
-	// 1. User's own PreferredTemplateID (for Clash)
-	// 2. Plan's per-client ClientTemplatesJSON[family]
-	// 3. Plan's DefaultTemplateID
-	// 4. System's earliest template of matching family -> fallback earliest template
+// --- 纯链接格式不使用模板，其他格式优先使用用户指定的同类模板 ---
+func applySubscriptionTemplate(tx *gorm.DB, user *store.User, opts *sub.RenderOptions, queryFmt, userAgent string) error {
+	if opts.Format == sub.FormatURI {
+		return nil
+	}
 	family := "clash"
 	qLow := strings.ToLower(strings.TrimSpace(queryFmt))
 	uaLow := strings.ToLower(userAgent)
@@ -604,65 +648,64 @@ func resolveUserTemplateConfig(ctx context.Context, st *store.Store, user *store
 		family = "loon"
 	case qLow == "qx" || qLow == "quantumultx" || strings.Contains(uaLow, "quantumult"):
 		family = "quantumultx"
-	case format == sub.FormatSingBox:
+	case opts.Format == sub.FormatSingBox:
 		family = "singbox"
-	case format == sub.FormatSurge:
+	case opts.Format == sub.FormatSurge:
 		family = "surge"
 	}
-
-	rdb := st.ReadDB().WithContext(ctx)
-	var tpl store.SubTemplate
-	var err error
-	hasTpl := false
-	if user.PreferredTemplateID > 0 {
-		var pref store.SubTemplate
-		if perr := rdb.First(&pref, user.PreferredTemplateID).Error; perr == nil {
-			prefFam := strings.ToLower(strings.TrimSpace(pref.ClientFamily))
-			if prefFam == "" || prefFam == family {
-				tpl = pref
-				hasTpl = true
-			}
-		}
+	tpl, err := findSubscriptionTemplate(tx, user, family)
+	if err != nil {
+		return fmt.Errorf("读取订阅模板: %w", err)
 	}
+	opts.RuleSource = sub.RuleSourceMetaCubeX
+	opts.CDNMirror = sub.MirrorFastlyJSDelivr
+	if tpl == nil {
+		return nil
+	}
+	_ = json.Unmarshal([]byte(tpl.GroupsSpecJSON), &opts.Groups)
+	_ = json.Unmarshal([]byte(tpl.CustomRulesJSON), &opts.CustomRules)
+	if tpl.RuleSource != "" {
+		opts.RuleSource = tpl.RuleSource
+	}
+	if tpl.CDNMirror != "" {
+		opts.CDNMirror = tpl.CDNMirror
+	}
+	return nil
+}
 
-	if !hasTpl {
-		var tplID uint
-		if strings.TrimSpace(user.Plan.ClientTemplatesJSON) != "" {
-			var perClient map[string]uint
-			if uerr := json.Unmarshal([]byte(user.Plan.ClientTemplatesJSON), &perClient); uerr == nil {
-				if id := perClient[family]; id > 0 {
-					tplID = id
-				}
-			}
+// --- 仅在模板不存在时回退，读取失败交给客户端稍后重试 ---
+func findSubscriptionTemplate(tx *gorm.DB, user *store.User, family string) (*store.SubTemplate, error) {
+	var perClient map[string]uint
+	if err := json.Unmarshal([]byte(user.Plan.ClientTemplatesJSON), &perClient); err != nil {
+		perClient = nil
+	}
+	query := tx.Select("ID", "ClientFamily", "GroupsSpecJSON", "CustomRulesJSON", "RuleSource", "CDNMirror").Session(&gorm.Session{})
+	for i, id := range []uint{user.PreferredTemplateID, perClient[family], user.Plan.DefaultTemplateID} {
+		if id == 0 {
+			continue
 		}
-		if tplID == 0 {
-			tplID = user.Plan.DefaultTemplateID
-		}
-		if tplID > 0 {
-			err = rdb.First(&tpl, tplID).Error
-		} else {
-			err = rdb.Where("client_family = ?", family).Order("id asc").First(&tpl).Error
-			if err != nil {
-				err = rdb.Order("id asc").First(&tpl).Error
-			}
+		var tpl store.SubTemplate
+		err := query.First(&tpl, id).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			continue
 		}
 		if err != nil {
-			return nil, sub.RuleSourceMetaCubeX, sub.MirrorFastlyJSDelivr, nil
+			return nil, err
 		}
+		if pref := strings.TrimSpace(tpl.ClientFamily); i == 0 && pref != "" && !strings.EqualFold(pref, family) {
+			continue
+		}
+		return &tpl, nil
 	}
-	var groups []sub.GroupSpec
-	_ = json.Unmarshal([]byte(tpl.GroupsSpecJSON), &groups)
-	var customRules []sub.CustomRuleProvider
-	_ = json.Unmarshal([]byte(tpl.CustomRulesJSON), &customRules)
-	ruleSource := tpl.RuleSource
-	if ruleSource == "" {
-		ruleSource = sub.RuleSourceMetaCubeX
+	var tpl store.SubTemplate
+	err := query.Where("client_family = ?", family).First(&tpl).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		err = query.First(&tpl).Error
 	}
-	cdnMirror := tpl.CDNMirror
-	if cdnMirror == "" {
-		cdnMirror = sub.MirrorFastlyJSDelivr
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
 	}
-	return groups, ruleSource, cdnMirror, customRules
+	return &tpl, err
 }
 
 func buildLowerTagSet(tags []string) map[string]struct{} {
@@ -694,6 +737,3 @@ func matchesPlanTagSet(allowed map[string]struct{}, itemTags []string, fallbackN
 func matchesPlanTags(planTags, itemTags []string, fallbackName string) bool {
 	return matchesPlanTagSet(buildLowerTagSet(planTags), itemTags, fallbackName)
 }
-
-// Unused time reference safeguard for future expiry calculations.
-var _ = time.UTC

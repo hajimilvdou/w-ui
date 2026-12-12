@@ -149,9 +149,11 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			defer release()
 
 			var user store.User
-			if err := st.ReadDB().WithContext(ctx).Preload("Plan").First(&user, claims.SubjectID).Error; err != nil {
+			var templates []store.SubTemplate
+			nodes, err := loadUserNodesByID(ctx, st, claims.SubjectID, &user, &templates)
+			if err != nil {
 				release()
-				writeErr(w, http.StatusNotFound, "user not found")
+				writeSubscriptionReadError(w, err)
 				return
 			}
 
@@ -160,8 +162,6 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			upBps, downBps := live.UpBps, live.DownBps
 			activeConns, onlineIPs := live.ActiveConns, live.OnlineIPs
 
-			var templates []store.SubTemplate
-			_ = st.ReadDB().WithContext(ctx).Where("user_visible = ?", true).Order("id asc").Find(&templates).Error
 			tplItems := make([]map[string]any, 0, len(templates))
 			for _, t := range templates {
 				tplItems = append(tplItems, map[string]any{
@@ -172,7 +172,6 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 
 			subURL := ResolveSubscriptionOrigin(ctx, st, httpsRT, subIPMgr, r) + "/s/" + user.SubToken
-			nodes := BuildUserNodesIR(ctx, st, &user)
 			now := time.Now().UTC()
 			resetDay, resetEnabled := user.TrafficResetDay()
 			daysUntilReset := 0

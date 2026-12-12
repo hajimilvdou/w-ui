@@ -300,12 +300,16 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Get("/api/users/{id}/uris", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var u store.User
-		if err := st.ReadDB().WithContext(r.Context()).Preload("Plan").First(&u, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "user not found")
+		nodes, err := loadUserNodesByID(r.Context(), st, id, &u, nil)
+		if err != nil {
+			writeSubscriptionReadError(w, err)
 			return
 		}
-		nodes := BuildUserNodesIR(r.Context(), st, &u)
-		_, body, _ := sub.Render(nodes, sub.RenderOptions{Format: sub.FormatURI})
+		_, body, err := sub.Render(nodes, sub.RenderOptions{Format: sub.FormatURI})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "生成订阅链接失败")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"count": len(nodes), "base64": string(body), "nodes": nodes})
 	})
 
