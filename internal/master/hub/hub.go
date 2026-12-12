@@ -54,10 +54,12 @@ type NodeLiveState struct {
 var errAgentRetired = errors.New("Agent 连接已结束")
 
 type agentConn struct {
-	nodeID    uint
-	conn      *websocket.Conn
-	done      chan struct{}
-	writeGate chan struct{}
+	nodeID           uint
+	conn             *websocket.Conn
+	done             chan struct{}
+	writeGate        chan struct{}
+	deltaRepairID    string // 由 h.mu 保护，同一连接只等待一次增量修复回执。
+	deltaRepairUntil time.Time
 }
 
 type pendingAgentCommand struct {
@@ -582,6 +584,10 @@ func (h *Hub) handleCurrentAgentFrame(ctx context.Context, ac *agentConn, env *p
 	if env.Type == protocol.MsgTrafficReport {
 		return h.handleTrafficReport(ctx, ac, env)
 	}
+	// --- 补发配置先等发送通道，再由 buildForCurrentAgent 读取当前库 ---
+	if env.Type == protocol.MsgUserDeltaAck {
+		return h.handleAgentFrame(ctx, ac, env)
+	}
 	h.agentStoreMu.RLock()
 	defer h.agentStoreMu.RUnlock()
 	if !h.isCurrentAgent(ac) {
@@ -629,6 +635,15 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 			return nil
 		}
 		h.mu.Lock()
+		if h.agents[ac.nodeID] != ac {
+			h.mu.Unlock()
+			return errAgentRetired
+		}
+		if ac.awaitingDeltaRepair() && ac.deltaRepairID != env.ID {
+			h.mu.Unlock()
+			return nil
+		}
+		ac.deltaRepairID = ""
 		if st, exists := h.liveStates[ac.nodeID]; exists {
 			if ack.OK {
 				st.LastConfigError = ""
@@ -643,11 +658,19 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 
 	case protocol.MsgUserDeltaAck:
 		var ack protocol.UserDeltaAckPayload
-		if err := json.Unmarshal(env.Payload, &ack); err != nil {
+		if err := json.Unmarshal(env.Payload, &ack); err != nil || ack.OK {
 			return nil
 		}
-		if !ack.OK {
-			log.Printf("[hub] node %d user delta uid=%d FAILED: %s", ac.nodeID, ack.UserID, ack.Error)
+		id := h.beginDeltaRepair(ac)
+		if id == "" {
+			return nil
+		}
+		log.Printf("[hub] 节点 %d 用户 %d 增量更新失败，补发完整配置", ac.nodeID, ack.UserID)
+		sendCtx, cancel := context.WithTimeout(ctx, h.agentPushTimeout())
+		defer cancel()
+		if err := h.pushConfigWithID(sendCtx, ac, id); err != nil {
+			// 发送失败交给现有连接重建流程，避免在故障节点上循环补发。
+			return fmt.Errorf("补发完整配置失败: %w", err)
 		}
 
 	case protocol.MsgTelemetryPush:
@@ -895,7 +918,31 @@ func (h *Hub) recordTelemetry(ctx context.Context, tp protocol.TelemetryPushPayl
 	}
 }
 
+// 调用方持有 h.mu。回执丢失时允许下一次失败重新触发补发。
+func (ac *agentConn) awaitingDeltaRepair() bool {
+	return ac.deltaRepairID != "" && time.Now().Before(ac.deltaRepairUntil)
+}
+
+// beginDeltaRepair 合并同一批失败回执，旧连接不能覆盖新连接的同步状态。
+func (h *Hub) beginDeltaRepair(ac *agentConn) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.agents[ac.nodeID] != ac || ac.awaitingDeltaRepair() {
+		return ""
+	}
+	ac.deltaRepairID = uuid.NewString()
+	ac.deltaRepairUntil = time.Now().Add(h.agentPushTimeout())
+	if st := h.liveStates[ac.nodeID]; st != nil {
+		st.LastConfigError = "用户增量更新失败，等待完整配置同步"
+	}
+	return ac.deltaRepairID
+}
+
 func (h *Hub) pushConfigToAgent(ctx context.Context, ac *agentConn) error {
+	return h.pushConfigWithID(ctx, ac, uuid.NewString())
+}
+
+func (h *Hub) pushConfigWithID(ctx context.Context, ac *agentConn, id string) error {
 	if ac == nil {
 		return nil // Agent offline; will auto-sync on next reconnect.
 	}
@@ -905,7 +952,7 @@ func (h *Hub) pushConfigToAgent(ctx context.Context, ac *agentConn) error {
 			if err != nil {
 				return nil, err
 			}
-			return protocol.NewEnvelope(protocol.MsgConfigSync, uuid.NewString(), cfg)
+			return protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg)
 		})
 	})
 }
