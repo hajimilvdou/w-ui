@@ -143,68 +143,27 @@ func (m *anytlsManager) StartInbounds(ctx context.Context, cfg *protocol.ConfigS
 	return nil
 }
 
-// UpsertUser hot-updates an active user on matching AnyTLS inbounds without disrupting existing sessions.
-func (m *anytlsManager) UpsertUser(tags []string, u protocol.UserPolicy) {
+// syncUserSet 只在重建成功后发布新集合，调用方不得再修改 next。
+func (m *anytlsManager) syncUserSet(tag string, next map[string]struct{}) error {
 	m.mu.Lock()
-	targets := m.selectLocked(tags)
+	inb := m.inbounds[tag]
 	m.mu.Unlock()
-
-	for _, inb := range targets {
-		if u.Enabled {
-			inb.UpsertUser(u.UUID)
-		} else {
-			inb.RemoveUser(u.UUID)
-		}
+	if inb == nil {
+		return errors.New("找不到 AnyTLS 入站")
 	}
-}
-
-// RemoveUser hot-removes a user UUID from matching AnyTLS inbounds.
-func (m *anytlsManager) RemoveUser(tags []string, userUUID string) {
-	if userUUID == "" {
-		return
-	}
-	m.mu.Lock()
-	targets := m.selectLocked(tags)
-	m.mu.Unlock()
-
-	for _, inb := range targets {
-		inb.RemoveUser(userUUID)
-	}
+	return inb.SyncUsers(next)
 }
 
 // SyncInboundUsers atomically replaces the full authorized UUID set for one AnyTLS inbound,
 // rebuilding singanytls.Service at most once only when the membership actually changed.
 func (m *anytlsManager) SyncInboundUsers(tag string, users []protocol.UserPolicy) bool {
-	m.mu.Lock()
-	inb := m.inbounds[tag]
-	m.mu.Unlock()
-	if inb == nil {
-		return false
-	}
 	next := make(map[string]struct{}, len(users))
 	for _, u := range users {
 		if u.Enabled && u.UUID != "" {
 			next[u.UUID] = struct{}{}
 		}
 	}
-	return inb.SyncUsers(next) == nil
-}
-
-func (m *anytlsManager) selectLocked(tags []string) []*anytlsInbound {
-	if len(tags) == 0 {
-		out := make([]*anytlsInbound, 0, len(m.inbounds))
-		for _, inb := range m.inbounds {
-			out = append(out, inb)
-		}
-		return out
-	}
-	out := make([]*anytlsInbound, 0, len(tags))
-	for _, t := range tags {
-		if inb, ok := m.inbounds[t]; ok {
-			out = append(out, inb)
-		}
-	}
-	return out
+	return m.syncUserSet(tag, next) == nil
 }
 
 // ==================== AnyTLS Inbound Server ====================
@@ -326,28 +285,6 @@ func (a *anytlsInbound) rebuildServiceLocked() error {
 	}
 	a.svcPtr.Store(svc)
 	return nil
-}
-
-func (a *anytlsInbound) UpsertUser(userUUID string) {
-	if userUUID == "" {
-		return
-	}
-	a.usersMu.Lock()
-	a.users[userUUID] = struct{}{}
-	_ = a.rebuildServiceLocked()
-	a.usersMu.Unlock()
-}
-
-func (a *anytlsInbound) RemoveUser(userUUID string) {
-	if userUUID == "" {
-		return
-	}
-	a.usersMu.Lock()
-	if _, exists := a.users[userUUID]; exists {
-		delete(a.users, userUUID)
-		_ = a.rebuildServiceLocked()
-	}
-	a.usersMu.Unlock()
 }
 
 func (a *anytlsInbound) SyncUsers(next map[string]struct{}) error {

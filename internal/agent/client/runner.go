@@ -551,6 +551,8 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			} else {
 				opErr = r.engine.RemoveUserByUUID(delta.InboundTags, delta.User.UserID, delta.User.UUID)
 			}
+		default:
+			opErr = errors.New("不支持的用户增量操作")
 		}
 		if opErr == nil {
 			opErr = r.persistUserDeltaToSnapshot(delta)

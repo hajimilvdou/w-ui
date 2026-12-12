@@ -10,6 +10,27 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+func TestCloneProxyConfigIsolatesNestedSettings(t *testing.T) {
+	policy := protocol.DefaultNodeBrutalConfig()
+	policy.CustomPorts = []protocol.CustomBrutalPort{{Name: "original"}}
+	cfg := &protocol.ConfigSyncPayload{
+		Inbounds:       []protocol.InboundRuntimeSpec{{SettingsJSON: json.RawMessage(`{"n":1}`)}},
+		ChainOutbounds: []protocol.ChainOutboundSpec{{SettingsJSON: json.RawMessage(`{"n":2}`)}},
+		BrutalConfig:   &policy,
+	}
+	snap := cloneProxyConfig(cfg)
+	cfg.Inbounds[0].SettingsJSON[5] = '3'
+	snap.ChainOutbounds[0].SettingsJSON[5] = '4'
+	*snap.BrutalConfig.AutoProtect = false
+	snap.BrutalConfig.CustomPorts[0].Name = "modified"
+	if string(snap.Inbounds[0].SettingsJSON) != `{"n":1}` || string(cfg.ChainOutbounds[0].SettingsJSON) != `{"n":2}` {
+		t.Error("回滚配置与输入共享 JSON 缓冲区")
+	}
+	if !policy.AutoProtectEnabled() || policy.CustomPorts[0].Name != "original" {
+		t.Error("回滚配置与输入共享端口或开关")
+	}
+}
+
 func TestCloneProxyConfigPreservesEmptyVsNilUserIDs(t *testing.T) {
 	orig := &protocol.ConfigSyncPayload{
 		Version: 1,
