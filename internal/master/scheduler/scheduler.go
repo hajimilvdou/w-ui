@@ -25,6 +25,7 @@ type Scheduler struct {
 	onRenewCerts     func(context.Context)
 	onSubIPCertRenew func(context.Context)
 	enforcedMu       sync.Mutex
+	enforcedDB       *gorm.DB
 	enforcedExpire   map[uint]int64
 }
 
@@ -74,8 +75,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 // RunOnce executes one full maintenance pass (exported for unit tests).
 func (s *Scheduler) RunOnce(ctx context.Context, now time.Time) {
 	s.EnforceExpiredUsers(ctx, now)
+	run := s.store.RetentionAt(now)
 	quotaErr := s.resetMonthlyUserTraffic(ctx, now)
-	if err := s.pruneOldLogs(ctx, now, quotaErr == nil); err != nil && ctx.Err() == nil {
+	if err := s.pruneOldLogs(ctx, run, quotaErr == nil); err != nil && ctx.Err() == nil {
 		log.Printf("[scheduler] 历史清理未完成: %v", err)
 	}
 	s.runDailyCertRenewal(ctx, now)
@@ -115,7 +117,12 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 	renewed := false
 
 	// -------------------- 从写事务读取并更新到期状态 --------------------
-	err := s.store.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	db := s.store.DB()
+	if db == nil {
+		log.Printf("[scheduler] 到期用户处理失败，当前数据库不可用")
+		return
+	}
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var users []store.User
 		if err := tx.Preload("Plan").
 			Where("enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?", true, now).
@@ -149,22 +156,30 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 	}
 
 	// -------------------- 提交后从当前数据库构建 Agent 配置 --------------------
-	newlyExpired := false
-	s.enforcedMu.Lock()
-	for id, when := range expired {
-		if previous, ok := s.enforcedExpire[id]; !ok || previous != when {
-			newlyExpired = true
-		}
-	}
-	s.enforcedExpire = expired
-	s.enforcedMu.Unlock()
-
-	if s.hub != nil && (renewed || newlyExpired) {
+	if s.recordExpiryChanges(db, expired, renewed) && s.hub != nil {
 		s.hub.BroadcastConfigSync(ctx)
 	}
 }
 
-func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time, allowUserTrafficPrune bool) error {
+// 切库后相同用户 ID 和到期时间也需要重新同步，迟到的旧事务不能覆盖新库状态。
+func (s *Scheduler) recordExpiryChanges(db *gorm.DB, expired map[uint]int64, renewed bool) bool {
+	s.enforcedMu.Lock()
+	defer s.enforcedMu.Unlock()
+	if s.store.DB() != db {
+		return false
+	}
+	changed := renewed
+	for id, when := range expired {
+		if previous, ok := s.enforcedExpire[id]; s.enforcedDB != db || !ok || previous != when {
+			changed = true
+			break
+		}
+	}
+	s.enforcedDB, s.enforcedExpire = db, expired
+	return changed
+}
+
+func (s *Scheduler) pruneOldLogs(ctx context.Context, run store.RetentionRun, allowUserTrafficPrune bool) error {
 	var failures []error
 	report := func(name string, n int64, err error) {
 		if err != nil {
@@ -180,9 +195,12 @@ func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time, allowUserTr
 		name  string
 		prune func(context.Context, time.Duration) (int64, error)
 	}{
-		{store.SettingLatencyRetentionDays, "延迟记录", s.store.PruneOldLatencyLogs},
-		{store.SettingMetricsRetentionDays, "分钟统计", s.store.PruneOldMetricsHistory},
+		{store.SettingLatencyRetentionDays, "延迟记录", run.PruneOldLatencyLogs},
+		{store.SettingMetricsRetentionDays, "分钟统计", run.PruneOldMetricsHistory},
 	} {
+		if !run.Current(s.store) {
+			return errors.Join(failures...)
+		}
 		days, err := store.ParseRetentionDays(s.store.GetSetting(ctx, job.key, ""))
 		if err != nil {
 			report(job.name, 0, err)
@@ -192,15 +210,19 @@ func (s *Scheduler) pruneOldLogs(ctx context.Context, now time.Time, allowUserTr
 		report(job.name, n, err)
 	}
 
-	n, err := s.store.PruneOldAlertEvents(ctx, 30*24*time.Hour)
+	n, err := run.PruneOldAlertEvents(ctx, 30*24*time.Hour)
 	report("告警记录", n, err)
-	n, err = s.store.PruneOldAuditLogs(ctx, 90*24*time.Hour, 10000)
+	n, err = run.PruneOldAuditLogs(ctx, 90*24*time.Hour, 10000)
 	report("审计日志", n, err)
 
+	// --- 即便切换恰好发生在检查之后，清理仍然只使用旧句柄 ---
+	if !run.Current(s.store) {
+		return errors.Join(failures...)
+	}
 	days, err := store.ParseRetentionDays(s.store.GetSetting(ctx, store.SettingTrafficRetentionDays, ""))
 	n = 0
 	if err == nil {
-		n, err = s.store.PruneOldTraffic(ctx, now.UTC().AddDate(0, 0, -days), allowUserTrafficPrune)
+		n, err = run.PruneOldTraffic(ctx, days, allowUserTrafficPrune)
 	}
 	report("每日流量", n, err)
 	return errors.Join(failures...)

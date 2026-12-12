@@ -8,12 +8,18 @@ import (
 	"w-ui/internal/master/store"
 )
 
-func TestRetentionInvalidSettingsPreserveData(t *testing.T) {
-	st, err := store.Open(":memory:")
+func openRetentionStore(t *testing.T, path string) *store.Store {
+	t.Helper()
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = st.Close() }()
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestRetentionInvalidSettingsPreserveData(t *testing.T) {
+	st := openRetentionStore(t, ":memory:")
 	ctx := t.Context()
 	now := time.Now().UTC()
 	if err := st.SetSettings(ctx, map[string]string{
@@ -35,7 +41,7 @@ func TestRetentionInvalidSettingsPreserveData(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := New(st, nil).pruneOldLogs(ctx, now, true); err == nil {
+	if err := New(st, nil).pruneOldLogs(ctx, st.RetentionAt(now), true); err == nil {
 		t.Error("损坏的历史保留设置应返回错误")
 	}
 	for _, row := range records {
@@ -47,11 +53,7 @@ func TestRetentionInvalidSettingsPreserveData(t *testing.T) {
 }
 
 func TestRetentionFailureDoesNotBlockOtherTables(t *testing.T) {
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
+	st := openRetentionStore(t, ":memory:")
 	ctx := t.Context()
 	// --- UTC 日期比本地日期早一天，边界日的两类账本都要保留 ---
 	now := time.Date(2026, 7, 18, 1, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
@@ -70,7 +72,7 @@ func TestRetentionFailureDoesNotBlockOtherTables(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := New(st, nil)
-	if err := job.pruneOldLogs(ctx, now, true); err == nil || !strings.Contains(err.Error(), "每日流量") {
+	if err := job.pruneOldLogs(ctx, st.RetentionAt(now), true); err == nil || !strings.Contains(err.Error(), "每日流量") {
 		t.Fatalf("应报告日账清理错误: %v", err)
 	}
 	var nodes []store.NodeTrafficDaily
@@ -80,7 +82,7 @@ func TestRetentionFailureDoesNotBlockOtherTables(t *testing.T) {
 	if err := st.DB().Exec("DROP TRIGGER reject_daily").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := job.pruneOldLogs(ctx, now, true); err != nil {
+	if err := job.pruneOldLogs(ctx, st.RetentionAt(now), true); err != nil {
 		t.Fatal(err)
 	}
 	var users []store.TrafficDaily

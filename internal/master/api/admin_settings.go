@@ -579,7 +579,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		probeSkinMu.Unlock()
 
-		// Reload Gateway, TLS custom certs, Sub-IP cert, and Probe caches.
+		// --- 切库时已清理旧缓存，节点重新连接后不能再次清空新上报 ---
 		// JWT secret was rotated atomically in the restored candidate DB, invalidating pre-restore Web sessions.
 		gwCfg := publishGatewaySettings(deps)
 		if deps.TLS != nil {
@@ -589,7 +589,6 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			deps.SubIPCert.Reevaluate(ctx)
 		}
 		if h != nil {
-			h.ClearProbeCaches()
 			h.DisconnectProbeViewers()
 		}
 

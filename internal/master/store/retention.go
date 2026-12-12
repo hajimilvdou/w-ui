@@ -18,6 +18,22 @@ const (
 	maxRetentionDays = math.MaxInt64 / int64(24*time.Hour)
 )
 
+// RetentionRun 固定本轮使用的数据库和 UTC 基准时间，不占用连接或阻塞热恢复。
+type RetentionRun struct {
+	db  *gorm.DB
+	now time.Time
+}
+
+// RetentionAt 必须在配额重算前调用。切库后旧连接池关闭，后续批次不会转向新库。
+func (s *Store) RetentionAt(now time.Time) RetentionRun {
+	return RetentionRun{db: s.DB(), now: now.UTC()}
+}
+
+// Current 判断清理任务是否仍对应活动库，包括恢复失败后重新打开原库的情况。
+func (r RetentionRun) Current(s *Store) bool {
+	return r.db != nil && r.db == s.DB()
+}
+
 // ParseRetentionDays 在换算时间前检查范围，防止溢出后把清理边界推到未来。
 func ParseRetentionDays(raw string) (int, error) {
 	days, err := strconv.Atoi(strings.TrimSpace(raw))
@@ -52,32 +68,52 @@ func pruneBefore(ctx context.Context, db *gorm.DB, model any, field string, cuto
 	}
 }
 
-func pruneExpired(ctx context.Context, db *gorm.DB, model any, field string, retention time.Duration) (int64, error) {
+func (r RetentionRun) pruneExpired(ctx context.Context, model any, field string, retention time.Duration) (int64, error) {
 	if retention <= 0 {
 		return 0, errors.New("历史记录保留时长必须大于零")
 	}
-	return pruneBefore(ctx, db, model, field, time.Now().UTC().Add(-retention))
+	return pruneBefore(ctx, r.db, model, field, r.now.Add(-retention))
 }
 
 // PruneOldLatencyLogs 清理过期的节点延迟记录。
 func (s *Store) PruneOldLatencyLogs(ctx context.Context, retention time.Duration) (int64, error) {
-	return pruneExpired(ctx, s.DB(), &NodeLatencyLog{}, "sampled_at", retention)
+	return s.RetentionAt(time.Now()).PruneOldLatencyLogs(ctx, retention)
+}
+
+// PruneOldLatencyLogs 使用本轮的采样时间边界。
+func (r RetentionRun) PruneOldLatencyLogs(ctx context.Context, retention time.Duration) (int64, error) {
+	return r.pruneExpired(ctx, &NodeLatencyLog{}, "sampled_at", retention)
 }
 
 // PruneOldMetricsHistory 清理过期的分钟统计。
 func (s *Store) PruneOldMetricsHistory(ctx context.Context, retention time.Duration) (int64, error) {
-	return pruneExpired(ctx, s.DB(), &NodeMetricsHistory{}, "sampled_at", retention)
+	return s.RetentionAt(time.Now()).PruneOldMetricsHistory(ctx, retention)
+}
+
+// PruneOldMetricsHistory 与延迟记录共用同一基准时间。
+func (r RetentionRun) PruneOldMetricsHistory(ctx context.Context, retention time.Duration) (int64, error) {
+	return r.pruneExpired(ctx, &NodeMetricsHistory{}, "sampled_at", retention)
 }
 
 // PruneOldAlertEvents 清理过期的告警记录。
 func (s *Store) PruneOldAlertEvents(ctx context.Context, retention time.Duration) (int64, error) {
-	return pruneExpired(ctx, s.DB(), &AlertEvent{}, "created_at", retention)
+	return s.RetentionAt(time.Now()).PruneOldAlertEvents(ctx, retention)
+}
+
+// PruneOldAlertEvents 按本轮时间清理过期告警。
+func (r RetentionRun) PruneOldAlertEvents(ctx context.Context, retention time.Duration) (int64, error) {
+	return r.pruneExpired(ctx, &AlertEvent{}, "created_at", retention)
 }
 
 // PruneOldAuditLogs 先清理过期审计，再按主键保留最新的 maxRows 条记录。
 func (s *Store) PruneOldAuditLogs(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
-	db := s.DB()
-	deleted, err := pruneExpired(ctx, db, &AuditLog{}, "created_at", retention)
+	return s.RetentionAt(time.Now()).PruneOldAuditLogs(ctx, retention, maxRows)
+}
+
+// PruneOldAuditLogs 过期清理和行数裁剪始终操作同一库。
+func (r RetentionRun) PruneOldAuditLogs(ctx context.Context, retention time.Duration, maxRows int) (int64, error) {
+	db := r.db
+	deleted, err := r.pruneExpired(ctx, &AuditLog{}, "created_at", retention)
 	if err != nil || maxRows <= 0 {
 		return deleted, err
 	}
@@ -93,7 +129,18 @@ func (s *Store) PruneOldAuditLogs(ctx context.Context, retention time.Duration, 
 
 // PruneOldTraffic 清理 UTC 保留日期之前的日账。配额重算失败时保留用户账本。
 func (s *Store) PruneOldTraffic(ctx context.Context, cutoff time.Time, allowUserTraffic bool) (int64, error) {
-	db := s.DB()
+	return pruneTrafficBefore(ctx, s.DB(), cutoff, allowUserTraffic)
+}
+
+// PruneOldTraffic 仅清理本次配额重算对应库的 UTC 日账。
+func (r RetentionRun) PruneOldTraffic(ctx context.Context, days int, allowUserTraffic bool) (int64, error) {
+	if days <= 0 || int64(days) > maxRetentionDays {
+		return 0, errors.New("流量保留天数无效")
+	}
+	return pruneTrafficBefore(ctx, r.db, r.now.AddDate(0, 0, -days), allowUserTraffic)
+}
+
+func pruneTrafficBefore(ctx context.Context, db *gorm.DB, cutoff time.Time, allowUserTraffic bool) (int64, error) {
 	date := cutoff.UTC().Format(time.DateOnly)
 	var users int64
 	var userErr error

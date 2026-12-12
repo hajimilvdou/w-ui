@@ -226,3 +226,25 @@ func TestHistorySLAWindowsAndCacheAgree(t *testing.T) {
 		t.Fatal("调用方修改了共享缓存")
 	}
 }
+
+func TestHistoryRestoreEvictsCachedUptimeBeforeResume(t *testing.T) {
+	h, node := metricsTestHub(t)
+	now := time.Now().UTC()
+	nodes := []store.Node{node}
+	if err := h.store.DB().Create(&store.NodeMetricsHistory{
+		NodeID: node.ID, SampledAt: now.Add(-time.Minute),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	// --- 切换期间最后一次读取仍可能看到旧库，恢复上报前必须淘汰它 ---
+	resume := h.PauseAgentsForRestore()
+	prior := h.getCached24hSLAMap(t.Context(), nodes, now)
+	err := h.store.DB().Where("node_id = ?", node.ID).Delete(&store.NodeMetricsHistory{}).Error
+	resume()
+	if err != nil || prior[node.ID] == 0 {
+		t.Fatalf("旧库样本初始化失败: %v", err)
+	}
+	if got := h.getCached24hSLAMap(t.Context(), nodes, now.Add(time.Second)); got[node.ID] != 0 {
+		t.Errorf("切库后同名节点仍沿用旧在线率 %v", got[node.ID])
+	}
+}

@@ -633,7 +633,11 @@ func (h *Hub) PauseAgentsForRestore() func() {
 			_ = agent.conn.CloseNow()
 		}
 	}
-	return h.agentStoreMu.Unlock
+	return func() {
+		// --- 切库期间可能仍有旧查询完成，恢复上报前清掉旧在线率 ---
+		h.clearSLACache()
+		h.agentStoreMu.Unlock()
+	}
 }
 
 func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol.Envelope) error {
@@ -1844,6 +1848,10 @@ func (h *Hub) ClearProbeCaches() {
 	clear(h.metricsBuckets)
 	h.mu.Unlock()
 
+	h.clearSLACache()
+}
+
+func (h *Hub) clearSLACache() {
 	h.slaCacheMu.Lock()
 	h.sla24hCache = nil
 	h.slaCacheAt = time.Time{}
