@@ -833,33 +833,13 @@ func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.Te
 	h.updateGlobalSpeedLocked(nowUnix)
 	h.mu.Unlock()
 
-	// Fold 2s telemetry into 1-minute aggregated NodeMetricsHistory rows only when probe module is enabled.
+	// --- 即使本帧没有测点，也允许补写之前失败的延迟记录 ---
 	if probeEnabled {
-		h.foldMetricsBucket(ctx, tp, now)
+		h.recordProbeHistory(ctx, tp, now)
 	}
 
 	if ac != nil && h.store != nil {
 		h.syncNodeMetadata(ctx, ac, tp)
-	}
-
-	// Persist periodic carrier latency samples into SQLite only when probe module is enabled.
-	if probeEnabled && len(tp.Carriers) > 0 {
-		logs := make([]store.NodeLatencyLog, 0, len(tp.Carriers))
-		for _, c := range tp.Carriers {
-			if c.TargetID == 0 {
-				continue
-			}
-			logs = append(logs, store.NodeLatencyLog{
-				NodeID:    tp.NodeID,
-				TargetID:  c.TargetID,
-				RTTMs:     c.RTTMs,
-				LossRate:  c.LossRate,
-				SampledAt: now,
-			})
-		}
-		if len(logs) > 0 {
-			_ = h.store.DB().WithContext(ctx).Create(&logs).Error
-		}
 	}
 
 	// Broadcast sanitized snapshot to connected public probe viewers (coalesced).

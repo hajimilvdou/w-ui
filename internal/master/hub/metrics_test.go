@@ -44,7 +44,7 @@ func TestMetricsSteadyStateRate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for sec := 0; sec <= minutes*60; sec += 2 {
-		h.foldMetricsBucket(t.Context(), protocol.TelemetryPushPayload{
+		h.recordProbeHistory(t.Context(), protocol.TelemetryPushPayload{
 			NodeID: node.ID, MemUsed: 1, MemTotal: 4,
 		}, start.Add(time.Duration(sec)*time.Second))
 	}
@@ -70,7 +70,7 @@ func TestMetricsRetryPreservesMinuteAverages(t *testing.T) {
 		t.Fatal(err)
 	}
 	send := func(sec int, cpu float64) {
-		h.foldMetricsBucket(t.Context(), protocol.TelemetryPushPayload{
+		h.recordProbeHistory(t.Context(), protocol.TelemetryPushPayload{
 			NodeID: node.ID, CPUPercent: cpu, NetUpBps: int64(cpu) * 10,
 		}, start.Add(time.Duration(sec)*time.Second))
 	}
@@ -115,7 +115,7 @@ func TestMetricsBacklogBoundAndRecovery(t *testing.T) {
 	}
 	send := func(minute int) {
 		t.Helper()
-		h.foldMetricsBucket(t.Context(), protocol.TelemetryPushPayload{
+		h.recordProbeHistory(t.Context(), protocol.TelemetryPushPayload{
 			NodeID: node.ID, NetDownBps: int64(minute),
 		}, start.Add(time.Duration(minute)*time.Minute))
 	}
@@ -123,7 +123,7 @@ func TestMetricsBacklogBoundAndRecovery(t *testing.T) {
 	for i := range recovery {
 		send(i)
 	}
-	if got := len(h.metricsBuckets[node.ID].pending); got != maxPendingMinutes {
+	if got := len(h.metricsBuckets[node.ID].minutes.pending); got != maxPendingMinutes {
 		t.Fatalf("待写队列有 %d 条，预期 %d", got, maxPendingMinutes)
 	}
 	failed = false

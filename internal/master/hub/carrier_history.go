@@ -122,6 +122,13 @@ func (h *Hub) syncCarrierTargets(ctx context.Context, change func(*gorm.DB) erro
 			active = defaults
 		}
 		st.retainCarriers(active)
+		// --- 变更已提交，待补写队列也不能带回失效测点 ---
+		if b := h.metricsBuckets[id]; b != nil {
+			b.latency.pending = slices.DeleteFunc(b.latency.pending, func(row store.NodeLatencyLog) bool {
+				_, keep := active[row.TargetID]
+				return !keep
+			})
+		}
 	}
 	return nil
 }

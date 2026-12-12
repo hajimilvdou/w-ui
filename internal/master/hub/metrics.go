@@ -2,11 +2,8 @@ package hub
 
 import (
 	"context"
-	"log"
 	"math"
 	"time"
-
-	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
@@ -14,6 +11,7 @@ import (
 
 const (
 	maxPendingMinutes = 60
+	maxPendingLatency = 512
 	metricsRetryDelay = 10 * time.Second
 )
 
@@ -81,41 +79,40 @@ func (b *minuteMetricsBucket) add(tp protocol.TelemetryPushPayload) {
 // --- 跟随节点生命周期，清空探针、删除节点或恢复数据库时一起释放 ---
 type nodeMetricsBuffer struct {
 	current minuteMetricsBucket
-	pending []store.NodeMetricsHistory
-	retryAt time.Time
-	writing bool
+	minutes historyQueue[store.NodeMetricsHistory]
+	latency historyQueue[store.NodeLatencyLog]
 }
 
-// 调用方持有 h.mu。每个节点同一时刻最多提交一个批次。
-func (b *nodeMetricsBuffer) collect(tp protocol.TelemetryPushPayload, now time.Time) []store.NodeMetricsHistory {
+// 调用方持有 h.mu。只合并当前分钟及之后的样本。
+func (b *nodeMetricsBuffer) collect(tp protocol.TelemetryPushPayload, now time.Time) {
 	minute := now.Unix() / 60
 	if b.current.count != 0 && minute < b.current.minute {
-		return nil
+		return
 	}
 	if minute != b.current.minute {
 		if b.current.count > 0 {
-			if len(b.pending) == maxPendingMinutes {
-				b.pending = b.pending[1:]
-			}
-			b.pending = append(b.pending, b.current.toRecord(tp.NodeID))
+			b.minutes.pending = append(b.minutes.pending, b.current.toRecord(tp.NodeID))
+			b.minutes.trim()
 		}
 		b.current = minuteMetricsBucket{minute: minute}
 	}
 	b.current.add(tp)
-	if b.writing || len(b.pending) == 0 || now.Before(b.retryAt) {
-		return nil
-	}
-	rows := b.pending
-	b.pending = nil
-	b.writing = true
-	return rows
 }
 
-// foldMetricsBucket 在锁外落库，写入失败时等待下一次上报触发补写。
-func (h *Hub) foldMetricsBucket(ctx context.Context, tp protocol.TelemetryPushPayload, now time.Time) {
+// recordProbeHistory 保留样本接收时间，两个队列独立提交和退避。
+func (h *Hub) recordProbeHistory(ctx context.Context, tp protocol.TelemetryPushPayload, now time.Time) {
 	if h.store == nil || tp.NodeID == 0 {
 		return
 	}
+	samples := make([]store.NodeLatencyLog, 0, len(tp.Carriers))
+	for _, c := range tp.Carriers {
+		if c.TargetID != 0 {
+			samples = append(samples, store.NodeLatencyLog{
+				NodeID: tp.NodeID, TargetID: c.TargetID, RTTMs: c.RTTMs, LossRate: c.LossRate, SampledAt: now,
+			})
+		}
+	}
+
 	h.mu.Lock()
 	if h.metricsBuckets == nil {
 		h.metricsBuckets = make(map[uint]*nodeMetricsBuffer)
@@ -123,33 +120,15 @@ func (h *Hub) foldMetricsBucket(ctx context.Context, tp protocol.TelemetryPushPa
 	b := h.metricsBuckets[tp.NodeID]
 	if b == nil {
 		b = &nodeMetricsBuffer{}
+		b.minutes.limit = maxPendingMinutes
+		b.latency.limit = maxPendingLatency
 		h.metricsBuckets[tp.NodeID] = b
 	}
-	rows := b.collect(tp, now)
+	b.collect(tp, now)
+	minutes := b.minutes.take(now, nil)
+	latency := b.latency.take(now, samples)
 	h.mu.Unlock()
-	if len(rows) == 0 {
-		return
-	}
 
-	err := h.store.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		return tx.Create(&rows).Error
-	})
-
-	h.mu.Lock()
-	b.writing = false
-	if err != nil {
-		// --- 回滚后丢弃 ORM 回填的主键，合并写入期间新增的分钟记录 ---
-		for i := range rows {
-			rows[i].ID = 0
-		}
-		rows = append(rows, b.pending...)
-		b.pending = rows[max(0, len(rows)-maxPendingMinutes):]
-		b.retryAt = now.Add(metricsRetryDelay)
-	} else {
-		b.retryAt = time.Time{}
-	}
-	h.mu.Unlock()
-	if err != nil {
-		log.Printf("[hub] 节点 %d 分钟统计写入失败，将在后续上报中重试: %v", tp.NodeID, err)
-	}
+	b.minutes.write(ctx, h, minutes, now, tp.NodeID, "分钟统计")
+	b.latency.write(ctx, h, latency, now, tp.NodeID, "延迟记录")
 }
