@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"sort"
@@ -15,105 +17,14 @@ import (
 	"strings"
 	"time"
 
+	"gorm.io/gorm"
+
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 )
 
 const probeAuthCookieName = "wui_probe_auth"
-
-// minuteMetricsBucket accumulates 2s telemetry frames into one 1-minute SQLite row.
-type minuteMetricsBucket struct {
-	minute       int64 // unix_sec / 60
-	count        int
-	cpuSum       float64
-	memPctSum    float64
-	swapPctSum   float64
-	diskPctSum   float64
-	load1Sum     float64
-	netUpSum     int64
-	netDownSum   int64
-	diskReadSum  int64
-	diskWriteSum int64
-	tcpSum       int64
-	udpSum       int64
-	procSum      int64
-}
-
-func (b *minuteMetricsBucket) toRecord(nodeID uint) store.NodeMetricsHistory {
-	c := float64(b.count)
-	if c <= 0 {
-		c = 1
-	}
-	return store.NodeMetricsHistory{
-		NodeID:       nodeID,
-		SampledAt:    time.Unix(b.minute*60, 0).UTC(),
-		CPUPct:       math.Round((b.cpuSum/c)*100) / 100,
-		MemPct:       math.Round((b.memPctSum/c)*100) / 100,
-		SwapPct:      math.Round((b.swapPctSum/c)*100) / 100,
-		DiskPct:      math.Round((b.diskPctSum/c)*100) / 100,
-		Load1:        math.Round((b.load1Sum/c)*100) / 100,
-		NetUpBps:     b.netUpSum / int64(b.count),
-		NetDownBps:   b.netDownSum / int64(b.count),
-		DiskReadBps:  b.diskReadSum / int64(b.count),
-		DiskWriteBps: b.diskWriteSum / int64(b.count),
-		TCPConns:     int(b.tcpSum / int64(b.count)),
-		UDPConns:     int(b.udpSum / int64(b.count)),
-		Processes:    int(b.procSum / int64(b.count)),
-	}
-}
-
-// foldMetricsBucket aggregates 2s telemetry into 1-minute buckets and flushes completed minutes to SQLite.
-func (h *Hub) foldMetricsBucket(ctx context.Context, tp protocol.TelemetryPushPayload, now time.Time) {
-	if h.store == nil || tp.NodeID == 0 {
-		return
-	}
-	curMin := now.UTC().Unix() / 60
-	var memPct, swapPct, diskPct float64
-	if tp.MemTotal > 0 {
-		memPct = float64(tp.MemUsed) / float64(tp.MemTotal) * 100.0
-	}
-	if tp.SwapTotal > 0 {
-		swapPct = float64(tp.SwapUsed) / float64(tp.SwapTotal) * 100.0
-	}
-	if tp.DiskTotal > 0 {
-		diskPct = float64(tp.DiskUsed) / float64(tp.DiskTotal) * 100.0
-	}
-
-	var flushRec *store.NodeMetricsHistory
-
-	h.mu.Lock()
-	if h.metricsBuckets == nil {
-		h.metricsBuckets = make(map[uint]*minuteMetricsBucket)
-	}
-	b, ok := h.metricsBuckets[tp.NodeID]
-	if !ok {
-		b = &minuteMetricsBucket{minute: curMin}
-		h.metricsBuckets[tp.NodeID] = b
-	} else if b.minute != curMin && b.count > 0 {
-		rec := b.toRecord(tp.NodeID)
-		flushRec = &rec
-		*b = minuteMetricsBucket{minute: curMin}
-	}
-	b.count++
-	b.cpuSum += tp.CPUPercent
-	b.memPctSum += memPct
-	b.swapPctSum += swapPct
-	b.diskPctSum += diskPct
-	b.load1Sum += tp.Load1
-	b.netUpSum += tp.NetUpBps
-	b.netDownSum += tp.NetDownBps
-	b.diskReadSum += tp.DiskReadBps
-	b.diskWriteSum += tp.DiskWriteBps
-	b.tcpSum += int64(tp.TCPConns)
-	b.udpSum += int64(tp.UDPConns)
-	b.procSum += int64(tp.Processes)
-	h.mu.Unlock()
-
-	if flushRec != nil {
-		_ = h.store.DB().WithContext(ctx).Create(flushRec).Error
-	}
-}
 
 // parseHistoryRange normalizes range param into (label, duration, downsampleBucketSec).
 func parseHistoryRange(raw string) (string, time.Duration, int64) {
@@ -142,7 +53,7 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 		return nil, err
 	}
 	if !node.PublicVisible {
-		return nil, errors.New("node not visible")
+		return nil, gorm.ErrRecordNotFound
 	}
 
 	label, dur, bucketSec := parseHistoryRange(rangeParam)
@@ -166,7 +77,7 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 		Processes    float64 `gorm:"column:processes"`
 	}
 	var sqlHW []sqlHWRow
-	_ = rdb.Raw(`
+	if err := rdb.Raw(`
 		SELECT
 			(CAST(strftime('%s', substr(sampled_at, 1, 19)) AS INTEGER) / ?) * ? AS bucket_ts,
 			AVG(cpu_pct)        AS cpu_pct,
@@ -182,10 +93,12 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 			AVG(udp_conns)      AS udp_conns,
 			AVG(processes)      AS processes
 		FROM node_metrics_histories
-		WHERE node_id = ? AND sampled_at >= ?
+		WHERE node_id = ? AND sampled_at BETWEEN ? AND ?
 		GROUP BY bucket_ts
 		ORDER BY bucket_ts ASC
-	`, bucketSec, bucketSec, nodeID, cutoff).Scan(&sqlHW).Error
+	`, bucketSec, bucketSec, nodeID, cutoff, now).Scan(&sqlHW).Error; err != nil {
+		return nil, fmt.Errorf("读取节点历史指标: %w", err)
+	}
 
 	points := make([]protocol.ProbeHistoryPoint, 0, len(sqlHW)+1)
 	for _, r := range sqlHW {
@@ -216,16 +129,9 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 	var livePoint *protocol.ProbeHistoryPoint
 	if nodeOnline {
 		t := st.LastTelemetry
-		var memPct, swapPct, diskPct float64
-		if t.MemTotal > 0 {
-			memPct = float64(t.MemUsed) / float64(t.MemTotal) * 100.0
-		}
-		if t.SwapTotal > 0 {
-			swapPct = float64(t.SwapUsed) / float64(t.SwapTotal) * 100.0
-		}
-		if t.DiskTotal > 0 {
-			diskPct = float64(t.DiskUsed) / float64(t.DiskTotal) * 100.0
-		}
+		memPct := usagePercent(t.MemUsed, t.MemTotal)
+		swapPct := usagePercent(t.SwapUsed, t.SwapTotal)
+		diskPct := usagePercent(t.DiskUsed, t.DiskTotal)
 		livePoint = &protocol.ProbeHistoryPoint{
 			TS:           st.LastUpdated.UTC().Unix(),
 			CPUPct:       math.Round(t.CPUPercent*100) / 100,
@@ -258,7 +164,9 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 
 	if showCarriers {
 		var globalTargets []store.ProbeTarget
-		_ = rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&globalTargets).Error
+		if err := rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&globalTargets).Error; err != nil {
+			return nil, fmt.Errorf("读取历史监测目标: %w", err)
+		}
 		effectiveTargets := ResolveNodeProbeTargets(node, globalTargets)
 
 		targetIDs := make([]uint, 0, len(effectiveTargets))
@@ -275,7 +183,7 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 		}
 		var latBuckets []sqlLatBucket
 		if len(targetIDs) > 0 {
-			_ = rdb.Raw(`
+			if err := rdb.Raw(`
 				SELECT
 					target_id,
 					(CAST(strftime('%s', substr(sampled_at, 1, 19)) AS INTEGER) / ?) * ? AS bucket_ts,
@@ -283,10 +191,12 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 					SUM(CASE WHEN rtt_ms < 0 THEN 1 ELSE 0 END) AS lost_cnt,
 					AVG(CASE WHEN rtt_ms >= 0 THEN rtt_ms ELSE NULL END) AS avg_rtt
 				FROM node_latency_logs
-				WHERE node_id = ? AND target_id IN ? AND sampled_at >= ?
+				WHERE node_id = ? AND target_id IN ? AND sampled_at BETWEEN ? AND ?
 				GROUP BY target_id, bucket_ts
 				ORDER BY target_id ASC, bucket_ts ASC
-			`, bucketSec, bucketSec, nodeID, targetIDs, cutoff).Scan(&latBuckets).Error
+			`, bucketSec, bucketSec, nodeID, targetIDs, cutoff, now).Scan(&latBuckets).Error; err != nil {
+				return nil, fmt.Errorf("读取历史延迟: %w", err)
+			}
 		}
 
 		byTarget := make(map[uint][]sqlLatBucket)
@@ -326,14 +236,16 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 			// Compute exact P95 and Jitter (mean consecutive |ΔRTT|) over up to 2,000 recent valid samples
 			// using the composite (node_id, target_id, sampled_at) index.
 			var validRTTs []float64
-			_ = rdb.Raw(`
+			if err := rdb.Raw(`
 				SELECT rtt_ms FROM (
 					SELECT rtt_ms, sampled_at FROM node_latency_logs
-					WHERE node_id = ? AND target_id = ? AND sampled_at >= ? AND rtt_ms >= 0
+					WHERE node_id = ? AND target_id = ? AND sampled_at BETWEEN ? AND ? AND rtt_ms >= 0
 					ORDER BY sampled_at DESC
 					LIMIT 2000
 				) ORDER BY sampled_at ASC
-			`, nodeID, tgt.TargetID, cutoff).Scan(&validRTTs).Error
+			`, nodeID, tgt.TargetID, cutoff, now).Scan(&validRTTs).Error; err != nil {
+				return nil, fmt.Errorf("读取延迟质量样本: %w", err)
+			}
 
 			avgOverall, p95, jitter := computeLatencyQuality(validRTTs)
 			lossOverall := 0.0
@@ -366,13 +278,9 @@ func (h *Hub) BuildProbeHistory(ctx context.Context, nodeID uint, rangeParam str
 	}
 
 	// 3. 24h & 7d SLA availability uptime % from NodeMetricsHistory minute buckets.
-	u24, cnt24 := h.computeNodeWindowSLA(ctx, node, 24*time.Hour, now, nodeOnline)
-	u7d, cnt7d := h.computeNodeWindowSLA(ctx, node, 7*24*time.Hour, now, nodeOnline)
-	sla := &protocol.ProbeSLAStats{
-		Uptime24hPct: u24,
-		Uptime7dPct:  u7d,
-		Samples24h:   cnt24,
-		Samples7d:    cnt7d,
+	sla, err := readNodeSLA(rdb, node, now, nodeOnline)
+	if err != nil {
+		return nil, fmt.Errorf("读取节点在线率: %w", err)
 	}
 	if carrierStatsCount > 0 {
 		sla.OverallAvgMs = math.Round((allAvgSum/float64(carrierStatsCount))*10) / 10
@@ -424,66 +332,57 @@ func computeLatencyQuality(rtts []float64) (avgMs, p95Ms, jitterMs float64) {
 	return avgMs, p95Ms, jitterMs
 }
 
-func (h *Hub) computeNodeWindowSLA(ctx context.Context, node store.Node, window time.Duration, now time.Time, currentlyOnline bool) (float64, int) {
-	cutoff := now.Add(-window)
-	type slaAgg struct {
-		Cnt     int    `gorm:"column:cnt"`
-		FirstTS string `gorm:"column:first_ts"`
+// --- 同一条 SQL 计算两个时间窗，避免为每个窗口重复查询全局起始时间 ---
+func readNodeSLA(db *gorm.DB, node store.Node, now time.Time, online bool) (*protocol.ProbeSLAStats, error) {
+	var row struct {
+		DayCount, WeekCount              int
+		DayFirst, WeekFirst, GlobalFirst string
 	}
-	var agg slaAgg
-	_ = h.store.ReadDB().WithContext(ctx).Raw(`
-		SELECT COUNT(*) AS cnt, COALESCE(MIN(sampled_at), '') AS first_ts
+	day := now.Add(-24 * time.Hour)
+	err := db.Raw(`
+		SELECT COUNT(CASE WHEN sampled_at >= ? THEN 1 END) AS day_count,
+		       COUNT(*) AS week_count,
+		       COALESCE(MIN(CASE WHEN sampled_at >= ? THEN sampled_at END), '') AS day_first,
+		       COALESCE(MIN(sampled_at), '') AS week_first,
+		       COALESCE((SELECT MIN(sampled_at) FROM node_metrics_histories), '') AS global_first
 		FROM node_metrics_histories
-		WHERE node_id = ? AND sampled_at >= ?
-	`, node.ID, cutoff).Scan(&agg).Error
-
-	var globalFirstRaw string
-	_ = h.store.ReadDB().WithContext(ctx).Raw(`
-		SELECT COALESCE(MIN(sampled_at), '') FROM node_metrics_histories
-	`).Scan(&globalFirstRaw).Error
-
-	windowMins := int(window.Minutes())
-	if windowMins < 1 {
-		windowMins = 1
+		WHERE node_id = ? AND sampled_at BETWEEN ? AND ?
+	`, day, day, node.ID, now.Add(-7*24*time.Hour), now).Scan(&row).Error
+	if err != nil {
+		return nil, err
 	}
-	if agg.Cnt == 0 {
-		if currentlyOnline {
-			return 100.0, 1
+	first, _ := parseSQLiteTime(row.GlobalFirst)
+	sla := &protocol.ProbeSLAStats{}
+	sla.Uptime24hPct, sla.Samples24h = windowUptime(node.CreatedAt, first, row.DayFirst, now, 24*time.Hour, row.DayCount, online)
+	sla.Uptime7dPct, sla.Samples7d = windowUptime(node.CreatedAt, first, row.WeekFirst, now, 7*24*time.Hour, row.WeekCount, online)
+	return sla, nil
+}
+
+// --- 详情和概览共用分母，当前在线时补上尚未落库的这一分钟 ---
+func windowUptime(created, globalFirst time.Time, nodeFirst string, now time.Time, window time.Duration, count int, online bool) (float64, int) {
+	if count == 0 {
+		if online {
+			return 100, 1
 		}
-		return 0.0, 0
+		return 0, 0
 	}
-
-	effectiveStart := cutoff
-	if !node.CreatedAt.IsZero() && node.CreatedAt.UTC().After(effectiveStart) {
-		effectiveStart = node.CreatedAt.UTC()
+	if created.IsZero() {
+		created, _ = parseSQLiteTime(nodeFirst)
 	}
-	if gFirst, ok := parseSQLiteTime(globalFirstRaw); ok && gFirst.After(effectiveStart) {
-		effectiveStart = gFirst
+	start := now.Add(-window)
+	if created.After(start) {
+		start = created
 	}
-	if firstT, ok := parseSQLiteTime(agg.FirstTS); ok && firstT.After(effectiveStart) && node.CreatedAt.IsZero() {
-		effectiveStart = firstT
+	if globalFirst.After(start) {
+		start = globalFirst
 	}
-
-	expectedMins := int(now.Sub(effectiveStart).Minutes()) + 1
-	if expectedMins < 1 {
-		expectedMins = 1
-	}
-	if expectedMins > windowMins {
-		expectedMins = windowMins
-	}
-	actual := agg.Cnt
-	if currentlyOnline && actual < expectedMins {
-		// Account for the active in-memory minute bucket not yet flushed.
+	expected := min(int(window.Minutes()), max(1, int(now.Sub(start).Minutes())+1))
+	actual := count
+	if online {
 		actual++
 	}
-	if actual > expectedMins {
-		actual = expectedMins
-	}
-	pct := math.Round((float64(actual)/float64(expectedMins))*10000) / 100
-	if pct > 100 {
-		pct = 100
-	}
-	return pct, agg.Cnt
+	pct := math.Round(float64(min(actual, expected))/float64(expected)*10000) / 100
+	return pct, count
 }
 
 func parseSQLiteTime(raw string) (time.Time, bool) {
@@ -505,93 +404,64 @@ func parseSQLiteTime(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// getCached24hSLAMap returns nodeID -> 24h SLA uptime %, refreshed at most once every 60s via ReadDB.
+// --- 仅发布完整结果，刷新失败时短暂沿用旧值，下次请求可立即重试 ---
 func (h *Hub) getCached24hSLAMap(ctx context.Context, nodes []store.Node, now time.Time) map[uint]float64 {
-	h.slaCacheMu.RLock()
-	if h.sla24hCache != nil && now.Sub(h.slaCacheAt) < 60*time.Second {
-		cp := make(map[uint]float64, len(h.sla24hCache))
-		for k, v := range h.sla24hCache {
-			cp[k] = v
-		}
-		h.slaCacheMu.RUnlock()
-		return cp
+	if len(nodes) == 0 {
+		return nil
 	}
-	h.slaCacheMu.RUnlock()
+	h.slaCacheMu.Lock()
+	defer h.slaCacheMu.Unlock()
+	age := now.Sub(h.slaCacheAt)
+	if h.sla24hCache != nil && age >= 0 && age < time.Minute {
+		return maps.Clone(h.sla24hCache)
+	}
 
-	cutoff := now.Add(-24 * time.Hour)
-	type row struct {
-		NodeID uint `gorm:"column:node_id"`
-		Cnt    int  `gorm:"column:cnt"`
+	var rows []struct {
+		NodeID                 uint
+		Cnt                    int
+		NodeFirst, GlobalFirst string
 	}
-	var rows []row
-	_ = h.store.ReadDB().WithContext(ctx).Raw(`
-		SELECT node_id, COUNT(*) AS cnt
+	err := h.store.ReadDB().WithContext(ctx).Raw(`
+		SELECT node_id, COUNT(*) AS cnt, MIN(sampled_at) AS node_first,
+		       COALESCE((SELECT MIN(sampled_at) FROM node_metrics_histories), '') AS global_first
 		FROM node_metrics_histories
-		WHERE sampled_at >= ?
+		WHERE sampled_at BETWEEN ? AND ?
 		GROUP BY node_id
-	`, cutoff).Scan(&rows).Error
-
-	var globalFirstRaw string
-	_ = h.store.ReadDB().WithContext(ctx).Raw(`
-		SELECT COALESCE(MIN(sampled_at), '') FROM node_metrics_histories
-	`).Scan(&globalFirstRaw).Error
-	globalFirst, hasGlobalFirst := parseSQLiteTime(globalFirstRaw)
-
-	cntByNode := make(map[uint]int, len(rows))
-	for _, r := range rows {
-		cntByNode[r.NodeID] = r.Cnt
+	`, now.Add(-24*time.Hour), now).Scan(&rows).Error
+	if err != nil {
+		if age >= 0 && age < 5*time.Minute {
+			return maps.Clone(h.sla24hCache)
+		}
+		return nil
 	}
 
+	var first time.Time
+	if len(rows) != 0 {
+		first, _ = parseSQLiteTime(rows[0].GlobalFirst)
+	}
+	byID := make(map[uint]int, len(rows))
+	for i := range rows {
+		byID[rows[i].NodeID] = i
+	}
+	fresh := make(map[uint]float64, len(nodes))
 	h.mu.RLock()
-	onlineMap := make(map[uint]bool, len(h.liveStates))
-	for nid, st := range h.liveStates {
-		onlineMap[nid] = st != nil && st.Online
+	for i := range nodes {
+		n := &nodes[i]
+		st := h.liveStates[n.ID]
+		online := st != nil && st.Online
+		var count int
+		var nodeFirst string
+		if idx, ok := byID[n.ID]; ok {
+			count, nodeFirst = rows[idx].Cnt, rows[idx].NodeFirst
+		}
+		if count != 0 || online {
+			fresh[n.ID], _ = windowUptime(n.CreatedAt, first, nodeFirst, now, 24*time.Hour, count, online)
+		}
 	}
 	h.mu.RUnlock()
-
-	fresh := make(map[uint]float64, len(nodes))
-	for _, n := range nodes {
-		cnt := cntByNode[n.ID]
-		online := onlineMap[n.ID]
-		if cnt == 0 {
-			if online {
-				fresh[n.ID] = 100.0
-			}
-			continue
-		}
-		effectiveStart := cutoff
-		if !n.CreatedAt.IsZero() && n.CreatedAt.UTC().After(effectiveStart) {
-			effectiveStart = n.CreatedAt.UTC()
-		}
-		if hasGlobalFirst && globalFirst.After(effectiveStart) {
-			effectiveStart = globalFirst
-		}
-		expMins := int(now.Sub(effectiveStart).Minutes()) + 1
-		if expMins < 1 {
-			expMins = 1
-		}
-		if expMins > 1440 {
-			expMins = 1440
-		}
-		actual := cnt
-		if online && actual < expMins {
-			actual++
-		}
-		if actual > expMins {
-			actual = expMins
-		}
-		pct := math.Round((float64(actual)/float64(expMins))*10000) / 100
-		if pct > 100 {
-			pct = 100
-		}
-		fresh[n.ID] = pct
-	}
-
-	h.slaCacheMu.Lock()
 	h.sla24hCache = fresh
 	h.slaCacheAt = now
-	h.slaCacheMu.Unlock()
-	return fresh
+	return maps.Clone(fresh)
 }
 
 // ==================== PROBE ACCESS PASSWORD GATE (ISOLATED FROM ADMIN AUTH) ====================
@@ -771,7 +641,11 @@ func (h *Hub) HandleProbeHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := h.BuildProbeHistory(r.Context(), uint(nodeID64), r.URL.Query().Get("range"))
 	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+		} else {
+			http.Error(w, "history temporarily unavailable", http.StatusServiceUnavailable)
+		}
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

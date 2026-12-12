@@ -164,7 +164,7 @@ type Hub struct {
 	mu             sync.RWMutex
 	agents         map[uint]*agentConn
 	liveStates     map[uint]*NodeLiveState
-	metricsBuckets map[uint]*minuteMetricsBucket
+	metricsBuckets map[uint]*nodeMetricsBuffer
 	globalSpeedBuf []LiveSpeedPoint
 	pendingCmds    map[string]pendingAgentCommand
 	probeViewers   map[*probeViewer]struct{}
@@ -177,7 +177,7 @@ type Hub struct {
 	probeAuthFails  map[string][]time.Time
 	probeAuthLocked map[string]time.Time
 
-	slaCacheMu  sync.RWMutex
+	slaCacheMu  sync.Mutex
 	sla24hCache map[uint]float64
 	slaCacheAt  time.Time
 
@@ -198,7 +198,7 @@ func NewHub(st *store.Store) *Hub {
 		store:           st,
 		agents:          make(map[uint]*agentConn),
 		liveStates:      make(map[uint]*NodeLiveState),
-		metricsBuckets:  make(map[uint]*minuteMetricsBucket),
+		metricsBuckets:  make(map[uint]*nodeMetricsBuffer),
 		pendingCmds:     make(map[string]pendingAgentCommand),
 		probeViewers:    make(map[*probeViewer]struct{}),
 		probeAuthFails:  make(map[string][]time.Time),
@@ -1895,7 +1895,7 @@ func (h *Hub) ClearProbeCaches() {
 		st.CarrierHistory = make(map[uint][]float64)
 		st.CarrierHistoryTS = make(map[uint][]int64)
 	}
-	h.metricsBuckets = make(map[uint]*minuteMetricsBucket)
+	clear(h.metricsBuckets)
 	h.mu.Unlock()
 
 	h.slaCacheMu.Lock()
