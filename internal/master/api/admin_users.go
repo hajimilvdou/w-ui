@@ -23,8 +23,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 
 	pushCommittedUser := func(user store.User, nodeIDs []uint) {
 		if h != nil {
-			h.PushNodeConfigsAsync(nodeIDs)
-			go h.PushPlanScopedUserDelta(context.Background(), &user)
+			go h.PushPlanScopedUserDelta(context.Background(), &user, nodeIDs...)
 		}
 	}
 

@@ -1233,23 +1233,32 @@ func (h *Hub) pushCurrentQuotaBlocks(ledgerDB *gorm.DB, users []store.User) {
 	})
 }
 
-// PushPlanScopedUserDelta re-reads the user's current DB authorization policy inside each connected Agent's
-// write gate and sends any paired remove/upsert deltas atomically within one write window.
-func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User) {
+// PushPlanScopedUserDelta 在各节点的发送锁内重读授权。静态认证节点由全量配置开通账号，
+// 同时独立下发撤权，避免全量配置构建或加载失败时继续保留旧权限。
+func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User, staticIDs ...uint) {
 	if user == nil || h.store == nil {
 		return
+	}
+	if len(staticIDs) != 0 {
+		staticIDs = slices.Clone(staticIDs)
+		slices.Sort(staticIDs)
+		staticIDs = slices.Compact(staticIDs)
+		var pending sync.WaitGroup
+		pending.Go(func() { h.pushNodeConfigs(ctx, staticIDs) })
+		defer pending.Wait()
 	}
 	id, key := user.ID, user.UUID
 	h.forEachAgent(ctx, func(nodeCtx context.Context, ac *agentConn) error {
 		return ac.sendFramesBuilt(nodeCtx, func(sendCtx context.Context) ([]*protocol.Envelope, error) {
 			return buildForCurrentAgent(h, ac, func() ([]*protocol.Envelope, error) {
-				return h.buildCurrentUserDelta(sendCtx, ac, id, key)
+				_, revokeOnly := slices.BinarySearch(staticIDs, ac.nodeID)
+				return h.buildCurrentUserDelta(sendCtx, ac, id, key, revokeOnly)
 			})
 		})
 	})
 }
 
-func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID uint, key string) ([]*protocol.Envelope, error) {
+func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID uint, key string, revokeOnly bool) ([]*protocol.Envelope, error) {
 	nodeID := ac.nodeID
 	rawReadDB := h.store.ReadDB()
 	if rawReadDB == nil {
@@ -1268,6 +1277,7 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 	now := time.Now().UTC()
 	acl, policyErr := user.NodePolicy()
 	blocked := policyErr != nil || user.IsBlockedAt(now)
+	quotaOnly := blocked && policyErr == nil && user.ProxyEnabledAt(now)
 	policy := protocol.UserPolicy{
 		UserID:          user.ID,
 		Username:        user.Username,
@@ -1277,44 +1287,22 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 		MaxConnections:  user.Plan.MaxConnections,
 		MaxOnlineIPs:    user.Plan.MaxOnlineIPs,
 		OverLimitAction: user.Plan.OverLimitAction,
-		Enabled:         !blocked,
+		Enabled:         !blocked || quotaOnly,
 	}
 
 	frames := make([]*protocol.Envelope, 0, 2)
 	add := func(action protocol.UserDeltaAction, tags []string) error {
 		frame, err := protocol.NewEnvelope(protocol.MsgUserDelta, uuid.NewString(), protocol.UserDeltaPayload{
-			Action: action, InboundTags: tags, User: policy,
+			Action: action, InboundTags: tags, User: policy, QuotaOnly: action == protocol.UserDeltaBlock && quotaOnly,
 		})
 		if err == nil {
 			frames = append(frames, frame)
 		}
 		return err
 	}
-	if blocked {
-		if policyErr != nil || !user.ProxyEnabledAt(now) {
-			err := add(protocol.UserDeltaBlock, nil)
-			return frames, err
-		}
-		var node store.Node
-		err := db.Select("id", "monitor_only").First(&node, nodeID).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if node.MonitorOnly {
-			return nil, nil
-		}
-		cfg, err := BuildNodeConfig(ctx, h.store, nodeID)
-		if err != nil {
-			return nil, err
-		}
-		frame, err := h.configFrame(ac, uuid.NewString(), cfg)
-		if err != nil {
-			return nil, err
-		}
-		return []*protocol.Envelope{frame}, nil
+	if blocked && !quotaOnly {
+		err := add(protocol.UserDeltaBlock, nil)
+		return frames, err
 	}
 
 	var node store.Node
@@ -1328,21 +1316,37 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 	if node.MonitorOnly {
 		return nil, nil
 	}
+	if quotaOnly && !revokeOnly {
+		cfg, err := BuildNodeConfig(ctx, h.store, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		frame, err := h.configFrame(ac, uuid.NewString(), cfg)
+		if err != nil {
+			return nil, err
+		}
+		return []*protocol.Envelope{frame}, nil
+	}
+	// --- 全量同步已排队。额度阻断会随余额恢复而解除，仍需独立移除套餐不再允许的入站 ---
+	if quotaOnly {
+		if err := add(protocol.UserDeltaBlock, nil); err != nil {
+			return nil, err
+		}
+	}
+
 	var inbounds []store.Inbound
 	if err := db.Select("id", "tag", "tags_json").
 		Where("node_id = ? AND enabled = ?", nodeID, true).
 		Order("id asc").Find(&inbounds).Error; err != nil {
 		return nil, err
 	}
-	rule := nodeQuotaRule(&user.Plan, acl, node.TrafficMultiplier, inbounds)
-	setQuotaThreshold(&policy, &user, node.TrafficMultiplier, rule, now)
 	nodeName := strings.ToLower(node.Name)
 	var allow, deny []string
 	for _, inb := range inbounds {
-		if acl.AllowsInbound(inb.ID, store.LowerNodeTags(inb.TagsJSON), nodeName) {
-			allow = append(allow, inb.Tag)
-		} else {
+		if !acl.AllowsInbound(inb.ID, store.LowerNodeTags(inb.TagsJSON), nodeName) {
 			deny = append(deny, inb.Tag)
+		} else if !revokeOnly {
+			allow = append(allow, inb.Tag)
 		}
 	}
 	if len(deny) > 0 {
@@ -1350,7 +1354,12 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 			return nil, err
 		}
 	}
+	if revokeOnly {
+		return frames, nil
+	}
 	if len(allow) > 0 {
+		rule := nodeQuotaRule(&user.Plan, acl, node.TrafficMultiplier, inbounds)
+		setQuotaThreshold(&policy, &user, node.TrafficMultiplier, rule, now)
 		if err := add(protocol.UserDeltaUpsert, allow); err != nil {
 			return nil, err
 		}

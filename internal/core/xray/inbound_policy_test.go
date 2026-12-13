@@ -93,6 +93,45 @@ func TestOfflineInboundPolicyHotSync(t *testing.T) {
 	}
 }
 
+func TestOfflineInboundPolicyStaticGrant(t *testing.T) {
+	for _, kind := range []string{"socks5", "socks", " HTTP "} {
+		t.Run(kind, func(t *testing.T) {
+			user := protocol.UserPolicy{UserID: 1, UUID: "member", Enabled: true}
+			spec := protocol.InboundRuntimeSpec{Tag: "entry", InboundID: 1, Protocol: kind, UserIDs: []uint{}}
+			cfg := &protocol.ConfigSyncPayload{Users: []protocol.UserPolicy{user}, Inbounds: []protocol.InboundRuntimeSpec{spec}}
+			e := offlineQuotaEngine(cfg)
+			e.inbMeta[spec.Tag] = spec
+			e.enforcer.ApplyInboundConfig(cfg)()
+			delta := protocol.UserDeltaPayload{Action: protocol.UserDeltaUpsert, User: user}
+			for _, tags := range [][]string{nil, {spec.Tag}} {
+				delta.InboundTags = tags
+				snap, err := e.ApplyUserDeltaWithSnapshot(delta, func(*protocol.ConfigSyncPayload) {
+					t.Error("尚未装入的静态账号写入了快照")
+				})
+				if err == nil || snap != nil {
+					t.Fatal("静态账号缺失时应要求主控补发完整配置")
+				}
+				if session, err := e.enforcer.AcquireSession(user.UUID, spec.InboundID, "", false, nil); err != core.ErrUserBlocked {
+					if session != nil {
+						session.Release()
+					}
+					t.Fatal("静态账号缺失时提前放行了新会话")
+				}
+			}
+			// --- 模拟完整加载后更新同一账号，仅改限速不要求再次加载 ---
+			e.appliedInboundUsers[spec.Tag] = map[string]struct{}{user.UUID: {}}
+			delta.User.SpeedLimitKbps = 512
+			snap, err := e.ApplyUserDeltaWithSnapshot(delta, func(next *protocol.ConfigSyncPayload) {
+				next.Users[0] = delta.User
+				next.Inbounds[0].UserIDs = []uint{user.UserID}
+			})
+			if err != nil || snap == nil || snap.Users[0].SpeedLimitKbps != 512 {
+				t.Fatalf("已装入的静态账号更新失败 %v", err)
+			}
+		})
+	}
+}
+
 func TestOfflineInboundPolicySharedLists(t *testing.T) {
 	u := protocol.UserPolicy{UserID: 1, UUID: "member", Enabled: true}
 	shared := []uint{7, 1, 1}

@@ -299,6 +299,15 @@ func (e *Engine) ApplyUserDeltaWithSnapshot(delta protocol.UserDeltaPayload, upd
 	if update != nil && (e.instance == nil || e.lastCfg == nil) {
 		return nil, errors.New("代理运行配置尚未初始化")
 	}
+	// --- 主控增量必须能按原样恢复。预检所有目标，避免先改动同批的动态入站 ---
+	if update != nil && delta.Action == protocol.UserDeltaUpsert && delta.User.Enabled {
+		for _, tag := range e.membershipTagsLocked(delta.InboundTags) {
+			p := strings.ToLower(strings.TrimSpace(e.inbMeta[tag].Protocol))
+			if _, loaded := e.appliedInboundUsers[tag][delta.User.UUID]; !loaded && staticAuthProtocol(p) {
+				return nil, fmt.Errorf("入站 %s 的静态账号需要完整配置同步", tag)
+			}
+		}
+	}
 	applied, err := e.applyUserDeltaLocked(delta, &changes)
 	if !applied || update == nil {
 		return nil, err
@@ -382,6 +391,13 @@ func (e *Engine) userManagersLocked(ctx context.Context, ibm inbound.Manager, ta
 	return managers, nil
 }
 
+func (e *Engine) membershipTagsLocked(tags []string) []string {
+	if len(tags) == 0 {
+		return slices.Collect(maps.Keys(e.inbMeta))
+	}
+	return tags
+}
+
 func (e *Engine) updateMembershipLocked(tags []string, u protocol.UserPolicy) error {
 	if e.instance == nil {
 		return nil
@@ -389,12 +405,9 @@ func (e *Engine) updateMembershipLocked(tags []string, u protocol.UserPolicy) er
 	if e.aclNeedsReload {
 		return errors.New("入站用户状态待完整加载")
 	}
-	if len(tags) == 0 {
-		tags = slices.Collect(maps.Keys(e.inbMeta))
-	}
 	ibm, _ := e.instance.GetFeature(inbound.ManagerType()).(inbound.Manager)
 	var errs []error
-	for _, tag := range tags {
+	for _, tag := range e.membershipTagsLocked(tags) {
 		if err := e.updateInboundUserLocked(ibm, tag, u); err != nil {
 			// --- 部分处理器可能已应用变更，后续必须完整加载才能重新确认状态 ---
 			e.aclNeedsReload = true

@@ -43,7 +43,7 @@ func TestOfflineQuotaMeter(t *testing.T) {
 		t.Fatal("全量配置应保留旧阈值并仅下发本机覆盖倍率")
 	}
 	h := &Hub{store: st}
-	frames, err := h.buildCurrentUserDelta(t.Context(), &agentConn{nodeID: node.ID}, user.ID, user.UUID)
+	frames, err := h.buildCurrentUserDelta(t.Context(), &agentConn{nodeID: node.ID}, user.ID, user.UUID, false)
 	if err != nil || len(frames) != 1 {
 		t.Fatalf("增量配置异常 %v", err)
 	}
@@ -134,7 +134,7 @@ func TestOfflineQuotaMeter(t *testing.T) {
 	for _, shared := range []bool{false, true} {
 		ac := &agentConn{nodeID: node.ID, quotaGroups: shared}
 		h.agents = map[uint]*agentConn{node.ID: ac}
-		frames, err := h.buildCurrentUserDelta(t.Context(), ac, user.ID, user.UUID)
+		frames, err := h.buildCurrentUserDelta(t.Context(), ac, user.ID, user.UUID, false)
 		if err != nil || len(frames) != 1 || frames[0].Type != protocol.MsgConfigSync {
 			t.Fatalf("未回退到全量配置 %v", err)
 		}
