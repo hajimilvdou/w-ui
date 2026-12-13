@@ -394,5 +394,5 @@ func (b *trojanClientBridge) handleSocks5(c net.Conn) {
 	}
 	_ = c.SetDeadline(time.Time{})
 
-	relayBidirectional(c, upConn)
+	relayBidirectional(b.ctx, c, upConn, &relayBufPool32K)
 }

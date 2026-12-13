@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	proxyproto "github.com/pires/go-proxyproto"
 
+	"w-ui/internal/relay"
 	"w-ui/pkg/protocol"
 )
 
@@ -285,7 +287,8 @@ func (p *TransparentProxy) handleConn(clientConn net.Conn) {
 		}
 	}
 
-	relayTCP(clientConn, backendConn, 10*time.Second)
+	// --- 直接传入原生 TCP 连接，保留 Linux 的 splice 路径 ---
+	relay.Run(p.ctx, clientConn, backendConn, io.Copy)
 }
 
 // CustomPortManager manages standalone transparent Brutal/Skyline wrappers for external TCP ports.

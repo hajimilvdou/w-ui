@@ -1,4 +1,4 @@
-package brutal
+package relay
 
 import (
 	"io"
@@ -18,6 +18,9 @@ func (p *blockedPeer) Read([]byte) (int, error) {
 	<-p.writing
 	return 0, p.readErr
 }
+
+// --- 模拟接受设置但不能打断已开始写入的虚拟连接 ---
+func (p *blockedPeer) SetWriteDeadline(time.Time) error { return nil }
 
 func (p *blockedPeer) Write(b []byte) (int, error) {
 	close(p.writing)
@@ -39,7 +42,7 @@ func runRelay(t *testing.T, a, b net.Conn, drain time.Duration) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		relayTCP(a, b, drain)
+		run(t.Context(), a, b, io.Copy, drain, drain)
 	}()
 	return func() {
 		t.Helper()

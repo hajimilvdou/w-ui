@@ -34,6 +34,7 @@ import (
 	xcore "github.com/xtls/xray-core/core"
 
 	"w-ui/internal/agent/brutal"
+	"w-ui/internal/relay"
 	"w-ui/pkg/protocol"
 )
 
@@ -489,7 +490,7 @@ func (a *anytlsInbound) NewConnectionEx(ctx context.Context, stream net.Conn, so
 	}
 	defer upConn.Close()
 
-	relayBidirectional(stream, upConn)
+	relayBidirectional(dialCtx, stream, upConn, &relayBufPool32K)
 }
 
 func (a *anytlsInbound) handleUoT(dialCtx context.Context, stream net.Conn, legacy bool) {
@@ -517,7 +518,7 @@ func (a *anytlsInbound) handleUoT(dialCtx context.Context, stream net.Conn, lega
 		// Server-side UoT already consumed the request header via uot.ReadRequest;
 		// use uot.NewConn (NOT NewLazyConn, which prepends a client request header on Write).
 		uotConn := uot.NewConn(stream, *req)
-		relayBidirectionalWithBuf(uotConn, upConn, 64*1024)
+		relayBidirectional(dialCtx, uotConn, upConn, &relayBufPool64K)
 		return
 	}
 
@@ -568,8 +569,8 @@ func (a *anytlsInbound) handleUoT(dialCtx context.Context, stream net.Conn, lega
 	// Xray UDP outbound -> UoT client
 	go func() {
 		defer wg.Done()
-		bufPtr := getRelayBuf(64 * 1024)
-		defer putRelayBuf(bufPtr, 64*1024)
+		bufPtr := relayBufPool64K.Get().(*[]byte)
+		defer relayBufPool64K.Put(bufPtr)
 		buf := *bufPtr
 		for {
 			n, addr, err := pktConn.ReadFrom(buf)
@@ -609,57 +610,13 @@ var (
 	relayBufPool64K = sync.Pool{New: func() any { b := make([]byte, 64*1024); return &b }}
 )
 
-func getRelayBuf(size int) *[]byte {
-	if size >= 64*1024 {
-		return relayBufPool64K.Get().(*[]byte)
-	}
-	return relayBufPool32K.Get().(*[]byte)
-}
-
-func putRelayBuf(p *[]byte, size int) {
-	if p == nil {
-		return
-	}
-	if size >= 64*1024 {
-		relayBufPool64K.Put(p)
-		return
-	}
-	relayBufPool32K.Put(p)
-}
-
-func relayBidirectional(a, b net.Conn) {
-	relayBidirectionalWithBuf(a, b, 32*1024)
-}
-
-func relayBidirectionalWithBuf(a, b net.Conn, bufSize int) {
-	if bufSize <= 0 {
-		bufSize = 32 * 1024
-	}
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		bp := getRelayBuf(bufSize)
-		defer putRelayBuf(bp, bufSize)
-		_, _ = io.CopyBuffer(b, a, (*bp)[:bufSize])
-		if cw, ok := b.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-			_ = b.SetReadDeadline(time.Now().Add(10 * time.Second))
-		} else {
-			_ = b.SetReadDeadline(time.Now().Add(2 * time.Second))
-		}
-	}()
-
-	bp := getRelayBuf(bufSize)
-	_, _ = io.CopyBuffer(a, b, (*bp)[:bufSize])
-	putRelayBuf(bp, bufSize)
-	if cw, ok := a.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-		_ = a.SetReadDeadline(time.Now().Add(10 * time.Second))
-	} else {
-		_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
-	}
-	wg.Wait()
+// --- 两个方向独立借用缓冲区，复制结束即归还，等待回包时不占用 ---
+func relayBidirectional(ctx context.Context, a, b net.Conn, pool *sync.Pool) {
+	relay.Run(ctx, a, b, func(dst io.Writer, src io.Reader) (int64, error) {
+		buf := pool.Get().(*[]byte)
+		defer pool.Put(buf)
+		return io.CopyBuffer(dst, src, *buf)
+	})
 }
 
 func loadAnyTLSCert(spec protocol.InboundRuntimeSpec, extra map[string]any) (tls.Certificate, error) {
@@ -1111,5 +1068,5 @@ func (b *anytlsClientBridge) handleSocks5(c net.Conn) {
 	}
 	_ = c.SetDeadline(time.Time{})
 
-	relayBidirectional(c, upConn)
+	relayBidirectional(b.ctx, c, upConn, &relayBufPool32K)
 }
