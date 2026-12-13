@@ -50,6 +50,55 @@ func billingFixtureAt(t testing.TB, count int, path string) (*Store, protocol.Tr
 	return st, report
 }
 
+func TestBillingReplayCaptureDate(t *testing.T) {
+	reset := time.Date(2028, 3, 1, 0, 0, 0, 0, time.UTC)
+	now := reset.Add(2 * time.Hour)
+	before := reset.Add(-time.Millisecond).UnixMilli()
+	for _, tc := range []struct {
+		name, date    string
+		captured      int64
+		wantDate      string
+		wantRemaining int64
+	}{
+		{"missing", "", before, "2028-02-29", 200},
+		{"malformed", "invalid", before, "2028-02-29", 200},
+		{"futureDay", "2028-03-02", before, "2028-02-29", 200},
+		{"boundary", "", reset.UnixMilli(), "2028-03-01", 198},
+		{"futureCapture", "", now.Add(time.Hour).UnixMilli(), "2028-03-01", 198},
+		{"explicitDay", "2028-02-28", reset.UnixMilli(), "2028-02-28", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, report := billingFixtureAt(t, 1, ":memory:")
+			id := report.UserDeltas[0].UserID
+			if err := st.DB().Model(&User{}).Where("id = ?", id).Updates(QuotaResetStamp(reset)).Error; err != nil {
+				t.Fatal(err)
+			}
+			report.StatDate, report.CapturedAtUnixMS = tc.date, tc.captured
+			report.ProxyBytes = report.UserDeltas[0].DownBytes
+			// --- 旧批次保留日账，重复送达不再扣量。回执按节点倍率折算剩余额度 ---
+			for _, replay := range []bool{false, true} {
+				got, err := st.IngestTrafficReport(t.Context(), report, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Duplicate != replay || got.QuotaRemaining[id] != tc.wantRemaining {
+					t.Errorf("重复批次=%t，剩余额度=%d，预期 %t 和 %d", got.Duplicate, got.QuotaRemaining[id], replay, tc.wantRemaining)
+				}
+			}
+			var usage TrafficDaily
+			var node NodeTrafficDaily
+			for _, row := range []any{&usage, &node} {
+				if err := st.DB().First(row).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if usage.StatDate != tc.wantDate || node.StatDate != tc.wantDate || usage.BilledBytes != 3 || node.ProxyTotalBytes != 2 {
+				t.Errorf("用户日账 %s/%d，节点日账 %s/%d，预期日期 %s", usage.StatDate, usage.BilledBytes, node.StatDate, node.ProxyTotalBytes, tc.wantDate)
+			}
+		})
+	}
+}
+
 func TestBillingLargeUserLookup(t *testing.T) {
 	st, report := billingFixture(t, 1)
 	// --- 重放时用户可能已删除，历史明细仍需入账 ---

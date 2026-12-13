@@ -193,23 +193,30 @@ func beginTrafficBatch(tx *gorm.DB, report *protocol.TrafficReportPayload, now t
 	return state.TrafficMultiplier, false, nil
 }
 
+// --- 优先保留有效统计日。跨日补报缺少有效日期时，先用采集时刻恢复日账归属 ---
+func trafficReportTime(statDate string, capturedMS int64, now time.Time) (string, time.Time) {
+	today := now.UTC().Format(time.DateOnly)
+	_, err := time.Parse(time.DateOnly, statDate)
+	validDay := err == nil && statDate <= today
+	if capturedMS > 0 && capturedMS <= now.UnixMilli() {
+		at := time.UnixMilli(capturedMS).UTC()
+		if day := at.Format(time.DateOnly); !validDay || day == statDate {
+			return day, at
+		}
+	}
+	// --- 旧版无采集时刻，或日期与时刻冲突时，沿用按日判断的兼容规则 ---
+	if validDay {
+		return statDate, time.Time{}
+	}
+	return today, time.Time{}
+}
+
 // IngestTrafficReport 原子写入节点与用户流量，重复批次仅刷新当前额度和阻断名单。
 func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.TrafficReportPayload, now time.Time) (*IngestTrafficResult, error) {
 	if report.NodeID == 0 || report.XrayBootID == "" || report.BatchID == "" || report.Seq <= 0 {
 		return nil, errors.New("invalid traffic report: missing node_id, xray_boot_id, batch_id, or seq")
 	}
-	today := now.UTC().Format(time.DateOnly)
-	statDate := report.StatDate
-	if _, err := time.Parse(time.DateOnly, statDate); err != nil || statDate > today {
-		statDate = today
-	}
-	var capturedAt time.Time
-	if report.CapturedAtUnixMS > 0 {
-		at := time.UnixMilli(report.CapturedAtUnixMS).UTC()
-		if at.Format(time.DateOnly) == statDate && !at.After(now) {
-			capturedAt = at
-		}
-	}
+	statDate, capturedAt := trafficReportTime(report.StatDate, report.CapturedAtUnixMS, now)
 
 	result := &IngestTrafficResult{}
 
