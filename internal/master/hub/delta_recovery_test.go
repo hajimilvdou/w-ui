@@ -8,8 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 )
+
+func (h *Hub) configFrame(ac *agentConn, id string, cfg *protocol.ConfigSyncPayload) (*protocol.Envelope, error) {
+	return h.prepareConfigFrame(ac, id, cfg, nil, "")
+}
 
 func TestOfflinePortHopConfig(t *testing.T) {
 	h := NewHub(nil)
@@ -160,6 +165,159 @@ func TestDeltaFailureRequestsBoundedConfigRepair(t *testing.T) {
 	}
 }
 
+func TestOfflineConfigAckOrdering(t *testing.T) {
+	h := NewHub(nil)
+	ac := &agentConn{nodeID: 1}
+	st := &NodeLiveState{LastConfigError: "上次失败"}
+	h.agents[1], h.liveStates[1] = ac, st
+	ack := func(id string, version int64, ok bool) {
+		t.Helper()
+		env, err := protocol.NewEnvelope(protocol.MsgConfigAck, id, protocol.ConfigAckPayload{Version: version, OK: ok})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.handleCurrentAgentFrame(t.Context(), ac, env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ack("unknown", 1, true)
+	if st.LastConfigError == "" {
+		t.Error("尚未下发配置时不应接受成功回执")
+	}
+	cfg := &protocol.ConfigSyncPayload{NodeID: 1, Version: 2}
+	if _, err := h.configFrame(ac, "next", cfg); err != nil {
+		t.Fatal(err)
+	}
+	st.LastConfigError = "上次失败"
+	ack("next", 1, true)
+	if st.LastConfigError == "" {
+		t.Error("版本不匹配的回执清除了同步错误")
+	}
+	// --- 分段重组失败时无法读取版本，仍应按消息编号报告失败 ---
+	ack("next", 0, false)
+	if st.LastConfigError == "" {
+		t.Error("缺少错误详情时应显示默认提示")
+	}
+	ack("next", 2, true)
+	if st.LastConfigError == "" {
+		t.Error("重复回执覆盖了已确认的失败")
+	}
+}
+
+// --- 用内存库与模拟时钟走完整的补发决策，不创建网络连接 ---
+func TestOfflineConfigAckRetry(t *testing.T) {
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	node := store.Node{Name: "retry", ConfigVersion: 5, MonitorOnly: true}
+	if err := db.DB().Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	h := NewHub(db)
+	ac := &agentConn{nodeID: node.ID}
+	st := &NodeLiveState{Online: true}
+	h.agents[node.ID], h.liveStates[node.ID] = ac, st
+	build := func(id, previous string, want int64) {
+		t.Helper()
+		frame, err := h.buildConfigFrame(t.Context(), ac, id, previous)
+		if err != nil || frame == nil || frame.ID != id {
+			t.Fatalf("无法生成配置 %s: %v", id, err)
+		}
+		var cfg protocol.ConfigSyncPayload
+		if err := json.Unmarshal(frame.Payload, &cfg); err != nil || cfg.Version != want {
+			t.Fatalf("补发版本 %d，预期 %d，错误 %v", cfg.Version, want, err)
+		}
+	}
+	ack := func(id string, version int64, ok bool) {
+		t.Helper()
+		if err := h.recordConfigAck(ac, id, protocol.ConfigAckPayload{Version: version, OK: ok}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	due := func(want string) {
+		t.Helper()
+		if got := h.dueConfigRetry(ac, time.Now().Add(time.Hour)); got != want {
+			t.Fatalf("补发目标 %q，预期 %q", got, want)
+		}
+	}
+	build("first", "", 5)
+	if h.dueConfigRetry(ac, time.Now()) != "" || st.LastConfigError != "" {
+		t.Fatal("未到期就触发补发")
+	}
+	due("first")
+	due("")
+	if st.LastConfigError == "" {
+		t.Fatal("丢失回执后面板未报告超时")
+	}
+	ack("first", 5, true)
+	if frame, err := h.buildConfigFrame(t.Context(), ac, "late", "first"); err != nil || frame != nil || st.LastConfigError != "" {
+		t.Fatal("迟到的成功回执未取消排队中的补发")
+	}
+	build("second", "", 5)
+	ack("second", 5, false)
+	due("second")
+	if err := db.DB().Model(&node).Update("config_version", 6).Error; err != nil {
+		t.Fatal(err)
+	}
+	build("retry", "second", 6)
+	ack("second", 5, true)
+	due("")
+	if st.LastConfigError == "" {
+		t.Fatal("旧成功回执清除了补发超时")
+	}
+	ack("retry", 6, true)
+	if st.LastConfigError != "" {
+		t.Fatal("补发确认后仍显示错误")
+	}
+	build("third", "", 6)
+	due("third")
+	build("manual", "", 6)
+	if frame, err := h.prepareConfigFrame(ac, "stale", nil, errors.New("旧构建失败"), "third"); err != nil || frame != nil || ac.latestConfigID != "manual" {
+		t.Fatal("补发覆盖了更新的手动推送")
+	}
+	// --- 读库失败也应取代旧回执，补发失败后停止自动重试 ---
+	if _, err := h.prepareConfigFrame(ac, "broken", nil, errors.New("模拟读库失败"), ""); err == nil {
+		t.Fatal("未报告构建失败")
+	}
+	ack("manual", 6, true)
+	if st.LastConfigError == "" {
+		t.Fatal("旧回执覆盖了构建错误")
+	}
+	due("broken")
+	build("again", "broken", 6)
+	ack("again", 6, false)
+	due("")
+	build("reconnect", "", 6)
+	h.agents[node.ID] = &agentConn{nodeID: node.ID}
+	due("")
+	if err := h.recordConfigAck(ac, "reconnect", protocol.ConfigAckPayload{OK: true, Version: 6}); !errors.Is(err, errAgentRetired) || st.LastConfigError == "" {
+		t.Fatal("已退役连接覆盖了新会话状态")
+	}
+}
+
+func TestOfflineConfigAckBusyQueue(t *testing.T) {
+	// --- 占住发送锁，确认补发会限时退出，迟到的回执仍能结束等待 ---
+	h := NewHub(nil)
+	h.pushTimeout = 20 * time.Millisecond
+	ac := &agentConn{nodeID: 1, writeGate: make(chan struct{}, 1)}
+	ac.writeGate <- struct{}{}
+	st := &NodeLiveState{}
+	h.agents[1], h.liveStates[1] = ac, st
+	if _, err := h.configFrame(ac, "busy", &protocol.ConfigSyncPayload{NodeID: 1, Version: 2}); err != nil {
+		t.Fatal(err)
+	}
+	ac.checkAt = time.Now().Add(-time.Second)
+	h.retryPendingConfig(t.Context(), ac)
+	if st.LastConfigError == "" || ac.retryQueued || !ac.waiting || h.dueConfigRetry(ac, time.Now().Add(time.Hour)) != "" {
+		t.Fatal("发送锁超时后重复排队或丢失原回执")
+	}
+	if err := h.recordConfigAck(ac, "busy", protocol.ConfigAckPayload{OK: true, Version: 2}); err != nil || st.LastConfigError != "" {
+		t.Fatal("排队超时后未接受原配置的成功回执")
+	}
+}
+
 func TestDeltaFailureCoalescesUntilMatchingAck(t *testing.T) {
 	h := NewHub(nil)
 	ac := &agentConn{nodeID: 1}
@@ -182,6 +340,9 @@ func TestDeltaFailureCoalescesUntilMatchingAck(t *testing.T) {
 	if id == "" || h.beginDeltaRepair(ac) != "" {
 		t.Fatal("未合并同批失败回执")
 	}
+	if _, err := h.configFrame(ac, id, &protocol.ConfigSyncPayload{NodeID: 1}); err != nil {
+		t.Fatal(err)
+	}
 	ack("older", true)
 	if st.LastConfigError == "" || h.beginDeltaRepair(ac) != "" {
 		t.Fatal("旧配置回执提前结束了修复")
@@ -191,6 +352,9 @@ func TestDeltaFailureCoalescesUntilMatchingAck(t *testing.T) {
 		t.Fatal("完整配置失败应记录错误并停止本次修复")
 	}
 	id = h.beginDeltaRepair(ac)
+	if _, err := h.configFrame(ac, id, &protocol.ConfigSyncPayload{NodeID: 1}); err != nil {
+		t.Fatal(err)
+	}
 	ack(id, true)
 	if id == "" || st.LastConfigError != "" || ac.deltaRepairID != "" {
 		t.Fatal("补发成功后未清理同步状态")

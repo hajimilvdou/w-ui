@@ -64,7 +64,7 @@ type agentConn struct {
 	trafficParts     bool
 	liveSpeeds       bool
 	incoming         protocol.MessageAssembler // 仅当前连接的读循环使用
-	latestConfigID   string                    // 受 h.mu 保护，只允许最新配置的回执更新面板。
+	configDelivery                             // 受 h.mu 保护，连接更换后从新配置开始跟踪。
 	conn             *websocket.Conn
 	done             chan struct{}
 	writeGate        chan struct{}
@@ -432,6 +432,7 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 					_ = wsConn.Close(websocket.StatusGoingAway, "ping timeout")
 					return
 				}
+				h.retryPendingConfig(sessCtx, ac)
 			}
 		}
 	}()
@@ -754,27 +755,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 		if err := json.Unmarshal(env.Payload, &ack); err != nil {
 			return nil
 		}
-		h.mu.Lock()
-		if h.agents[ac.nodeID] != ac {
-			h.mu.Unlock()
-			return errAgentRetired
-		}
-		if ac.latestConfigID != "" && ac.latestConfigID != env.ID {
-			h.mu.Unlock()
-			return nil
-		}
-		ac.deltaRepairID = ""
-		if st, exists := h.liveStates[ac.nodeID]; exists {
-			if ack.OK {
-				st.LastConfigError = ""
-			} else {
-				st.LastConfigError = ack.Error
-			}
-		}
-		h.mu.Unlock()
-		if !ack.OK {
-			log.Printf("[hub] node %d config sync v%d FAILED: %s", ac.nodeID, ack.Version, ack.Error)
-		}
+		return h.recordConfigAck(ac, env.ID, ack)
 
 	case protocol.MsgUserDeltaAck:
 		var ack protocol.UserDeltaAckPayload
@@ -788,7 +769,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 		log.Printf("[hub] 节点 %d 用户 %d 增量更新失败，补发完整配置", ac.nodeID, ack.UserID)
 		sendCtx, cancel := context.WithTimeout(ctx, h.agentPushTimeout())
 		defer cancel()
-		if err := h.pushConfigWithID(sendCtx, ac, id); err != nil {
+		if err := h.pushConfigWithID(sendCtx, ac, id, ""); err != nil {
 			if errors.Is(err, protocol.ErrConfigTooLarge) {
 				return nil
 			}
@@ -995,7 +976,7 @@ func (h *Hub) beginDeltaRepair(ac *agentConn) string {
 		return ""
 	}
 	ac.deltaRepairID = uuid.NewString()
-	ac.latestConfigID = ac.deltaRepairID
+	ac.configDelivery = configDelivery{latestConfigID: ac.deltaRepairID}
 	ac.deltaRepairUntil = time.Now().Add(h.agentPushTimeout())
 	if st := h.liveStates[ac.nodeID]; st != nil {
 		st.LastConfigError = "用户增量更新失败，等待完整配置同步"
@@ -1004,49 +985,7 @@ func (h *Hub) beginDeltaRepair(ac *agentConn) string {
 }
 
 func (h *Hub) pushConfigToAgent(ctx context.Context, ac *agentConn) error {
-	return h.pushConfigWithID(ctx, ac, uuid.NewString())
-}
-
-// --- 首次推送、重同步和增量回退都按当前连接声明的格式编码 ---
-func (h *Hub) configFrame(ac *agentConn, id string, cfg *protocol.ConfigSyncPayload) (*protocol.Envelope, error) {
-	// --- 下发前检查历史数据，防止旧节点把无效范围写入离线快照 ---
-	var frame *protocol.Envelope
-	err := cfg.ValidateListenerPorts()
-	if err == nil {
-		frame, err = protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg.ForAgent(ac.quotaGroups, ac.inboundGroups))
-		if err != nil {
-			return nil, err
-		}
-		err = frame.CheckConfigSize(ac.configParts)
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.agents[ac.nodeID] != ac {
-		return nil, errAgentRetired
-	}
-	ac.latestConfigID = id
-	if err != nil {
-		if st := h.liveStates[ac.nodeID]; st != nil {
-			st.LastConfigError = err.Error()
-		}
-		return nil, err
-	}
-	return frame, nil
-}
-
-func (h *Hub) pushConfigWithID(ctx context.Context, ac *agentConn, id string) error {
-	if ac == nil {
-		return nil // Agent offline; will auto-sync on next reconnect.
-	}
-	return ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
-		return buildForCurrentAgent(h, ac, func() (*protocol.Envelope, error) {
-			cfg, err := BuildNodeConfig(sendCtx, h.store, ac.nodeID)
-			if err != nil {
-				return nil, err
-			}
-			return h.configFrame(ac, id, cfg)
-		})
-	})
+	return h.pushConfigWithID(ctx, ac, uuid.NewString(), "")
 }
 
 // PushConfigSync builds and pushes the latest ConfigSyncPayload to one connected Agent.
@@ -1317,11 +1256,7 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 		return nil, nil
 	}
 	if quotaOnly && !revokeOnly {
-		cfg, err := BuildNodeConfig(ctx, h.store, nodeID)
-		if err != nil {
-			return nil, err
-		}
-		frame, err := h.configFrame(ac, uuid.NewString(), cfg)
+		frame, err := h.buildConfigFrame(ctx, ac, uuid.NewString(), "")
 		if err != nil {
 			return nil, err
 		}
