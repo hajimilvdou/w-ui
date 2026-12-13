@@ -5,14 +5,7 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { NodeSummary, ToastFn } from '../../types'
 import { billingNumber, nodeBillingDraft, nodeBillingFields, type NodeDraft } from '../nodeBilling'
 import { changedFields } from '../planLimits'
-
-interface CustomTargetRow {
-  target_id?: number
-  name: string
-  host_port: string
-  probe_type: 'tcping' | 'icmp'
-  interval_sec?: number
-}
+import { customTargetFields, readCustomTargets, type CustomTargetRow } from './customTargets'
 
 const CF_DUALSTACK_TEMPLATE: CustomTargetRow[] = [
   { name: '河南电信', host_port: 'ha-ct-dualstack.ip.zstaticcdn.com:443', probe_type: 'tcping' },
@@ -39,29 +32,8 @@ export const ServerFormModal: React.FC<{
     }
   })()
 
-  const [initialCustomTargets] = useState((): CustomTargetRow[] => {
-    try {
-      const raw = existing?.custom_targets_json?.trim()
-      if (!raw) return []
-      const arr = JSON.parse(raw)
-      if (!Array.isArray(arr)) return []
-      return arr
-        .filter((x: any) => x && (x.name || x.host_port))
-        .map((x: any) => {
-          const targetId = Number(x.target_id)
-          const intervalSec = Number(x.interval_sec)
-          return {
-            ...(Number.isInteger(targetId) && targetId > 0 ? { target_id: targetId } : {}),
-            name: String(x.name || ''),
-            host_port: String(x.host_port || ''),
-            probe_type: x.probe_type === 'icmp' ? 'icmp' : 'tcping',
-            ...(Number.isInteger(intervalSec) && intervalSec > 0 ? { interval_sec: intervalSec } : {}),
-          }
-        })
-    } catch {
-      return []
-    }
-  })
+  const [initialCustomTargets] = useState(() => readCustomTargets(existing?.custom_targets_json))
+  const [customTargets, setCustomTargets] = useState(initialCustomTargets)
 
   const [name, setName] = useState(existing?.name || '')
   const [groupName, setGroupName] = useState(existing?.group_name || 'Default')
@@ -79,7 +51,6 @@ export const ServerFormModal: React.FC<{
   const [telemetrySec, setTelemetrySec] = useState(String(existing?.telemetry_sec || 0))
   const [reportSec, setReportSec] = useState(String(existing?.report_sec || 0))
   const [pingMode, setPingMode] = useState(existing?.ping_mode || '')
-  const [customTargets, setCustomTargets] = useState<CustomTargetRow[]>(initialCustomTargets)
   const [tagsText, setTagsText] = useState(initialTags)
   const [pubVisible, setPubVisible] = useState(existing ? existing.public_visible : true)
   const [saving, setSaving] = useState(false)
@@ -92,7 +63,9 @@ export const ServerFormModal: React.FC<{
     }
     if (saving) return
     let billingFields: Partial<NodeSummary>
+    let targetFields: Pick<NodeSummary, 'custom_targets_json'>
     try {
+      targetFields = customTargetFields(customTargets, initialCustomTargets)
       billingFields = nodeBillingFields(billing, existing ? initialBilling : undefined)
       if (!existing || mult !== String(existing.traffic_multiplier ?? 1)) {
         billingFields.traffic_multiplier = billingNumber(mult, '计费倍率')
@@ -105,15 +78,6 @@ export const ServerFormModal: React.FC<{
       .split(/[,，]+/)
       .map((s) => s.trim())
       .filter(Boolean)
-    const validCustom = customTargets
-      .map((t) => ({
-        ...(Number.isInteger(t.target_id) && (t.target_id as number) > 0 ? { target_id: t.target_id } : {}),
-        name: t.name.trim(),
-        host_port: t.host_port.trim(),
-        probe_type: t.probe_type === 'icmp' ? 'icmp' : 'tcping',
-        ...(Number.isInteger(t.interval_sec) && (t.interval_sec as number) > 0 ? { interval_sec: t.interval_sec } : {}),
-      }))
-      .filter((t) => t.name && t.host_port)
     const payload: Record<string, unknown> = {
       name: name.trim(),
       group_name: groupName.trim() || 'Default',
@@ -124,7 +88,7 @@ export const ServerFormModal: React.FC<{
       telemetry_sec: Number(telemetrySec) || 0,
       report_sec: Number(reportSec) || 0,
       ping_mode: pingMode,
-      custom_targets_json: validCustom.length > 0 ? JSON.stringify(validCustom) : '',
+      ...targetFields,
       tags_json: JSON.stringify(parsedTags),
       public_visible: pubVisible,
     }
@@ -144,8 +108,6 @@ export const ServerFormModal: React.FC<{
     setSaving(true)
     try {
       if (existing) {
-        // --- 保留原始标签和线路 JSON，避免只改价格也触发线路重写 ---
-        if (customTargets === initialCustomTargets) delete payload.custom_targets_json
         if (tagsText === initialTags) delete payload.tags_json
         const fields = changedFields(payload, {
           ...existing,
@@ -161,7 +123,7 @@ export const ServerFormModal: React.FC<{
           body: JSON.stringify(fields),
         })
         if (reply?.ok !== true) throw new Error('未收到服务器保存确认，请刷新核对')
-        notify('服务器与探针配置已更新并热同步')
+        notify('服务器配置已保存')
         onSaved()
       } else {
         const res = await apiFetch('./api/nodes', {
@@ -446,38 +408,47 @@ export const ServerFormModal: React.FC<{
         <div className="pt-3 border-t m-border space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-xs font-bold">节点专属延迟监测目标（可选，留空继承全局设置）</div>
+              <div className="text-xs font-bold">节点专属延迟监测目标（移除全部线路后继承全局设置）</div>
               <div className="text-[11px] m-muted">支持为单台机器自定义三网/BGP 测试地址，格式支持 host[:port] 或 [IPv6]:port。</div>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setCustomTargets([...CF_DUALSTACK_TEMPLATE])}
-                className="px-2.5 py-1 rounded-lg m-subtle border m-border text-[11px] cursor-pointer hover:opacity-85"
-              >
-                填入 CF 双栈模板
-              </button>
-              <button
-                type="button"
-                onClick={() => setCustomTargets((prev) => [...prev, { name: '', host_port: '', probe_type: 'tcping' }])}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg m-cocoa text-[11px] font-medium cursor-pointer"
-              >
-                <Plus className="w-3 h-3" />
-                添加线路
-              </button>
-              {customTargets.length > 0 && (
+            {customTargets === null ? (
+              <div role="alert" className="text-xs text-red-500">
+                原线路配置无法完整读取。保存其他设置时会保留原配置。
+                <button type="button" className="ml-2 underline cursor-pointer" onClick={() => setCustomTargets([])}>
+                  重置线路并重新编辑
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setCustomTargets([])}
-                  className="px-2.5 py-1 rounded-lg text-red-500 border border-red-500/30 text-[11px] cursor-pointer"
+                  onClick={() => setCustomTargets([...CF_DUALSTACK_TEMPLATE])}
+                  className="px-2.5 py-1 rounded-lg m-subtle border m-border text-[11px] cursor-pointer hover:opacity-85"
                 >
-                  清空继承全局
+                  填入 CF 双栈模板
                 </button>
-              )}
-            </div>
+                <button
+                  type="button"
+                  onClick={() => setCustomTargets([...customTargets, { name: '', host_port: '', probe_type: 'tcping' }])}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg m-cocoa text-[11px] font-medium cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  添加线路
+                </button>
+                {customTargets.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setCustomTargets([])}
+                    className="px-2.5 py-1 rounded-lg text-red-500 border border-red-500/30 text-[11px] cursor-pointer"
+                  >
+                    清空继承全局
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          {customTargets.length > 0 && (
+          {customTargets && customTargets.length > 0 && (
             <div className="space-y-2 p-3 rounded-2xl m-subtle border m-border">
               {customTargets.map((row, i) => (
                 <div key={i} className="grid grid-cols-12 gap-2 items-center">
@@ -519,7 +490,7 @@ export const ServerFormModal: React.FC<{
                   />
                   <button
                     type="button"
-                    onClick={() => setCustomTargets((prev) => prev.filter((_, idx) => idx !== i))}
+                    onClick={() => setCustomTargets(customTargets.filter((_, idx) => idx !== i))}
                     className="col-span-1 p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 flex justify-center cursor-pointer"
                     title="移除线路"
                   >

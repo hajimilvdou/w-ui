@@ -154,6 +154,41 @@ func TestOfflineNodeWriteAtomic(t *testing.T) {
 	update(edit, http.StatusInternalServerError)
 }
 
+func TestOfflineNodeCustomTargetsAllOrNothing(t *testing.T) {
+	st, send := offlineNodeRouter(t, "nodes")
+	const saved = `[{"target_id":100001,"name":"A","host_port":"a.invalid","interval_sec":45}]`
+	node := store.Node{Name: "original", ConfigVersion: 3, CustomTargetsJSON: saved, CustomTargetNextID: 100002}
+	if err := st.DB().Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprint(node.ID)
+	// --- 列表中有一行不完整时，创建和更新都不能只保存剩余行 ---
+	for _, raw := range []string{
+		`null`, `[null]`, `[{}]`,
+		`[{"name":"A","host_port":"a.invalid"},{"name":"B","host_port":" "}]`,
+		`[{"name":" ","host_port":"b.invalid"}]`,
+	} {
+		body := fmt.Sprintf(`{"name":"changed","custom_targets_json":%q}`, raw)
+		if code := send(http.MethodPut, id, body); code != http.StatusBadRequest {
+			t.Fatalf("编辑时未拒绝 %s，返回 %d", raw, code)
+		}
+		if code := send(http.MethodPost, "", body); code != http.StatusBadRequest {
+			t.Fatalf("创建时未拒绝 %s，返回 %d", raw, code)
+		}
+	}
+	var got store.Node
+	if err := st.DB().First(&got, node.ID).Error; err != nil || got.Name != node.Name ||
+		got.CustomTargetsJSON != saved || got.CustomTargetNextID != node.CustomTargetNextID || got.ConfigVersion != node.ConfigVersion {
+		t.Fatalf("无效更新改动了节点或线路记录 %v", err)
+	}
+	offlineNodeEditor(t, st, node.ID)(map[string]any{"custom_targets_json": ""}, node.ID)
+	var cleared store.Node
+	if err := st.DB().First(&cleared, node.ID).Error; err != nil || cleared.CustomTargetsJSON != "" ||
+		cleared.CustomTargetNextID != node.CustomTargetNextID || cleared.ConfigVersion != node.ConfigVersion+1 {
+		t.Fatalf("清空线路应保留序号并更新版本 %v", err)
+	}
+}
+
 func TestOfflineNodeBillingPartialUpdate(t *testing.T) {
 	st, send := offlineNodeRouter(t, "nodes")
 	for _, body := range []string{

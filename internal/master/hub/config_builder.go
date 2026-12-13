@@ -410,9 +410,12 @@ func NormalizeNodeCustomTargets(node store.Node, raw string) (string, uint, erro
 	if raw == "" {
 		return "", node.CustomTargetNextID, nil
 	}
-	var requested []NodeCustomTarget
-	if err := json.Unmarshal([]byte(raw), &requested); err != nil {
+	var targets []NodeCustomTarget
+	if err := json.Unmarshal([]byte(raw), &targets); err != nil {
 		return "", 0, fmt.Errorf("自定义测点列表格式无效: %w", err)
+	}
+	if targets == nil {
+		return "", 0, fmt.Errorf("自定义测点列表必须是数组，清空请提交空数组或空字符串")
 	}
 
 	var old []NodeCustomTarget
@@ -447,17 +450,17 @@ func NormalizeNodeCustomTargets(node store.Node, raw string) (string, uint, erro
 		}
 	}
 
-	targets := make([]NodeCustomTarget, 0, len(requested))
-	for _, target := range requested {
-		key := customTargetKey(target)
+	// --- 整组线路覆盖保存，跳过任何一行都会误删原配置 ---
+	for i := range targets {
+		target := &targets[i]
+		key := customTargetKey(*target)
 		if key[0] == "" || key[1] == "" {
-			continue
+			return "", 0, fmt.Errorf("请填写第 %d 条线路的名称和地址，或移除该行", i+1)
 		}
 		target.Name, target.HostPort, target.ProbeType = key[0], key[1], key[2]
 		if target.IntervalSec < 0 {
 			target.IntervalSec = 0
 		}
-		targets = append(targets, target)
 	}
 
 	usedOld := make([]bool, len(oldEntries))
