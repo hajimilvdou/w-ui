@@ -23,7 +23,6 @@ import (
 	"github.com/google/uuid"
 
 	"w-ui/internal/master/gateway"
-	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 	"w-ui/pkg/sysenv"
@@ -42,6 +41,14 @@ type AgentBinaryHost struct {
 }
 
 var hostedAgentBin = &AgentBinaryHost{}
+
+// --- 更新查询只读取版本页面和分发所需字段，不加载节点凭据和完整配置 ---
+type updateNode struct {
+	ID           uint
+	Name         string
+	Arch         string
+	IsStandalone bool
+}
 
 // ServeHostedAgentBinary serves GET /ws/agent/update-bin?token=... for remote Agents pulling updates from Master.
 func ServeHostedAgentBinary(w http.ResponseWriter, r *http.Request) {
@@ -104,12 +111,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		_, bakErr := os.Stat(execPath + ".bak")
 
 		const defaultUpdateRepo = "hajimilvdou/w-ui"
-		var nodes []struct {
-			ID           uint
-			Name         string
-			Arch         string
-			IsStandalone bool
-		}
+		var nodes []updateNode
 		if err := st.ReadDB().WithContext(ctx).Model(&store.Node{}).
 			Select("id", "name", "arch", "is_standalone").Order("id asc").Find(&nodes).Error; err != nil {
 			writeErr(w, http.StatusInternalServerError, "读取节点版本信息失败")
@@ -330,30 +332,75 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		defer finishUpdate()
 
 		ctx := r.Context()
-		var downloadURL, shaHex string
-		var targetIDs []uint
-
-		ct := r.Header.Get("Content-Type")
-		if strings.HasPrefix(ct, "multipart/form-data") {
+		if r.URL.RawQuery != "" {
+			writeErr(w, http.StatusBadRequest, "请在请求正文中指定更新参数")
+			return
+		}
+		var req protocol.AgentUpdateRequest
+		var upload multipart.File
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 			f, ok := readUpdateUpload(w, r)
 			if !ok {
 				return
 			}
-			defer func() {
-				_ = f.Close()
-				if r.MultipartForm != nil {
-					_ = r.MultipartForm.RemoveAll()
+			defer r.MultipartForm.RemoveAll()
+			defer f.Close()
+			upload = f
+			if err := readAgentUpdateForm(r.MultipartForm, &req); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		} else {
+			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "无法读取更新请求")
+				return
+			}
+			req, err = protocol.ParseAgentUpdateRequest(raw)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+
+		// --- 上传和直链共用目标检查，确认全部目标后才允许发布文件和下发命令 ---
+		var nodes []updateNode
+		if err := st.ReadDB().WithContext(ctx).Model(&store.Node{}).Select("id", "name", "arch").
+			Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取待更新节点失败")
+			return
+		}
+		if req.NodeIDs != nil {
+			selected := make(map[uint]bool, len(req.NodeIDs))
+			for _, id := range req.NodeIDs {
+				selected[id] = true
+			}
+			targets := nodes[:0]
+			for _, node := range nodes {
+				if selected[node.ID] {
+					targets = append(targets, node)
 				}
-			}()
+			}
+			if len(targets) == 0 || selected[0] || len(targets) != len(selected) {
+				writeErr(w, http.StatusBadRequest, "请指定有效的远端节点，不能包含内嵌或已删除的节点")
+				return
+			}
+			nodes = targets
+		}
+
+		if upload != nil {
 			tok, err := protocol.GenerateSecureToken(16)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "生成临时下载令牌失败")
 				return
 			}
 			cacheDir := filepath.Join(deps.DataDir, "update-cache")
-			_ = os.MkdirAll(cacheDir, 0o750)
+			if err := os.MkdirAll(cacheDir, 0o750); err != nil {
+				writeErr(w, http.StatusInternalServerError, "无法创建更新缓存目录")
+				return
+			}
 			dst := filepath.Join(cacheDir, "w-ui-agent-"+tok[:8]+".staged")
-			sum, err := writeAndVerifyBinary(f, dst, strings.TrimSpace(r.FormValue("sha256")))
+			sum, err := writeAndVerifyBinary(upload, dst, req.SHA256)
 			if err != nil {
 				_ = os.Remove(dst)
 				writeErr(w, http.StatusBadRequest, err.Error())
@@ -374,136 +421,66 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			if !gateway.RequestIsHTTPS(r) {
 				scheme = "http"
 			}
-			downloadURL = fmt.Sprintf("%s://%s/ws/agent/update-bin?token=%s", scheme, r.Host, tok)
-			shaHex = sum
-		} else {
-			var req struct {
-				DownloadURL string `json:"download_url"`
-				SHA256      string `json:"sha256"`
-				NodeIDs     []uint `json:"node_ids"`
-				AgentAssets map[string]struct {
-					URL    string `json:"url"`
-					SHA256 string `json:"sha256"`
-				} `json:"agent_assets"`
-			}
-			if err := readJSON(r, &req); err != nil || (strings.TrimSpace(req.DownloadURL) == "" && len(req.AgentAssets) == 0) {
-				writeErr(w, http.StatusBadRequest, "请提供 Agent 下载地址或直接上传 w-ui-agent 二进制")
-				return
-			}
-			downloadURL = strings.TrimSpace(req.DownloadURL)
-			shaHex = strings.TrimSpace(req.SHA256)
-			targetIDs = req.NodeIDs
-
-			var nodes []store.Node
-			if err := st.ReadDB().WithContext(ctx).
-				Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error; err != nil {
-				writeErr(w, http.StatusInternalServerError, "读取待更新节点失败")
-				return
-			}
-			var liveArch map[uint]string
-			if len(req.AgentAssets) != 0 {
-				liveArch = h.LiveArchitectures()
-			}
-			idFilter := make(map[uint]bool, len(targetIDs))
-			for _, id := range targetIDs {
-				idFilter[id] = true
-			}
-
-			results := make([]map[string]any, 0)
-			for _, n := range nodes {
-				if len(idFilter) > 0 && !idFilter[n.ID] {
-					continue
-				}
-				if !h.IsNodeOnline(n.ID) {
-					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": "节点离线"})
-					continue
-				}
-				nodeURL := downloadURL
-				nodeSHA := shaHex
-				if len(req.AgentAssets) > 0 {
-					nodeArch := strings.ToLower(strings.TrimSpace(n.Arch))
-					if arch := strings.TrimSpace(liveArch[n.ID]); arch != "" {
-						nodeArch = strings.ToLower(arch)
-					}
-					if nodeArch == "x86_64" {
-						nodeArch = "amd64"
-					} else if nodeArch == "aarch64" {
-						nodeArch = "arm64"
-					}
-					matched, ok := req.AgentAssets[nodeArch]
-					if !ok || strings.TrimSpace(matched.URL) == "" {
-						results = append(results, map[string]any{
-							"node_id": n.ID, "name": n.Name, "ok": false,
-							"error": "未匹配到该节点架构的更新包",
-						})
-						continue
-					}
-					nodeURL, nodeSHA = strings.TrimSpace(matched.URL), strings.TrimSpace(matched.SHA256)
-				}
-				if nodeURL == "" {
-					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": "未匹配到该节点架构的更新包"})
-					continue
-				}
-				nodeSHA, err := protocol.RequireSHA256(nodeSHA)
-				if err != nil {
-					results = append(results, map[string]any{
-						"node_id": n.ID, "name": n.Name, "ok": false, "error": err.Error(),
-					})
-					continue
-				}
-				res, err := h.SendCommand(ctx, n.ID, "self_update", map[string]any{
-					"download_url": nodeURL,
-					"sha256":       nodeSHA,
-				})
-				if err != nil {
-					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": err.Error()})
-				} else {
-					results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": res.OK, "error": res.Error, "output": json.RawMessage(res.Output)})
-				}
-			}
-			finishUpdate()
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":      true,
-				"results": results,
-			})
-			return
+			req.DownloadURL = fmt.Sprintf("%s://%s/ws/agent/update-bin?token=%s", scheme, r.Host, tok)
+			req.SHA256 = sum
 		}
 
-		var nodes []store.Node
-		_ = st.DB().WithContext(ctx).Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error
-		idFilter := make(map[uint]bool, len(targetIDs))
-		for _, id := range targetIDs {
-			idFilter[id] = true
+		var liveArch map[uint]string
+		if len(req.AgentAssets) != 0 {
+			liveArch = h.LiveArchitectures()
 		}
-
-		results := make([]map[string]any, 0)
+		results := make([]map[string]any, 0, len(nodes))
 		for _, n := range nodes {
-			if len(idFilter) > 0 && !idFilter[n.ID] {
+			if ctx.Err() != nil {
+				return
+			}
+			result := map[string]any{"node_id": n.ID, "name": n.Name, "ok": false}
+			results = append(results, result)
+			if !h.IsNodeOnline(n.ID) {
+				result["error"] = "节点离线"
 				continue
 			}
-			if !h.IsNodeOnline(n.ID) {
-				results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": "节点离线"})
+			asset, err := req.AssetFor(liveArch[n.ID], n.Arch)
+			if err != nil {
+				result["error"] = err.Error()
 				continue
 			}
 			res, err := h.SendCommand(ctx, n.ID, "self_update", map[string]any{
-				"download_url": downloadURL,
-				"sha256":       shaHex,
+				"download_url": asset.URL,
+				"sha256":       asset.SHA256,
 			})
 			if err != nil {
-				results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": false, "error": err.Error()})
-			} else {
-				results = append(results, map[string]any{"node_id": n.ID, "name": n.Name, "ok": res.OK, "error": res.Error, "output": json.RawMessage(res.Output)})
+				result["error"] = err.Error()
+				continue
 			}
+			result["ok"], result["error"], result["output"] = res.OK, res.Error, json.RawMessage(res.Output)
 		}
 		finishUpdate()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"results": results,
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "results": results})
 	})
+}
 
-	// Unused hub reference guard
-	_ = hub.NewHub
+// --- node_ids 与 JSON 接口含义相同，上传时也必须是单个数组字段 ---
+func readAgentUpdateForm(form *multipart.Form, req *protocol.AgentUpdateRequest) error {
+	if len(form.File) != 1 || len(form.File["file"]) != 1 {
+		return errors.New("请只上传一个更新文件")
+	}
+	for key, values := range form.Value {
+		if len(values) != 1 {
+			return errors.New("更新参数重复")
+		}
+		switch key {
+		case "node_ids":
+			if json.Unmarshal([]byte(values[0]), &req.NodeIDs) != nil || req.NodeIDs == nil {
+				return errors.New("node_ids 必须是节点编号数组")
+			}
+		case "sha256":
+			req.SHA256 = strings.TrimSpace(values[0])
+		default:
+			return errors.New("未知的更新参数")
+		}
+	}
+	return nil
 }
 
 var resolveExecutablePathFn = resolveExecutablePath
@@ -647,13 +624,10 @@ func checkRemoteRelease(ctx context.Context, repo, manifestURL string) (map[stri
 			return nil, fmt.Errorf("更新清单返回 HTTP %d", resp.StatusCode)
 		}
 		var doc struct {
-			Version     string `json:"version"`
-			Changelog   string `json:"changelog"`
-			PublishedAt string `json:"published_at"`
-			Assets      map[string]struct {
-				URL    string `json:"url"`
-				SHA256 string `json:"sha256"`
-			} `json:"assets"`
+			Version     string                          `json:"version"`
+			Changelog   string                          `json:"changelog"`
+			PublishedAt string                          `json:"published_at"`
+			Assets      map[string]protocol.UpdateAsset `json:"assets"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&doc); err != nil {
 			return nil, fmt.Errorf("解析更新清单 JSON 失败: %w", err)
