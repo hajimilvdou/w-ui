@@ -252,16 +252,10 @@ func (e *Engine) recordInboundsLocked(cfg *protocol.ConfigSyncPayload, companion
 	e.appliedInboundUsers = make(map[string]map[string]struct{}, len(cfg.Inbounds))
 	e.aclNeedsReload = false
 
-	activeByID := activeUserMap(cfg)
+	users := indexInboundUsers(cfg.Users)
 	for _, spec := range cfg.Inbounds {
 		e.inbMeta[spec.Tag] = spec
-		applied := make(map[string]struct{})
-		for _, u := range resolveInboundUsers(spec.UserIDs, activeByID, cfg.Users) {
-			if u.UUID != "" {
-				applied[u.UUID] = struct{}{}
-			}
-		}
-		e.appliedInboundUsers[spec.Tag] = applied
+		e.appliedInboundUsers[spec.Tag] = users.resolve(spec.UserIDs).uuids
 	}
 }
 
@@ -581,7 +575,7 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 		return false, nil
 	}
 
-	newActive := activeUserMap(cfg)
+	users := indexInboundUsers(cfg.Users)
 
 	// Static-auth inbounds (socks5 / http) lack proxy.UserManager; if their authorized UUID set changed
 	// compared to the live applied set, fall back to full Reload.
@@ -590,8 +584,7 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 		if !staticAuthProtocol(p) {
 			continue
 		}
-		newList := resolveInboundUsers(newInb.UserIDs, newActive, cfg.Users)
-		if !sameAppliedUUIDSet(e.appliedInboundUsers[newInb.Tag], newList) {
+		if !maps.Equal(e.appliedInboundUsers[newInb.Tag], users.resolve(newInb.UserIDs).uuids) {
 			return false, nil
 		}
 	}
@@ -613,22 +606,16 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 		if staticAuthProtocol(p) {
 			continue
 		}
-		newList := resolveInboundUsers(newInb.UserIDs, newActive, cfg.Users)
+		next := users.resolve(newInb.UserIDs)
 		oldSet := e.appliedInboundUsers[newInb.Tag]
-		if sameAppliedUUIDSet(oldSet, newList) {
+		if maps.Equal(oldSet, next.uuids) {
 			continue
 		}
-		nextSet := make(map[string]struct{}, len(newList))
-		for _, u := range newList {
-			if u.UUID != "" {
-				nextSet[u.UUID] = struct{}{}
-			}
-		}
 		if p == "anytls" {
-			if !e.anytlsMgr.SyncInboundUsers(newInb.Tag, newList) {
-				return fallback(newInb.Tag, errors.New("找不到 AnyTLS 入站或重建失败"))
+			if err := e.anytlsMgr.syncUserSet(newInb.Tag, next.uuids); err != nil {
+				return fallback(newInb.Tag, err)
 			}
-			e.appliedInboundUsers[newInb.Tag] = nextSet
+			e.appliedInboundUsers[newInb.Tag] = next.uuids
 			continue
 		}
 		managers, err := e.userManagersLocked(ctx, ibm, newInb.Tag)
@@ -637,27 +624,22 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 		}
 
 		for key := range oldSet {
-			if _, keep := nextSet[key]; keep {
+			if _, keep := next.uuids[key]; keep {
 				continue
 			}
 			if err := applyManagerChange(ctx, managers, newInb, protocol.UserPolicy{UUID: key}); err != nil {
 				return fallback(newInb.Tag, err)
 			}
 		}
-		// --- 只为新增账号去重，同一用户重复出现在列表中也只添加一次 ---
-		additions := make(map[string]protocol.UserPolicy)
-		for _, user := range newList {
-			if _, exists := oldSet[user.UUID]; exists || user.UUID == "" {
+		for _, user := range next.ordered {
+			if _, exists := oldSet[user.UUID]; exists {
 				continue
 			}
-			additions[user.UUID] = user
-		}
-		for _, user := range additions {
-			if err := applyManagerChange(ctx, managers, newInb, user); err != nil {
+			if err := applyManagerChange(ctx, managers, newInb, *user); err != nil {
 				return fallback(newInb.Tag, err)
 			}
 		}
-		e.appliedInboundUsers[newInb.Tag] = nextSet
+		e.appliedInboundUsers[newInb.Tag] = next.uuids
 	}
 
 	// 2. Hot-update PolicyEnforcer after all inbound user managers succeed (updates speed limits,
@@ -665,18 +647,6 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 	changes.add(e.enforcer.ApplyInboundConfig(cfg))
 	e.lastCfg = cloneProxyConfig(cfg)
 	return true, nil
-}
-
-func sameAppliedUUIDSet(applied map[string]struct{}, next []protocol.UserPolicy) bool {
-	if len(applied) != len(next) {
-		return false
-	}
-	for _, u := range next {
-		if _, ok := applied[u.UUID]; !ok {
-			return false
-		}
-	}
-	return true
 }
 
 // UpdateRollbackUsers 记录已生效的用户增量并返回离线快照副本。
@@ -752,33 +722,6 @@ func proxyTopologyMatches(a, b *protocol.ConfigSyncPayload) bool {
 			!bytes.Equal(ia.SettingsJSON, ib.SettingsJSON) {
 			return false
 		}
-	}
-	return true
-}
-
-func activeUserMap(cfg *protocol.ConfigSyncPayload) map[uint]protocol.UserPolicy {
-	m := make(map[uint]protocol.UserPolicy, len(cfg.Users))
-	for _, u := range cfg.Users {
-		if u.Enabled && u.UUID != "" {
-			m[u.UserID] = u
-		}
-	}
-	return m
-}
-
-func sameInboundUserUUIDs(a, b []protocol.UserPolicy) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	seen := make(map[string]int, len(a))
-	for _, u := range a {
-		seen[u.UUID]++
-	}
-	for _, u := range b {
-		if seen[u.UUID] == 0 {
-			return false
-		}
-		seen[u.UUID]--
 	}
 	return true
 }

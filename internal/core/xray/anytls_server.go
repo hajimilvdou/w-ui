@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -106,12 +107,7 @@ func (m *anytlsManager) StartInbounds(ctx context.Context, specs []protocol.Inbo
 	if len(specs) == 0 {
 		return nil
 	}
-	usersByID := make(map[uint]protocol.UserPolicy, len(users))
-	for _, u := range users {
-		if u.Enabled {
-			usersByID[u.UserID] = u
-		}
-	}
+	index := indexInboundUsers(users)
 
 	m.mu.Lock()
 	bCtrl := m.brutalCtrl
@@ -120,8 +116,7 @@ func (m *anytlsManager) StartInbounds(ctx context.Context, specs []protocol.Inbo
 	dns := newUoTDNS(ctx, net.DefaultResolver.LookupNetIP)
 	started := make(map[string]*anytlsInbound, len(specs))
 	for _, spec := range specs {
-		inbUsers := resolveInboundUsers(spec.UserIDs, usersByID, users)
-		srv, err := startAnyTLSInbound(ctx, spec, inbUsers, inst, bCtrl, dns)
+		srv, err := startAnyTLSInbound(ctx, spec, index.resolve(spec.UserIDs).uuids, inst, bCtrl, dns)
 		if err != nil {
 			for _, s := range started {
 				s.Close()
@@ -150,18 +145,6 @@ func (m *anytlsManager) syncUserSet(tag string, next map[string]struct{}) error 
 	return inb.SyncUsers(next)
 }
 
-// SyncInboundUsers atomically replaces the full authorized UUID set for one AnyTLS inbound,
-// rebuilding singanytls.Service at most once only when the membership actually changed.
-func (m *anytlsManager) SyncInboundUsers(tag string, users []protocol.UserPolicy) bool {
-	next := make(map[string]struct{}, len(users))
-	for _, u := range users {
-		if u.Enabled && u.UUID != "" {
-			next[u.UUID] = struct{}{}
-		}
-	}
-	return m.syncUserSet(tag, next) == nil
-}
-
 // ==================== AnyTLS Inbound Server ====================
 
 type anytlsInbound struct {
@@ -186,7 +169,7 @@ type anytlsInbound struct {
 	svcPtr  atomic.Pointer[singanytls.Service]
 }
 
-func startAnyTLSInbound(parentCtx context.Context, spec protocol.InboundRuntimeSpec, users []protocol.UserPolicy, inst *xcore.Instance, brutalCtrl *brutal.Controller, dns *uotDNS) (*anytlsInbound, error) {
+func startAnyTLSInbound(parentCtx context.Context, spec protocol.InboundRuntimeSpec, users map[string]struct{}, inst *xcore.Instance, brutalCtrl *brutal.Controller, dns *uotDNS) (*anytlsInbound, error) {
 	extra, err := entrySettings(spec.SettingsJSON)
 	if err != nil {
 		return nil, err
@@ -243,12 +226,7 @@ func startAnyTLSInbound(parentCtx context.Context, spec protocol.InboundRuntimeS
 		ctx:    ctx,
 		cancel: cancel,
 		conns:  make(map[net.Conn]struct{}),
-		users:  make(map[string]struct{}, len(users)),
-	}
-	for _, u := range users {
-		if u.Enabled && u.UUID != "" {
-			a.users[u.UUID] = struct{}{}
-		}
+		users:  users,
 	}
 	if err := a.rebuildServiceLocked(); err != nil {
 		_ = ln.Close()
@@ -287,17 +265,8 @@ func (a *anytlsInbound) rebuildServiceLocked() error {
 func (a *anytlsInbound) SyncUsers(next map[string]struct{}) error {
 	a.usersMu.Lock()
 	defer a.usersMu.Unlock()
-	if len(a.users) == len(next) {
-		same := true
-		for k := range next {
-			if _, ok := a.users[k]; !ok {
-				same = false
-				break
-			}
-		}
-		if same {
-			return nil
-		}
+	if maps.Equal(a.users, next) {
+		return nil
 	}
 	prev := a.users
 	a.users = next

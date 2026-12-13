@@ -157,12 +157,7 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 		return nil, fmt.Errorf("nil ConfigSyncPayload")
 	}
 
-	usersByID := make(map[uint]protocol.UserPolicy, len(cfg.Users))
-	for _, u := range cfg.Users {
-		if u.Enabled {
-			usersByID[u.UserID] = u
-		}
-	}
+	users := indexInboundUsers(cfg.Users)
 
 	chainByInboundTag := make(map[string]protocol.ChainOutboundSpec, len(cfg.ChainOutbounds))
 	for _, ch := range cfg.ChainOutbounds {
@@ -215,8 +210,7 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 			continue
 		}
 
-		inbUsers := resolveInboundUsers(spec.UserIDs, usersByID, cfg.Users)
-		inbObj, err := buildInboundJSON(spec, inbUsers)
+		inbObj, err := buildInboundJSON(spec, users.resolve(spec.UserIDs).ordered)
 		if err != nil {
 			return nil, fmt.Errorf("compile inbound %q: %w", spec.Tag, err)
 		}
@@ -288,28 +282,7 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 	}, nil
 }
 
-func resolveInboundUsers(allowedIDs []uint, activeByID map[uint]protocol.UserPolicy, all []protocol.UserPolicy) []protocol.UserPolicy {
-	// Nil slice means no per-inbound ACL was specified (legacy/test fixture); allow all enabled users.
-	// Explicit empty non-nil slice ([]uint{}) means zero users are authorized on this inbound.
-	if allowedIDs == nil {
-		res := make([]protocol.UserPolicy, 0, len(all))
-		for _, u := range all {
-			if u.Enabled {
-				res = append(res, u)
-			}
-		}
-		return res
-	}
-	res := make([]protocol.UserPolicy, 0, len(allowedIDs))
-	for _, id := range allowedIDs {
-		if u, ok := activeByID[id]; ok {
-			res = append(res, u)
-		}
-	}
-	return res
-}
-
-func buildInboundJSON(spec protocol.InboundRuntimeSpec, users []protocol.UserPolicy) (map[string]any, error) {
+func buildInboundJSON(spec protocol.InboundRuntimeSpec, users []*protocol.UserPolicy) (map[string]any, error) {
 	extra, err := entrySettings(spec.SettingsJSON)
 	if err != nil {
 		return nil, err

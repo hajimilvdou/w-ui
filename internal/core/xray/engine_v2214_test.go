@@ -149,8 +149,8 @@ func TestB05ApplyConfigHotFallbackOnFailureAndMissingCompanionHandler(t *testing
 		t.Fatalf("Reload recovery after RemoveUser failure failed: %v", err)
 	}
 
-	// 7. Verify AnyTLS missing inbound returns false from SyncInboundUsers -> triggers fallback!
-	if eng.anytlsMgr.SyncInboundUsers("nonexistent-anytls", []protocol.UserPolicy{u1}) {
-		t.Fatal("B05 failed: SyncInboundUsers on missing AnyTLS inbound must return false")
+	// --- AnyTLS 入站不存在时应报告错误，交给上层完整加载 ---
+	if err := eng.anytlsMgr.syncUserSet("nonexistent-anytls", map[string]struct{}{u1.UUID: {}}); err == nil {
+		t.Fatal("B05: 缺失 AnyTLS 入站时应返回错误")
 	}
 }
