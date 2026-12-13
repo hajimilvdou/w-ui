@@ -471,81 +471,29 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, res)
 	})
 
-	// Atomic TCP Brutal / Skyline configuration + optional batch inbound takeover toggle.
+	// --- 服务器与入站一起提交，仅在数据变更后通知节点 ---
 	pr.Post("/api/nodes/{id}/brutal/config", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var node store.Node
-		if err := st.DB().WithContext(r.Context()).First(&node, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "node not found")
-			return
-		}
-		var req struct {
-			Config           *protocol.NodeBrutalConfig          `json:"config"`
-			InboundOverrides map[uint]protocol.InboundBrutalSpec `json:"inbound_overrides,omitempty"`
-			ToggleAllTCP     *bool                               `json:"toggle_all_tcp,omitempty"`
-		}
+		var req brutalBatchRequest
 		if err := readJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid brutal config payload")
 			return
 		}
-		cfg := protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON)
-		if req.Config != nil {
-			cfg = req.Config
-			cfg.Normalize()
-		}
-		if err := validateNodeBrutalCustomPorts(st.ReadDB().WithContext(r.Context()), node.ID, cfg); err != nil {
+		result, err := saveBrutalBatch(st.DB().WithContext(r.Context()), id, req)
+		if err != nil {
 			writeNodeEditError(w, err)
 			return
 		}
-		cfgBytes, _ := json.Marshal(cfg)
-		if err := st.DB().WithContext(r.Context()).Model(&node).Update("brutal_config_json", string(cfgBytes)).Error; err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+		if result.changed {
+			pushAffectedNodeConfigs(h, []uint{id})
 		}
-
-		updatedInbounds := 0
-		if req.ToggleAllTCP != nil || len(req.InboundOverrides) > 0 {
-			var inbounds []store.Inbound
-			_ = st.DB().WithContext(r.Context()).Where("node_id = ?", node.ID).Find(&inbounds).Error
-			for _, inb := range inbounds {
-				if !protocol.SupportsTCPBrutalProtocol(inb.Protocol) {
-					continue
-				}
-				var nextSpec *protocol.InboundBrutalSpec
-				if ov, ok := req.InboundOverrides[inb.ID]; ok {
-					cp := ov
-					nextSpec = &cp
-				} else if req.ToggleAllTCP != nil {
-					cur := protocol.ParseInboundBrutalSpec(json.RawMessage(inb.SettingsJSON))
-					cur.Enabled = *req.ToggleAllTCP
-					nextSpec = &cur
-				}
-				if nextSpec == nil {
-					continue
-				}
-				extra := map[string]any{}
-				if strings.TrimSpace(inb.SettingsJSON) != "" {
-					_ = json.Unmarshal([]byte(inb.SettingsJSON), &extra)
-				}
-				if nextSpec.Enabled || nextSpec.Engine != "" || nextSpec.Strategy != "" || nextSpec.RateMbps > 0 || nextSpec.CwndGain > 0 {
-					extra["tcpBrutal"] = nextSpec
-				} else {
-					delete(extra, "tcpBrutal")
-				}
-				rawNext, _ := json.Marshal(extra)
-				if err := st.DB().WithContext(r.Context()).Model(&store.Inbound{}).Where("id = ?", inb.ID).Update("settings_json", string(rawNext)).Error; err == nil {
-					updatedInbounds++
-				}
-			}
-		}
-
-		bumpNodeVersionAndSync(r.Context(), st, h, node.ID)
-		auditAdmin(r, st, "node.brutal_config", node.Name, fmt.Sprintf("更新 TCP 加速配置 engine=%s strategy=%s rate=%dMbps custom_ports=%d updated_inbounds=%d",
-			cfg.DefaultEngine, cfg.Strategy, cfg.TotalRateMbps, len(cfg.CustomPorts), updatedInbounds))
+		cfg := result.config
+		auditAdmin(r, st, "node.brutal_config", result.name, fmt.Sprintf("更新 TCP 加速配置 engine=%s strategy=%s rate=%dMbps custom_ports=%d updated_inbounds=%d",
+			cfg.DefaultEngine, cfg.Strategy, cfg.TotalRateMbps, len(cfg.CustomPorts), result.updated))
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":               true,
 			"config":           cfg,
-			"updated_inbounds": updatedInbounds,
+			"updated_inbounds": result.updated,
 		})
 	})
 

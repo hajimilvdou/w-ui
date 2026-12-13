@@ -12,7 +12,6 @@ import (
 
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
-	"w-ui/pkg/protocol"
 )
 
 // --- 创建和编辑接受相同的日期格式，空日期清除到期时间 ---
@@ -146,19 +145,11 @@ func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, erro
 			patch["custom_targets_json"], patch["custom_target_next_id"] = encoded, next
 		}
 		if raw, ok := patch["brutal_config_json"].(string); ok {
-			cfg := protocol.DefaultNodeBrutalConfig()
-			if raw != "" && json.Unmarshal([]byte(raw), &cfg) != nil {
-				return nodeEditError{errors.New("配置格式无效")}
-			}
-			cfg.Normalize()
-			if err := validateNodeBrutalCustomPorts(tx, id, &cfg); err != nil {
-				return err
-			}
-			encoded, err := json.Marshal(cfg)
+			_, encoded, err := prepareNodeBrutalConfig(tx, id, nil, raw)
 			if err != nil {
 				return err
 			}
-			patch["brutal_config_json"] = string(encoded)
+			patch["brutal_config_json"] = encoded
 		}
 		change.sync = change.targets
 		for field, current := range map[string]any{
@@ -171,13 +162,17 @@ func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, erro
 				break
 			}
 		}
-		if change.sync {
-			patch["config_version"] = gorm.Expr("config_version + 1")
-		}
-		if len(patch) == 0 {
-			return nil
-		}
-		return requireSingleWrite(tx.Model(&node).Updates(patch))
+		return writeNodeFields(tx, &node, patch, change.sync)
 	})
 	return change, err
+}
+
+func writeNodeFields(tx *gorm.DB, node *store.Node, patch map[string]any, bumpVersion bool) error {
+	if bumpVersion {
+		patch["config_version"] = gorm.Expr("config_version + 1")
+	}
+	if len(patch) == 0 {
+		return nil
+	}
+	return requireSingleWrite(tx.Model(node).Updates(patch))
 }

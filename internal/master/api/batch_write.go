@@ -1,0 +1,154 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"gorm.io/gorm"
+
+	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
+)
+
+type brutalBatchRequest struct {
+	Config           *protocol.NodeBrutalConfig          `json:"config"`
+	InboundOverrides map[uint]protocol.InboundBrutalSpec `json:"inbound_overrides,omitempty"`
+	ToggleAllTCP     *bool                               `json:"toggle_all_tcp,omitempty"`
+}
+
+type brutalBatchResult struct {
+	name    string
+	config  *protocol.NodeBrutalConfig
+	updated int
+	changed bool
+}
+
+// --- 两个编辑入口共用格式和端口校验，读取旧配置时保留默认值 ---
+func prepareNodeBrutalConfig(tx *gorm.DB, id uint, cfg *protocol.NodeBrutalConfig, raw string) (*protocol.NodeBrutalConfig, string, error) {
+	if cfg == nil {
+		current := protocol.DefaultNodeBrutalConfig()
+		if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &current) != nil {
+			return nil, "", nodeEditError{errors.New("配置格式无效")}
+		}
+		cfg = &current
+	}
+	cfg.Normalize()
+	if err := validateNodeBrutalCustomPorts(tx, id, cfg); err != nil {
+		return nil, "", err
+	}
+	data, err := json.Marshal(cfg)
+	return cfg, string(data), err
+}
+
+func saveBrutalBatch(db *gorm.DB, id uint, req brutalBatchRequest) (brutalBatchResult, error) {
+	var result brutalBatchResult
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var node store.Node
+		if err := tx.Select("id", "name", "brutal_config_json").First(&node, id).Error; err != nil {
+			return err
+		}
+		cfg, encoded, err := prepareNodeBrutalConfig(tx, id, req.Config, node.BrutalConfigJSON)
+		if err != nil {
+			return err
+		}
+		result.name, result.config = node.Name, cfg
+		if req.ToggleAllTCP != nil || len(req.InboundOverrides) > 0 {
+			result.updated, err = updateBatchInbounds(tx, id, req)
+			if err != nil {
+				return err
+			}
+		}
+		// --- 仅更改入站时保留原始服务器配置，包括新版本扩展字段 ---
+		patch := map[string]any{}
+		if req.Config != nil && encoded != node.BrutalConfigJSON {
+			patch["brutal_config_json"] = encoded
+		}
+		result.changed = len(patch) > 0 || result.updated > 0
+		return writeNodeFields(tx, &node, patch, result.changed)
+	})
+	return result, err
+}
+
+func updateBatchInbounds(tx *gorm.DB, id uint, req brutalBatchRequest) (int, error) {
+	var rows []store.Inbound
+	query := tx.Select("id", "protocol", "settings_json").Where("node_id = ?", id)
+	if err := query.Order("id").Find(&rows).Error; err != nil {
+		return 0, err
+	}
+	matched, updated := 0, 0
+	for _, row := range rows {
+		spec, explicit := req.InboundOverrides[row.ID]
+		// --- 管理页提交全部入站，先核对归属，再跳过不支持的协议 ---
+		if explicit {
+			matched++
+		}
+		if (!explicit && req.ToggleAllTCP == nil) || !protocol.SupportsTCPBrutalProtocol(row.Protocol) {
+			continue
+		}
+		var toggle *bool
+		if !explicit {
+			toggle = req.ToggleAllTCP
+		}
+		next, err := mergeBatchSettings(row, spec, toggle)
+		if err != nil {
+			return 0, err
+		}
+		if next == row.SettingsJSON {
+			continue
+		}
+		write := tx.Model(&store.Inbound{}).Where("id = ? AND node_id = ?", row.ID, id).Update("settings_json", next)
+		if err := requireSingleWrite(write); err != nil {
+			return 0, err
+		}
+		updated++
+	}
+	if matched != len(req.InboundOverrides) {
+		return 0, nodeEditError{errors.New("入站列表已变更，请刷新后重试")}
+	}
+	return updated, nil
+}
+
+// --- 保留其他配置的原始 JSON 数值精度，全选操作只改开关 ---
+func mergeBatchSettings(row store.Inbound, spec protocol.InboundBrutalSpec, toggle *bool) (string, error) {
+	fields := map[string]json.RawMessage{}
+	invalid := nodeEditError{fmt.Errorf("入站 %d 配置格式无效，请先修复", row.ID)}
+	if strings.TrimSpace(row.SettingsJSON) != "" {
+		if err := json.Unmarshal([]byte(row.SettingsJSON), &fields); err != nil || fields == nil {
+			return "", invalid
+		}
+	}
+	var data []byte
+	var err error
+	if toggle != nil {
+		options := map[string]json.RawMessage{}
+		if raw, ok := fields["tcpBrutal"]; ok {
+			if json.Unmarshal(raw, &options) != nil || options == nil {
+				return "", invalid
+			}
+		}
+		enabled := strconv.FormatBool(*toggle)
+		if string(options["enabled"]) == enabled || (!*toggle && options["enabled"] == nil) {
+			return row.SettingsJSON, nil
+		}
+		options["enabled"] = json.RawMessage(enabled)
+		data, err = json.Marshal(options)
+	} else if spec.Enabled || spec.Engine != "" || spec.Strategy != "" || spec.RateMbps > 0 || spec.CwndGain > 0 {
+		data, err = json.Marshal(spec)
+	}
+	if err != nil {
+		return "", err
+	}
+	if data == nil {
+		if _, ok := fields["tcpBrutal"]; !ok {
+			return row.SettingsJSON, nil
+		}
+		delete(fields, "tcpBrutal")
+	} else {
+		fields["tcpBrutal"] = data
+	}
+	encoded, err := json.Marshal(fields)
+	return string(encoded), err
+}

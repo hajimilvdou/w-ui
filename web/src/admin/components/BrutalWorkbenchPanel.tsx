@@ -384,7 +384,7 @@ export const BrutalWorkbenchPanel: React.FC<{
         method: 'POST',
         body: JSON.stringify(payload),
       })
-      notify('TCP 狂暴加速策略与透明端口配置已保存并热同步至 Agent')
+      notify('TCP 狂暴加速策略与透明端口配置已保存')
       await refreshAll(false)
       onUpdated?.()
     } catch (err: any) {
