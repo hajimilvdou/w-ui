@@ -51,8 +51,9 @@ type SessionHandle struct {
 	// --- 直接串联同一用户的会话，按接入顺序排列，由 state.mu 保护 ---
 	prev, next *SessionHandle
 
-	onClose func()
-	closed  atomic.Bool
+	onClose  func()
+	closed   atomic.Bool
+	retiring atomic.Bool // 策略已撤销，等待外层解锁后执行断开回调
 
 	cleanupMu sync.Mutex
 	done      chan struct{}
@@ -85,28 +86,14 @@ func (h *SessionHandle) Done() <-chan struct{} {
 	return h.done
 }
 
-// WaitUp enforces shared per-user uplink token-bucket pacing (smooth throttling without dropping).
+// WaitUp 按当前用户的共享上行速率等待。
 func (h *SessionHandle) WaitUp(n int) error {
-	if h.state == nil {
-		return nil
-	}
-	lim := h.state.upLimiter.Load()
-	if lim == nil || n <= 0 {
-		return nil
-	}
-	return waitChunked(h, lim, n)
+	return h.waitBytes(n, true)
 }
 
-// WaitDown enforces shared per-user downlink token-bucket pacing (smooth throttling without dropping).
+// WaitDown 按当前用户的共享下行速率等待。
 func (h *SessionHandle) WaitDown(n int) error {
-	if h.state == nil {
-		return nil
-	}
-	lim := h.state.downLimiter.Load()
-	if lim == nil || n <= 0 {
-		return nil
-	}
-	return waitChunked(h, lim, n)
+	return h.waitBytes(n, false)
 }
 
 // RecordUp atomically adds n uplink bytes to user counter (which also feeds node-level proxy/chain totals).
@@ -179,21 +166,18 @@ type userState struct {
 	mu          sync.Mutex // Lock ordering: ALWAYS acquire PolicyEnforcer.mu before userState.mu.
 	policy      protocol.UserPolicy
 	quotaRem    int64 // 与 metered 一同由 PolicyEnforcer.mu 保护
-	upLimiter   atomic.Pointer[rate.Limiter]
-	downLimiter atomic.Pointer[rate.Limiter]
+	speed       atomic.Pointer[userSpeedLimit]
 	first, last *SessionHandle
 	connections int
 	devices     map[string]deviceActivity
 	lastPrune   time.Time
 }
 
-func (st *userState) applySpeedLimit(prevKbps, nextKbps int, isNew bool) {
-	if !isNew && prevKbps == nextKbps {
-		return
-	}
-	up, dn := buildRateLimiters(nextKbps)
-	st.upLimiter.Store(up)
-	st.downLimiter.Store(dn)
+// --- 上下行共用一次策略切换通知，两个方向独立消耗令牌 ---
+type userSpeedLimit struct {
+	up, down *rate.Limiter
+	burst    int
+	changed  chan struct{}
 }
 
 // PolicyEnforcer 执行用户限速、连接与设备上限，以及停用和额度阻断策略。
@@ -393,7 +377,8 @@ func (e *PolicyEnforcer) applyUserLocked(u protocol.UserPolicy, toClose []*Sessi
 		e.unlinkUUIDLocked(u.UserID, st.policy.UUID)
 	}
 	e.userIDByUUID[u.UUID] = u.UserID
-	st.applySpeedLimit(st.policy.SpeedLimitKbps, u.SpeedLimitKbps, !exists)
+	speedChanged := st.policy.SpeedLimitKbps != u.SpeedLimitKbps
+	previous := len(toClose)
 	st.policy = u
 	e.setQuotaLocked(st, u.QuotaRemainingBytes, u.QuotaBilledBytes)
 	if _, blocked := e.blockedUUIDs[u.UUID]; !u.Enabled || blocked || changed {
@@ -403,6 +388,15 @@ func (e *PolicyEnforcer) applyUserLocked(u protocol.UserPolicy, toClose []*Sessi
 			if !e.access.allows(sh.inboundID, u.UserID) {
 				toClose = append(toClose, sh)
 			}
+		}
+	}
+	// --- 先标记本轮撤销的会话，再唤醒限速等待，避免解除限速时放行被撤销的连接 ---
+	for _, h := range toClose[previous:] {
+		h.retiring.Store(true)
+	}
+	if speedChanged {
+		if old := st.speed.Swap(buildRateLimiters(u.SpeedLimitKbps)); old != nil {
+			close(old.changed)
 		}
 	}
 	return toClose
@@ -821,39 +815,57 @@ func (m *MeteredConn) Close() error {
 	return nil
 }
 
-func waitChunked(ctx context.Context, lim *rate.Limiter, n int) error {
-	if lim == nil || n <= 0 {
+// --- 每次只预留一块。调速时重算尚未通过的块，已通过的字节不再消耗新额度 ---
+func (h *SessionHandle) waitBytes(n int, up bool) error {
+	if h.state == nil {
 		return nil
 	}
-	burst := lim.Burst()
-	if burst <= 0 {
-		burst = minBucketBurst
-	}
-	rem := n
-	for rem > 0 {
-		step := rem
-		if step > burst {
-			step = burst
+	for n > 0 {
+		speed := h.state.speed.Load()
+		if h.closed.Load() || h.retiring.Load() {
+			return context.Canceled
 		}
-		if err := lim.WaitN(ctx, step); err != nil {
-			return err
+		if speed == nil {
+			return nil
 		}
-		rem -= step
+		lim := speed.down
+		if up {
+			lim = speed.up
+		}
+		step := min(n, speed.burst)
+		now := time.Now()
+		reservation := lim.ReserveN(now, step)
+		if delay := reservation.DelayFrom(now); delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-h.Done():
+				timer.Stop()
+				reservation.Cancel()
+				return context.Canceled
+			case <-speed.changed:
+				timer.Stop()
+				continue
+			case <-timer.C:
+			}
+		}
+		n -= step
 	}
 	return nil
 }
 
-func buildRateLimiters(speedLimitKbps int) (*rate.Limiter, *rate.Limiter) {
+func buildRateLimiters(speedLimitKbps int) *userSpeedLimit {
 	if speedLimitKbps <= 0 {
-		return nil, nil
+		return nil
 	}
-	// Convert kilobits/sec (Kbps) to bytes/sec: Kbps * 1000 / 8 = Kbps * 125.
-	bytesPerSec := float64(speedLimitKbps) * 125.0
-	burst := int(bytesPerSec / 4)
-	if burst < minBucketBurst {
-		burst = minBucketBurst
+	// --- 千比特每秒换算为字节每秒，保留四分之一秒的突发容量 ---
+	rateBps := rate.Limit(float64(speedLimitKbps) * 125)
+	burst := max(minBucketBurst, int(rateBps/4))
+	return &userSpeedLimit{
+		up:      rate.NewLimiter(rateBps, burst),
+		down:    rate.NewLimiter(rateBps, burst),
+		burst:   burst,
+		changed: make(chan struct{}),
 	}
-	return rate.NewLimiter(rate.Limit(bytesPerSec), burst), rate.NewLimiter(rate.Limit(bytesPerSec), burst)
 }
 
 func pruneExpiredIPs(st *userState, now time.Time) {

@@ -160,7 +160,8 @@ func (d *WuiDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*t
 
 	var doneMask atomic.Uint32
 	markDone := func(bit uint32) {
-		if doneMask.Or(bit) == 3 {
+		// --- Or 返回更新前的值。仅由补齐第二个方向的调用释放连接名额 ---
+		if previous := doneMask.Or(bit); previous != 3 && previous|bit == 3 {
 			sh.Release()
 		}
 	}
