@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -83,6 +84,9 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 	if slices.Contains(fields, "ResetMode") && p.ResetMode != "fixed_day" && p.ResetMode != "bind_date" {
 		return p, nil, errors.New("请选择按固定日或绑定日重置")
 	}
+	if err := validatePlanExtras(p, fields); err != nil {
+		return p, nil, err
+	}
 	// --- 未提交的权限字段保持原样，显式清空必须传合法的空对象或空数组 ---
 	if (slices.Contains(fields, "NodeOverridesJSON") && p.NodeOverridesJSON == "") ||
 		(slices.Contains(fields, "NodeTagsJSON") && p.NodeTagsJSON == "") {
@@ -101,6 +105,49 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 		return p, nil, err
 	}
 	return p, fields, nil
+}
+
+// --- 只校验提交的扩展配置，不重新编码，保留未识别的扩展字段 ---
+func validatePlanExtras(p store.Plan, fields []string) error {
+	validNumber := func(raw any, min float64, integer bool) bool {
+		n, ok := raw.(float64)
+		return ok && n >= min && (!integer || (math.Trunc(n) == n && n < 1<<53))
+	}
+	if slices.Contains(fields, "AutoThrottleRulesJSON") {
+		var rules []map[string]any
+		if json.Unmarshal([]byte(p.AutoThrottleRulesJSON), &rules) != nil || rules == nil {
+			return errors.New("自动限速规则必须是数组")
+		}
+		for i, rule := range rules {
+			if !validNumber(rule["threshold_mbps"], 1, false) || !validNumber(rule["limit_mbps"], 1, false) ||
+				!validNumber(rule["duration_sec"], 5, true) || !validNumber(rule["penalty_min"], 1, true) {
+				return fmt.Errorf("第 %d 条自动限速规则的速率或时长无效", i+1)
+			}
+		}
+	}
+	if slices.Contains(fields, "ForwardQuotaJSON") {
+		var quota map[string]any
+		if json.Unmarshal([]byte(p.ForwardQuotaJSON), &quota) != nil || quota == nil {
+			return errors.New("转发额度必须是对象")
+		}
+		if value, exists := quota["enabled"]; exists {
+			if _, ok := value.(bool); !ok {
+				return errors.New("转发额度开关必须是布尔值")
+			}
+		}
+		for _, key := range []string{"max_rules", "max_entry_ports", "max_conns", "speed_limit_mbps"} {
+			if value, exists := quota[key]; exists && !validNumber(value, 0, key != "speed_limit_mbps") {
+				return fmt.Errorf("转发额度字段 %s 无效", key)
+			}
+		}
+		if value, exists := quota["allowed_chain_ids"]; exists {
+			ids, ok := value.([]any)
+			if !ok || slices.ContainsFunc(ids, func(id any) bool { return !validNumber(id, 1, true) }) {
+				return errors.New("转发链编号必须是正整数列表")
+			}
+		}
+	}
+	return nil
 }
 
 var errPlanChanged = errors.New("套餐已被修改，请重新加载后再保存")

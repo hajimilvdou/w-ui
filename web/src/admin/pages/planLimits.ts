@@ -17,10 +17,10 @@ export function planCount(text: string) {
 }
 
 /** 让编辑器在校验失败时跳转到对应设置页。 */
-export class PlanCountError extends Error {
-  section: 'cycle' | 'limits'
+export class PlanInputError extends Error {
+  readonly section: 'cycle' | 'limits' | 'forward'
 
-  constructor(section: 'cycle' | 'limits', message: string) {
+  constructor(section: PlanInputError['section'], message: string) {
     super(message)
     this.section = section
   }
@@ -32,7 +32,7 @@ export function planCountFields(draft: PlanCountDraft, initial?: PlanCountDraft)
     if (draft[field] === initial?.[field]) return undefined
     const value = planCount(draft[field])
     if (value === null) {
-      throw new PlanCountError(field === 'expireDays' ? 'cycle' : 'limits', `${label}请填写 0 或正整数`)
+      throw new PlanInputError(field === 'expireDays' ? 'cycle' : 'limits', `${label}请填写 0 或正整数`)
     }
     return value === Number(initial?.[field]) ? undefined : value
   }
@@ -41,7 +41,7 @@ export function planCountFields(draft: PlanCountDraft, initial?: PlanCountDraft)
   if (draft.monthlyResetEnabled && draft.resetMode === 'fixed_day' &&
       (draft.resetDay !== initial?.resetDay || !initial?.monthlyResetEnabled || initial.resetMode !== 'fixed_day')) {
     const day = planCount(draft.resetDay)
-    if (day === null || day < 1 || day > 31) throw new PlanCountError('cycle', '每月重置日请填写 1 到 31 的整数')
+    if (day === null || day < 1 || day > 31) throw new PlanInputError('cycle', '每月重置日请填写 1 到 31 的整数')
     if (day !== Number(initial?.resetDay)) resetDay = day
   }
   return {

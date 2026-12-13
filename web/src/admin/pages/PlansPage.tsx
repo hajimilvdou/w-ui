@@ -17,25 +17,10 @@ import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, SubTemplateModel, ToastFn } from '../types'
-import { changedFields, planCount, PlanCountError, planCountFields, planLimitDraft, planLimitFields, type PlanCountDraft } from './planLimits'
+import { changedFields, planCount, PlanInputError, planCountFields, planLimitDraft, planLimitFields, type PlanCountDraft } from './planLimits'
+import { forwardInputs, forwardSelection, planExtraFields, readForwardQuota, readPlanExtras, throttleInputs, type PlanExtras } from './planExtras'
 import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, setNodeMultiplier, validPlanCatalog } from './planNodes'
 import type { CatalogNodeItem, NodeOverrideItem, PlanCatalog } from './planNodes'
-
-interface AutoThrottleRule {
-  threshold_mbps: number
-  duration_sec: number
-  limit_mbps: number
-  penalty_min: number
-}
-
-interface ForwardQuotaSpec {
-  enabled: boolean
-  max_rules: number
-  max_entry_ports: number
-  speed_limit_mbps: number
-  max_conns: number
-  allowed_chain_ids: number[]
-}
 
 type SectionID = 'basic' | 'template' | 'cycle' | 'limits' | 'forward' | 'nodes'
 
@@ -175,7 +160,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         <div>
           <div className="text-sm font-semibold">套餐模板管理</div>
           <div className="text-xs m-muted">
-            统一配置流量额度与统计方式、分客户端订阅模板、周期与重置策略、限速/连接/自动降速规则、转发额度及精细化节点倍率权限
+            管理流量额度、周期与重置策略、限速、连接数、订阅模板和节点权限。自动限速规则与转发额度目前仅保存设置。
           </div>
         </div>
         <button
@@ -207,15 +192,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         ) : (
           plans.map((p) => {
             const { tags, overrides, issue } = planPolicyView(p)
-            const fq = safeParseJSON<ForwardQuotaSpec>(p.ForwardQuotaJSON, {
-              enabled: false,
-              max_rules: 0,
-              max_entry_ports: 0,
-              speed_limit_mbps: 0,
-              max_conns: 0,
-              allowed_chain_ids: [],
-            })
-            const rules = safeParseJSON<AutoThrottleRule[]>(p.AutoThrottleRulesJSON, [])
+            const { forwardQuota: fq, autoThrottleRules: rules } = readPlanExtras(p)
             const { explicitNodes, selectedCount } = planNodeSummary(overrides, tags, catalogNodes, catalogKeys)
 
             return (
@@ -263,7 +240,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       <div className="m-muted">限速策略</div>
                       <div className="font-mono font-semibold mt-0.5">
                         {p.SpeedLimitKbps > 0 ? `${p.SpeedLimitKbps / 1000} Mbps` : '不限速'}
-                        {rules.length > 0 && <span className="ml-1 text-[10px] m-muted">+{rules.length} 规则</span>}
+                        {rules && rules.length > 0 && <span className="ml-1 text-[10px] m-muted">{rules.length} 条规则仅保存</span>}
                       </div>
                     </div>
                     <div>
@@ -297,9 +274,12 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       节点 {selectedCount} / {catalogNodes.length}
                     </span>
                   )}
-                  {fq.enabled && (
+                  {(!fq || !rules) && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill">限速或转发配置异常</span>
+                  )}
+                  {fq?.enabled && (
                     <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill font-medium">
-                      转发 {fq.max_rules} 条 · {(fq.allowed_chain_ids || []).length} 链
+                      转发额度仅保存 · {fq.allowed_chain_ids.length} 条链
                     </span>
                   )}
                   {!explicitNodes && tags.length > 0 &&
@@ -363,7 +343,25 @@ const ToggleSwitch: React.FC<{ checked: boolean; onChange: (v: boolean) => void;
   </button>
 )
 
-interface PlanDraft extends PlanCountDraft {
+function UnreadableExtra({ name, onReset }: { name: string; onReset: () => void }) {
+  const confirm = useConfirm()
+  const reset = async () => {
+    if (await confirm({
+      title: `重置${name}？`,
+      message: '保存套餐后，原配置会被替换。取消编辑可保留原配置。',
+      confirmLabel: '重置并编辑',
+      danger: true,
+    })) onReset()
+  }
+  return (
+    <div role="alert" className="m-amber-pill rounded-xl p-3 text-xs">
+      {name}无法完整读取，保存其他设置会保留原配置。
+      <button type="button" className="ml-2 underline cursor-pointer" onClick={reset}>重置并编辑</button>
+    </div>
+  )
+}
+
+interface PlanDraft extends PlanCountDraft, PlanExtras {
   name: string
   desc: string
   quotaGB: string
@@ -373,8 +371,6 @@ interface PlanDraft extends PlanCountDraft {
   expireAction: string
   speedMbps: string
   overLimitAction: string
-  autoThrottleRules: AutoThrottleRule[]
-  forwardQuota: ForwardQuotaSpec
   usePlanNodeNames: boolean
   explicitNodeSelection: boolean
   selectedKeys: string[]
@@ -384,15 +380,6 @@ interface PlanDraft extends PlanCountDraft {
 
 function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem[]): PlanDraft {
   const clientTemplates = safeParseJSON<Record<string, number>>(plan?.ClientTemplatesJSON, {})
-  const autoThrottleRules = safeParseJSON<AutoThrottleRule[]>(plan?.AutoThrottleRulesJSON, [])
-  const forwardQuota = safeParseJSON<ForwardQuotaSpec>(plan?.ForwardQuotaJSON, {
-    enabled: false,
-    max_rules: 1,
-    max_entry_ports: 0,
-    speed_limit_mbps: 0,
-    max_conns: 0,
-    allowed_chain_ids: [],
-  })
   const { overrides, tags } = planPolicyView(plan)
   return {
     name: plan?.Name || '',
@@ -409,15 +396,7 @@ function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem
     maxConns: String(plan?.MaxConnections ?? 0),
     maxIPs: String(plan?.MaxOnlineIPs ?? 0),
     overLimitAction: plan?.OverLimitAction || 'reject_new',
-    autoThrottleRules,
-    forwardQuota: {
-      enabled: Boolean(forwardQuota.enabled),
-      max_rules: Number(forwardQuota.max_rules) || 0,
-      max_entry_ports: Number(forwardQuota.max_entry_ports) || 0,
-      speed_limit_mbps: Number(forwardQuota.speed_limit_mbps) || 0,
-      max_conns: Number(forwardQuota.max_conns) || 0,
-      allowed_chain_ids: Array.isArray(forwardQuota.allowed_chain_ids) ? forwardQuota.allowed_chain_ids : [],
-    },
+    ...readPlanExtras(plan),
     usePlanNodeNames: Boolean(plan?.UsePlanNodeNames),
     ...planNodeDraft(overrides, tags, catalogNodes),
     repairing: false,
@@ -436,6 +415,7 @@ const PlanEditorModal: React.FC<{
   const confirm = useConfirm()
   const [initialDraft] = useState(() => buildInitialDraft(plan, catalogNodes))
   const [draft, setDraft] = useState<PlanDraft>(initialDraft)
+  const { autoThrottleRules: rules, forwardQuota: quota } = draft
   const { issue, replaceSelection } = useMemo(() => planPolicyView(plan), [plan])
   const [section, setSection] = useState<SectionID>(issue ? 'nodes' : 'basic')
   const [saving, setSaving] = useState(false)
@@ -511,6 +491,7 @@ const PlanEditorModal: React.FC<{
   }
 
   const assignedTplCount = Object.values(draft.clientTemplates).filter((v) => Number(v) > 0).length
+  const chainSelection = useMemo(() => forwardSelection(quota?.allowed_chain_ids, chains), [quota?.allowed_chain_ids, chains])
   const selection = useMemo(() => new Set(draft.selectedKeys), [draft.selectedKeys])
   const availableCount = useMemo(() => catalogNodes.filter((n) => selection.has(n.key)).length, [catalogNodes, selection])
   const missingCount = selection.size - availableCount
@@ -554,10 +535,10 @@ const PlanEditorModal: React.FC<{
     {
       id: 'forward',
       label: '转发额度',
-      badge: 'Pro',
-      sub: draft.forwardQuota.enabled
-        ? `${draft.forwardQuota.max_rules} 条 · ${draft.forwardQuota.allowed_chain_ids.length} 条链`
-        : '不含转发功能',
+      badge: '仅保存',
+      sub: !quota ? '原配置无法读取' : quota.enabled
+        ? `${quota.max_rules || '待填写'} 条规则 · 已选 ${chainSelection.count} 条可用链`
+        : '未启用配额设置',
     },
     {
       id: 'nodes',
@@ -643,8 +624,6 @@ const PlanEditorModal: React.FC<{
       ResetMode: draft.resetMode,
       ExpireAction: draft.expireAction,
       OverLimitAction: draft.overLimitAction,
-      AutoThrottleRulesJSON: JSON.stringify(draft.autoThrottleRules),
-      ForwardQuotaJSON: JSON.stringify(draft.forwardQuota),
       UsePlanNodeNames: draft.usePlanNodeNames,
       DefaultTemplateID: Number(draft.defaultTplID) || 0,
       ClientTemplatesJSON: JSON.stringify(cleanClientTpls),
@@ -667,6 +646,7 @@ const PlanEditorModal: React.FC<{
       const payload = {
         ...(plan ? changedFields(fields, planFields(initialDraft)) : fields),
         ...planCountFields(draft, plan ? initialDraft : undefined),
+        ...planExtraFields(draft, plan ? initialDraft : undefined),
         ...planLimitFields(draft, plan ? initialDraft : undefined),
         ...(plan ? nodeRepairFields(plan, draft, draft.repairing) : {}),
       }
@@ -693,7 +673,7 @@ const PlanEditorModal: React.FC<{
       notify(draft.repairing ? '套餐节点权限已修复' : plan ? '套餐模板已保存' : '套餐模板创建成功')
       onSaved()
     } catch (err: any) {
-      if (err instanceof PlanCountError) setSection(err.section)
+      if (err instanceof PlanInputError) setSection(err.section)
       notify(err.message, 'err')
     } finally {
       writing.current = false
@@ -1108,275 +1088,172 @@ const PlanEditorModal: React.FC<{
                   </div>
                 </div>
 
-                {/* Auto Throttle Rules */}
+                {/* --- 自动限速目前仅持久化，固定限速仍由套餐与个人设置决定 --- */}
                 <div className="p-4 rounded-2xl border m-border space-y-3">
-                  <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="font-semibold">自动限速规则</div>
-                      <div className="text-[11px] m-muted mt-0.5">
-                        用户速度持续达到阈值后自动降速一段时间，到期自动恢复原本限速值。
-                      </div>
+                      <p className="text-[11px] m-muted mt-0.5">规则仅保存在套餐中，当前版本不会按阈值自动降速。固定限速仍按上方设置和用户个人限额执行。</p>
                     </div>
-                    <button
-                      type="button"
-                      data-add-throttle-rule="true"
-                      onClick={() =>
-                        patch({
-                          autoThrottleRules: [
-                            ...draft.autoThrottleRules,
-                            { threshold_mbps: 100, duration_sec: 30, limit_mbps: 20, penalty_min: 10 },
-                          ],
-                        })
-                      }
-                      className="px-3 py-1.5 rounded-xl m-subtle border m-border font-medium inline-flex items-center gap-1 cursor-pointer hover:opacity-85 shrink-0"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      添加规则
-                    </button>
+                    {rules && (
+                      <button
+                        type="button"
+                        data-add-throttle-rule="true"
+                        onClick={() => patch({ autoThrottleRules: [
+                          ...rules, { threshold_mbps: '100', duration_sec: '30', limit_mbps: '20', penalty_min: '10' },
+                        ] })}
+                        className="px-3 py-1.5 rounded-xl m-subtle border m-border inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        添加规则
+                      </button>
+                    )}
                   </div>
-
-                  {draft.autoThrottleRules.length === 0 ? (
-                    <div className="p-5 rounded-xl border border-dashed m-border text-center m-muted text-[11px]">
-                      暂无规则。不配置 = 不自动限速。
+                  {!rules ? (
+                    <UnreadableExtra name="自动限速规则" onReset={() => patch({ autoThrottleRules: [] })} />
+                  ) : rules.length === 0 ? (
+                    <div className="p-5 rounded-xl border border-dashed m-border text-center m-muted text-[11px]">暂无规则</div>
+                  ) : rules.map((rule, idx) => (
+                    <div key={idx} className="p-3 rounded-xl m-subtle border m-border flex items-center gap-2 text-[11px]">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 min-w-0">
+                        {throttleInputs.map(field => (
+                          <label key={field.key} className="min-w-0">
+                            <span className="block m-muted mb-1">{field.label}</span>
+                            <input
+                              type="number"
+                              min={field.min}
+                              step={field.integer ? 1 : 'any'}
+                              className="m-input w-full font-mono"
+                              value={rule[field.key]}
+                              onChange={e => {
+                                const next = [...rules]
+                                next[idx] = { ...rule, [field.key]: e.target.value }
+                                patch({ autoThrottleRules: next })
+                              }}
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        aria-label={`移除第 ${idx + 1} 条限速规则`}
+                        onClick={() => patch({ autoThrottleRules: rules.filter((_, i) => i !== idx) })}
+                        className="ml-auto p-1 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {draft.autoThrottleRules.map((rule, idx) => (
-                        <div
-                          key={idx}
-                          className="p-3 rounded-xl m-subtle border m-border flex flex-wrap items-center gap-2 text-[11px]"
-                        >
-                          <span className="m-muted">速率 ≥</span>
-                          <input
-                            type="number"
-                            min={1}
-                            className="m-input w-20 font-mono"
-                            style={{ background: 'var(--m-card)' }}
-                            value={rule.threshold_mbps}
-                            onChange={(e) => {
-                              const next = [...draft.autoThrottleRules]
-                              next[idx] = { ...rule, threshold_mbps: Math.max(1, Number(e.target.value)) }
-                              patch({ autoThrottleRules: next })
-                            }}
-                          />
-                          <span className="m-muted">Mbps 持续</span>
-                          <input
-                            type="number"
-                            min={5}
-                            className="m-input w-16 font-mono"
-                            style={{ background: 'var(--m-card)' }}
-                            value={rule.duration_sec}
-                            onChange={(e) => {
-                              const next = [...draft.autoThrottleRules]
-                              next[idx] = { ...rule, duration_sec: Math.max(5, Number(e.target.value)) }
-                              patch({ autoThrottleRules: next })
-                            }}
-                          />
-                          <span className="m-muted">秒 → 降速至</span>
-                          <input
-                            type="number"
-                            min={1}
-                            className="m-input w-20 font-mono"
-                            style={{ background: 'var(--m-card)' }}
-                            value={rule.limit_mbps}
-                            onChange={(e) => {
-                              const next = [...draft.autoThrottleRules]
-                              next[idx] = { ...rule, limit_mbps: Math.max(1, Number(e.target.value)) }
-                              patch({ autoThrottleRules: next })
-                            }}
-                          />
-                          <span className="m-muted">Mbps 持续</span>
-                          <input
-                            type="number"
-                            min={1}
-                            className="m-input w-16 font-mono"
-                            style={{ background: 'var(--m-card)' }}
-                            value={rule.penalty_min}
-                            onChange={(e) => {
-                              const next = [...draft.autoThrottleRules]
-                              next[idx] = { ...rule, penalty_min: Math.max(1, Number(e.target.value)) }
-                              patch({ autoThrottleRules: next })
-                            }}
-                          />
-                          <span className="m-muted">分钟</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              patch({
-                                autoThrottleRules: draft.autoThrottleRules.filter((_, i) => i !== idx),
-                              })
-                            }
-                            className="ml-auto p-1 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <ul className="text-[10px] m-muted list-disc pl-4 space-y-0.5">
-                    <li>限速状态仅存在于 Agent 内存中，Agent 重启后正在生效的惩罚会立即失效并重新开始判定。</li>
-                    <li>判定精度受上报周期限制，建议持续时长 ≥ 5 秒。</li>
-                  </ul>
+                  ))}
                 </div>
               </div>
             )}
 
-            {/* ==================== 5. FORWARD QUOTA ==================== */}
+            {/* --- 转发额度独立编辑，切换开关不重写零额度或链列表 --- */}
             {section === 'forward' && (
               <div className="space-y-4">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-bold">转发额度</span>
-                  <span className="px-1.5 py-0.5 rounded text-[10px] font-mono m-subtle m-muted border m-border">
-                    Pro
-                  </span>
+                <div>
+                  <div className="text-sm font-bold">转发额度</div>
+                  <p className="text-[11px] m-muted mt-1">当前版本只保存这些设置。勾选转发链不会授予访问权限，也不会执行下方配额。</p>
                 </div>
-
-                <div className="p-4 rounded-2xl border m-border space-y-4">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="font-semibold">转发配额</div>
-                      <div className="text-[11px] m-muted mt-0.5">
-                        开启后本套餐用户可使用下方勾选的链式转发通道并按配额限制规则数与速率。
+                {!quota ? (
+                  <UnreadableExtra name="转发额度" onReset={() => patch({ forwardQuota: readForwardQuota('{}') })} />
+                ) : (
+                  <>
+                    <div className="p-4 rounded-2xl border m-border space-y-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="font-semibold">启用转发配额设置</span>
+                        <ToggleSwitch
+                          checked={quota.enabled}
+                          onChange={enabled => patch({ forwardQuota: { ...quota, enabled } })}
+                          ariaLabel="启用转发配额"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2 border-t m-border">
+                        {forwardInputs.map(field => (
+                          <label key={field.key} className="min-w-0">
+                            <span className="block m-muted mb-1">{field.label}</span>
+                            <input
+                              type="number"
+                              min={field.min}
+                              step={field.integer ? 1 : 'any'}
+                              className="m-input w-full font-mono"
+                              value={quota[field.key]}
+                              onChange={e => patch({ forwardQuota: { ...quota, [field.key]: e.target.value } })}
+                            />
+                          </label>
+                        ))}
                       </div>
                     </div>
-                    <ToggleSwitch
-                      checked={draft.forwardQuota.enabled}
-                      onChange={(v) =>
-                        patch({
-                          forwardQuota: {
-                            ...draft.forwardQuota,
-                            enabled: v,
-                            max_rules: v && draft.forwardQuota.max_rules === 0 ? 1 : draft.forwardQuota.max_rules,
-                          },
-                        })
-                      }
-                      ariaLabel="启用转发配额"
-                    />
-                  </div>
-
-                  {draft.forwardQuota.enabled && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2 border-t m-border">
-                      <div>
-                        <label className="block m-muted mb-1">转发规则数 (0=不开放)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          className="m-input w-full font-mono"
-                          value={draft.forwardQuota.max_rules}
-                          onChange={(e) =>
-                            patch({
-                              forwardQuota: { ...draft.forwardQuota, max_rules: Math.max(0, Number(e.target.value)) },
-                            })
-                          }
-                        />
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold">已选转发链</span>
+                        <span className="font-mono m-muted">
+                          {chainSelection.count}/{chains.length}
+                        </span>
                       </div>
-                      <div>
-                        <label className="block m-muted mb-1">入口端口数 (0=不限)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          className="m-input w-full font-mono"
-                          value={draft.forwardQuota.max_entry_ports}
-                          onChange={(e) =>
-                            patch({
-                              forwardQuota: {
-                                ...draft.forwardQuota,
-                                max_entry_ports: Math.max(0, Number(e.target.value)),
-                              },
-                            })
-                          }
-                        />
-                      </div>
-                      <div>
-                        <label className="block m-muted mb-1">转发限速 Mbps (0=不限)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          className="m-input w-full font-mono"
-                          value={draft.forwardQuota.speed_limit_mbps}
-                          onChange={(e) =>
-                            patch({
-                              forwardQuota: {
-                                ...draft.forwardQuota,
-                                speed_limit_mbps: Math.max(0, Number(e.target.value)),
-                              },
-                            })
-                          }
-                        />
-                      </div>
-                      <div>
-                        <label className="block m-muted mb-1">转发连接数 (0=不限)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          className="m-input w-full font-mono"
-                          value={draft.forwardQuota.max_conns}
-                          onChange={(e) =>
-                            patch({
-                              forwardQuota: { ...draft.forwardQuota, max_conns: Math.max(0, Number(e.target.value)) },
-                            })
-                          }
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold">允许使用的转发链</span>
-                    <span className="font-mono m-muted">
-                      {draft.forwardQuota.allowed_chain_ids.length}/{chains.length}
-                    </span>
-                  </div>
-                  {chains.length === 0 ? (
-                    <div className="p-4 rounded-2xl m-subtle border m-border text-[11px] m-muted">
-                      还没有转发链。先到「转发管理」建一条，再回来分配给套餐。不勾选 = 一条都不给。
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {chains.map((ch) => {
-                        const checked = draft.forwardQuota.allowed_chain_ids.includes(ch.ID)
-                        return (
+                      {chainSelection.missing.length > 0 && (
+                        <div className="m-amber-pill p-3 rounded-xl text-xs">
+                          另有 {chainSelection.missing.length} 条已选链不在当前目录中，保存时会保留。
                           <button
-                            key={ch.ID}
                             type="button"
+                            className="ml-2 underline cursor-pointer"
                             onClick={() => {
-                              const ids = checked
-                                ? draft.forwardQuota.allowed_chain_ids.filter((id) => id !== ch.ID)
-                                : [...draft.forwardQuota.allowed_chain_ids, ch.ID]
-                              patch({ forwardQuota: { ...draft.forwardQuota, allowed_chain_ids: ids } })
-                            }}
-                            className="p-3 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition"
-                            style={{
-                              background: checked ? 'var(--m-subtle)' : 'transparent',
-                              borderColor: checked ? 'var(--m-cocoa)' : 'var(--m-border)',
+                              const missing = new Set(chainSelection.missing)
+                              patch({ forwardQuota: { ...quota, allowed_chain_ids: quota.allowed_chain_ids.filter(id => !missing.has(id)) } })
                             }}
                           >
-                            <div className="min-w-0">
-                              <div className="font-semibold truncate">{ch.Name}</div>
-                              <div className="text-[10px] m-muted font-mono">
-                                {ch.ChainType} · {ch.DeliveryMode === 'client_dialer' ? '客户端接力' : '服务端隐形合成'}
-                              </div>
-                            </div>
-                            <span
-                              className="w-4 h-4 rounded flex items-center justify-center shrink-0 border"
-                              style={{
-                                background: checked ? 'var(--m-cocoa)' : 'transparent',
-                                color: checked ? 'var(--m-cocoa-fg)' : 'transparent',
-                                borderColor: checked ? 'var(--m-cocoa)' : 'var(--m-border)',
-                              }}
-                            >
-                              <Check className="w-3 h-3" />
-                            </span>
+                            从草稿移除缺失的链
                           </button>
-                        )
-                      })}
+                        </div>
+                      )}
+                      {chains.length === 0 ? (
+                        <div className="p-4 rounded-2xl m-subtle border m-border text-[11px] m-muted">
+                          当前没有可选转发链。
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {chains.map((ch) => {
+                            const checked = chainSelection.selected.has(ch.ID)
+                            return (
+                              <button
+                                key={ch.ID}
+                                type="button"
+                                onClick={() => {
+                                  const ids = checked
+                                    ? quota.allowed_chain_ids.filter((id) => id !== ch.ID)
+                                    : [...quota.allowed_chain_ids, ch.ID]
+                                  patch({ forwardQuota: { ...quota, allowed_chain_ids: ids } })
+                                }}
+                                className="p-3 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition"
+                                style={{
+                                  background: checked ? 'var(--m-subtle)' : 'transparent',
+                                  borderColor: checked ? 'var(--m-cocoa)' : 'var(--m-border)',
+                                }}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-semibold truncate">{ch.Name}</div>
+                                  <div className="text-[10px] m-muted font-mono">
+                                    {ch.ChainType} · {ch.DeliveryMode === 'client_dialer' ? '客户端接力' : '服务端隐形合成'}
+                                  </div>
+                                </div>
+                                <span
+                                  className="w-4 h-4 rounded flex items-center justify-center shrink-0 border"
+                                  style={{
+                                    background: checked ? 'var(--m-cocoa)' : 'transparent',
+                                    color: checked ? 'var(--m-cocoa-fg)' : 'transparent',
+                                    borderColor: checked ? 'var(--m-cocoa)' : 'var(--m-border)',
+                                  }}
+                                >
+                                  <Check className="w-3 h-3" />
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
+                  </>
+                )}
               </div>
             )}
 

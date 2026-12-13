@@ -130,3 +130,39 @@ func TestOfflinePlanResetSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestOfflinePlanExtraSettings(t *testing.T) {
+	st, send := offlinePlanRouter(t)
+	// --- 历史异常只影响相应字段，其他资料仍可单独保存 ---
+	p := store.Plan{Name: "old", AutoThrottleRulesJSON: "[null]", ForwardQuotaJSON: "[]"}
+	if err := st.DB().Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("plans/%d", p.ID)
+	send(http.MethodPut, path, `{"Name":"updated"}`, http.StatusOK)
+	for _, field := range []string{
+		`"AutoThrottleRulesJSON":"{}"`, `"auto_throttle_rules_json":"[null]"`, `"AutoThrottleRulesJSON":"[{}]"`,
+		`"ForwardQuotaJSON":"null"`, `"forward_quota_json":"[]"`, `"ForwardQuotaJSON":"{\"enabled\":\"false\"}"`,
+		`"ForwardQuotaJSON":"{\"max_rules\":-1}"`, `"ForwardQuotaJSON":"{\"max_conns\":1.5}"`,
+		`"ForwardQuotaJSON":"{\"allowed_chain_ids\":[0]}"`, `"ForwardQuotaJSON":"{\"allowed_chain_ids\":null}"`,
+	} {
+		body := `{"Name":"invalid",` + field + `}`
+		send(http.MethodPut, path, body, http.StatusBadRequest)
+		send(http.MethodPost, "plans", body, http.StatusBadRequest)
+	}
+	check := func(rules, quota string) {
+		t.Helper()
+		var got store.Plan
+		if err := st.DB().First(&got, p.ID).Error; err != nil || got.Name != "updated" ||
+			got.AutoThrottleRulesJSON != rules || got.ForwardQuotaJSON != quota {
+			t.Fatalf("套餐扩展字段未按原值保存 %v", err)
+		}
+	}
+	check(p.AutoThrottleRulesJSON, p.ForwardQuotaJSON)
+	const rules = `[{"threshold_mbps":10.5,"duration_sec":5,"limit_mbps":2,"penalty_min":3}]`
+	const quota = `{"enabled":true,"max_rules":0,"allowed_chain_ids":[2],"extra":"keep"}`
+	send(http.MethodPut, path, fmt.Sprintf(`{"AutoThrottleRulesJSON":%q,"ForwardQuotaJSON":%q}`, rules, quota), http.StatusOK)
+	check(rules, quota)
+	send(http.MethodPut, path, `{"auto_throttle_rules_json":"[]","forward_quota_json":"{}"}`, http.StatusOK)
+	check("[]", "{}")
+}
