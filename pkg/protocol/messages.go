@@ -68,6 +68,7 @@ type UserPolicy struct {
 	QuotaRemainingBytes int64      `json:"quota_remaining_bytes,omitempty"` // 0 = unlimited, >0 = remaining raw-scaled trigger, <0 = exhausted
 	QuotaBilledBytes    int64      `json:"quota_billed_bytes,omitempty"`
 	QuotaRule           *QuotaRule `json:"quota_rule,omitempty"`
+	ExpiresAt           time.Time  `json:"expires_at,omitzero"` // UTC 到期时刻，旧配置和永久账号省略
 	Enabled             bool       `json:"enabled"`
 }
 

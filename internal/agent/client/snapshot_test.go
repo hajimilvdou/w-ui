@@ -177,7 +177,7 @@ func TestSnapshotQuotaAckOfflineRecovery(t *testing.T) {
 	}
 	restore := func(wantBlocked bool) *core.PolicyEnforcer {
 		t.Helper()
-		cfg, err = store.LoadConfig()
+		cfg, err = store.loadOfflineConfig()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -234,6 +234,20 @@ func TestSnapshotQuotaAckOfflineRecovery(t *testing.T) {
 	if cfg.Users[0].QuotaBilledBytes != 24 || cfg.Users[0].QuotaRemainingBytes != 12 {
 		t.Fatal("恢复后两种余额不一致")
 	}
+	// --- 离线启动即使读到正余额，也不能恢复过期账号。增量续期后再写入新的快照 ---
+	updateExpiry := func(at time.Time) {
+		t.Helper()
+		policy := cfg.Users[0]
+		policy.ExpiresAt = at
+		applyUserDeltaToConfig(cfg, protocol.UserDeltaPayload{Action: protocol.UserDeltaUpsert, User: policy})
+		if err := store.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateExpiry(time.Now().UTC().Add(-time.Hour))
+	restore(true)
+	updateExpiry(time.Now().UTC().Add(time.Hour))
+	restore(false)
 }
 
 func TestSnapshotStoreRecoversCompleteBatchesBeforeTruncation(t *testing.T) {

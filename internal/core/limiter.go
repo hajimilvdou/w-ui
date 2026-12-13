@@ -168,6 +168,7 @@ type userState struct {
 	quotaRem    int64 // 与 metered 一同由 PolicyEnforcer.mu 保护
 	speed       atomic.Pointer[userSpeedLimit]
 	first, last *SessionHandle
+	expiryTimer *time.Timer
 	connections int
 	devices     map[string]deviceActivity
 	lastPrune   time.Time
@@ -378,15 +379,27 @@ func (e *PolicyEnforcer) applyUserLocked(u protocol.UserPolicy, toClose []*Sessi
 	}
 	e.userIDByUUID[u.UUID] = u.UserID
 	speedChanged := st.policy.SpeedLimitKbps != u.SpeedLimitKbps
+	expiryChanged := !st.policy.ExpiresAt.Equal(u.ExpiresAt)
 	previous := len(toClose)
 	st.policy = u
 	e.setQuotaLocked(st, u.QuotaRemainingBytes, u.QuotaBilledBytes)
-	if _, blocked := e.blockedUUIDs[u.UUID]; !u.Enabled || blocked || changed {
+	// --- 已经在线的用户可能刚被缩短有效期，必须在当前同步中完成撤权 ---
+	var now time.Time
+	if st.first != nil && !u.ExpiresAt.IsZero() {
+		now = e.nowFn()
+	}
+	if _, blocked := e.blockedUUIDs[u.UUID]; !u.Enabled || blocked || changed || st.expiredAt(now) {
+		st.stopExpiryLocked()
 		toClose = st.appendSessionsLocked(toClose)
-	} else if e.access != nil {
-		for sh := st.first; sh != nil; sh = sh.next {
-			if !e.access.allows(sh.inboundID, u.UserID) {
-				toClose = append(toClose, sh)
+	} else {
+		if expiryChanged && st.first != nil {
+			st.scheduleExpiryLocked(now)
+		}
+		if e.access != nil {
+			for sh := st.first; sh != nil; sh = sh.next {
+				if !e.access.allows(sh.inboundID, u.UserID) {
+					toClose = append(toClose, sh)
+				}
 			}
 		}
 	}
@@ -435,6 +448,7 @@ func (e *PolicyEnforcer) RevokeUser(userID uint, inboundIDs map[uint]struct{}) (
 func (e *PolicyEnforcer) removeUserLocked(uid uint, st *userState, toClose []*SessionHandle) []*SessionHandle {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.stopExpiryLocked()
 	e.unlinkUUIDLocked(uid, st.policy.UUID)
 	e.setQuotaLocked(st, 0, 0)
 	delete(e.usersByID, uid)
@@ -535,10 +549,13 @@ func (e *PolicyEnforcer) SetBlockedUUIDs(blockedUUIDs []string) {
 	closeSessions(toClose)
 }
 
-// IsBlockedUUID reports whether uuid is currently in the authoritative fallback blocklist.
+// IsBlockedUUID 同时检查主控阻断名单和节点已收到的到期时刻。
 func (e *PolicyEnforcer) IsBlockedUUID(uuid string) bool {
 	e.mu.RLock()
 	_, blocked := e.blockedUUIDs[uuid]
+	if uid, ok := e.userIDByUUID[uuid]; !blocked && ok {
+		blocked = e.usersByID[uid].expiredAt(e.nowFn())
+	}
 	e.mu.RUnlock()
 	return blocked
 }
@@ -567,13 +584,13 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 	}
 
 	st.mu.Lock()
-	if !st.policy.Enabled {
+	now := e.nowFn()
+	if !st.policy.Enabled || st.expiredAt(now) {
 		st.mu.Unlock()
 		e.mu.RUnlock()
 		return nil, ErrUserBlocked
 	}
 
-	now := e.nowFn()
 	// --- 常见的单连接替换复用栈空间 ---
 	var single [1]*SessionHandle
 	toKick, err := st.reserveLocked(ip, now, single[:0])
@@ -597,6 +614,9 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 	}
 
 	st.attachLocked(sh, now)
+	if st.expiryTimer == nil && !st.policy.ExpiresAt.IsZero() {
+		st.scheduleExpiryLocked(now)
+	}
 	st.mu.Unlock()
 	e.mu.RUnlock()
 
@@ -765,6 +785,9 @@ func (st *userState) detachLocked(h *SessionHandle, now time.Time) {
 	}
 	h.prev, h.next = nil, nil
 	st.connections--
+	if st.connections == 0 {
+		st.stopExpiryLocked()
+	}
 	if device, ok := st.devices[h.clientIP]; ok {
 		device.active--
 		device.lastSeen = now

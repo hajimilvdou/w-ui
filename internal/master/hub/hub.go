@@ -1241,17 +1241,7 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 	if node.MonitorOnly {
 		return nil, nil
 	}
-	policy := protocol.UserPolicy{
-		UserID:          user.ID,
-		Username:        user.Username,
-		UUID:            user.UUID,
-		Password:        deriveSS2022UserKey(user.UUID),
-		SpeedLimitKbps:  user.EffectiveSpeedLimitKbps(),
-		MaxConnections:  user.Plan.MaxConnections,
-		MaxOnlineIPs:    user.Plan.MaxOnlineIPs,
-		OverLimitAction: user.Plan.OverLimitAction,
-		Enabled:         !blocked || quotaOnly,
-	}
+	policy := userPolicy(&user, !blocked || quotaOnly)
 
 	frames := make([]*protocol.Envelope, 0, 2)
 	add := func(action protocol.UserDeltaAction, tags []string) error {

@@ -32,7 +32,8 @@ func TestOfflineQuotaMeter(t *testing.T) {
 	plan := store.Plan{Name: "meter", TrafficLimitBytes: 100, TrafficCalcMode: "down_only",
 		NodeOverridesJSON: `{"items":{"inb:1":{"multiplier":0},"inb:2":{"multiplier":0.29},"inb:99":{"multiplier":3}}}`}
 	create(&plan)
-	user := store.User{Username: "member", UUID: t.Name(), SubToken: t.Name(), PlanID: plan.ID}
+	expiry := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Microsecond)
+	user := store.User{Username: "member", UUID: t.Name(), SubToken: t.Name(), PlanID: plan.ID, ExpireAt: &expiry}
 	create(&user)
 	cfg, err := BuildNodeConfig(t.Context(), st, node.ID)
 	if err != nil || len(cfg.Users) != 1 {
@@ -50,6 +51,9 @@ func TestOfflineQuotaMeter(t *testing.T) {
 	var delta protocol.UserDeltaPayload
 	if err := json.Unmarshal(frames[0].Payload, &delta); err != nil || delta.Action != protocol.UserDeltaUpsert {
 		t.Fatal("增量授权异常")
+	}
+	if !policy.ExpiresAt.Equal(expiry) || !delta.User.ExpiresAt.Equal(expiry) {
+		t.Fatal("全量配置与增量授权必须保留相同的到期时刻")
 	}
 	tracker := core.NewTrafficTracker()
 	enf := core.NewPolicyEnforcer(tracker)

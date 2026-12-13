@@ -547,7 +547,7 @@ func (e *Engine) RememberAppliedConfig(cfg *protocol.ConfigSyncPayload) bool {
 	return true
 }
 
-// IsUserBlocked reports whether key is currently in the authoritative blocked_clients set.
+// IsUserBlocked 检查主控阻断名单和节点本地到期状态。
 func (e *Engine) IsUserBlocked(key string) bool {
 	return e.enforcer.IsBlockedUUID(key)
 }

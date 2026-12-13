@@ -92,6 +92,25 @@ func nodeQuotaRule(plan *store.Plan, acl *store.PlanNodePolicy, mult float64, in
 	return rule
 }
 
+// --- 全量与增量共用账号策略。节点断开主控后仍能按最后同步的到期时间停止访问 ---
+func userPolicy(u *store.User, enabled bool) protocol.UserPolicy {
+	policy := protocol.UserPolicy{
+		UserID:          u.ID,
+		Username:        u.Username,
+		UUID:            u.UUID,
+		Password:        deriveSS2022UserKey(u.UUID),
+		SpeedLimitKbps:  u.EffectiveSpeedLimitKbps(),
+		MaxConnections:  u.Plan.MaxConnections,
+		MaxOnlineIPs:    u.Plan.MaxOnlineIPs,
+		OverLimitAction: u.Plan.OverLimitAction,
+		Enabled:         enabled,
+	}
+	if u.ExpireAt != nil {
+		policy.ExpiresAt = u.ExpireAt.UTC()
+	}
+	return policy
+}
+
 func setQuotaThreshold(policy *protocol.UserPolicy, u *store.User, mult float64, rule *protocol.QuotaRule, now time.Time) {
 	policy.QuotaRemainingBytes = store.ComputeQuotaRemainingBytes(u, mult, now)
 	if rule != nil && u.EffectiveTrafficLimit() > 0 {
@@ -212,17 +231,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		if !proxyEnabled || u.IsBlockedAt(now) {
 			blocked = append(blocked, u.UUID)
 		}
-		policy := protocol.UserPolicy{
-			UserID:          u.ID,
-			Username:        u.Username,
-			UUID:            u.UUID,
-			Password:        deriveSS2022UserKey(u.UUID),
-			SpeedLimitKbps:  u.EffectiveSpeedLimitKbps(),
-			MaxConnections:  u.Plan.MaxConnections,
-			MaxOnlineIPs:    u.Plan.MaxOnlineIPs,
-			OverLimitAction: u.Plan.OverLimitAction,
-			Enabled:         proxyEnabled,
-		}
+		policy := userPolicy(u, proxyEnabled)
 		setQuotaThreshold(&policy, u, node.TrafficMultiplier, rule, now)
 		userPolicies = append(userPolicies, policy)
 	}
