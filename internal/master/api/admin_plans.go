@@ -80,7 +80,13 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		if permanent {
 			overrides["default_expire_days"] = 0
 		}
-		if err := createWithOverrides(st.DB().WithContext(r.Context()), &p, overrides); err != nil {
+		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := validateTemplateRefs(tx, p.DefaultTemplateID, p.ClientTemplatesJSON); err != nil {
+				return err
+			}
+			return createWithOverrides(tx, &p, overrides)
+		})
+		if err != nil {
 			writePlanError(w, err)
 			return
 		}
@@ -152,7 +158,10 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	})
 	pr.Get("/api/templates", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.SubTemplate
-		_ = st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error
+		if err := st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取模板列表失败")
+			return
+		}
 		writeJSON(w, http.StatusOK, list)
 	})
 	pr.Post("/api/templates", func(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +174,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		tpl := payload.SubTemplate
+		tpl.ID = 0
 		tpl.IsBuiltin = false
 		wantVisible := true
 		if payload.UserVisible != nil {
@@ -191,7 +201,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			overrides = map[string]any{"user_visible": false}
 		}
 		if err := createWithOverrides(st.DB().WithContext(r.Context()), &tpl, overrides); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeTemplateError(w, err)
 			return
 		}
 		tpl.UserVisible = wantVisible
@@ -205,24 +215,25 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		stripProtectedKeys(patch, "id", "is_builtin", "created_at", "updated_at")
-		if err := st.DB().WithContext(r.Context()).Model(&store.SubTemplate{}).Where("id = ?", id).Updates(patch).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			var tpl store.SubTemplate
+			if err := tx.Select("id").First(&tpl, id).Error; err != nil {
+				return err
+			}
+			return requireSingleWrite(tx.Model(&tpl).Updates(patch))
+		})
+		if err != nil {
+			writeTemplateError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	pr.Delete("/api/templates/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var tpl store.SubTemplate
-		if err := st.DB().WithContext(r.Context()).First(&tpl, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "模板不存在")
+		if err := deleteSubscriptionTemplate(st.DB().WithContext(r.Context()), id); err != nil {
+			writeTemplateError(w, err)
 			return
 		}
-		if tpl.IsBuiltin {
-			writeErr(w, http.StatusBadRequest, "系统内置模板不可删除")
-			return
-		}
-		_ = st.DB().WithContext(r.Context()).Delete(&store.SubTemplate{}, id).Error
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	pr.Post("/api/templates/preview", func(w http.ResponseWriter, r *http.Request) {

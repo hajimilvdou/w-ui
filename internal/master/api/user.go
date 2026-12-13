@@ -238,27 +238,19 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				writeErr(w, http.StatusBadRequest, "invalid payload")
 				return
 			}
-			if req.TemplateID > 0 {
-				var tpl store.SubTemplate
-				if err := st.ReadDB().WithContext(ctx).First(&tpl, "id = ? AND user_visible = ?", req.TemplateID, true).Error; err != nil {
-					release()
-					writeErr(w, http.StatusForbidden, "template not available")
-					return
-				}
-			}
-			result := store.UserSessionScope(st.DB().WithContext(ctx), claims.SubjectID, claims.Epoch).
-				Update("preferred_template_id", req.TemplateID)
-			if result.Error != nil {
-				release()
+			err := savePreferredTemplate(st.DB().WithContext(ctx), claims.SubjectID, claims.Epoch, req.TemplateID)
+			release()
+			switch {
+			case errors.Is(err, errTemplateMissing):
+				writeErr(w, http.StatusForbidden, "template not available")
+				return
+			case errors.Is(err, gorm.ErrRecordNotFound):
+				writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
+				return
+			case err != nil:
 				writeErr(w, http.StatusInternalServerError, "保存分流模板失败")
 				return
 			}
-			if result.RowsAffected == 0 {
-				release()
-				writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
-				return
-			}
-			release()
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "preferred_template_id": req.TemplateID})
 		})
 

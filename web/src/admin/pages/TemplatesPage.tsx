@@ -4,7 +4,7 @@ import { apiFetch } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
-import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
+import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { CustomRuleProvider, GroupSpec, RuleSourceInfo, SubTemplateModel, ToastFn } from '../types'
 
 const DEFAULT_GROUP: GroupSpec = {
@@ -135,10 +135,13 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   const createNew = async () => {
     try {
+      const names = new Set(list.map((item) => item.Name))
+      let index = list.length + 1
+      while (names.has(`自定义模板 ${index}`)) index++
       const res = await apiFetch<SubTemplateModel>('./api/templates', {
         method: 'POST',
         body: JSON.stringify({
-          Name: `自定义模板 ${list.length + 1}`,
+          Name: `自定义模板 ${index}`,
           ClientFamily: 'clash',
           RuleSource: 'metacubex_official',
           CDNMirror: 'fastly_jsdelivr',
@@ -153,7 +156,8 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         }),
       })
       notify('已新建可视化分流模板')
-      load(res.ID)
+      clearSwrCache(['./api/templates'])
+      await load(res.ID)
     } catch (err: any) {
       notify(err.message, 'err')
     }
@@ -175,7 +179,8 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         }),
       })
       notify('分流模板与上游规则源已保存')
-      load(selected.ID)
+      clearSwrCache(['./api/templates'])
+      await load(selected.ID)
       runPreview(groups, previewFmt, ruleSource, effectiveMirror, customRules)
     } catch (err: any) {
       notify(err.message, 'err')
@@ -184,12 +189,19 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   const deleteCurrent = async () => {
     if (!selected || selected.IsBuiltin) return
-    if (!(await confirm({ title: '删除订阅模板', message: `确认删除模板「${selected.Name}」？`, confirmLabel: '确认删除', danger: true }))) return
+    if (!(await confirm({
+      title: '删除订阅模板',
+      message: `确认删除模板「${selected.Name}」？套餐和用户中指向此模板的设置会一并清除，订阅将按剩余配置选择模板。`,
+      confirmLabel: '确认删除',
+      danger: true,
+    }))) return
     try {
       await apiFetch(`./api/templates/${selected.ID}`, { method: 'DELETE' })
+      clearSwrCache(['./api/templates', './api/plans', './api/users'])
+      setList((prev) => prev.filter((item) => item.ID !== selected.ID))
       notify('模板已删除')
       setSelected(null)
-      load()
+      await load()
     } catch (err: any) {
       notify(err.message, 'err')
     }

@@ -83,6 +83,9 @@ func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string) (bool, e
 		if len(fields) == 0 {
 			return nil
 		}
+		if err := validateTemplateRefs(tx, p.DefaultTemplateID, p.ClientTemplatesJSON); err != nil {
+			return err
+		}
 		if err := requireSingleWrite(tx.Model(&existing).Select(fields).Updates(p)); err != nil {
 			return err
 		}

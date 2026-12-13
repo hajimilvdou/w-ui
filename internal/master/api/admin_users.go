@@ -221,6 +221,11 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 					return err
 				}
 			}
+			if templateID, ok := patch["preferred_template_id"].(uint); ok {
+				if err := validateTemplateRefs(tx, templateID, ""); err != nil {
+					return err
+				}
+			}
 			return writeCurrentUser(tx, u, patch)
 		})
 		if errors.Is(err, gorm.ErrRecordNotFound) {
