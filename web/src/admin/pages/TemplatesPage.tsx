@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ExternalLink, Eye, FileCode2, Globe, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
 import { apiFetch } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
@@ -6,7 +6,7 @@ import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { CustomRuleProvider, GroupSpec, RuleSourceInfo, SubTemplateModel, ToastFn } from '../types'
-import { schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
+import { groupReferences, nextGroupName, renameGroup, schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
 
 const DEFAULT_GROUP: GroupSpec = {
   name: '自动测速',
@@ -23,6 +23,8 @@ const MIRROR_PRESETS = [
   { id: 'github_raw', label: 'GitHub Raw 官方直连' },
   { id: 'custom', label: '自定义 GitHub 反代前缀' },
 ]
+
+const previewFamily = (family: string) => family === 'surge' || family === 'singbox' ? family : 'clash'
 
 export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
@@ -47,36 +49,49 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [initialDraft] = useState(() => templateDraft(firstCached))
   const [groups, setGroups] = useState(initialDraft.groups)
   const [customRules, setCustomRules] = useState(initialDraft.customRules)
+  const [rename, setRename] = useState<{ index: number; input: string } | null>(null)
+  const [writing, setWriting] = useState<'save' | 'create' | 'delete' | null>(null)
   const [repairGroups, setRepairGroups] = useState(initialDraft.repairGroups)
   const [repairRules, setRepairRules] = useState(initialDraft.repairRules)
   const needsRepair = repairGroups !== null || repairRules !== null
-  const [previewFmt, setPreviewFmt] = useState<'clash' | 'singbox'>('clash')
+  const [previewFmt, setPreviewFmt] = useState<'clash' | 'singbox' | 'surge'>(() => previewFamily(family))
   const [refresh, setRefresh] = useState(0)
   const [preview, setPreview] = useState<TemplatePreview | null>(null)
   const [previewError, setPreviewError] = useState('')
 
   const effectiveMirror = cdnMirror === 'custom' ? customMirror.trim() || 'fastly_jsdelivr' : cdnMirror
 
-  const load = async (selectId?: number) => {
+  // --- 读取或保存期间仍允许修改，晚到的列表只能更新导航，不能覆盖新草稿 ---
+  const revision = useRef(0)
+  const loadSequence = useRef(0)
+  useLayoutEffect(() => {
+    revision.current++
+  }, [selected, name, family, ruleSource, cdnMirror, customMirror, userVisible, groups, customRules, repairGroups, repairRules, rename])
+
+  const load = async (selectId?: number, expected = revision.current) => {
+    const sequence = ++loadSequence.current
     try {
       const [ts, srcs] = await Promise.all([
         fetchSwr<SubTemplateModel[]>('./api/templates'),
         fetchSwr<RuleSourceInfo[]>('./api/templates/rule-sources'),
       ])
+      if (sequence !== loadSequence.current) return
       const rows = ts || []
       setList(rows)
       setRuleSources(srcs || [])
       const target = rows.find((t) => t.ID === (selectId || selected?.ID)) || rows[0]
-      if (target) pickTemplate(target)
+      if (target && expected === revision.current) pickTemplate(target)
     } catch (err: any) {
-      if (err?.name === 'AbortError') return
+      if (sequence !== loadSequence.current || err?.name === 'AbortError') return
       notify(err.message, 'err')
     } finally {
-      setLoaded(true)
+      if (sequence === loadSequence.current) setLoaded(true)
     }
   }
 
   const pickTemplate = (t: SubTemplateModel) => {
+    setRename(null)
+    if (t.ID !== selected?.ID || t.ClientFamily !== family) setPreviewFmt(previewFamily(t.ClientFamily))
     setSelected(t)
     setName(t.Name)
     setFamily(t.ClientFamily || 'clash')
@@ -103,7 +118,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       CustomRulesJSON: repairRules ?? '[]',
     })
     if (draft.repairGroups !== null || draft.repairRules !== null) {
-      notify('列表格式仍无效，请填写由对象组成的 JSON 数组', 'err')
+      notify('请检查列表 JSON 中的组名、固定成员和规则目标，名称应为文本，固定成员应为文本数组', 'err')
       return
     }
     if (repairGroups !== null) setGroups(draft.groups)
@@ -114,6 +129,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   useEffect(() => {
     load()
+    return () => { loadSequence.current++ }
   }, [])
 
   useEffect(() => {
@@ -138,6 +154,9 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   }, [selected?.ID, needsRepair, previewFmt, ruleSource, effectiveMirror, groups, customRules, refresh])
 
   const createNew = async () => {
+    if (writing) return
+    const expected = revision.current
+    setWriting('create')
     try {
       const names = new Set(list.map((item) => item.Name))
       let index = list.length + 1
@@ -161,14 +180,18 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       })
       notify('已新建可视化分流模板')
       clearSwrCache(['./api/templates'])
-      await load(res.ID)
+      await load(res.ID, expected)
     } catch (err: any) {
       notify(err.message, 'err')
+    } finally {
+      setWriting(null)
     }
   }
 
   const saveCurrent = async () => {
-    if (!selected || needsRepair) return
+    if (!selected || needsRepair || writing) return
+    const expected = revision.current
+    setWriting('save')
     try {
       await apiFetch(`./api/templates/${selected.ID}`, {
         method: 'PUT',
@@ -182,31 +205,42 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           custom_rules_json: JSON.stringify(customRules),
         }),
       })
-      notify('分流模板与上游规则源已保存')
+      notify(expected === revision.current ? '分流模板与上游规则源已保存' : '已保存提交时的内容，后续修改未保存')
       clearSwrCache(['./api/templates'])
-      await load(selected.ID)
+      await load(selected.ID, expected)
     } catch (err: any) {
       notify(err.message, 'err')
+    } finally {
+      setWriting(null)
     }
   }
 
   const deleteCurrent = async () => {
-    if (!selected || selected.IsBuiltin) return
+    if (!selected || selected.IsBuiltin || writing) return
+    const expected = revision.current
     if (!(await confirm({
       title: '删除订阅模板',
       message: `确认删除模板「${selected.Name}」？套餐和用户中指向此模板的设置会一并清除，订阅将按剩余配置选择模板。`,
       confirmLabel: '确认删除',
       danger: true,
     }))) return
+    if (expected !== revision.current) return
+    setWriting('delete')
     try {
       await apiFetch(`./api/templates/${selected.ID}`, { method: 'DELETE' })
       clearSwrCache(['./api/templates', './api/plans', './api/users'])
       setList((prev) => prev.filter((item) => item.ID !== selected.ID))
       notify('模板已删除')
-      setSelected(null)
-      await load()
+      if (expected === revision.current) {
+        const next = list.find((item) => item.ID !== selected.ID)
+        if (next) pickTemplate(next)
+        else setSelected(null)
+      }
+      await load(undefined, expected)
     } catch (err: any) {
       notify(err.message, 'err')
+    } finally {
+      setWriting(null)
     }
   }
 
@@ -214,19 +248,51 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     setGroups((prev) => prev.map((g, i) => (i === idx ? { ...g, ...patch } : g)))
   }
 
+  const finishRename = () => {
+    if (!rename) return
+    const next = renameGroup({ groups, customRules }, rename.index, rename.input, family)
+    setRename(null)
+    if (next.error !== undefined) {
+      notify(next.error, 'err')
+      return
+    }
+    setGroups(next.groups)
+    setCustomRules(next.customRules)
+  }
+
+  const removeGroup = async (index: number) => {
+    const { parents, rules } = groupReferences({ groups, customRules }, index, family)
+    if (parents.length || rules.length) {
+      const affected = [
+        ...parents.map((group) => `策略组「${group.name}」`),
+        ...rules.map((rule) => `规则「${rule.name || '未命名'}」`),
+      ]
+      notify(`请先修改${affected.join('、')}中的引用，再删除此组`, 'err')
+      return
+    }
+    const expected = revision.current
+    if (index === 0 && !(await confirm({
+      title: '删除主策略组',
+      message: groups.length > 1 ? `保存后，默认流量将改由「${groups[1].name}」处理。` : '保存后将恢复默认策略组。',
+      confirmLabel: '删除主策略组',
+      danger: true,
+    }))) return
+    if (expected === revision.current) setGroups((prev) => prev.filter((_, i) => i !== index))
+  }
+
   const updateCustomRule = (idx: number, patch: Partial<CustomRuleProvider>) => {
     setCustomRules((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)))
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" inert={writing === 'delete'}>
       {/* Template Pills */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {list.map((t) => (
             <button
               key={t.ID}
-              onClick={() => pickTemplate(t)}
+              onClick={() => { if (selected?.ID !== t.ID) pickTemplate(t) }}
               className={`px-3.5 py-1.5 rounded-full text-xs font-medium transition ${
                 selected?.ID === t.ID ? 'm-cocoa shadow-sm' : 'm-card m-muted'
               }`}
@@ -239,6 +305,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
         <button
           onClick={createNew}
+          disabled={!!writing}
           className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium"
         >
           <Plus className="w-3.5 h-3.5" />
@@ -259,17 +326,17 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               </div>
               <div className="flex items-center gap-2">
                 {!selected.IsBuiltin && (
-                  <button onClick={deleteCurrent} className="px-3 py-1.5 rounded-xl text-red-500 hover:bg-red-500/10">
+                  <button onClick={deleteCurrent} disabled={!!writing} className="px-3 py-1.5 rounded-xl text-red-500 hover:bg-red-500/10">
                     删除模板
                   </button>
                 )}
                 <button
                   onClick={saveCurrent}
-                  disabled={needsRepair}
+                  disabled={needsRepair || !!writing}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl m-cocoa font-medium disabled:opacity-50"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  保存模板
+                  {writing === 'save' ? '正在保存…' : '保存模板'}
                 </button>
               </div>
             </div>
@@ -319,7 +386,10 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 <label className="block m-muted mb-1">主要客户端族</label>
                 <SkinSelect
                   value={family}
-                  onChange={setFamily}
+                  onChange={(value) => {
+                    setFamily(value)
+                    setPreviewFmt(previewFamily(value))
+                  }}
                   options={[
                     { value: 'clash', label: 'Clash / Mihomo (YAML)' },
                     { value: 'singbox', label: 'sing-box (JSON)' },
@@ -416,7 +486,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             </div>
 
             {/* Extra Custom Remote Rule Providers */}
-            <div hidden={repairRules !== null} className="space-y-2 pt-2 border-t m-border">
+            <div hidden={needsRepair} className="space-y-2 pt-2 border-t m-border">
               <div className="flex items-center justify-between">
                 <span className="font-semibold">附加自定义远程规则集 (可选，优先匹配)</span>
                 <button
@@ -445,7 +515,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     className="col-span-3 m-input font-mono text-[11px]"
                     style={{ background: 'var(--m-card)' }}
                     placeholder="标识名"
-                    value={cr.name}
+                    value={cr.name ?? ''}
                     onChange={(e) => updateCustomRule(idx, { name: e.target.value })}
                   />
                   <input
@@ -485,7 +555,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     className="col-span-2 m-input text-[11px]"
                     style={{ background: 'var(--m-card)' }}
                     placeholder="目标策略组"
-                    value={cr.target_group}
+                    value={cr.target_group ?? ''}
                     onChange={(e) => updateCustomRule(idx, { target_group: e.target.value })}
                   />
                   <button
@@ -500,17 +570,20 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             </div>
 
             {/* Visual Proxy Groups */}
-            <div hidden={repairGroups !== null} className="space-y-3 pt-2 border-t m-border">
+            <div hidden={needsRepair} className="space-y-3 pt-2 border-t m-border">
               <div className="flex items-center justify-between">
                 <span className="font-semibold">代理策略组列表 ({groups.length})</span>
                 <button
-                  onClick={() => setGroups((prev) => [...prev, { ...DEFAULT_GROUP, name: `策略组 ${prev.length + 1}` }])}
+                  onClick={() => setGroups((prev) => [...prev, { ...DEFAULT_GROUP, name: nextGroupName(prev) }])}
                   className="inline-flex items-center gap-1 px-3 py-1 rounded-full m-rose-pill font-medium"
                 >
                   <Plus className="w-3 h-3" />
                   添加策略组
                 </button>
               </div>
+              <p className="text-[11px] m-muted">
+                改名后按回车或离开输入框，固定成员和规则目标会同步更新。DIRECT 表示直连，删除其他成员前请检查顺序。
+              </p>
 
               {groups.map((g, idx) => (
                 <div key={idx} className="p-3.5 rounded-2xl m-subtle space-y-2.5">
@@ -518,8 +591,14 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     <input
                       className="col-span-5 m-input font-medium"
                       style={{ background: 'var(--m-card)' }}
-                      value={g.name}
-                      onChange={(e) => updateGroup(idx, { name: e.target.value })}
+                      value={rename?.index === idx ? rename.input : g.name}
+                      onChange={(e) => setRename({ index: idx, input: e.target.value })}
+                      onBlur={finishRename}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return
+                        if (e.key === 'Enter') e.currentTarget.blur()
+                        if (e.key === 'Escape') setRename(null)
+                      }}
                       placeholder="策略组名称 (含 AI/流媒体/Telegram 将自动承接对应上游规则)"
                     />
                     <div className="col-span-4">
@@ -544,12 +623,23 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       全节点
                     </label>
                     <button
-                      onClick={() => setGroups((prev) => prev.filter((_, i) => i !== idx))}
+                      onClick={() => removeGroup(idx)}
+                      aria-label={`删除策略组${g.name}`}
                       className="col-span-1 p-1.5 text-red-500 justify-self-end"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                  <label className="block space-y-1 text-[11px] m-muted">
+                    <span>固定成员（每行一个组名或节点名，按顺序优先选择）</span>
+                    <textarea
+                      className="m-input w-full font-mono text-[11px]"
+                      style={{ background: 'var(--m-card)' }}
+                      rows={Math.min(5, Math.max(1, g.proxies?.length || 0))}
+                      value={g.proxies?.join('\n') ?? ''}
+                      onChange={(e) => updateGroup(idx, { proxies: e.target.value ? e.target.value.split('\n') : [] })}
+                    />
+                  </label>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <input
                       className="m-input font-mono text-[11px]"
@@ -591,30 +681,26 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
           {/* Right: Live Rendered Subscription Preview */}
           <div className="lg:col-span-5 m-card p-5 flex flex-col space-y-3 lg:sticky lg:top-20 self-start">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="text-sm font-semibold">实时订阅编译预览</div>
                 <div className="text-[11px] m-muted">
                   {needsRepair ? '等待修复模板' : previewError ? '预览失败' : preview ? `已编译 ${preview.node_count} 个节点` : '正在生成预览…'}
                 </div>
               </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  onClick={() => setPreviewFmt('clash')}
-                  className={`px-2.5 py-1 rounded-full text-[11px] whitespace-nowrap shrink-0 ${
-                    previewFmt === 'clash' ? 'm-cocoa' : 'm-subtle m-muted'
-                  }`}
-                >
-                  Mihomo YAML
-                </button>
-                <button
-                  onClick={() => setPreviewFmt('singbox')}
-                  className={`px-2.5 py-1 rounded-full text-[11px] whitespace-nowrap shrink-0 ${
-                    previewFmt === 'singbox' ? 'm-cocoa' : 'm-subtle m-muted'
-                  }`}
-                >
-                  sing-box
-                </button>
+              <div className="flex flex-wrap items-center gap-1">
+                {([['clash', 'Mihomo YAML'], ['singbox', 'sing-box'], ['surge', 'Surge']] as const).map(([format, label]) => (
+                  <button
+                    key={format}
+                    aria-pressed={previewFmt === format}
+                    onClick={() => setPreviewFmt(format)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] whitespace-nowrap ${
+                      previewFmt === format ? 'm-cocoa' : 'm-subtle m-muted'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
             </div>
 

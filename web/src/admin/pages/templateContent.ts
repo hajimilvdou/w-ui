@@ -1,9 +1,9 @@
 import type { CustomRuleProvider, GroupSpec, SubTemplateModel } from '../types'
 
-function parseList<T>(raw: string): T[] | null {
+function parseList<T>(raw: string, valid: (row: T) => boolean): T[] | null {
   try {
     const rows: unknown = JSON.parse(raw)
-    if (!Array.isArray(rows) || rows.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
+    if (!Array.isArray(rows) || rows.some((row) => !row || typeof row !== 'object' || Array.isArray(row) || !valid(row))) {
       return null
     }
     return rows
@@ -16,14 +16,65 @@ function parseList<T>(raw: string): T[] | null {
 export function templateDraft(template: Pick<SubTemplateModel, 'GroupsSpecJSON' | 'CustomRulesJSON'> | null) {
   const groupsRaw = template?.GroupsSpecJSON ?? '[]'
   const rulesRaw = template?.CustomRulesJSON ?? '[]'
-  const groups = parseList<GroupSpec>(groupsRaw)
-  const rules = parseList<CustomRuleProvider>(rulesRaw)
+  const groups = parseList<GroupSpec>(groupsRaw, (group) =>
+    typeof group.name === 'string' &&
+    (group.proxies == null || (Array.isArray(group.proxies) && group.proxies.every((item) => typeof item === 'string'))))
+  const rules = parseList<CustomRuleProvider>(rulesRaw, (rule) =>
+    (rule.name == null || typeof rule.name === 'string') &&
+    (rule.target_group == null || typeof rule.target_group === 'string'))
   return {
     groups: groups ?? [],
     customRules: rules ?? [],
     repairGroups: groups === null ? groupsRaw : null,
     repairRules: rules === null ? rulesRaw : null,
   }
+}
+
+type GroupContent = Pick<ReturnType<typeof templateDraft>, 'groups' | 'customRules'>
+
+// --- 与订阅渲染共用的名称语义，Surge 写出前会替换分隔符 ---
+function groupLabel(value: string, family: string) {
+  return (family === 'surge' ? value.replace(/[,\n]/g, ' ').replace(/=/g, '-').replace(/\r/g, '') : value).trim()
+}
+
+/** 查明声明名称对应的引用，空目标指向默认组，不能按普通组名改写。 */
+export function groupReferences({ groups, customRules }: GroupContent, index: number, family: string) {
+  const original = groupLabel(groups[index].name, family)
+  const matches = (value?: string) => !!original && !!value && groupLabel(value, family) === original
+  const parents = groups.filter((group, i) => i !== index && group.proxies?.some(matches))
+  const rules = customRules.filter((rule) => matches(rule.target_group))
+  return { matches, parents, rules }
+}
+
+/** 编辑结束后按原始组名一次性改写引用，避免输入过程中的临时重名串改其他组。 */
+export function renameGroup(content: GroupContent, index: number, input: string, family: string) {
+  const { groups, customRules } = content
+  const name = input.trim()
+  const label = groupLabel(name, family)
+  const taken = (value: string) => groups.some((group, i) => i !== index && groupLabel(group.name, family) === value)
+  if (!label || /^(DIRECT|REJECT)$/i.test(label)) return { error: '策略组名称不能为空或使用内置策略名' }
+  if (taken(label)) return { error: '策略组名称重复，请换一个名称' }
+  const original = groupLabel(groups[index].name, family)
+  if (taken(original) || /^(DIRECT|REJECT)$/i.test(original)) {
+    return { error: '原策略组名称有歧义，请在列表 JSON 中修复引用' }
+  }
+  const { matches } = groupReferences(content, index, family)
+  return {
+    groups: groups.map((group, i) => {
+      const next = i === index ? { ...group, name } : group
+      if (!next.proxies?.some(matches)) return next
+      return { ...next, proxies: next.proxies.map((member) => matches(member) ? name : member) }
+    }),
+    customRules: customRules.map((rule) => matches(rule.target_group) ? { ...rule, target_group: name } : rule),
+  }
+}
+
+/** 删除中间组再添加时，跳过已有的自动编号。 */
+export function nextGroupName(groups: GroupSpec[]) {
+  const names = new Set(groups.map((group) => group.name.trim()))
+  let index = groups.length + 1
+  while (names.has(`策略组 ${index}`)) index++
+  return `策略组 ${index}`
 }
 
 export type TemplatePreview = { preview: string; node_count: number }

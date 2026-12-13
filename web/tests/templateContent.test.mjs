@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { schedulePreview, templateDraft } from '../src/admin/pages/templateContent.ts'
+import {
+  groupReferences, nextGroupName, renameGroup, schedulePreview, templateDraft,
+} from '../src/admin/pages/templateContent.ts'
 
 test('损坏列表保留原文，未损坏的另一项仍能载入', () => {
   for (const raw of ['[', '{}', 'null', '[null]', '[42]', '[[]]']) {
@@ -10,6 +12,52 @@ test('损坏列表保留原文，未损坏的另一项仍能载入', () => {
     assert.deepEqual(draft.customRules, [{ name: 'kept' }])
   }
   assert.equal(templateDraft({ GroupsSpecJSON: '[]', CustomRulesJSON: '[]' }).repairGroups, null)
+})
+
+test('固定成员或规则目标类型错误时保留原文供修复', () => {
+  for (const raw of ['[{"name":"x","proxies":1}]', '[{"name":"x","proxies":[null]}]', '[{"name":{} }]']) {
+    assert.equal(templateDraft({ GroupsSpecJSON: raw }).repairGroups, raw)
+  }
+  const raw = '[{"target_group":[]}]'
+  assert.equal(templateDraft({ CustomRulesJSON: raw }).repairRules, raw)
+})
+
+test('重命名一次性迁移精确引用，保留未知字段、相似节点、默认目标和原始草稿', () => {
+  const content = {
+    groups: [
+      { name: '主组', proxies: [' 入口 ', '入口备用', 'DIRECT'], future: true },
+      { name: '入口', filter: '入口', proxies: ['节点'] },
+      { name: '备用', proxies: ['入口'] },
+    ],
+    customRules: [{ name: 'a', target_group: '入口', future: 9 }, { name: 'b', target_group: '' }, { name: 'c' }],
+  }
+  const before = structuredClone(content)
+  const refs = groupReferences(content, 1, 'clash')
+  assert.deepEqual(refs.parents.map((row) => row.name), ['主组', '备用'])
+  assert.deepEqual(refs.rules.map((row) => row.name), ['a'])
+  const result = renameGroup(content, 1, ' 新入口 ', 'clash')
+  assert.deepEqual(result.groups, [
+    { name: '主组', proxies: ['新入口', '入口备用', 'DIRECT'], future: true },
+    { name: '新入口', filter: '入口', proxies: ['节点'] },
+    { name: '备用', proxies: ['新入口'] },
+  ])
+  assert.deepEqual(result.customRules, [{ name: 'a', target_group: '新入口', future: 9 }, { name: 'b', target_group: '' }, { name: 'c' }])
+  assert.deepEqual(content, before)
+})
+
+test('Surge 按最终名称检查歧义，不把临时重名或内置策略写进引用', () => {
+  const content = {
+    groups: [{ name: 'x=y' }, { name: 'A B', proxies: ['x-y'] }],
+    customRules: [{ target_group: 'x=y' }],
+  }
+  for (const name of ['A,B', ' A B ', 'direct', 'ReJeCt', ' ', ',']) {
+    assert.ok(renameGroup(content, 0, name, 'surge').error)
+  }
+  assert.equal(groupReferences(content, 0, 'clash').parents.length, 0)
+  assert.deepEqual(renameGroup(content, 0, 'final', 'surge').groups[1].proxies, ['final'])
+  assert.deepEqual(content.groups[1].proxies, ['x-y'])
+  assert.ok(renameGroup({ ...content, groups: [{ name: 'x=y' }, { name: 'x-y' }] }, 0, 'new', 'surge').error)
+  assert.equal(nextGroupName([{ name: '策略组 1' }, { name: '策略组 3' }]), '策略组 4')
 })
 
 test('取消已发出的预览后，晚到的成功或失败响应均不得覆盖新结果', async () => {
