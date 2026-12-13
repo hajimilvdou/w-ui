@@ -245,18 +245,6 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 	return resolveDialers(nodes, out, supported), names
 }
 
-var clashRuleReplacer = strings.NewReplacer("\r", "", "\n", " ")
-
-func safeClashRuleScalar(s string) string {
-	if strings.ContainsAny(s, "\r\n") {
-		s = clashRuleReplacer.Replace(s)
-	}
-	if strings.ContainsAny(s, ":#\"'[]{}!&*?|>%@`") {
-		return yamlQuote(s)
-	}
-	return s
-}
-
 type cachedRegexpEntry struct {
 	re *regexp.Regexp
 }

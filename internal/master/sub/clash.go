@@ -14,7 +14,28 @@ func writeQuotedLine(b *bytes.Buffer, prefix, val string) {
 	b.WriteByte('\n')
 }
 
-func writeRawLine(b *bytes.Buffer, prefix, val string) {
+// --- 仅普通枚举值可直接写入，避免 YAML 将动态文本识别为布尔值或额外字段 ---
+func plainClashToken(val string) bool {
+	if val == "" || val[0] < 'a' || val[0] > 'z' {
+		return false
+	}
+	switch val {
+	case "y", "n", "yes", "no", "true", "false", "on", "off", "null":
+		return false
+	}
+	for _, r := range val {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func writeTokenLine(b *bytes.Buffer, prefix, val string) {
+	if !plainClashToken(val) {
+		writeQuotedLine(b, prefix, val)
+		return
+	}
 	b.WriteString(prefix)
 	b.WriteString(val)
 	b.WriteByte('\n')
@@ -176,7 +197,7 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		if gType == "" {
 			gType = "select"
 		}
-		writeRawLine(&b, "    type: ", safeClashRuleScalar(gType))
+		writeTokenLine(&b, "    type: ", gType)
 		if gType != "select" {
 			testURL := firstNonEmpty(g.URL, "https://cp.cloudflare.com/generate_204")
 			interval := g.Interval
@@ -211,6 +232,7 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 
 	// Emit upstream continuously-updated GitHub rule-providers + RULE-SET routing rules.
 	providers := clashProvidersForSource(opts.RuleSource, opts.CustomRules)
+	rules := clashRoutingRules(&b, names, compiled, providers)
 	b.WriteString("\nrule-providers:\n")
 	for _, rp := range providers {
 		rpURL := rp.DirectURL
@@ -222,16 +244,12 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 			interval = 86400
 		}
 		b.WriteString("  ")
-		if rp.Role == "custom" {
-			b.WriteString(yamlQuote(rp.Key))
-		} else {
-			b.WriteString(safeClashRuleScalar(rp.Key))
-		}
+		b.Write(strconv.AppendQuote(b.AvailableBuffer(), rp.Key))
 		b.WriteString(":\n")
 		b.WriteString("    type: http\n")
-		writeRawLine(&b, "    behavior: ", safeClashRuleScalar(rp.Behavior))
+		writeTokenLine(&b, "    behavior: ", rp.Behavior)
 		if rp.Format != "" {
-			writeRawLine(&b, "    format: ", safeClashRuleScalar(rp.Format))
+			writeTokenLine(&b, "    format: ", rp.Format)
 		}
 		writeQuotedLine(&b, "    url: ", rpURL)
 		if hardened {
@@ -258,23 +276,41 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	if blockQUIC {
 		b.WriteString("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n")
 	}
-	for _, rp := range providers {
-		target := compiled.target(rp.Role, rp.CustomDest)
-		b.WriteString("  - RULE-SET,")
-		b.WriteString(safeClashRuleScalar(rp.Key))
-		b.WriteByte(',')
-		b.WriteString(safeClashRuleScalar(target))
-		if rp.NoResolve {
-			b.WriteString(",no-resolve\n")
-		} else {
-			b.WriteByte('\n')
-		}
+	// --- YAML 以整条规则为一个标量，字段内的引号会成为目标名称的一部分 ---
+	for _, rule := range rules {
+		writeQuotedLine(&b, "  - ", rule)
 	}
-	b.WriteString("  - MATCH,")
-	b.WriteString(safeClashRuleScalar(primaryGroup))
-	b.WriteByte('\n')
 
 	return b.Bytes(), nil
+}
+
+// clashRoutingRules 在策略组段结束前，为包含规则分隔符的目标生成唯一的单成员组。
+// 引用同一目标的多条规则复用一个组，节点名、过滤条件和前置链路保持原样。
+func clashRoutingRules(b *bytes.Buffer, names displayNames, compiled compiledGroups, providers []clashRuleProviderSpec) []string {
+	aliases := make(map[string]string)
+	target := func(name string) string {
+		if !strings.ContainsAny(name, ",\r\n") {
+			return name
+		}
+		if alias, ok := aliases[name]; ok {
+			return alias
+		}
+		alias := names.claim("rule-target-" + strconv.Itoa(len(aliases)+1))
+		aliases[name] = alias
+		writeQuotedLine(b, "  - name: ", alias)
+		b.WriteString("    type: select\n    hidden: true\n    proxies:\n")
+		writeQuotedLine(b, "      - ", name)
+		return alias
+	}
+	rules := make([]string, 0, len(providers)+1)
+	for _, rp := range providers {
+		rule := "RULE-SET," + rp.Key + "," + target(compiled.target(rp.Role, rp.CustomDest))
+		if rp.NoResolve {
+			rule += ",no-resolve"
+		}
+		rules = append(rules, rule)
+	}
+	return append(rules, "MATCH,"+target(compiled.groups[0].Name))
 }
 
 // writeClashProxyYAML writes deterministic key-ordered Clash/Mihomo YAML for a single proxy endpoint.
@@ -287,7 +323,7 @@ func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 		pType = "socks5"
 	}
 	writeQuotedLine(b, "  - name: ", n.Name)
-	writeRawLine(b, "    type: ", pType)
+	writeTokenLine(b, "    type: ", pType)
 	writeQuotedLine(b, "    server: ", n.Server)
 	writeIntLine(b, "    port: ", n.Port)
 	if pType != "http" {
@@ -299,7 +335,7 @@ func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 
 	// Domain-based dual-stack priority: emit Mihomo native ip-version preference.
 	if ipVer := clashIPVersion(n.EntryIPMode); ipVer != "" && n.Server != n.ServerIPv4 && n.Server != n.ServerIPv6 {
-		writeRawLine(b, "    ip-version: ", ipVer)
+		writeTokenLine(b, "    ip-version: ", ipVer)
 	}
 
 	switch pType {
@@ -329,12 +365,6 @@ func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 		if n.Flow != "" {
 			writeQuotedLine(b, "    flow: ", n.Flow)
 		}
-		netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
-		clashNet := netType
-		if netType == "httpupgrade" {
-			clashNet = "ws"
-		}
-		writeRawLine(b, "    network: ", clashNet)
 		if n.TLS {
 			b.WriteString("    tls: true\n")
 		}
@@ -355,7 +385,7 @@ func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 		} else if n.TLS && n.SkipCertVerify {
 			b.WriteString("    skip-cert-verify: true\n")
 		}
-		writeClashTransportOpts(b, netType, n)
+		writeClashTransportOpts(b, n, false)
 
 	case "trojan":
 		writeQuotedLine(b, "    password: ", n.Password)
@@ -365,15 +395,7 @@ func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 		if n.Fingerprint != "" {
 			writeQuotedLine(b, "    client-fingerprint: ", n.Fingerprint)
 		}
-		netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
-		if netType != "tcp" {
-			clashNet := netType
-			if netType == "httpupgrade" {
-				clashNet = "ws"
-			}
-			writeRawLine(b, "    network: ", clashNet)
-			writeClashTransportOpts(b, netType, n)
-		}
+		writeClashTransportOpts(b, n, true)
 		if n.RealityPubKey != "" {
 			b.WriteString("    reality-opts:\n")
 			writeQuotedLine(b, "      public-key: ", n.RealityPubKey)
@@ -389,12 +411,6 @@ func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 		writeQuotedLine(b, "    uuid: ", n.UUID)
 		writeIntLine(b, "    alterId: ", n.AlterID)
 		writeQuotedLine(b, "    cipher: ", firstNonEmpty(n.Security, "auto"))
-		netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
-		clashNet := netType
-		if netType == "httpupgrade" {
-			clashNet = "ws"
-		}
-		writeRawLine(b, "    network: ", clashNet)
 		if n.TLS {
 			b.WriteString("    tls: true\n")
 			if n.SNI != "" {
@@ -407,7 +423,7 @@ func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 				b.WriteString("    skip-cert-verify: true\n")
 			}
 		}
-		writeClashTransportOpts(b, netType, n)
+		writeClashTransportOpts(b, n, false)
 
 	case "hysteria2":
 		writeQuotedLine(b, "    password: ", n.Password)
@@ -454,7 +470,17 @@ func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 	}
 }
 
-func writeClashTransportOpts(b *bytes.Buffer, netType string, n ProxyNodeIR) {
+// --- 三种协议共用传输层输出，Trojan 默认省略 TCP ---
+func writeClashTransportOpts(b *bytes.Buffer, n ProxyNodeIR, omitTCP bool) {
+	netType := strings.ToLower(firstNonEmpty(n.Network, "tcp"))
+	if omitTCP && netType == "tcp" {
+		return
+	}
+	value := netType
+	if value == "httpupgrade" {
+		value = "ws"
+	}
+	writeTokenLine(b, "    network: ", value)
 	switch netType {
 	case "ws", "httpupgrade":
 		if n.Path != "" || n.Host != "" || netType == "httpupgrade" {
@@ -500,8 +526,4 @@ func clashIPVersion(mode protocol.IPStackMode) string {
 	default:
 		return ""
 	}
-}
-
-func yamlQuote(s string) string {
-	return strconv.Quote(s)
 }
