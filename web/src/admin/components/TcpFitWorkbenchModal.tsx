@@ -392,7 +392,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
           } else if (next.status === 'error') {
             notify('任务执行失败: ' + (next.error || '未知错误'), 'err')
           } else if (next.status === 'canceled') {
-            notify('已安全取消任务并恢复原队列状态')
+            notify(next.stage || '任务已取消')
           }
           refreshStatus(false)
           onUpdated?.()
@@ -586,7 +586,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
     try {
       const st: TaskState = await sendNodeCmd('tcpfit_task_cancel', {})
       setTask(st)
-      notify('已发送取消指令，正在恢复原队列配置...')
+      notify(st.stage || '已发送取消请求')
     } catch (err: any) {
       notify('取消失败: ' + err.message, 'err')
     } finally {
@@ -1320,7 +1320,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
                       <span>即使初始重传极低也强制执行全档位拐点扫描</span>
                     </label>
                     <span className="text-[11px] m-muted">
-                      若触发拐点扫描预计消耗 ~{preview.estTrafficGB} GB 流量；随时可取消并自动恢复队列
+                      若触发拐点扫描预计消耗 ~{preview.estTrafficGB} GB 流量。取消会清理临时队列，已应用的设置会保留。
                     </span>
                   </div>
 
@@ -1356,7 +1356,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-4 py-2.5 rounded-xl m-rose-pill text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Square className="w-3.5 h-3.5" />
-                        安全取消并立即恢复原队列
+                        取消调优任务
                       </button>
                     )}
                   </div>
@@ -1535,7 +1535,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
                           onClick={handleCancelTask}
                           className="px-4 py-2 rounded-xl m-rose-pill text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                         >
-                          <Square className="w-3.5 h-3.5" /> 取消并恢复队列
+                          <Square className="w-3.5 h-3.5" /> 取消任务
                         </button>
                       )}
                     </div>

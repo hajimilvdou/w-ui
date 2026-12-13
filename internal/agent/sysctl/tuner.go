@@ -55,6 +55,7 @@ type Tuner struct {
 	taskMu       sync.Mutex
 	activeTask   *TaskState
 	activeCancel context.CancelFunc
+	taskDone     chan struct{}
 	sink         nativeSink
 }
 
@@ -178,12 +179,30 @@ func (t *Tuner) Apply() (string, error) {
 	return out, err
 }
 
+// --- 启动任务和手动变更都先拿 opMu，再查 taskMu。任务收尾前不允许保存临时队列 ---
+func (t *Tuner) lockManual() error {
+	t.opMu.Lock()
+	t.taskMu.Lock()
+	busy := t.activeCancel != nil && t.activeTask.Mode != "verify"
+	t.taskMu.Unlock()
+	if busy {
+		t.opMu.Unlock()
+		return errors.New("TCPFit 正在调整或恢复队列，请在任务结束后重试")
+	}
+	return nil
+}
+
 // Tune backs up factory state (0000), derives 31 hardware- and BDP-matched kernel parameters,
 // probes per-key kernel support, atomically writes the drop-in, applies sysctl + live FQ + initcwnd=32, and optionally saves an archive.
 func (t *Tuner) Tune(opts TuneOptions) (DerivedPlan, string, error) {
-	t.opMu.Lock()
+	if err := t.lockManual(); err != nil {
+		return DerivedPlan{}, "", err
+	}
 	defer t.opMu.Unlock()
+	return t.tuneLocked(opts)
+}
 
+func (t *Tuner) tuneLocked(opts TuneOptions) (DerivedPlan, string, error) {
 	if err := os.MkdirAll(t.backupDir, 0o750); err != nil {
 		return DerivedPlan{}, "", fmt.Errorf("create backup dir: %w", err)
 	}
@@ -331,7 +350,9 @@ func (t *Tuner) Tune(opts TuneOptions) (DerivedPlan, string, error) {
 
 // Shape configures persistent HTB + FQ egress shaping at rateMbit on the default NIC.
 func (t *Tuner) Shape(rateMbit int) (string, error) {
-	t.opMu.Lock()
+	if err := t.lockManual(); err != nil {
+		return "", err
+	}
 	defer t.opMu.Unlock()
 	if err := t.ensureFactoryArchive(); err != nil {
 		return "", err
@@ -351,7 +372,9 @@ func (t *Tuner) shapeLocked(rateMbit int) (string, error) {
 
 // ShapeOff removes HTB egress shaping and restores clean multi-queue-aware pure FQ pacing.
 func (t *Tuner) ShapeOff() (string, error) {
-	t.opMu.Lock()
+	if err := t.lockManual(); err != nil {
+		return "", err
+	}
 	defer t.opMu.Unlock()
 	if err := t.ensureFactoryArchive(); err != nil {
 		return "", err

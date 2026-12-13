@@ -165,6 +165,7 @@ func (r *Runner) Run(parent context.Context) error {
 
 	runErr := r.run(ctx)
 	cancel(nil)
+	r.tuner.CancelTask()
 	shutdownErr := finishBilling(func() error {
 		err := r.engine.Stop()
 		r.brutalMgr.Stop()
@@ -174,6 +175,8 @@ func (r *Runner) Run(parent context.Context) error {
 	})
 	// --- 重连时只取消命令，停机时先保存计费，再等待不可中断的操作退出 ---
 	r.commandWorkers.Wait()
+	r.tuner.StopTasks()
+	r.tuner.StopSink()
 	if shutdownErr != nil {
 		return fmt.Errorf("节点停机收尾失败: %w", errors.Join(runErr, shutdownErr))
 	}
@@ -833,11 +836,12 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		if err != nil {
 			res.Error = err.Error()
 		}
+		status := r.tuner.Detect()
 		b, _ := json.Marshal(map[string]any{
 			"message":  msg,
 			"saved":    saved,
-			"archives": r.tuner.ListArchives(),
-			"status":   r.tuner.Detect(),
+			"archives": status.Archives,
+			"status":   status,
 		})
 		res.Output = b
 	case "tcpfit_peers":
@@ -870,7 +874,7 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 			res.Error = "invalid task request: " + err.Error()
 			return res
 		}
-		st, err := r.tuner.StartTask(req)
+		st, err := r.tuner.StartTaskContext(ctx, req)
 		res.OK = err == nil
 		if err != nil {
 			res.Error = err.Error()

@@ -592,12 +592,26 @@ func hasBin(name string) bool {
 	return err == nil
 }
 
-// StartTask launches an async TCPFit job (probe | sweep | verify | auto) serialized per node.
+// StartTask 登记任务后再启动后台工作，队列清理结束前不允许新任务接管。
 func (t *Tuner) StartTask(req TaskRequest) (*TaskState, error) {
+	return t.StartTaskContext(context.Background(), req)
+}
+
+// StartTaskContext 仅用请求上下文限制登记阶段，成功返回后由节点管理任务。
+func (t *Tuner) StartTaskContext(ctx context.Context, req TaskRequest) (*TaskState, error) {
+	return t.startTask(ctx, req, t.runTaskWorker)
+}
+
+func (t *Tuner) startTask(request context.Context, req TaskRequest, run func(context.Context, TaskRequest) error) (*TaskState, error) {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
 	t.taskMu.Lock()
 	defer t.taskMu.Unlock()
 
-	if t.activeTask != nil && t.activeTask.Status == "running" {
+	if err := request.Err(); err != nil {
+		return nil, err
+	}
+	if t.activeCancel != nil {
 		return nil, errors.New("当前节点已有正在执行的 TCPFit 测速/调优任务，请等待完成或先取消")
 	}
 
@@ -605,6 +619,7 @@ func (t *Tuner) StartTask(req TaskRequest) (*TaskState, error) {
 	if mode != "probe" && mode != "sweep" && mode != "verify" && mode != "auto" {
 		return nil, fmt.Errorf("不支持的任务模式: %s", req.Mode)
 	}
+	req.Mode = mode
 	if req.PeerKind == "" {
 		if req.PeerToken != "" {
 			req.PeerKind = "wui_node"
@@ -653,10 +668,49 @@ func (t *Tuner) StartTask(req TaskRequest) (*TaskState, error) {
 	}
 	t.activeTask = st
 	t.activeCancel = cancel
+	t.taskDone = make(chan struct{})
 
 	cp := cloneTaskState(st)
-	go t.runTaskWorker(ctx, req)
+	go func() {
+		err := run(ctx, req)
+		t.finishTask(ctx, err)
+	}()
 	return cp, nil
+}
+
+// --- 工作函数返回时临时队列已完成清理，状态与任务所有权一起交接 ---
+func (t *Tuner) finishTask(ctx context.Context, err error) {
+	t.taskMu.Lock()
+	defer t.taskMu.Unlock()
+	st := t.activeTask
+	switch {
+	case errors.Is(err, errQueueRestore):
+		st.Status, st.Stage, st.Error = "error", "恢复队列失败", err.Error()
+	case ctx.Err() != nil || errors.Is(err, context.Canceled):
+		st.Status, st.Stage = "canceled", "任务已取消，已应用的调优设置会保留"
+	case err != nil:
+		st.Status, st.Stage, st.Error = "error", "执行失败", err.Error()
+	default:
+		st.Status, st.ProgressPct = "done", 100
+	}
+	st.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+	t.activeCancel()
+	t.activeCancel = nil
+	close(t.taskDone)
+	t.taskDone = nil
+}
+
+// StopTasks 在节点停机时取消未完成的任务，并等待临时队列清理完毕。
+func (t *Tuner) StopTasks() {
+	t.taskMu.Lock()
+	done := t.taskDone
+	if t.activeCancel != nil {
+		t.activeCancel()
+	}
+	t.taskMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // GetTaskStatus returns a race-free snapshot of the current or most recent TCPFit task.
@@ -669,15 +723,14 @@ func (t *Tuner) GetTaskStatus() *TaskState {
 	return cloneTaskState(t.activeTask)
 }
 
-// CancelTask cancels a running TCPFit task; its worker's defer restores any temporary qdisc immediately.
+// CancelTask 只发出取消请求，最终结果在临时队列清理后发布。
 func (t *Tuner) CancelTask() *TaskState {
 	t.taskMu.Lock()
 	if t.activeCancel != nil {
 		t.activeCancel()
 	}
 	if t.activeTask != nil && t.activeTask.Status == "running" {
-		t.activeTask.Stage = "正在取消并恢复队列状态..."
-		t.activeTask.Logs = append(t.activeTask.Logs, fmt.Sprintf("[%s] 收到取消请求，正在安全中止并还原队列", time.Now().Format("15:04:05")))
+		t.activeTask.Stage = "正在取消任务并清理临时配置..."
 	}
 	cp := cloneTaskState(t.activeTask)
 	t.taskMu.Unlock()
@@ -730,6 +783,9 @@ func (t *Tuner) logTask(msg string) {
 }
 
 func (t *Tuner) runBenchStep(ctx context.Context, req TaskRequest, streams int, durSec int) (*BenchResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var res *BenchResult
 	var err error
 	if req.PeerKind == "wui_node" {
@@ -746,45 +802,19 @@ func (t *Tuner) runBenchStep(ctx context.Context, req TaskRequest, streams int, 
 	return res, err
 }
 
-func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) {
-	savedQdisc := t.saveQdiscState()
-	committedQdisc := false
-	defer func() {
-		if !committedQdisc && (req.Mode == "probe" || req.Mode == "sweep" || req.Mode == "auto") && !t.dryRunSystem {
-			t.restoreQdiscState(savedQdisc)
-		}
-		t.taskMu.Lock()
-		if t.activeTask != nil && t.activeTask.Status == "running" {
-			if ctx.Err() != nil {
-				t.activeTask.Status = "canceled"
-				t.activeTask.Stage = "已安全取消（队列已恢复）"
-			} else {
-				t.activeTask.Status = "done"
-				t.activeTask.ProgressPct = 100
-			}
-			t.activeTask.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-		}
-		t.activeCancel = nil
-		t.taskMu.Unlock()
-	}()
+var errQueueRestore = errors.New("临时队列恢复失败")
 
-	fail := func(err error) {
-		t.updateTask(func(st *TaskState) {
-			if errors.Is(err, context.Canceled) {
-				st.Status = "canceled"
-				st.Stage = "任务已取消"
-			} else {
-				st.Status = "error"
-				st.Stage = "执行失败"
-				st.Error = err.Error()
-			}
-			st.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-		})
-		t.logTask("中止: " + err.Error())
+func restoreTaskQueue(taskErr error, restore func() error) error {
+	if err := restore(); err != nil {
+		return errors.Join(taskErr, fmt.Errorf("%w: %w", errQueueRestore, err))
 	}
+	return taskErr
+}
 
-	iface := savedQdisc.Iface
-	_, rxQ, _ := detectNICDetails(iface)
+func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dur := req.DurationSec
 
 	// For public/custom iperf3 peers, ensure iperf3 is installed and auto-select fastest public peer if none specified.
@@ -796,8 +826,7 @@ func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) {
 			})
 			t.logTask("检测到节点未安装 iperf3，正在通过系统包管理器自动安装...")
 			if _, ierr := t.InstallIperf3(ctx); ierr != nil {
-				fail(fmt.Errorf("自动安装 iperf3 失败: %w（可改选集群内另一台 W-UI 节点免安装互测）", ierr))
-				return
+				return fmt.Errorf("自动安装 iperf3 失败: %w（可改选集群内另一台 W-UI 节点免安装互测）", ierr)
 			}
 			t.logTask("iperf3 安装完成")
 		}
@@ -816,8 +845,7 @@ func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) {
 				}
 			}
 			if picked == nil {
-				fail(errors.New("18 个公共 iperf3 节点当前均不可达，请稍后重试或指定自定义测速主机"))
-				return
+				return errors.New("18 个公共 iperf3 节点当前均不可达，请稍后重试或指定自定义测速主机")
 			}
 			req.PeerHost = picked.Host
 			req.PeerPort = picked.Port
@@ -829,6 +857,41 @@ func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) {
 		}
 	}
 
+	// --- 只有即将改变队列时才登记恢复操作。环境准备失败不会触碰原队列 ---
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var iface string
+	committed := false
+	if req.Mode != "verify" && !t.dryRunSystem {
+		saved, saveErr := t.saveQdiscState()
+		if saveErr != nil {
+			return saveErr
+		}
+		if req.Mode == "auto" || (req.Mode == "sweep" && req.ApplyResult) {
+			t.opMu.Lock()
+			err := t.ensureFactoryArchive()
+			t.opMu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+		iface = saved.Iface
+		if req.Mode != "probe" || saved.HadShaper {
+			_, rxQ, _ := detectNICDetails(iface)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			defer func() {
+				if !committed {
+					err = restoreTaskQueue(err, func() error { return t.restoreQdiscState(saved) })
+				}
+			}()
+			if err := setPureFQ(iface, rxQ); err != nil {
+				return err
+			}
+		}
+	}
 	switch req.Mode {
 	case "verify":
 		t.updateTask(func(st *TaskState) {
@@ -838,8 +901,7 @@ func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) {
 		t.logTask(fmt.Sprintf("开始单流验证 (%ds)...", dur))
 		r1, err := t.runBenchStep(ctx, req, 1, dur)
 		if err != nil {
-			fail(err)
-			return
+			return err
 		}
 		t.updateTask(func(st *TaskState) {
 			st.VerifySingle = r1
@@ -850,8 +912,7 @@ func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) {
 
 		r4, err := t.runBenchStep(ctx, req, 4, dur)
 		if err != nil {
-			fail(err)
-			return
+			return err
 		}
 		t.logTask(fmt.Sprintf("四流完成: %.1f Mbps · 重传 %d · 丢包率 %.3f%% (%s)", r4.GoodputMbps, r4.Retrans, r4.LossPct, r4.Verdict))
 		summary := fmt.Sprintf("单流 %.1f Mbps (丢包 %.3f%%) · 四流 %.1f Mbps (丢包 %.3f%%) · 结论：%s",
@@ -864,18 +925,13 @@ func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) {
 		})
 
 	case "probe":
-		if !t.dryRunSystem && savedQdisc.HadShaper {
-			t.logTask("临时切至纯 FQ 队列以探测无整形原始口子上限...")
-			_ = setPureFQ(iface, rxQ)
-		}
 		t.updateTask(func(st *TaskState) {
 			st.Stage = "无整形 4 流带宽探测"
 			st.ProgressPct = 25
 		})
 		r4, err := t.runBenchStep(ctx, req, 4, dur)
 		if err != nil {
-			fail(err)
-			return
+			return err
 		}
 		t.logTask(fmt.Sprintf("无整形 4 流实测: %.1f Mbps · RTT %.1f ms · 重传 %d · 丢包 %.3f%%", r4.GoodputMbps, r4.RTTMs, r4.Retrans, r4.LossPct))
 		t.updateTask(func(st *TaskState) {
@@ -913,29 +969,38 @@ func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) {
 		})
 
 	case "sweep", "auto":
-		committed, err := t.runSweepOrAuto(ctx, req, savedQdisc, iface, rxQ, dur)
-		committedQdisc = committed
-		if err != nil {
-			fail(err)
-			return
-		}
+		committed, err = t.runSweepOrAuto(ctx, req, iface, dur)
+		return err
 	}
+	return nil
 }
 
-func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, savedQdisc QdiscSnapshot, iface string, rxQ int, dur int) (bool, error) {
-	// --- 首次自动调优必须在切换临时队列之前留存出厂基线 ---
-	if req.ApplyResult || req.Mode == "auto" {
-		t.opMu.Lock()
-		err := t.ensureFactoryArchive()
-		t.opMu.Unlock()
-		if err != nil {
-			return false, err
-		}
+// --- 任务内部的持久化操作沿用配置锁，获得锁后再确认取消状态 ---
+func (t *Tuner) tuneForTask(ctx context.Context, opts TuneOptions) (DerivedPlan, error) {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return DerivedPlan{}, err
 	}
-	// Step 1: Unshaped baseline probe
-	if !t.dryRunSystem {
-		_ = setPureFQ(iface, rxQ)
+	plan, _, err := t.tuneLocked(opts)
+	return plan, err
+}
+
+func (t *Tuner) shapeForTask(ctx context.Context, rate int) error {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if rate > 0 {
+		_, err := t.shapeLocked(rate)
+		return err
+	}
+	_, err := t.shapeOffLocked()
+	return err
+}
+
+func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, iface string, dur int) (bool, error) {
 	t.updateTask(func(st *TaskState) {
 		st.Stage = "阶段 1/4 · 无整形原始带宽与重传基线探测"
 		st.ProgressPct = 12
@@ -978,7 +1043,7 @@ func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, savedQdisc 
 			st.ProgressPct = 30
 		})
 		enableIC := true
-		plan, _, tuneErr := t.Tune(TuneOptions{
+		plan, tuneErr := t.tuneForTask(ctx, TuneOptions{
 			Role:           req.Role,
 			BWMbps:         bwMeasured,
 			RTTMs:          rttMeasured,
@@ -1134,7 +1199,9 @@ func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, savedQdisc 
 					return false, ctx.Err()
 				}
 				if !t.dryRunSystem {
-					_ = applyHTBShaper(iface, rate)
+					if err := applyHTBShaper(iface, rate); err != nil {
+						return false, err
+					}
 				}
 				r, err := t.runBenchStep(ctx, req, 4, dur)
 				if err != nil {
@@ -1182,13 +1249,13 @@ func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, savedQdisc 
 		t.logTask(fmt.Sprintf("无整形基线丢包仅 %.3f%%（极干净），跳过耗时拐点扫描以节省流量，保持纯 FQ 发挥满口子性能", unshaped.LossPct))
 	}
 
-	// Step 4: Apply shaping if requested & policer found, OR restore original qdisc cleanly in dry-run sweep mode.
+	// --- 无需持久化的队列统一由工作函数退出时恢复 ---
 	appliedShape := 0
 	shouldApply := req.ApplyResult || req.Mode == "auto"
 	if shouldApply {
 		if policerDetected && recommendedShape > 0 {
 			if !t.dryRunSystem {
-				if _, err := t.Shape(recommendedShape); err != nil {
+				if err := t.shapeForTask(ctx, recommendedShape); err != nil {
 					return false, err
 				}
 			}
@@ -1196,15 +1263,12 @@ func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, savedQdisc 
 			committedQdisc = true
 			t.logTask(fmt.Sprintf("已持久化应用 HTB + FQ 出向整形: %d Mbit", appliedShape))
 		} else if !t.dryRunSystem {
-			if _, err := t.ShapeOff(); err != nil {
+			if err := t.shapeForTask(ctx, 0); err != nil {
 				return false, err
 			}
 			committedQdisc = true
 			t.logTask("已确认纯 FQ 无整形模式并移除多余限速规则")
 		}
-	} else if !t.dryRunSystem {
-		t.restoreQdiscState(savedQdisc)
-		t.logTask("扫描结束（仅探测模式），已立即恢复扫描前的原始队列配置")
 	}
 
 	var v1, v4 *BenchResult
@@ -1234,7 +1298,9 @@ func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, savedQdisc 
 		if appliedShape > 0 {
 			label = fmt.Sprintf("auto-shape-%dM", appliedShape)
 		}
-		arch, err := t.SaveArchive(label, NormalizeRole(req.Role), bwMeasured, rttMeasured)
+		t.opMu.Lock()
+		arch, err := t.saveArchiveLocked(label, NormalizeRole(req.Role), bwMeasured, rttMeasured)
+		t.opMu.Unlock()
 		if err != nil {
 			return committedQdisc, fmt.Errorf("调优已应用，自动保存存档失败: %w", err)
 		}

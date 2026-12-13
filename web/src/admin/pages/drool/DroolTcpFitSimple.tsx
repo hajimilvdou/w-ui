@@ -156,7 +156,7 @@ export const DroolTcpFitSimple: React.FC<{
           } else if (next.status === 'error') {
             notify('全面调优未完成：' + (next.error || '请稍后重试'), 'err')
           } else if (next.status === 'canceled') {
-            notify('已安全取消并恢复原网络状态')
+            notify(next.stage || '任务已取消')
           }
           refresh(selectedNode.id)
           onUpdated()
@@ -220,7 +220,7 @@ export const DroolTcpFitSimple: React.FC<{
     try {
       const st: SimpleTask = await sendCmd(selectedNode.id, 'tcpfit_task_cancel', {})
       setTask(st)
-      notify('正在安全取消并还原队列...')
+      notify(st.stage || '已发送取消请求')
     } catch (err: any) {
       notify('取消失败：' + err.message, 'err')
     } finally {
@@ -355,7 +355,7 @@ export const DroolTcpFitSimple: React.FC<{
               className="w-full py-2.5 rounded-xl m-rose-pill text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Square className="w-3.5 h-3.5" />
-              取消调优并恢复原状
+              取消调优，保留已应用的设置
             </button>
           )}
         </div>

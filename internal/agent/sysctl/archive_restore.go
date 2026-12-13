@@ -177,7 +177,9 @@ func (t *Tuner) RestoreArchive(id string) (string, error) {
 	if id == factoryArchiveID {
 		return t.RollbackWithOptions(false)
 	}
-	t.opMu.Lock()
+	if err := t.lockManual(); err != nil {
+		return "", err
+	}
 	defer t.opMu.Unlock()
 	entry, err := t.readArchive(id)
 	if err != nil {
@@ -192,7 +194,9 @@ func (t *Tuner) RestoreArchive(id string) (string, error) {
 
 // RollbackWithOptions 仅撤销面板管理的配置，保留管理员对系统主文件的后续修改。
 func (t *Tuner) RollbackWithOptions(purgeSwap bool) (string, error) {
-	t.opMu.Lock()
+	if err := t.lockManual(); err != nil {
+		return "", err
+	}
 	defer t.opMu.Unlock()
 	entry, err := t.factoryBaseline()
 	if errors.Is(err, os.ErrNotExist) {

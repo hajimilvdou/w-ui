@@ -208,7 +208,9 @@ func archiveName(name string) string {
 
 // SaveArchive 在同一把锁内读取配置、分配编号并发布存档。
 func (t *Tuner) SaveArchive(name, role string, bwMbps, rttMs int) (*ArchiveSummary, error) {
-	t.opMu.Lock()
+	if err := t.lockManual(); err != nil {
+		return nil, err
+	}
 	defer t.opMu.Unlock()
 	if err := t.ensureFactoryArchive(); err != nil {
 		return nil, err

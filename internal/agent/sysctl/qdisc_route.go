@@ -25,33 +25,33 @@ const (
 
 // MachineProfile contains real-time hardware, kernel, NIC, qdisc, route, and health telemetry for TCPFit.
 type MachineProfile struct {
-	Iface           string   `json:"iface"`
-	Driver          string   `json:"driver"`
-	RxQueues        int      `json:"rx_queues"`
-	LinkMbps        int      `json:"link_mbps"`
-	Kernel          string   `json:"kernel"`
-	Virt            string   `json:"virt"`
-	Cores           int      `json:"cores"`
-	RAMMB           int64    `json:"ram_mb"`
-	SwapTotalMB     int64    `json:"swap_total_mb"`
-	SwapUsedMB      int64    `json:"swap_used_mb"`
-	SwapOwnedByWUI  bool     `json:"swap_owned_by_wui"`
-	CCAvailable     []string `json:"cc_available"`
-	BBRAvailable    bool     `json:"bbr_available"`
-	ActiveQdisc     string   `json:"active_qdisc"`
-	ShaperRateMbit  int      `json:"shaper_rate_mbit"`
-	InitCWND        int      `json:"initcwnd"`
-	InitRWND        int      `json:"initrwnd"`
-	BootRetransPct  float64  `json:"boot_retrans_pct"`
-	OutSegs         int64    `json:"out_segs"`
-	RetransSegs     int64    `json:"retrans_segs"`
-	HasTC           bool     `json:"has_tc"`
-	HasIP           bool     `json:"has_ip"`
-	HasIperf3       bool     `json:"has_iperf3"`
-	IsRoot          bool     `json:"is_root"`
-	LowRAMWarning   bool     `json:"low_ram_warning"`
-	QdiscPersisted  bool     `json:"qdisc_persisted"`
-	RoutePersisted  bool     `json:"route_persisted"`
+	Iface          string   `json:"iface"`
+	Driver         string   `json:"driver"`
+	RxQueues       int      `json:"rx_queues"`
+	LinkMbps       int      `json:"link_mbps"`
+	Kernel         string   `json:"kernel"`
+	Virt           string   `json:"virt"`
+	Cores          int      `json:"cores"`
+	RAMMB          int64    `json:"ram_mb"`
+	SwapTotalMB    int64    `json:"swap_total_mb"`
+	SwapUsedMB     int64    `json:"swap_used_mb"`
+	SwapOwnedByWUI bool     `json:"swap_owned_by_wui"`
+	CCAvailable    []string `json:"cc_available"`
+	BBRAvailable   bool     `json:"bbr_available"`
+	ActiveQdisc    string   `json:"active_qdisc"`
+	ShaperRateMbit int      `json:"shaper_rate_mbit"`
+	InitCWND       int      `json:"initcwnd"`
+	InitRWND       int      `json:"initrwnd"`
+	BootRetransPct float64  `json:"boot_retrans_pct"`
+	OutSegs        int64    `json:"out_segs"`
+	RetransSegs    int64    `json:"retrans_segs"`
+	HasTC          bool     `json:"has_tc"`
+	HasIP          bool     `json:"has_ip"`
+	HasIperf3      bool     `json:"has_iperf3"`
+	IsRoot         bool     `json:"is_root"`
+	LowRAMWarning  bool     `json:"low_ram_warning"`
+	QdiscPersisted bool     `json:"qdisc_persisted"`
+	RoutePersisted bool     `json:"route_persisted"`
 }
 
 // QdiscSnapshot stores the pre-test qdisc state so probe/sweep/cancel always restores cleanly.
@@ -483,30 +483,32 @@ func removeQdiscSystemdUnit() {
 	_ = os.Remove("/etc/local.d/w-ui-tcpfit-qdisc.start")
 }
 
-func (t *Tuner) saveQdiscState() QdiscSnapshot {
+func (t *Tuner) saveQdiscState() (QdiscSnapshot, error) {
 	iface := detectDefaultIface()
-	_, rate, isMQ := detectActiveQdiscAndShaper(iface)
+	kind, rate, isMQ := detectActiveQdiscAndShaper(iface)
+	if iface == "" || kind == "unknown" || kind == "no-tc" || (strings.HasPrefix(kind, "htb") && (rate == 0 || rate > 40000)) {
+		return QdiscSnapshot{}, fmt.Errorf("无法确认当前队列配置，已跳过临时队列调整")
+	}
 	return QdiscSnapshot{
 		Iface:      iface,
 		HadShaper:  rate > 0,
 		ShaperRate: rate,
 		WasMQ:      isMQ,
-	}
+	}, nil
 }
 
-func (t *Tuner) restoreQdiscState(snap QdiscSnapshot) {
+func (t *Tuner) restoreQdiscState(snap QdiscSnapshot) error {
 	if snap.Iface == "" {
-		return
+		return fmt.Errorf("无法确认待恢复的网卡")
 	}
 	if snap.HadShaper && snap.ShaperRate > 0 {
-		_ = applyHTBShaper(snap.Iface, snap.ShaperRate)
-		return
+		return applyHTBShaper(snap.Iface, snap.ShaperRate)
 	}
 	_, rxQ, _ := detectNICDetails(snap.Iface)
 	if !snap.WasMQ {
 		rxQ = 1
 	}
-	_ = setPureFQ(snap.Iface, rxQ)
+	return setPureFQ(snap.Iface, rxQ)
 }
 
 // buildCleanDefaultRouteTokens strips initcwnd/initrwnd pairs from the primary default route line.
