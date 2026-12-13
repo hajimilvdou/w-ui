@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -154,20 +153,26 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		const defaultUpdateRepo = "hajimilvdou/w-ui"
 		ctx := r.Context()
 		var req struct {
-			Repo        string `json:"repo"`
-			ManifestURL string `json:"manifest_url"`
+			Repo        string  `json:"repo"`
+			ManifestURL *string `json:"manifest_url"`
 		}
-		_ = readJSON(r, &req)
+		if r.ContentLength != 0 && readReleaseJSON(r.Body, &req) != nil {
+			writeErr(w, http.StatusBadRequest, "检查更新请求格式错误")
+			return
+		}
 		repo := strings.TrimSpace(req.Repo)
 		if repo == "" {
 			repo = strings.TrimSpace(st.GetSetting(ctx, store.SettingUpdateRepo, defaultUpdateRepo))
+			if repo == "" {
+				repo = defaultUpdateRepo
+			}
 		}
-		manifestURL := strings.TrimSpace(req.ManifestURL)
-		if manifestURL == "" {
+		// --- 省略时使用保存的清单，显式清空时按当前表单切回 GitHub ---
+		var manifestURL string
+		if req.ManifestURL == nil {
 			manifestURL = strings.TrimSpace(st.GetSetting(ctx, store.SettingUpdateManifestURL, ""))
-		}
-		if repo == "" && manifestURL == "" {
-			repo = defaultUpdateRepo
+		} else {
+			manifestURL = strings.TrimSpace(*req.ManifestURL)
 		}
 		if manifestURL == "" && !validGitHubRepoRe.MatchString(strings.Trim(repo, "/")) {
 			writeErr(w, http.StatusBadRequest, "GitHub 仓库格式无效，应为 owner/repo")
@@ -180,6 +185,15 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err.Error())
 			return
+		}
+		if len(out.AgentAssets) > 0 {
+			var nodes []updateNode
+			if err := st.ReadDB().WithContext(ctx).Model(&store.Node{}).Select("id", "arch").
+				Where("is_standalone = ?", false).Order("id asc").Find(&nodes).Error; err != nil {
+				writeErr(w, http.StatusInternalServerError, "读取节点版本信息失败")
+				return
+			}
+			out.selectAgents(nodes, h.LiveAgentVersions())
 		}
 		writeJSON(w, http.StatusOK, out)
 	})
@@ -376,10 +390,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			req.SHA256 = sum
 		}
 
-		var liveArch map[uint]string
-		if len(req.AgentAssets) != 0 {
-			liveArch = h.LiveArchitectures()
-		}
+		live := h.LiveAgentVersions()
 		results := make([]map[string]any, 0, len(nodes))
 		for _, n := range nodes {
 			if ctx.Err() != nil {
@@ -391,7 +402,12 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				result["error"] = "节点离线"
 				continue
 			}
-			asset, err := req.AssetFor(liveArch[n.ID], n.Arch)
+			state := live[n.ID]
+			if req.TargetVersion != "" && version.ReleaseStatus(state.Version, req.TargetVersion) != "newer" {
+				result["error"] = "当前节点版本已变化或无法比较，请重新检查更新"
+				continue
+			}
+			asset, err := req.AssetFor(state.Arch, n.Arch)
 			if err != nil {
 				result["error"] = err.Error()
 				continue
@@ -485,204 +501,4 @@ func installMasterCandidate(w http.ResponseWriter, ctx context.Context, execPath
 		return "", false
 	}
 	return version, true
-}
-
-func matchesReleaseBinaryAsset(name, prefix string) bool {
-	low := strings.ToLower(strings.TrimSpace(name))
-	if !strings.Contains(low, prefix) {
-		return false
-	}
-	for _, badExt := range []string{".sha256", ".sha512", ".md5", ".sig", ".asc", ".txt", ".tar.gz", ".tgz", ".zip", ".deb", ".rpm", ".exe"} {
-		if strings.HasSuffix(low, badExt) {
-			return false
-		}
-	}
-	for _, otherOS := range []string{"darwin", "windows", "freebsd", "macos"} {
-		if otherOS != runtime.GOOS && strings.Contains(low, otherOS) {
-			return false
-		}
-	}
-	if strings.Contains(low, runtime.GOARCH) {
-		return true
-	}
-	if runtime.GOARCH == "amd64" && !strings.Contains(low, "arm64") && !strings.Contains(low, "arm") && !strings.Contains(low, "386") {
-		return true
-	}
-	return false
-}
-
-func checkRemoteRelease(ctx context.Context, repo, manifestURL string) (map[string]any, error) {
-	archKey := runtime.GOOS + "-" + runtime.GOARCH
-	client := &http.Client{Timeout: 12 * time.Second}
-
-	if manifestURL != "" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", "w-ui-updater/"+version.Version)
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("请求更新清单失败: %w", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("更新清单返回 HTTP %d", resp.StatusCode)
-		}
-		var doc struct {
-			Version     string                          `json:"version"`
-			Changelog   string                          `json:"changelog"`
-			PublishedAt string                          `json:"published_at"`
-			Assets      map[string]protocol.UpdateAsset `json:"assets"`
-		}
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&doc); err != nil {
-			return nil, fmt.Errorf("解析更新清单 JSON 失败: %w", err)
-		}
-		masterAsset := doc.Assets[archKey]
-		if masterAsset.URL == "" {
-			masterAsset = doc.Assets["master-"+archKey]
-		}
-		agentAsset := doc.Assets["agent-"+archKey]
-		agentAssets := make(map[string]map[string]string, 2)
-		for _, arch := range []string{"amd64", "arm64"} {
-			asset := doc.Assets["agent-linux-"+arch]
-			if strings.TrimSpace(asset.URL) != "" {
-				agentAssets[arch] = map[string]string{"url": asset.URL, "sha256": asset.SHA256}
-			}
-		}
-		return map[string]any{
-			"current_version":    version.Version,
-			"latest_version":     doc.Version,
-			"has_update":         doc.Version != "" && doc.Version != version.Version,
-			"changelog":          doc.Changelog,
-			"published_at":       doc.PublishedAt,
-			"arch":               archKey,
-			"download_url":       masterAsset.URL,
-			"sha256":             masterAsset.SHA256,
-			"agent_download_url": agentAsset.URL,
-			"agent_sha256":       agentAsset.SHA256,
-			"agent_assets":       agentAssets,
-			"source":             "manifest",
-		}, nil
-	}
-
-	// GitHub Releases API mode
-	cleanRepo := strings.Trim(repo, "/")
-	if !validGitHubRepoRe.MatchString(cleanRepo) {
-		return nil, fmt.Errorf("GitHub 仓库格式无效: %q", repo)
-	}
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", cleanRepo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "w-ui-updater/"+version.Version)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("请求 GitHub Releases 失败: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API 返回 HTTP %d（请确认仓库名正确或改用自定义镜像清单 URL）", resp.StatusCode)
-	}
-	var gh struct {
-		TagName     string `json:"tag_name"`
-		Body        string `json:"body"`
-		PublishedAt string `json:"published_at"`
-		HTMLURL     string `json:"html_url"`
-		Assets      []struct {
-			Name               string `json:"name"`
-			BrowserDownloadURL string `json:"browser_download_url"`
-		} `json:"assets"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&gh); err != nil {
-		return nil, fmt.Errorf("解析 GitHub Release 失败: %w", err)
-	}
-	var masterURL, masterName, agentURL, agentName, sumsURL string
-	agentArchURL := make(map[string]string)
-	agentArchName := make(map[string]string)
-	for _, a := range gh.Assets {
-		low := strings.ToLower(strings.TrimSpace(a.Name))
-		if low == "sha256sums" || low == "sha256sums.txt" {
-			sumsURL = a.BrowserDownloadURL
-		}
-		if matchesReleaseBinaryAsset(a.Name, "w-ui-master") {
-			masterURL = a.BrowserDownloadURL
-			masterName = a.Name
-		}
-		if matchesReleaseBinaryAsset(a.Name, "w-ui-agent") {
-			agentURL = a.BrowserDownloadURL
-			agentName = a.Name
-		}
-		if strings.HasPrefix(low, "w-ui-agent-linux-") && !strings.Contains(low, ".") {
-			archPart := strings.TrimPrefix(low, "w-ui-agent-linux-")
-			if archPart == "amd64" || archPart == "arm64" {
-				agentArchURL[archPart] = a.BrowserDownloadURL
-				agentArchName[archPart] = a.Name
-			}
-		}
-	}
-
-	sumsMap := map[string]string{}
-	if sumsURL != "" {
-		sumCtx, cancelSum := context.WithTimeout(ctx, 6*time.Second)
-		if sReq, sErr := http.NewRequestWithContext(sumCtx, http.MethodGet, sumsURL, nil); sErr == nil {
-			sReq.Header.Set("User-Agent", "w-ui-updater/"+version.Version)
-			if sResp, dErr := client.Do(sReq); dErr == nil {
-				if sResp.StatusCode == http.StatusOK {
-					if body, rErr := io.ReadAll(io.LimitReader(sResp.Body, 64<<10)); rErr == nil {
-						sumsMap = parseSHA256Sums(string(body))
-					}
-				}
-				_ = sResp.Body.Close()
-			}
-		}
-		cancelSum()
-	}
-
-	agentAssets := make(map[string]map[string]string, len(agentArchURL))
-	for archPart, u := range agentArchURL {
-		agentAssets[archPart] = map[string]string{
-			"url":    u,
-			"sha256": sumsMap[agentArchName[archPart]],
-		}
-	}
-
-	return map[string]any{
-		"current_version":    version.Version,
-		"latest_version":     gh.TagName,
-		"has_update":         gh.TagName != "" && gh.TagName != version.Version,
-		"changelog":          gh.Body,
-		"published_at":       gh.PublishedAt,
-		"release_url":        gh.HTMLURL,
-		"repo":               cleanRepo,
-		"arch":               archKey,
-		"download_url":       masterURL,
-		"sha256":             sumsMap[masterName],
-		"agent_download_url": agentURL,
-		"agent_sha256":       sumsMap[agentName],
-		"agent_assets":       agentAssets,
-		"source":             "github",
-	}, nil
-}
-
-func parseSHA256Sums(text string) map[string]string {
-	out := make(map[string]string)
-	for _, line := range strings.Split(text, "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) < 2 {
-			continue
-		}
-		hexSum := strings.ToLower(strings.TrimSpace(fields[0]))
-		if len(hexSum) != 64 {
-			continue
-		}
-		name := strings.TrimPrefix(strings.TrimSpace(fields[len(fields)-1]), "*")
-		name = filepath.Base(name)
-		if name != "" {
-			out[name] = hexSum
-		}
-	}
-	return out
 }

@@ -13,10 +13,11 @@ type UpdateAsset struct {
 
 // AgentUpdateRequest 只在省略 NodeIDs 时允许更新全部远端节点。
 type AgentUpdateRequest struct {
-	DownloadURL string                 `json:"download_url"`
-	SHA256      string                 `json:"sha256"`
-	NodeIDs     []uint                 `json:"node_ids,omitzero"`
-	AgentAssets map[string]UpdateAsset `json:"agent_assets,omitempty"`
+	DownloadURL   string                 `json:"download_url"`
+	SHA256        string                 `json:"sha256"`
+	NodeIDs       []uint                 `json:"node_ids,omitzero"`
+	TargetVersion string                 `json:"target_version,omitempty"`
+	AgentAssets   map[string]UpdateAsset `json:"agent_assets,omitempty"`
 }
 
 // ParseAgentUpdateRequest 拒绝拼错、重复或为 null 的字段，防止误触发全量更新。
@@ -24,7 +25,7 @@ func ParseAgentUpdateRequest(raw []byte) (AgentUpdateRequest, error) {
 	var req AgentUpdateRequest
 	if err := readCommandFields(raw, map[string]any{
 		"download_url": &req.DownloadURL, "sha256": &req.SHA256,
-		"node_ids": &req.NodeIDs, "agent_assets": &req.AgentAssets,
+		"node_ids": &req.NodeIDs, "agent_assets": &req.AgentAssets, "target_version": &req.TargetVersion,
 	}); err != nil {
 		return AgentUpdateRequest{}, err
 	}

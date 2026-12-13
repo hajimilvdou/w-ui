@@ -2,6 +2,14 @@
 
 管理员通过 `POST /api/system/update/agents` 提交更新。请把所有参数放入请求正文。
 
+## 检查更新
+
+`POST /api/system/update/check` 支持 `repo` 和 `manifest_url`。省略清单地址会沿用已保存的设置，显式传入空字符串会切换到 GitHub。GitHub 附件按构建脚本的完整文件名匹配，例如 `w-ui-master-linux-amd64` 和 `w-ui-agent-linux-arm64`。
+
+返回的 `version_status` 表示远端版本相对于主控的顺序。只有 `newer` 才启用主控一键升级。`same`、`older` 和 `unknown` 分别表示相同、较旧和无法比较。比较时忽略可选的 v 前缀和构建信息，预发布版低于同版本的正式版。
+
+管理面板按 `agent_update_ids` 选择版本较旧、架构匹配且有有效摘要的在线远端节点。推送时会同时提交这些编号和 `target_version`，主控会再次检查节点上报的版本。手动直链和上传文件仍可独立使用。
+
 ## 选择范围
 
 - 省略 `node_ids` 会选择全部远端节点。使用前请确认需要全量更新。

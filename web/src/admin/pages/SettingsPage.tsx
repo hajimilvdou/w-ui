@@ -37,6 +37,7 @@ import { useListOrder } from '../useListOrder'
 import { ProbeIntegrationsCard } from './ProbeIntegrationsCard'
 import { ProbeTrafficValuePanel } from './ProbeTrafficValuePanel'
 import { AlertSettingsPanel } from './AlertSettingsPanel'
+import { agentReleaseRequest, releaseLabel, validDigest, type ReleaseCheck } from './settings/releaseCheck'
 import { SkinsPanel } from './settings/SkinsPanel'
 import { SecurityAuditPanel } from './settings/SecurityAuditPanel'
 import { BackupRestorePanel } from './settings/BackupRestorePanel'
@@ -100,7 +101,48 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   // Hot-update state
   const [sysVer, setSysVer] = useState<any>(() => readSwrCache('./api/system/version') ?? null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
-  const [remoteRelease, setRemoteRelease] = useState<any>(null)
+  const [remoteRelease, setRemoteRelease] = useState<ReleaseCheck | null>(null)
+  const releaseRef = useRef<AbortController | null>(null)
+  const updateRepo = settings.system_update_repo ?? sysVer?.update_repo ?? 'hajimilvdou/w-ui'
+  const updateManifest = settings.system_update_manifest_url ?? sysVer?.update_manifest_url ?? ''
+  const agentRelease = remoteRelease && agentReleaseRequest(remoteRelease)
+
+  // --- 切换更新源后，中止旧请求并使旧确认框失效 ---
+  useEffect(() => {
+    setRemoteRelease(null)
+    setCheckingUpdate(false)
+    return () => {
+      releaseRef.current?.abort()
+      releaseRef.current = null
+    }
+  }, [updateRepo, updateManifest])
+
+  const checkUpdate = async () => {
+    releaseRef.current?.abort()
+    const request = new AbortController()
+    releaseRef.current = request
+    const { signal } = request
+    setRemoteRelease(null)
+    setCheckingUpdate(true)
+    try {
+      const res = await apiFetch<ReleaseCheck>('./api/system/update/check', {
+        method: 'POST',
+        signal,
+        body: JSON.stringify({
+          repo: updateRepo.trim() || 'hajimilvdou/w-ui',
+          manifest_url: updateManifest.trim(),
+        }),
+      }, () => !signal.aborted)
+      if (signal.aborted) return
+      setRemoteRelease(res)
+      notify(`${releaseLabel(res)}（${res.latest_version}）`)
+    } catch (err) {
+      if (!signal.aborted) notify(err instanceof Error ? err.message : '检查更新失败', 'err')
+    } finally {
+      if (!signal.aborted) setCheckingUpdate(false)
+    }
+  }
+
   const [manualUrl, setManualUrl] = useState('')
   const [manualSha, setManualSha] = useState('')
   const [agentUrl, setAgentUrl] = useState('')
@@ -1486,7 +1528,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <input
                     className="m-input w-full font-mono"
                     style={{ background: 'var(--m-card)' }}
-                    value={settings.system_update_repo ?? sysVer?.update_repo ?? 'hajimilvdou/w-ui'}
+                    value={updateRepo}
                     onChange={(e) => setVal('system_update_repo', e.target.value)}
                     placeholder="hajimilvdou/w-ui"
                   />
@@ -1497,7 +1539,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     data-update-manifest-input="true"
                     className="m-input w-full font-mono"
                     style={{ background: 'var(--m-card)' }}
-                    value={settings.system_update_manifest_url || ''}
+                    value={updateManifest}
                     onChange={(e) => setVal('system_update_manifest_url', e.target.value)}
                     placeholder="https://mirror.example.com/w-ui/manifest.json"
                   />
@@ -1506,31 +1548,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={checkingUpdate}
+                  disabled={checkingUpdate || masterSwapBusy || updatingAgents}
                   data-check-update-btn="true"
-                  onClick={async () => {
-                    setCheckingUpdate(true)
-                    const repoToCheck = (settings.system_update_repo || sysVer?.update_repo || 'hajimilvdou/w-ui').trim()
-                    try {
-                      const res = await apiFetch('./api/system/update/check', {
-                        method: 'POST',
-                        body: JSON.stringify({
-                          repo: repoToCheck,
-                          manifest_url: settings.system_update_manifest_url || '',
-                        }),
-                      })
-                      setRemoteRelease(res)
-                      if (res?.download_url) setManualUrl(res.download_url)
-                      if (res?.sha256) setManualSha(res.sha256)
-                      if (res?.agent_download_url) setAgentUrl(res.agent_download_url)
-                      if (res?.agent_sha256) setAgentSha(res.agent_sha256)
-                      notify(res.has_update ? `发现新版本 ${res.latest_version}` : `当前已是最新版本 (${res.latest_version || 'ok'})`)
-                    } catch (err: any) {
-                      notify(err.message, 'err')
-                    } finally {
-                      setCheckingUpdate(false)
-                    }
-                  }}
+                  onClick={checkUpdate}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl m-cocoa font-medium cursor-pointer disabled:opacity-50"
                 >
                   {checkingUpdate ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
@@ -1540,7 +1560,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   type="button"
                   onClick={() => {
                     if (!settingsRef.current.system_update_repo) {
-                      setVal('system_update_repo', sysVer?.update_repo || 'hajimilvdou/w-ui')
+                      setVal('system_update_repo', updateRepo.trim() || 'hajimilvdou/w-ui')
                     }
                     saveSettings(['system_update_repo', 'system_update_manifest_url'])
                   }}
@@ -1557,9 +1577,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <div className="flex flex-wrap items-center gap-2 font-semibold">
                       <span>远端版本：<span className="font-mono">{remoteRelease.latest_version || '未知'}</span></span>
                       <span className={`px-2 py-0.5 rounded-full text-[10px] ${remoteRelease.has_update ? 'm-rose-pill' : 'm-teal-pill'}`}>
-                        {remoteRelease.has_update ? '有新版本可更新' : '已是最新'}
+                        {releaseLabel(remoteRelease)}
                       </span>
-                      {remoteRelease.sha256 ? (
+                      {validDigest(remoteRelease.sha256) ? (
                         <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-mono" title={`SHA-256: ${remoteRelease.sha256}`}>
                           SHA-256 已自动匹配
                         </span>
@@ -1580,14 +1600,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       )}
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      {remoteRelease.download_url && (
+                      {remoteRelease.version_status === 'newer' && remoteRelease.download_url && (
                         <button
                           type="button"
-                          disabled={masterSwapBusy || !/^[0-9a-fA-F]{64}$/.test((remoteRelease.sha256 || '').trim())}
-                          title={/^[0-9a-fA-F]{64}$/.test((remoteRelease.sha256 || '').trim()) ? undefined : '当前发布缺少有效 SHA-256，请从可信发布源补齐校验值后使用下方直链更新'}
+                          disabled={masterSwapBusy || updatingAgents || !validDigest(remoteRelease.sha256)}
+                          title={validDigest(remoteRelease.sha256) ? undefined : '当前发布缺少有效 SHA-256，请从可信发布源补齐校验值后使用下方直链更新'}
                           onClick={async () => {
                             if (masterSwapBusy) return
-                            if (!(await confirm({ title: '在线热更新主控', message: `确认从 GitHub Release 拉取 ${remoteRelease.latest_version}（含 SHA-256 强校验）并原地原子热更新主控？`, confirmLabel: '立即热更新' }))) return
+                            const request = releaseRef.current
+                            if (!(await confirm({ title: '在线热更新主控', message: `确认从${remoteRelease.source === 'github' ? ' GitHub Release ' : '自定义清单'}拉取 ${remoteRelease.latest_version}（含 SHA-256 强校验）并原地原子热更新主控？`, confirmLabel: '立即热更新' }))) return
+                            if (!request || request.signal.aborted) return
                             const res = await submitMasterSwap(
                               './api/system/update/apply',
                               {
@@ -1612,23 +1634,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           {updatingMaster ? '拉取并校验中...' : '一键在线拉取并热更新主控'}
                         </button>
                       )}
-                      {(remoteRelease.agent_download_url || Object.keys(remoteRelease.agent_assets ?? {}).length > 0) &&
-                        (sysVer?.agents || []).some((ag: any) => !ag.is_standalone && ag.online) && (
+                      {agentRelease && (
                         <button
                           type="button"
-                          disabled={updatingAgents}
+                          disabled={updatingAgents || masterSwapBusy}
                           onClick={async () => {
-                            if (!(await confirm({ title: '批量热更新在线远端 Agent', message: `将按各节点 CPU 架构（amd64 / arm64）自动匹配 ${remoteRelease.latest_version} 对应二进制与 SHA-256 并热重启全部在线远端 Agent，确认继续？`, confirmLabel: '立即推送更新' }))) return
+                            const request = releaseRef.current
+                            if (!(await confirm({ title: '批量热更新在线远端 Agent', message: `将更新 ${agentRelease.node_ids.length} 台版本较旧、架构和校验值匹配的在线节点至 ${remoteRelease.latest_version}，确认继续？`, confirmLabel: '立即推送更新' }))) return
+                            if (!request || request.signal.aborted) return
                             setUpdatingAgents(true)
                             try {
                               const res = await apiFetch('./api/system/update/agents', {
                                 method: 'POST',
-                                body: JSON.stringify({
-                                  download_url: remoteRelease.agent_download_url || '',
-                                  sha256: remoteRelease.agent_sha256 || '',
-                                  agent_assets: remoteRelease.agent_assets || undefined,
-                                }),
+                                body: JSON.stringify(agentRelease),
                               })
+                              if (!request.signal.aborted) setRemoteRelease({ ...remoteRelease, agent_update_ids: [] })
                               const list = (res?.results || []) as any[]
                               const okCnt = list.filter((r) => r.ok).length
                               const failed = list.filter((r) => !r.ok)
@@ -1646,7 +1666,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           }}
                           className="px-3.5 py-1.5 rounded-xl m-cocoa font-medium cursor-pointer disabled:opacity-50"
                         >
-                          {updatingAgents ? '推送中...' : '一键热更新在线 Agent'}
+                          {updatingAgents ? '推送中...' : `更新 ${agentRelease.node_ids.length} 台在线 Agent`}
                         </button>
                       )}
                     </div>
@@ -1682,7 +1702,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  disabled={masterSwapBusy || !manualUrl.trim() || !/^[0-9a-fA-F]{64}$/.test(manualSha.trim())}
+                  disabled={masterSwapBusy || !manualUrl.trim() || !validDigest(manualSha)}
                   onClick={async () => {
                     const res = await submitMasterSwap(
                       './api/system/update/apply',
@@ -1795,7 +1815,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               />
               <button
                 type="button"
-                disabled={updatingAgents || !agentUrl.trim() || !/^[0-9a-fA-F]{64}$/.test(agentSha.trim())}
+                disabled={updatingAgents || !agentUrl.trim() || !validDigest(agentSha)}
                 onClick={async () => {
                   setUpdatingAgents(true)
                   try {
