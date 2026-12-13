@@ -734,7 +734,11 @@ func buildExternalProxyOutboundSettings(host string, port int, username, passwor
 
 func ensurePersistedInboundTLS(ctx context.Context, st *store.Store, inb *store.Inbound) error {
 	next := *inb
-	if !EnsureInboundAutoTLS(&next, false) {
+	changed, err := EnsureInboundAutoTLS(&next, false)
+	if err != nil {
+		return fmt.Errorf("入站 %d 的 TLS 配置无效: %w", inb.ID, err)
+	}
+	if !changed {
 		return nil
 	}
 	res := st.DB().WithContext(ctx).Model(&store.Inbound{}).
@@ -751,19 +755,21 @@ func ensurePersistedInboundTLS(ctx context.Context, st *store.Store, inb *store.
 	return nil
 }
 
-// EnsureInboundAutoTLS generates and persists a 5-year ECDSA P-256 self-signed certificate
-// (for TLS inbounds) or an X25519 keypair + shortId (for REALITY inbounds) inside SettingsJSON
-// when credentials are missing, preventing invalid Xray configs.
-// Returns true if inb.SettingsJSON was updated.
-func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
+// EnsureInboundAutoTLS 补全缺失的 TLS 或 REALITY 参数，只有成功编码后才更新原配置。
+func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) (bool, error) {
 	protoLower := strings.ToLower(strings.TrimSpace(inb.Protocol))
 	tlsLower := strings.ToLower(strings.TrimSpace(inb.TLSMode))
+	needsTLS := tlsLower == "tls" || protoLower == "anytls" || strings.HasPrefix(protoLower, "hysteria")
+	if tlsLower != "reality" && !needsTLS {
+		return false, nil
+	}
 
+	// --- 先确认配置完整，避免补证书时把无效的监听限制替换成默认值 ---
+	extra, err := protocol.DecodeInboundSettings([]byte(inb.SettingsJSON))
+	if err != nil {
+		return false, err
+	}
 	if tlsLower == "reality" {
-		extra := map[string]any{}
-		if strings.TrimSpace(inb.SettingsJSON) != "" {
-			_ = json.Unmarshal([]byte(inb.SettingsJSON), &extra)
-		}
 		hasPriv := strings.TrimSpace(stringVal(extra["privateKey"])) != "" ||
 			strings.TrimSpace(stringVal(extra["private_key"])) != ""
 		if !hasPriv {
@@ -777,32 +783,18 @@ func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
 		}
 		// Never rotate an existing REALITY X25519 keypair on SNI edits (forceRegen is only for self-signed TLS certs).
 		if hasPriv {
-			return false
+			return false, nil
 		}
 		kp, err := GenerateRealityKeyPair()
 		if err != nil {
-			return false
+			return false, err
 		}
 		extra["privateKey"] = kp.PrivateKey
 		extra["publicKey"] = kp.PublicKey
 		if strings.TrimSpace(stringVal(extra["shortId"])) == "" {
 			extra["shortId"] = kp.ShortID
 		}
-		if b, err := json.Marshal(extra); err == nil {
-			inb.SettingsJSON = string(b)
-			return true
-		}
-		return false
-	}
-
-	needsTLS := tlsLower == "tls" || protoLower == "anytls" || strings.HasPrefix(protoLower, "hysteria")
-	if !needsTLS {
-		return false
-	}
-
-	extra := map[string]any{}
-	if strings.TrimSpace(inb.SettingsJSON) != "" {
-		_ = json.Unmarshal([]byte(inb.SettingsJSON), &extra)
+		return saveInboundSettings(inb, extra)
 	}
 
 	// Never overwrite user-supplied custom certificate files or valid ACME/custom PEM certs.
@@ -812,7 +804,7 @@ func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
 			if certs, ok := ts["certificates"].([]any); ok && len(certs) > 0 {
 				if c0, ok := certs[0].(map[string]any); ok {
 					if cf, _ := c0["certificateFile"].(string); strings.TrimSpace(cf) != "" {
-						return false
+						return false, nil
 					}
 				}
 			}
@@ -823,14 +815,10 @@ func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
 		hasCustomFiles := strings.TrimSpace(stringVal(extra["certFile"])) != "" && strings.TrimSpace(stringVal(extra["keyFile"])) != ""
 		if hasCustomPEM || hasCustomFiles {
 			if prev, exists := extra["autoTlsCert"].(bool); exists && !prev {
-				return false
+				return false, nil
 			}
 			extra["autoTlsCert"] = false
-			if b, err := json.Marshal(extra); err == nil {
-				inb.SettingsJSON = string(b)
-				return true
-			}
-			return false
+			return saveInboundSettings(inb, extra)
 		}
 	}
 
@@ -838,7 +826,7 @@ func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
 		strings.TrimSpace(stringVal(extra["tlsKeyPem"])) != "" &&
 		strings.TrimSpace(stringVal(extra["certSha256"])) != ""
 	if hasCert && !forceRegen {
-		return false
+		return false, nil
 	}
 
 	sni := strings.TrimSpace(inb.SNIOrDomain)
@@ -847,7 +835,7 @@ func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
 	}
 	certPEM, keyPEM, shaHex, err := protocol.GenerateSelfSignedCertPEM(sni)
 	if err != nil {
-		return false
+		return false, err
 	}
 	extra["tlsCertPem"] = certPEM
 	extra["tlsKeyPem"] = keyPEM
@@ -856,11 +844,16 @@ func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) bool {
 	if certSource == "" {
 		extra["tlsCertSource"] = "self_signed"
 	}
-	if b, err := json.Marshal(extra); err == nil {
-		inb.SettingsJSON = string(b)
-		return true
+	return saveInboundSettings(inb, extra)
+}
+
+func saveInboundSettings(inb *store.Inbound, extra map[string]any) (bool, error) {
+	data, err := json.Marshal(extra)
+	if err != nil {
+		return false, fmt.Errorf("编码入站设置: %w", err)
 	}
-	return false
+	inb.SettingsJSON = string(data)
+	return true, nil
 }
 
 func stringVal(v any) string {

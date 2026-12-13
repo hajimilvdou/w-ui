@@ -46,6 +46,38 @@ func TestOfflineEntryListener(t *testing.T) {
 	}
 }
 
+func TestOfflineEntrySettings(t *testing.T) {
+	spec := protocol.InboundRuntimeSpec{Tag: "local", Protocol: "http", EntryIPMode: protocol.IPModeV6Only, ListenPort: 8443}
+	for _, raw := range []string{`{"Listen":"::1"}`, `{"LISTEN":"::1"}`, `{"li\u0073ten":"::1"}`} {
+		spec.SettingsJSON = []byte(raw)
+		if err := spec.ValidateEntryListen(); err != nil {
+			t.Fatal(err)
+		}
+		inbound, err := buildInboundJSON(spec, nil)
+		if err != nil || inbound["listen"] != "::1" {
+			t.Fatalf("回环地址未保留，错误 %v", err)
+		}
+	}
+	for _, raw := range []string{`{"listen":"::1","listen":"::"}`, `{"Listen":"::1","listen":"::"}`, `{"listen":null}`, `{"listen":" "}`, `{"listen":42}`, `{"listen":"::1"`, `[]`} {
+		spec.SettingsJSON = []byte(raw)
+		if spec.ValidateEntryListen() == nil {
+			t.Error("下发前应拒绝无效监听配置")
+		}
+		if _, err := buildInboundJSON(spec, nil); err == nil {
+			t.Error("编译时不应将无效配置替换为通配监听")
+		}
+	}
+	// --- 旧版节点同步时，未设置的 RawMessage 会编码成 null ---
+	spec.SettingsJSON = []byte("null")
+	if _, err := buildInboundJSON(spec, nil); err != nil || spec.ValidateEntryListen() != nil {
+		t.Fatalf("旧版空配置应保留默认值，错误 %v", err)
+	}
+	settings, err := entrySettings([]byte(`{"upMbps":12,"downMbps":1.2e2}`))
+	if err != nil || intFromAny(settings["upMbps"], 0) != 12 || intFromAny(settings["downMbps"], 0) != 120 {
+		t.Error("切换数字解析方式后速率配置未保留")
+	}
+}
+
 func TestOfflineEntryReceiver(t *testing.T) {
 	for _, name := range []string{"http", "socks5", "vmess", "vless"} {
 		t.Run(name, func(t *testing.T) {
@@ -88,6 +120,29 @@ func TestOfflineEntryBrutal(t *testing.T) {
 	addr, err := netip.ParseAddr(tcp["listen"].(string))
 	if err != nil || !addr.Is4() || !addr.IsLoopback() || opts["acceptProxyProtocol"] != true || opts["v6only"] == true {
 		t.Error("接管后的内部回环通道配置错误")
+	}
+}
+
+func TestOfflineEntryBrutalOverride(t *testing.T) {
+	spec := protocol.InboundRuntimeSpec{Tag: "local", Protocol: "ss", EntryIPMode: protocol.IPModeV6Only, ListenPort: 8443, SettingsJSON: []byte(`{"Listen":"::1","tcpBrutal":{"enabled":true},"nested":{"id":9007199254740993}}`)}
+	source := &protocol.ConfigSyncPayload{Inbounds: []protocol.InboundRuntimeSpec{spec}}
+	cfg, plans, err := prepareBrutalInbounds(source, func() (int, error) { return 12345, nil })
+	if err != nil || len(plans) != 1 || plans[0].ListenAddr != "::1" || len(cfg.Inbounds) != 2 {
+		t.Fatalf("接管时丢失指定回环地址，错误 %v", err)
+	}
+	for i, host := range []string{"::1", netip.AddrFrom4([4]byte{127, 0, 0, 1}).String()} {
+		settings, err := entrySettings(cfg.Inbounds[i].SettingsJSON)
+		if err != nil || settings["listen"] != host || settings["Listen"] != nil {
+			t.Fatalf("第 %d 个监听地址错误，解析错误 %v", i, err)
+		}
+		if fmt.Sprint(settings["nested"].(map[string]any)["id"]) != "9007199254740993" {
+			t.Error("接管不应损失嵌套数字精度")
+		}
+	}
+	source.Inbounds[0].SettingsJSON = []byte(`{"Listen":"::1","listen":"::","tcpBrutal":{"enabled":true}}`)
+	_, _, err = prepareBrutalInbounds(source, func() (int, error) { t.Fatal("冲突设置不应申请端口"); return 0, nil })
+	if !errors.Is(err, protocol.ErrEntryListen) {
+		t.Fatalf("未拒绝冲突设置，错误 %v", err)
 	}
 }
 

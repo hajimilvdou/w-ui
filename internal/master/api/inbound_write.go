@@ -41,26 +41,35 @@ func normalizePortHopRange(value any) (string, error) {
 }
 
 // --- 创建和编辑接受同样的两种字段名，拒绝相互冲突的重复输入 ---
-func createPortHopRange(camel, snake json.RawMessage) (string, error) {
+func createInboundString(camel, snake json.RawMessage, fallback string, invalid error) (string, error) {
 	if camel != nil && snake != nil {
-		return "", protocol.ErrPortHopRange
+		return "", invalid
 	}
 	if camel == nil {
 		camel = snake
 	}
 	if camel == nil {
-		return "", nil
+		return fallback, nil
 	}
 	var value *string
 	if err := json.Unmarshal(camel, &value); err != nil || value == nil {
-		return "", protocol.ErrPortHopRange
+		return "", invalid
 	}
-	return normalizePortHopRange(*value)
+	return *value, nil
+}
+
+// --- 数据库只保存对象。旧同步帧中的 null 兼容逻辑不适用于管理接口 ---
+func validateSettingsText(value string) error {
+	if !strings.HasPrefix(strings.TrimSpace(value), "{") {
+		return protocol.ErrInboundSettings
+	}
+	spec := protocol.InboundRuntimeSpec{SettingsJSON: json.RawMessage(value)}
+	return spec.ValidateEntryListen()
 }
 
 // --- 与创建时的数值范围保持一致，避免数据库隐式转换小数和空值 ---
 func validateInboundPatch(patch map[string]any) error {
-	var hopKey, hopRange string
+	var hopKey, hopRange, settingsKey, entryKey string
 	for key, value := range patch {
 		switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
 		case "nodeid":
@@ -76,6 +85,24 @@ func validateInboundPatch(patch map[string]any) error {
 				return err
 			}
 			hopKey, hopRange = key, spec
+		case "settingsjson":
+			raw, ok := value.(string)
+			if settingsKey != "" || !ok {
+				return protocol.ErrInboundSettings
+			}
+			if err := validateSettingsText(raw); err != nil {
+				return err
+			}
+			settingsKey = key
+		case "entryipmode":
+			mode, ok := value.(string)
+			if entryKey != "" || !ok {
+				return protocol.ErrEntryListen
+			}
+			if _, err := protocol.IPStackMode(mode).EntryListenHost(nil); err != nil {
+				return err
+			}
+			entryKey = key
 		case "listenport":
 			if v, ok := value.(float64); !ok || v < 1 || v > 65535 || v != math.Trunc(v) {
 				return errInboundPort
@@ -85,6 +112,14 @@ func validateInboundPatch(patch map[string]any) error {
 	if hopKey != "" {
 		delete(patch, hopKey)
 		patch["port_hop_range"] = hopRange
+	}
+	if settingsKey != "" && settingsKey != "settings_json" {
+		patch["settings_json"] = patch[settingsKey]
+		delete(patch, settingsKey)
+	}
+	if entryKey != "" && entryKey != "entry_ip_mode" {
+		patch["entry_ip_mode"] = patch[entryKey]
+		delete(patch, entryKey)
 	}
 	return nil
 }
@@ -171,7 +206,7 @@ func bumpInboundVersions(tx *gorm.DB, before, after uint) ([]uint, error) {
 
 func writeInboundError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, errInboundPort), errors.Is(err, errInboundNode), errors.Is(err, protocol.ErrEntryListen),
+	case errors.Is(err, errInboundPort), errors.Is(err, errInboundNode), errors.Is(err, protocol.ErrEntryListen), errors.Is(err, protocol.ErrInboundSettings),
 		errors.Is(err, protocol.ErrPortHopRange), errors.Is(err, protocol.ErrPortHopTarget):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, errInboundChanged), errors.Is(err, errInboundLinked),

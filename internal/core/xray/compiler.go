@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -115,6 +116,14 @@ func ListenAddressForEntry(mode protocol.IPStackMode) string {
 		}
 		return "0.0.0.0"
 	}
+}
+
+// --- 旧版同步帧把未指定的 RawMessage 编码为 null，保留省略设置时的默认值 ---
+func entrySettings(raw json.RawMessage) (map[string]any, error) {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		raw = nil
+	}
+	return protocol.DecodeInboundSettings(raw)
 }
 
 // --- 原生入站、AnyTLS 和 TCP 接管共用入口选择，明确单栈时不探测宿主机 ---
@@ -290,9 +299,9 @@ func resolveInboundUsers(allowedIDs []uint, activeByID map[uint]protocol.UserPol
 }
 
 func buildInboundJSON(spec protocol.InboundRuntimeSpec, users []protocol.UserPolicy) (map[string]any, error) {
-	extra := map[string]any{}
-	if len(spec.SettingsJSON) > 0 {
-		_ = json.Unmarshal(spec.SettingsJSON, &extra)
+	extra, err := entrySettings(spec.SettingsJSON)
+	if err != nil {
+		return nil, err
 	}
 
 	_, listenAddr, err := entryListener(spec.EntryIPMode, extra)
@@ -811,6 +820,10 @@ func firstString(m map[string]any, keys ...string) string {
 
 func intFromAny(v any, fallback int) int {
 	switch n := v.(type) {
+	case json.Number:
+		if value, err := n.Float64(); err == nil {
+			return int(value)
+		}
 	case float64:
 		return int(n)
 	case int:

@@ -192,9 +192,9 @@ type anytlsInbound struct {
 }
 
 func startAnyTLSInbound(parentCtx context.Context, spec protocol.InboundRuntimeSpec, users []protocol.UserPolicy, inst *xcore.Instance, brutalCtrl *brutal.Controller, dns *uotDNS) (*anytlsInbound, error) {
-	extra := map[string]any{}
-	if len(spec.SettingsJSON) > 0 {
-		_ = json.Unmarshal(spec.SettingsJSON, &extra)
+	extra, err := entrySettings(spec.SettingsJSON)
+	if err != nil {
+		return nil, err
 	}
 
 	cert, err := loadAnyTLSCert(spec, extra)

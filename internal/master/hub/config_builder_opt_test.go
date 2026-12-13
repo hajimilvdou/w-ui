@@ -7,6 +7,25 @@ import (
 	"w-ui/internal/master/store"
 )
 
+func TestOfflineEntryTLSSettings(t *testing.T) {
+	for _, mode := range []string{"tls", "reality"} {
+		for _, raw := range []string{"null", "[]", `{"listen":"::1"`, `{"Listen":"::1","listen":"::"}`} {
+			inb := store.Inbound{Protocol: "vless", TLSMode: mode, SettingsJSON: raw}
+			if changed, err := EnsureInboundAutoTLS(&inb, true); err == nil || changed || inb.SettingsJSON != raw {
+				t.Errorf("%s 不应覆盖损坏或有歧义的配置", mode)
+			}
+		}
+		inb := store.Inbound{Protocol: "vless", TLSMode: mode, SettingsJSON: `{"LISTEN":"::1","id":9007199254740993}`}
+		if changed, err := EnsureInboundAutoTLS(&inb, false); err != nil || !changed {
+			t.Fatalf("未能补全 %s 参数，错误 %v", mode, err)
+		}
+		var got map[string]json.RawMessage
+		if json.Unmarshal([]byte(inb.SettingsJSON), &got) != nil || string(got["listen"]) != `"::1"` || got["LISTEN"] != nil || string(got["id"]) != "9007199254740993" {
+			t.Errorf("%s 补全后未保留地址或数字精度", mode)
+		}
+	}
+}
+
 func TestEnsureInboundAutoTLSPreservesRealityKeypairAndSkipsRedundantACMEWrite(t *testing.T) {
 	// 1. REALITY inbound with existing keypair MUST NOT rotate keys even when forceRegen=true (e.g., SNI edit).
 	realityInb := &store.Inbound{
@@ -14,8 +33,8 @@ func TestEnsureInboundAutoTLSPreservesRealityKeypairAndSkipsRedundantACMEWrite(t
 		TLSMode:      "reality",
 		SettingsJSON: `{"privateKey":"KEEP_PRIV_KEY","publicKey":"KEEP_PUB_KEY","shortId":"abcd1234","sni":"www.microsoft.com"}`,
 	}
-	if changed := EnsureInboundAutoTLS(realityInb, true); changed {
-		t.Fatalf("expected REALITY with existing keypair not to be modified on forceRegen, got settings=%s", realityInb.SettingsJSON)
+	if changed, err := EnsureInboundAutoTLS(realityInb, true); err != nil || changed {
+		t.Fatalf("不应替换已有 REALITY 密钥，错误 %v", err)
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(realityInb.SettingsJSON), &parsed); err != nil {
@@ -31,8 +50,8 @@ func TestEnsureInboundAutoTLSPreservesRealityKeypairAndSkipsRedundantACMEWrite(t
 		TLSMode:      "tls",
 		SettingsJSON: `{"tlsCertSource":"acme","tlsCertPem":"CERT","tlsKeyPem":"KEY","autoTlsCert":false,"sni":"node.example.com"}`,
 	}
-	if changed := EnsureInboundAutoTLS(acmeInb, false); changed {
-		t.Fatalf("expected ACME cert with autoTlsCert=false to return changed=false, got settings=%s", acmeInb.SettingsJSON)
+	if changed, err := EnsureInboundAutoTLS(acmeInb, false); err != nil || changed {
+		t.Fatalf("不应重复写入已有 ACME 证书，错误 %v", err)
 	}
 
 	// 3. ACME cert with stale autoTlsCert=true SHOULD flip it to false once, then return false on subsequent calls.
@@ -41,10 +60,10 @@ func TestEnsureInboundAutoTLSPreservesRealityKeypairAndSkipsRedundantACMEWrite(t
 		TLSMode:      "tls",
 		SettingsJSON: `{"tlsCertSource":"acme","tlsCertPem":"CERT","tlsKeyPem":"KEY","autoTlsCert":true,"sni":"node.example.com"}`,
 	}
-	if changed := EnsureInboundAutoTLS(acmeStale, false); !changed {
+	if changed, err := EnsureInboundAutoTLS(acmeStale, false); err != nil || !changed {
 		t.Fatal("expected ACME cert with stale autoTlsCert=true to be normalized once")
 	}
-	if changed := EnsureInboundAutoTLS(acmeStale, false); changed {
+	if changed, err := EnsureInboundAutoTLS(acmeStale, false); err != nil || changed {
 		t.Fatal("expected second EnsureInboundAutoTLS call on normalized ACME cert to return false")
 	}
 }

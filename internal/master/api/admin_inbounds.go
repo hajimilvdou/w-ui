@@ -34,22 +34,45 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Post("/api/inbounds", func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
 			store.Inbound
-			HopCamel    json.RawMessage `json:"PortHopRange"`
-			HopSnake    json.RawMessage `json:"port_hop_range"`
-			Enabled     *bool           `json:"Enabled"`
-			AllowCDNSNI bool            `json:"allow_cdn_sni"`
+			HopCamel      json.RawMessage `json:"PortHopRange"`
+			HopSnake      json.RawMessage `json:"port_hop_range"`
+			SettingsCamel json.RawMessage `json:"SettingsJSON"`
+			SettingsSnake json.RawMessage `json:"settings_json"`
+			EntryCamel    json.RawMessage `json:"EntryIPMode"`
+			EntrySnake    json.RawMessage `json:"entry_ip_mode"`
+			Enabled       *bool           `json:"Enabled"`
+			AllowCDNSNI   bool            `json:"allow_cdn_sni"`
 		}
 		if err := readJSON(r, &payload); err != nil || payload.NodeID == 0 || payload.ListenPort <= 0 || payload.ListenPort > 65535 {
 			writeErr(w, http.StatusBadRequest, "invalid inbound payload")
 			return
 		}
 		inb := payload.Inbound
-		spec, hopErr := createPortHopRange(payload.HopCamel, payload.HopSnake)
+		hop, hopErr := createInboundString(payload.HopCamel, payload.HopSnake, "", protocol.ErrPortHopRange)
 		if hopErr != nil {
 			writeInboundError(w, hopErr)
 			return
 		}
-		inb.PortHopRange = spec
+		inb.PortHopRange, hopErr = normalizePortHopRange(hop)
+		if hopErr != nil {
+			writeInboundError(w, hopErr)
+			return
+		}
+		settings, settingsErr := createInboundString(payload.SettingsCamel, payload.SettingsSnake, "{}", protocol.ErrInboundSettings)
+		if settingsErr == nil {
+			settingsErr = validateSettingsText(settings)
+		}
+		if settingsErr != nil {
+			writeInboundError(w, settingsErr)
+			return
+		}
+		inb.SettingsJSON = settings
+		entry, entryErr := createInboundString(payload.EntryCamel, payload.EntrySnake, "", protocol.ErrEntryListen)
+		if entryErr != nil {
+			writeInboundError(w, entryErr)
+			return
+		}
+		inb.EntryIPMode = entry
 		inb.ID = 0
 		inb.CreatedAt, inb.UpdatedAt = time.Time{}, time.Time{}
 		protoLow := strings.ToLower(strings.TrimSpace(inb.Protocol))
@@ -106,10 +129,10 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		if inb.TagsJSON == "" {
 			inb.TagsJSON = "[]"
 		}
-		if inb.SettingsJSON == "" {
-			inb.SettingsJSON = "{}"
+		if _, err := hub.EnsureInboundAutoTLS(&inb, false); err != nil {
+			writeInboundError(w, err)
+			return
 		}
-		hub.EnsureInboundAutoTLS(&inb, false)
 		var overrides map[string]any
 		if !wantEnabled {
 			overrides = map[string]any{"enabled": false}
@@ -224,9 +247,15 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			_, settingsUpdated := patch["settings_json"]
 			_, tlsUpdated := patch["tls_mode"]
 			_, protoUpdated := patch["protocol"]
-			if (sniChanged || settingsUpdated || tlsUpdated || protoUpdated) && hub.EnsureInboundAutoTLS(&reloaded, sniChanged) {
-				if err := requireSingleWrite(tx.Model(&reloaded).Update("settings_json", reloaded.SettingsJSON)); err != nil {
+			if sniChanged || settingsUpdated || tlsUpdated || protoUpdated {
+				changed, err := hub.EnsureInboundAutoTLS(&reloaded, sniChanged)
+				if err != nil {
 					return err
+				}
+				if changed {
+					if err := requireSingleWrite(tx.Model(&reloaded).Update("settings_json", reloaded.SettingsJSON)); err != nil {
+						return err
+					}
 				}
 			}
 			var bumpErr error

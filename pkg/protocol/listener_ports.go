@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,16 +55,74 @@ func (mode IPStackMode) EntryListenHost(value any) (string, error) {
 	return addr.String(), nil
 }
 
-// ValidateEntryListen 在配置写入或下发前拦截与入口模式冲突的地址。
-func (inb *InboundRuntimeSpec) ValidateEntryListen() error {
-	var opt struct {
-		Listen any `json:"listen"`
-	}
-	if len(inb.SettingsJSON) > 0 && json.Unmarshal(inb.SettingsJSON, &opt) != nil {
+// ErrInboundSettings 表示入站设置不是有效对象，不向外返回可能包含密钥的原文。
+var ErrInboundSettings = errors.New("入站设置必须是有效的 JSON 对象")
+
+// --- 结构体按大小写不敏感匹配，每次出现都会调用，防止后一个字段覆盖监听范围 ---
+type listenOverride struct {
+	host *string
+}
+
+func (v *listenOverride) UnmarshalJSON(data []byte) error {
+	if v.host != nil || json.Unmarshal(data, &v.host) != nil || v.host == nil || strings.TrimSpace(*v.host) == "" {
 		return ErrEntryListen
 	}
-	_, err := inb.EntryIPMode.EntryListenHost(opt.Listen)
+	return nil
+}
+
+func readListenOverride(raw json.RawMessage) (string, error) {
+	var opt struct {
+		Listen listenOverride `json:"listen"`
+	}
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw, &opt); err != nil {
+			if errors.Is(err, ErrEntryListen) {
+				return "", err
+			}
+			return "", ErrInboundSettings
+		}
+	}
+	if opt.Listen.host == nil {
+		return "", nil
+	}
+	return *opt.Listen.host, nil
+}
+
+// ValidateEntryListen 在配置写入或下发前拦截与入口模式冲突的地址。
+func (inb *InboundRuntimeSpec) ValidateEntryListen() error {
+	host, err := readListenOverride(inb.SettingsJSON)
+	if err != nil {
+		return err
+	}
+	_, err = inb.EntryIPMode.EntryListenHost(host)
 	return err
+}
+
+// DecodeInboundSettings 统一证书生成和节点编译的监听字段，并保留其他设置的数字精度。
+func DecodeInboundSettings(raw json.RawMessage) (map[string]any, error) {
+	extra := map[string]any{}
+	if len(raw) == 0 {
+		return extra, nil
+	}
+	host, err := readListenOverride(raw)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&extra) != nil || extra == nil {
+		return nil, ErrInboundSettings
+	}
+	if host != "" {
+		for key := range extra {
+			if key != "listen" && strings.EqualFold(key, "listen") {
+				delete(extra, key)
+				extra["listen"] = host
+				break
+			}
+		}
+	}
+	return extra, nil
 }
 
 // EffectiveID 为未指定编号的旧规则生成与节点一致的标识，index 从零开始。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"strings"
 	"sync"
@@ -85,9 +86,9 @@ func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int
 			continue
 		}
 
-		extra := map[string]any{}
-		if len(spec.SettingsJSON) > 0 {
-			_ = json.Unmarshal(spec.SettingsJSON, &extra)
+		extra, err := entrySettings(spec.SettingsJSON)
+		if err != nil {
+			return nil, nil, fmt.Errorf("brutal inbound %q: %w", spec.Tag, err)
 		}
 
 		listenNet, publicHost, err := entryListener(spec.EntryIPMode, extra)
@@ -107,10 +108,14 @@ func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int
 				netStr = "tcp,udp"
 			}
 			if strings.Contains(strings.ToLower(netStr), "udp") {
-				udpExtra := cloneJSONMap(extra)
+				// --- 仅改顶层字段，保留嵌套设置和大整数，避免重复编解码 ---
+				udpExtra := maps.Clone(extra)
 				udpExtra["network"] = "udp"
 				delete(udpExtra, "tcpBrutal")
-				udpBytes, _ := json.Marshal(udpExtra)
+				udpBytes, err := json.Marshal(udpExtra)
+				if err != nil {
+					return nil, nil, fmt.Errorf("encode UDP companion %q: %w", spec.Tag, err)
+				}
 				udpSpec := spec
 				udpSpec.Tag = spec.Tag + "__udp"
 				udpSpec.SettingsJSON = udpBytes
@@ -125,10 +130,12 @@ func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int
 		}
 
 		// Rewrite the TCP Xray inbound onto 127.0.0.1:<internalPort> with PROXY protocol v2 enabled.
-		tcpExtra := cloneJSONMap(extra)
-		tcpExtra["listen"] = "127.0.0.1"
-		tcpExtra["__wui_accept_proxy_protocol"] = true
-		tcpBytes, _ := json.Marshal(tcpExtra)
+		extra["__wui_accept_proxy_protocol"] = true
+		extra["listen"] = net.IPv4(127, 0, 0, 1).String()
+		tcpBytes, err := json.Marshal(extra)
+		if err != nil {
+			return nil, nil, fmt.Errorf("encode TCP loopback %q: %w", spec.Tag, err)
+		}
 
 		tcpSpec := spec
 		// --- 公网端已限制地址族，内部固定走 IPv4 回环，PROXY 头仍可携带 IPv6 ---
@@ -187,20 +194,4 @@ func allocLoopbackTCPPort() (int, error) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 	return port, nil
-}
-
-func cloneJSONMap(src map[string]any) map[string]any {
-	b, err := json.Marshal(src)
-	if err != nil {
-		cp := make(map[string]any, len(src))
-		for k, v := range src {
-			cp[k] = v
-		}
-		return cp
-	}
-	var out map[string]any
-	if err := json.Unmarshal(b, &out); err != nil || out == nil {
-		return map[string]any{}
-	}
-	return out
 }

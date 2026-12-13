@@ -113,6 +113,45 @@ func TestOfflineInboundEntryAddress(t *testing.T) {
 	}
 }
 
+func TestOfflineInboundEntrySettings(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	db := st.DB()
+	node := store.Node{Name: "offline", ConfigVersion: 7}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	create := func(settings string, want int) {
+		t.Helper()
+		send(http.MethodPost, "", fmt.Sprintf(`{"NodeID":%d,"Tag":"local","Protocol":"anytls","ListenPort":8443,"SettingsJSON":%q}`, node.ID, settings), want)
+	}
+	invalid := []string{"null", `{"listen":"::1"`, `{"listen":"::1","Listen":"::"}`}
+	for _, raw := range invalid {
+		create(raw, http.StatusBadRequest)
+	}
+	prefix := fmt.Sprintf(`{"NodeID":%d,"Tag":"local","Protocol":"anytls","ListenPort":8443,`, node.ID)
+	for _, bad := range []string{`"SettingsJSON":"{}","settings_json":"{}"`, `"settings_json":null`, `"EntryIPMode":"ipv6_only","entry_ip_mode":"ipv4_only"`} {
+		send(http.MethodPost, "", prefix+bad+"}", http.StatusBadRequest)
+	}
+	send(http.MethodPost, "", prefix+`"settings_json":"{\"Listen\":\"::1\"}","entry_ip_mode":"ipv6_only"}`, http.StatusCreated)
+	var item store.Inbound
+	if err := db.First(&item).Error; err != nil || item.EntryIPMode != "ipv6_only" || !strings.Contains(item.SettingsJSON, `"listen":"::1"`) {
+		t.Fatalf("保存时未保留回环地址，错误 %v", err)
+	}
+	before := item.SettingsJSON
+	for _, bad := range []string{`{"SettingsJSON":"{}","settings_json":"{}"}`, `{"settings_json":null}`, `{"EntryIPMode":"ipv6_only","entry_ip_mode":"ipv4_only"}`} {
+		send(http.MethodPut, fmt.Sprintf("/%d", item.ID), bad, http.StatusBadRequest)
+	}
+	for _, raw := range invalid {
+		send(http.MethodPut, fmt.Sprintf("/%d", item.ID), fmt.Sprintf(`{"settings_json":%q}`, raw), http.StatusBadRequest)
+	}
+	if err := db.First(&item, item.ID).Error; err != nil || item.SettingsJSON != before {
+		t.Fatalf("无效编辑覆盖了已有地址或证书，错误 %v", err)
+	}
+	if err := db.First(&node, node.ID).Error; err != nil || node.ConfigVersion != 8 {
+		t.Fatalf("无效编辑改变了配置版本 %d，错误 %v", node.ConfigVersion, err)
+	}
+}
+
 func TestOfflineInboundPortHop(t *testing.T) {
 	st, send := offlineInboundRouter(t)
 	db := st.DB()
