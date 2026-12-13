@@ -32,11 +32,13 @@ import {
   Zap,
 } from 'lucide-react'
 import { apiFetch, copyToClipboard, downloadBlob, formatBytes } from '@shared/format'
+import { useConfirm } from '@shared/ConfirmDialog'
+import { type BatchReply, confirmedUsers, createdID, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
 import { DroolCatIcon } from '@shared/CatArt'
 import { CatgirlGuide, CatgirlMood } from '@shared/CatgirlGuide'
 import { QrCodeBox } from '@shared/QrCodeBox'
 import { SkinSelect } from '@shared/SkinSelect'
-import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
+import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { InboundModel, NodeSummary, SubTemplateModel, ToastFn } from '../types'
 import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
 import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
@@ -143,17 +145,17 @@ export const DroolModePage: React.FC<{
   const [chainExtUri, setChainExtUri] = useState('')
   const [chainDisplayName, setChainDisplayName] = useState('链式家宽专线')
   const [enableNodeQuota, setEnableNodeQuota] = useState(false)
-  const [nodeQuotaGB, setNodeQuotaGB] = useState<number>(1000)
-  const [nodeResetDay, setNodeResetDay] = useState<number>(1)
+  const [nodeQuotaGB, setNodeQuotaGB] = useState('1000')
+  const [nodeResetDay, setNodeResetDay] = useState('1')
 
   // Stage 3: Distribute (Users + Plan Limits + Rules + External Sub)
   const [userMode, setUserMode] = useState<'solo' | 'batch'>('solo')
   const [soloUsername, setSoloUsername] = useState('me')
   const [batchPrefix, setBatchPrefix] = useState('friend')
-  const [batchCount, setBatchCount] = useState<number>(5)
+  const [batchCount, setBatchCount] = useState('5')
   const [planName, setPlanName] = useState('流口水极速套餐')
-  const [trafficGB, setTrafficGB] = useState<number>(0) // 0 = unlimited
-  const [speedMbps, setSpeedMbps] = useState<number>(0) // 0 = unlimited
+  const [trafficGB, setTrafficGB] = useState('0') // 0 = unlimited
+  const [speedMbps, setSpeedMbps] = useState('0') // 0 = unlimited
   const [maxOnlineIPs, setMaxOnlineIPs] = useState<number>(0) // 0 = unlimited
   const [maxConnections, setMaxConnections] = useState<number>(0) // 0 = unlimited
   const [expireDays, setExpireDays] = useState<number>(0) // 0 = permanent
@@ -173,28 +175,9 @@ export const DroolModePage: React.FC<{
   const [qrKind, setQrKind] = useState<ClientLinkKind>('auto')
   const [postPortCheck, setPostPortCheck] = useState<CheckGateResult | null>(null)
 
-  // Keep intermediate created IDs across single-step retries so nothing is duplicated!
-  const runMemoRef = useRef<{
-    createdInbounds: InboundModel[]
-    landingInboundId: number
-    chainCreated: boolean
-    extSubCreated: boolean
-    templateId: number
-    planId: number
-    planTag: string
-    quotaUpdated: boolean
-    usersCreated: BatchUserResult[]
-  }>({
-    createdInbounds: [],
-    landingInboundId: 0,
-    chainCreated: false,
-    extSubCreated: false,
-    templateId: 0,
-    planId: 0,
-    planTag: '',
-    quotaUpdated: false,
-    usersCreated: [],
-  })
+  // --- 重试持有原任务的输入和进度，避免刷新列表后把后续步骤写到其他节点 ---
+  const confirm = useConfirm()
+  const resumeRef = useRef<(() => Promise<void>) | null>(null)
 
   const editedPortsRef = useRef<Set<string>>(new Set())
   const sniEditedRef = useRef(false)
@@ -374,6 +357,7 @@ export const DroolModePage: React.FC<{
   )
 
   const applyPreset = (id: PresetID) => {
+    resumeRef.current = null
     editedPortsRef.current.clear()
     sniEditedRef.current = false
     setHoveredPreset(null)
@@ -384,6 +368,8 @@ export const DroolModePage: React.FC<{
     setExecSteps([])
     setExecFailedStepId('')
     setDeliveredUsers([])
+    setNodeQuotaGB('1000')
+    setNodeResetDay('1')
     setPostPortCheck(null)
 
     switch (id) {
@@ -398,8 +384,8 @@ export const DroolModePage: React.FC<{
         setUserMode('solo')
         setSoloUsername('me')
         setPlanName('流口水极速自用包')
-        setTrafficGB(0)
-        setSpeedMbps(0)
+        setTrafficGB('0')
+        setSpeedMbps('0')
         setMaxOnlineIPs(0)
         setMaxConnections(0)
         setExpireDays(0)
@@ -421,8 +407,8 @@ export const DroolModePage: React.FC<{
         setUserMode('solo')
         setSoloUsername('hy2user')
         setPlanName('Hysteria2 弱网加速包')
-        setTrafficGB(0)
-        setSpeedMbps(0)
+        setTrafficGB('0')
+        setSpeedMbps('0')
         setMaxOnlineIPs(0)
         setMaxConnections(0)
         setExpireDays(0)
@@ -441,8 +427,8 @@ export const DroolModePage: React.FC<{
         setUserMode('solo')
         setSoloUsername('anyuser')
         setPlanName('AnyTLS 抗检测尊享包')
-        setTrafficGB(0)
-        setSpeedMbps(0)
+        setTrafficGB('0')
+        setSpeedMbps('0')
         setMaxOnlineIPs(0)
         setMaxConnections(0)
         setExpireDays(0)
@@ -460,10 +446,10 @@ export const DroolModePage: React.FC<{
         setEnableNodeQuota(false)
         setUserMode('batch')
         setBatchPrefix('friend')
-        setBatchCount(5)
+        setBatchCount('5')
         setPlanName('亲友合租发车包')
-        setTrafficGB(100)
-        setSpeedMbps(100)
+        setTrafficGB('100')
+        setSpeedMbps('100')
         setMaxOnlineIPs(2)
         setMaxConnections(200)
         setExpireDays(30)
@@ -485,8 +471,8 @@ export const DroolModePage: React.FC<{
         setUserMode('solo')
         setSoloUsername('relay')
         setPlanName('链式落地解锁包')
-        setTrafficGB(0)
-        setSpeedMbps(0)
+        setTrafficGB('0')
+        setSpeedMbps('0')
         setMaxOnlineIPs(0)
         setMaxConnections(0)
         setExpireDays(0)
@@ -506,8 +492,8 @@ export const DroolModePage: React.FC<{
         setUserMode('solo')
         setSoloUsername('cfuser')
         setPlanName('Cloudflare CDN 救活包')
-        setTrafficGB(0)
-        setSpeedMbps(0)
+        setTrafficGB('0')
+        setSpeedMbps('0')
         setMaxOnlineIPs(0)
         setMaxConnections(0)
         setExpireDays(0)
@@ -527,8 +513,8 @@ export const DroolModePage: React.FC<{
         setUserMode('solo')
         setSoloUsername('me')
         setPlanName('自定义组合套餐')
-        setTrafficGB(0)
-        setSpeedMbps(0)
+        setTrafficGB('0')
+        setSpeedMbps('0')
         setMaxOnlineIPs(0)
         setMaxConnections(0)
         setExpireDays(0)
@@ -703,9 +689,18 @@ export const DroolModePage: React.FC<{
   }
 
   // ---- Stage 4: Step-by-Step Orchestrator with Single-Step Retry ----
+  const reviewQuota = () => {
+    try {
+      wizardQuota(enableNodeQuota, nodeQuotaGB, nodeResetDay)
+      setStage(3)
+    } catch (err: any) {
+      notify(err.message, 'err')
+    }
+  }
+
   const buildExecPlan = (): ExecStep[] => {
     const steps: ExecStep[] = []
-    if (enableNodeQuota && nodeQuotaGB > 0) {
+    if (enableNodeQuota) {
       steps.push({ id: 'node_quota', label: `设置节点月流量限额 (${nodeQuotaGB} GB / 每月 ${nodeResetDay} 日重置)`, status: 'pending' })
     }
     steps.push({
@@ -729,7 +724,7 @@ export const DroolModePage: React.FC<{
       label: userMode === 'batch' ? `原子批量开通 ${batchCount} 位独立用户与订阅` : `创建自用账号「${soloUsername.trim() || 'me'}」并绑定套餐`,
       status: 'pending',
     })
-    steps.push({ id: 'verify_live', label: '校验代理订阅渲染与节点实时生效状态', status: 'pending' })
+    steps.push({ id: 'verify_live', label: '检查首个账号的 Clash 订阅与首个节点的端口', status: 'pending' })
     return steps
   }
 
@@ -966,70 +961,65 @@ export const DroolModePage: React.FC<{
     }
   }
 
-  const executePipeline = async (resume = false) => {
-    if (!selectedNodeId) {
-      notify('请先选择一台服务器', 'err')
+  const startPipeline = async () => {
+    if (resumeRef.current) return
+    if (!selectedNode || selectedNode.monitor_only) {
+      notify('请选择可部署代理的服务器，纯监控节点不能用于搭建', 'err')
       return
     }
-    if (selectedProtos.length === 0) {
+    if (!selectedProtos.length) {
       notify('请至少勾选一种节点协议', 'err')
       return
     }
     if (enableChain && chainKind === 'external_uri' && !parseExternalProxyURI(chainExtUri)) {
-      notify('请先填写合法的外部代理链接（例如 socks5://user:pass@1.2.3.4:1080）', 'err')
+      notify('请先填写合法的外部代理链接', 'err')
+      return
+    }
+    if (enableChain && chainKind === 'vps' && !otherNodes.some(n => n.id === chainTargetNodeId)) {
+      notify('请选择与入口不同的可用落地服务器', 'err')
+      return
+    }
+    const prefix = (userMode === 'batch' ? batchPrefix : soloUsername).trim()
+    if (!prefix) {
+      notify(userMode === 'batch' ? '请填写批量账号前缀' : '请填写自用账号名', 'err')
       return
     }
 
-    let steps: ExecStep[]
-    if (!resume) {
-      steps = buildExecPlan()
-      runMemoRef.current = {
-        createdInbounds: [],
-        landingInboundId: 0,
-        chainCreated: false,
-        extSubCreated: false,
-        templateId: 0,
-        planId: 0,
-        planTag: `drool-${Date.now().toString(36)}`,
-        quotaUpdated: false,
-        usersCreated: [],
-      }
-      setExecSteps(steps)
-      setExecDone(false)
-      setDeliveredUsers([])
-      setPostPortCheck(null)
-    } else {
-      steps = [...execSteps]
+    let quota: ReturnType<typeof wizardQuota>
+    let distribution: ReturnType<typeof wizardDistribution>
+    try {
+      quota = wizardQuota(enableNodeQuota, nodeQuotaGB, nodeResetDay)
+      distribution = wizardDistribution(trafficGB, speedMbps, userMode === 'batch', batchCount)
+    } catch (err: any) {
+      notify(err.message, 'err')
+      return
     }
 
+    const memo = {
+      createdInbounds: [] as InboundModel[],
+      landingInboundId: 0,
+      templateId: 0,
+      planId: 0,
+      planTag: `drool-${randomAlphaNum(16).toLowerCase()}`,
+      usersCreated: [] as BatchUserResult[],
+    }
     setStage(4)
-    setExecuting(true)
-    setExecFailedStepId('')
-
-    const markStep = (id: string, patch: Partial<ExecStep>) => {
-      steps = steps.map((s) => (s.id === id ? { ...s, ...patch } : s))
-      setExecSteps([...steps])
-    }
-
-    const memo = runMemoRef.current
-
-    for (const st of steps) {
-      if (st.status === 'done') continue
-      markStep(st.id, { status: 'running', error: undefined })
-
-      try {
+    setExecDone(false)
+    setDeliveredUsers([])
+    setPostPortCheck(null)
+    const resume = wizardRun(
+      buildExecPlan(),
+      async (st) => {
+        if (!mountedRef.current) throw new Error('已离开向导，停止后续操作')
         if (st.id === 'node_quota') {
-          if (!memo.quotaUpdated) {
-            await apiFetch(`./api/nodes/${selectedNodeId}`, {
-              method: 'PUT',
-              body: JSON.stringify({
-                monthly_quota_bytes: Math.round(nodeQuotaGB * 1024 * 1024 * 1024),
-                quota_reset_day: Math.min(28, Math.max(1, nodeResetDay)),
-              }),
-            })
-            memo.quotaUpdated = true
-          }
-          markStep(st.id, { status: 'done', detail: `已设置 ${nodeQuotaGB} GB 月流量配额` })
+          if (!quota) throw new Error('缺少已校验的节点配额')
+          const result = await apiFetch<{ ok: boolean }>(`./api/nodes/${selectedNodeId}`, {
+            method: 'PUT',
+            body: JSON.stringify(quota),
+          })
+          if (result?.ok !== true) throw new Error('未收到配额保存确认，请检查节点配置')
+          clearSwrCache(['./api/nodes'])
+          return `已设置 ${nodeQuotaGB} GB 月流量配额`
         } else if (st.id === 'create_inbounds') {
           const alreadyProtos = new Set(memo.createdInbounds.map((x) => x.Protocol.toLowerCase()))
           const usedPorts = new Set<number>(memo.createdInbounds.map((x) => x.ListenPort))
@@ -1044,18 +1034,22 @@ export const DroolModePage: React.FC<{
               method: 'POST',
               body: JSON.stringify(payload),
             })
+            createdID(created, '节点')
+            if (created.NodeID !== selectedNodeId || created.Protocol?.toLowerCase() !== matchKey || created.ListenPort !== port) {
+              throw new Error('节点回执与提交信息不一致，请核对已创建的节点')
+            }
             memo.createdInbounds.push(created)
           }
           const summary = memo.createdInbounds.map((i) => `${i.Name} (:${i.ListenPort})`).join('、')
-          markStep(st.id, { status: 'done', detail: `已下发 ${summary}` })
+          return `已下发 ${summary}`
         } else if (st.id === 'create_chain') {
-          if (!memo.chainCreated && memo.createdInbounds.length > 0) {
+          if (memo.createdInbounds.length > 0) {
             const transit = memo.createdInbounds[0]
             if (chainKind === 'external_uri') {
               const parsed = parseExternalProxyURI(chainExtUri)
               if (!parsed) throw new Error('外部代理链接格式无法解析，请检查 socks5:// 或 http:// 地址')
               const uniqueChainName = makeUniqueName(chainDisplayName.trim() || `${transit.Name}-家宽出口`, existingChainNames)
-              await apiFetch('./api/chains', {
+              const chain = await apiFetch<{ ID: number }>('./api/chains', {
                 method: 'POST',
                 body: JSON.stringify({
                   Name: uniqueChainName,
@@ -1070,8 +1064,8 @@ export const DroolModePage: React.FC<{
                   Enabled: true,
                 }),
               })
-              memo.chainCreated = true
-              markStep(st.id, { status: 'done', detail: `已合成单节点「${uniqueChainName}」→ ${parsed.host}:${parsed.port}` })
+              createdID(chain, '链式路由')
+              return `已合成单节点「${uniqueChainName}」→ ${parsed.host}:${parsed.port}`
             } else {
               if (!chainTargetNodeId) throw new Error('请选择第 2 台落地服务器')
               if (chainTargetNodeId === selectedNodeId) throw new Error('落地服务器不能与入口服务器相同，请选择另一台机器')
@@ -1107,12 +1101,12 @@ export const DroolModePage: React.FC<{
                       Enabled: true,
                     }),
                   })
-                  landingId = createdLand.ID
+                  landingId = createdID(createdLand, '落地节点')
                 }
                 memo.landingInboundId = landingId
               }
               const uniqueChainName = makeUniqueName(chainDisplayName.trim() || '两机中转专线', existingChainNames)
-              await apiFetch('./api/chains', {
+              const chain = await apiFetch<{ ID: number }>('./api/chains', {
                 method: 'POST',
                 body: JSON.stringify({
                   Name: uniqueChainName,
@@ -1126,18 +1120,18 @@ export const DroolModePage: React.FC<{
                   Enabled: true,
                 }),
               })
-              memo.chainCreated = true
-              markStep(st.id, { status: 'done', detail: `两机级联「${uniqueChainName}」合成完成，客户端直连 1 个入口即可走落地出口` })
+              createdID(chain, '链式路由')
+              return `两机级联「${uniqueChainName}」合成完成，客户端直连 1 个入口即可走落地出口`
             }
           } else {
-            markStep(st.id, { status: 'done', detail: '链式路由已就绪' })
+            throw new Error('缺少已确认的入口节点')
           }
         } else if (st.id === 'create_ext_sub') {
-          if (!memo.extSubCreated && extSubUrl.trim()) {
+          if (extSubUrl.trim()) {
             const raw = extSubUrl.trim()
             const isUrl = /^https?:\/\//i.test(raw)
             const uniqueExtName = makeUniqueName(extSubName.trim() || '备用机场', existingExtSubNames)
-            const r = await apiFetch<{ parsed_count: number }>('./api/external-subs', {
+            const r = await apiFetch<{ parsed_count: number; external_sub: { ID: number } }>('./api/external-subs', {
               method: 'POST',
               body: JSON.stringify({
                 name: uniqueExtName,
@@ -1146,10 +1140,10 @@ export const DroolModePage: React.FC<{
                 tags: [memo.planTag, '外部'],
               }),
             })
-            memo.extSubCreated = true
-            markStep(st.id, { status: 'done', detail: `已去噪混编 ${r.parsed_count || 0} 个外部节点` })
+            createdID(r?.external_sub, '外部订阅')
+            return `已去噪混编 ${r.parsed_count || 0} 个外部节点`
           } else {
-            markStep(st.id, { status: 'done', detail: '已混编外部订阅' })
+            throw new Error('缺少外部订阅地址')
           }
         } else if (st.id === 'create_plan') {
           if (!memo.templateId) {
@@ -1168,7 +1162,7 @@ export const DroolModePage: React.FC<{
               const createdTpl = await apiFetch<SubTemplateModel>('./api/templates', {
                 method: 'POST',
                 body: JSON.stringify({
-                  Name: `${tplLabel} (${new Date().toLocaleTimeString('zh-CN', { hour12: false })})`,
+                  Name: `${tplLabel} (${memo.planTag})`,
                   ClientFamily: 'clash',
                   RuleSource: ruleSource,
                   CDNMirror: 'fastly_jsdelivr',
@@ -1179,7 +1173,7 @@ export const DroolModePage: React.FC<{
                   ]),
                 }),
               })
-              memo.templateId = createdTpl.ID
+              memo.templateId = createdID(createdTpl, '模板')
             }
           }
 
@@ -1191,10 +1185,9 @@ export const DroolModePage: React.FC<{
               body: JSON.stringify({
                 Name: createdPlanName,
                 Description: `由流口水模式自动生成 (${selectedProtos.map((p) => p.toUpperCase()).join('/')})`,
-                TrafficLimitBytes: trafficGB > 0 ? Math.round(trafficGB * 1024 * 1024 * 1024) : 0,
+                ...distribution.fields,
                 ResetMode: 'fixed_day',
                 ResetDay: 1,
-                SpeedLimitKbps: speedMbps > 0 ? Math.round(speedMbps * 1000) : 0,
                 MaxConnections: maxConnections > 0 ? maxConnections : 0,
                 MaxOnlineIPs: maxOnlineIPs > 0 ? maxOnlineIPs : 0,
                 DefaultExpireDays: expireDays > 0 ? expireDays : 0,
@@ -1202,53 +1195,45 @@ export const DroolModePage: React.FC<{
                 NodeTagsJSON: JSON.stringify([memo.planTag]),
               }),
             })
-            memo.planId = createdPlan.ID
+            memo.planId = createdID(createdPlan, '套餐')
             createdPlanName = createdPlan.Name || createdPlanName
           }
-          markStep(st.id, {
-            status: 'done',
-            detail: `已建套餐「${createdPlanName}」(${trafficGB > 0 ? `${trafficGB}GB` : '不限流量'} · ${speedMbps > 0 ? `${speedMbps}Mbps` : '不限速'})`,
-          })
+          return `已建套餐「${createdPlanName}」(${distribution.fields.TrafficLimitBytes ? `${trafficGB}GB` : '不限流量'} · ${distribution.fields.SpeedLimitKbps ? `${speedMbps}Mbps` : '不限速'})`
         } else if (st.id === 'create_users') {
           if (memo.usersCreated.length === 0) {
-            const cnt = userMode === 'batch' ? Math.min(50, Math.max(1, batchCount)) : 1
-            const pref = userMode === 'batch' ? (batchPrefix.trim() || 'friend') : (soloUsername.trim() || 'me')
-            const batchRes = await apiFetch<{ count: number; users: BatchUserResult[] }>('./api/users/batch', {
+            const cnt = distribution.users
+            const batchRes = await apiFetch<BatchReply>('./api/users/batch', {
               method: 'POST',
               body: JSON.stringify({
                 plan_id: memo.planId,
-                prefix: pref,
+                require_empty_plan: true,
+                prefix,
                 count: cnt,
                 expire_days: expireDays,
                 remark: `流口水模式 (${preset})`,
                 exact_single: userMode === 'solo',
               }),
             })
-            memo.usersCreated = batchRes.users || []
+            memo.usersCreated = confirmedUsers(batchRes, memo.planId, cnt)
+            setDeliveredUsers(memo.usersCreated)
+            setDeliveredProtos([...selectedProtos])
+            setActiveDeliveryIdx(0)
+            setQrKind('auto')
           }
-          markStep(st.id, {
-            status: 'done',
-            detail: `已成功开通 ${memo.usersCreated.length} 个独立账号 (${memo.usersCreated.map((u) => u.username).slice(0, 4).join('、')}${memo.usersCreated.length > 4 ? ' 等' : ''})`,
-          })
+          return `已成功开通 ${memo.usersCreated.length} 个独立账号 (${memo.usersCreated.map((u) => u.username).slice(0, 4).join('、')}${memo.usersCreated.length > 4 ? ' 等' : ''})`
         } else if (st.id === 'verify_live') {
-          // Small settle wait so Agent hot-reloads Xray/AnyTLS cleanly, then verify live subscription & port!
+          // --- 等待配置下发后再检查，失败仍可取回本次开户结果 ---
           await new Promise((r) => setTimeout(r, 900))
+          if (!mountedRef.current) throw new Error('已离开向导，停止校验')
           const first = memo.usersCreated[0]
-          let subSummary = '订阅端点就绪'
-          if (first) {
-            const resp = await fetch(`/s/${first.sub_token}?t=clash`, { credentials: 'omit' })
-            if (resp.status === 403) {
-              subSummary = '账号与订阅已就绪（检测到订阅安全策略已开启：需使用代理客户端或 HTTPS 拉取）'
-            } else if (!resp.ok) {
-              throw new Error(`订阅测试拉取返回 HTTP ${resp.status}`)
-            } else {
-              const txt = await resp.text()
-              if (!txt.includes('proxies:')) {
-                throw new Error('订阅内容格式校验未通过')
-              }
-              subSummary = `Clash / Surge / sing-box / Base64 四端订阅校验通过`
-            }
+          if (!first) throw new Error('未收到已开通的用户信息')
+          const resp = await fetch(`/s/${first.sub_token}?t=clash`, { credentials: 'omit' })
+          if (resp.status === 403) {
+            throw new Error('订阅返回 HTTP 403，未能核验内容，请检查访问策略')
           }
+          if (!resp.ok) throw new Error(`订阅测试拉取返回 HTTP ${resp.status}`)
+          const txt = await resp.text()
+          if (!/^proxies\s*:/m.test(txt)) throw new Error('订阅内容格式校验未通过')
           if (memo.createdInbounds[0]) {
             const firstInb = memo.createdInbounds[0]
             try {
@@ -1263,29 +1248,50 @@ export const DroolModePage: React.FC<{
               })
               setPostPortCheck(pChk)
             } catch {
-              // non-fatal
+              setPostPortCheck({ status: 'warn', passed: false, message: '未能获取端口检查结果，请在节点管理中核对。' })
             }
           }
-          markStep(st.id, { status: 'done', detail: subSummary })
+          return '首个账号的 Clash 订阅包含代理列表字段'
         }
-      } catch (err: any) {
-        const msg = err?.message || '未知错误'
-        markStep(st.id, { status: 'error', error: msg })
-        setExecFailedStepId(st.id)
-        setExecuting(false)
-        notify(`步骤「${st.label}」失败: ${msg}`, 'err')
+        throw new Error('无法识别的搭建步骤')
+      },
+      setExecSteps,
+    )
+
+    resumeRef.current = async () => {
+      setExecuting(true)
+      setExecFailedStepId('')
+      const failed = await resume()
+      if (failed === undefined || !mountedRef.current) return
+      setExecuting(false)
+      if (failed) {
+        setExecFailedStepId(failed.id)
+        notify(`步骤「${failed.label}」失败: ${failed.error}`, 'err')
         return
       }
+      resumeRef.current = null
+      setExecDone(true)
+      notify('全部搭建完成！你的专属订阅和二维码已经准备好啦')
+      await loadInventory()
     }
+    await resumeRef.current()
+  }
 
-    setDeliveredUsers(memo.usersCreated)
-    setDeliveredProtos([...selectedProtos])
-    setActiveDeliveryIdx(0)
-    setQrKind('auto')
-    setExecuting(false)
-    setExecDone(true)
-    notify('全部搭建完成！你的专属订阅和二维码已经准备好啦')
-    loadInventory()
+  // --- 离开失败步骤会丢失内存中的重试进度，但不会回滚已提交的资源 ---
+  const leaveRun = async (next: () => void) => {
+    if (executing) return
+    if (execFailedStepId && !await confirm({
+      title: '放弃本次重试进度？',
+      message: '已创建的资源会保留。重新搭建可能产生重复资源，请先核对并保存已有账号信息。',
+      confirmLabel: '放弃进度',
+      danger: true,
+    })) return
+    resumeRef.current = null
+    setExecFailedStepId('')
+    setExecSteps([])
+    setExecDone(false)
+    setDeliveredUsers([])
+    next()
   }
 
   // ---- Dynamic Reactive Catgirl State Engine ----
@@ -1486,11 +1492,11 @@ export const DroolModePage: React.FC<{
           message: '随便起个简短好记的英文或数字用户名（如 me、alice），填完就能立刻一键开跑。',
         }
       }
-      if (userMode === 'batch' && (!batchPrefix.trim() || batchCount < 1)) {
+      if (userMode === 'batch' && (!batchPrefix.trim() || !Number.isInteger(Number(batchCount)) || Number(batchCount) < 1 || Number(batchCount) > 50)) {
         return {
           mood: 'alert',
           title: '批量账号前缀或人数还没设好哦！',
-          message: '请填一个英文前缀（如 friend）并将人数设为至少 1 人。',
+          message: '请填写账号前缀，人数应为 1 到 50 之间的整数。',
         }
       }
       if (userMode === 'batch') {
@@ -1504,7 +1510,7 @@ export const DroolModePage: React.FC<{
       return {
         mood: 'drool',
         title: '最后一步啦！确认自用账号和分流规则就能起飞～',
-        message: '我已经默认绑定高星开源 MetaCubeX 规则（国内直连不绕路，国外自动走代理），不限流量也不限速，直接点「开始一键搭建」吧！',
+        message: '请核对套餐和分流规则。流量与限速填 0 表示不限，留空无法开始搭建。',
       }
     }
 
@@ -1520,7 +1526,7 @@ export const DroolModePage: React.FC<{
       return {
         mood: 'error',
         title: '呜哇，施工遇到一点小卡顿，别慌！',
-        message: '已经成功的前置步骤我都帮你稳稳保留着，绝不会产生垃圾脏数据。看看红字提示，点下方「重试失败步骤」就能接着跑完！',
+        message: '重试会跳过已确认的步骤。若请求中断，请先核对已创建的资源，避免重复操作。',
       }
     }
     if (execDone) {
@@ -1705,10 +1711,7 @@ export const DroolModePage: React.FC<{
                   type="button"
                   disabled={!clickable}
                   onClick={() => {
-                    if (clickable) {
-                      setDroolToolView(null)
-                      setStage(s.id)
-                    }
+                    if (clickable && !active) void leaveRun(() => setStage(s.id))
                   }}
                   className={`px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap transition-opacity cursor-pointer ${
                     active
@@ -1727,7 +1730,8 @@ export const DroolModePage: React.FC<{
 
         <button
           type="button"
-          onClick={onExit}
+          disabled={executing}
+          onClick={() => leaveRun(onExit)}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full m-subtle text-xs font-medium hover:opacity-80 cursor-pointer"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
@@ -1756,11 +1760,7 @@ export const DroolModePage: React.FC<{
           ) : stage > 0 && !executing ? (
             <button
               type="button"
-              onClick={() => {
-                setStage(0)
-                setExecDone(false)
-                setExecFailedStepId('')
-              }}
+              onClick={() => leaveRun(() => setStage(0))}
               className="text-[11px] px-2.5 py-1 rounded-full m-card border m-border m-muted hover:opacity-80 cursor-pointer"
             >
               重新选场景
@@ -2462,7 +2462,7 @@ export const DroolModePage: React.FC<{
               {(preset === 'quick_vless' || preset === 'anytls_modern') && selectedNodeId > 0 && (
                 <button
                   type="button"
-                  onClick={() => executePipeline(false)}
+                  onClick={startPipeline}
                   data-quick-launch="true"
                   className="skin-btn-rose px-5 py-2.5 rounded-xl text-xs font-bold shadow-sm inline-flex items-center gap-1.5 hover:opacity-90 cursor-pointer"
                 >
@@ -2891,12 +2891,12 @@ export const DroolModePage: React.FC<{
                       <button
                         key={gb}
                         type="button"
-                        onClick={() => setNodeQuotaGB(gb)}
+                        onClick={() => setNodeQuotaGB(String(gb))}
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-medium ${
-                          nodeQuotaGB === gb ? 'm-cocoa' : 'm-subtle m-muted'
+                          nodeQuotaGB === String(gb) ? 'm-cocoa' : 'm-subtle m-muted'
                         }`}
                       >
-                        {gb >= 1000 ? `${gb / 1000} TB` : `${gb} GB`}
+                        {gb} GB
                       </button>
                     ))}
                   </div>
@@ -2905,10 +2905,11 @@ export const DroolModePage: React.FC<{
                       <div className="text-[10px] m-muted mb-1">自定义月流量 (GB)</div>
                       <input
                         type="number"
-                        min={1}
+                        min={0}
+                        step="any"
                         className="m-input w-full font-mono"
                         value={nodeQuotaGB}
-                        onChange={(e) => setNodeQuotaGB(Number(e.target.value))}
+                        onChange={(e) => setNodeQuotaGB(e.target.value)}
                       />
                     </div>
                     <div>
@@ -2919,7 +2920,7 @@ export const DroolModePage: React.FC<{
                         max={28}
                         className="m-input w-full font-mono"
                         value={nodeResetDay}
-                        onChange={(e) => setNodeResetDay(Number(e.target.value))}
+                        onChange={(e) => setNodeResetDay(e.target.value)}
                       />
                     </div>
                   </div>
@@ -2940,7 +2941,7 @@ export const DroolModePage: React.FC<{
             <button
               type="button"
               disabled={selectedProtos.length === 0}
-              onClick={() => setStage(3)}
+              onClick={reviewQuota}
               data-next-stage="3"
               className="px-5 py-2.5 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50"
             >
@@ -3013,8 +3014,8 @@ export const DroolModePage: React.FC<{
                         type="range"
                         min={2}
                         max={20}
-                        value={Math.min(20, batchCount)}
-                        onChange={(e) => setBatchCount(Number(e.target.value))}
+                        value={Math.min(20, Number(batchCount))}
+                        onChange={(e) => setBatchCount(e.target.value)}
                         className="flex-1"
                       />
                       <input
@@ -3024,7 +3025,7 @@ export const DroolModePage: React.FC<{
                         data-batch-count="true"
                         className="m-input w-20 text-center font-mono"
                         value={batchCount}
-                        onChange={(e) => setBatchCount(Math.min(50, Math.max(1, Number(e.target.value) || 1)))}
+                        onChange={(e) => setBatchCount(e.target.value)}
                       />
                     </div>
                   </div>
@@ -3068,16 +3069,16 @@ export const DroolModePage: React.FC<{
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="m-muted">每人每月可用流量</span>
-                  <span className="font-mono font-semibold">{trafficGB > 0 ? `${trafficGB} GB` : '不限流量'}</span>
+                  <span className="font-mono font-semibold">{Number(trafficGB) > 0 ? `${trafficGB} GB` : trafficGB && Number(trafficGB) === 0 ? '不限流量' : '请检查额度'}</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[0, 50, 100, 200, 500].map((v) => (
                     <button
                       key={v}
                       type="button"
-                      onClick={() => setTrafficGB(v)}
+                      onClick={() => setTrafficGB(String(v))}
                       className={`px-3 py-1 rounded-full font-medium ${
-                        trafficGB === v ? 'm-cocoa' : 'm-subtle m-muted hover:opacity-80'
+                        trafficGB === String(v) ? 'm-cocoa' : 'm-subtle m-muted hover:opacity-80'
                       }`}
                     >
                       {v === 0 ? '不限' : `${v} GB`}
@@ -3086,10 +3087,11 @@ export const DroolModePage: React.FC<{
                   <input
                     type="number"
                     min={0}
+                    step="any"
                     className="m-input w-24 py-1 font-mono"
                     placeholder="自定义 GB"
-                    value={trafficGB || ''}
-                    onChange={(e) => setTrafficGB(Math.max(0, Number(e.target.value) || 0))}
+                    value={trafficGB}
+                    onChange={(e) => setTrafficGB(e.target.value)}
                   />
                 </div>
               </div>
@@ -3098,16 +3100,16 @@ export const DroolModePage: React.FC<{
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="m-muted">每人平滑限速（防止单人跑满带宽）</span>
-                  <span className="font-mono font-semibold">{speedMbps > 0 ? `${speedMbps} Mbps` : '不限速'}</span>
+                  <span className="font-mono font-semibold">{Number(speedMbps) > 0 ? `${speedMbps} Mbps` : speedMbps && Number(speedMbps) === 0 ? '不限速' : '请检查限速'}</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[0, 50, 100, 200, 500].map((v) => (
                     <button
                       key={v}
                       type="button"
-                      onClick={() => setSpeedMbps(v)}
+                      onClick={() => setSpeedMbps(String(v))}
                       className={`px-3 py-1 rounded-full font-medium ${
-                        speedMbps === v ? 'm-cocoa' : 'm-subtle m-muted hover:opacity-80'
+                        speedMbps === String(v) ? 'm-cocoa' : 'm-subtle m-muted hover:opacity-80'
                       }`}
                     >
                       {v === 0 ? '不限速' : `${v} Mbps`}
@@ -3116,10 +3118,11 @@ export const DroolModePage: React.FC<{
                   <input
                     type="number"
                     min={0}
+                    step="any"
                     className="m-input w-24 py-1 font-mono"
                     placeholder="自定义 M"
-                    value={speedMbps || ''}
-                    onChange={(e) => setSpeedMbps(Math.max(0, Number(e.target.value) || 0))}
+                    value={speedMbps}
+                    onChange={(e) => setSpeedMbps(e.target.value)}
                   />
                 </div>
               </div>
@@ -3264,7 +3267,7 @@ export const DroolModePage: React.FC<{
             </button>
             <button
               type="button"
-              onClick={() => executePipeline(false)}
+              onClick={startPipeline}
               data-start-build="true"
               className="skin-btn-rose px-6 py-2.5 rounded-xl text-xs font-bold shadow-md inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
             >
@@ -3294,7 +3297,7 @@ export const DroolModePage: React.FC<{
               {execFailedStepId && !executing && (
                 <button
                   type="button"
-                  onClick={() => executePipeline(true)}
+                  onClick={() => resumeRef.current?.()}
                   className="px-3.5 py-1.5 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -3353,8 +3356,13 @@ export const DroolModePage: React.FC<{
           </div>
 
           {/* Delivery Dashboard (QR Code + Mainstream Client Links + Batch Export) */}
-          {execDone && activeUser && (
-            <div className="space-y-4" data-delivery-ready="true">
+          {execFailedStepId === 'verify_live' && activeUser && (
+            <div role="alert" className="m-card p-4 text-sm">
+              账号已创建，订阅校验尚未通过。请先保存下方账号信息，重试仅重新校验。
+            </div>
+          )}
+          {(execDone || execFailedStepId === 'verify_live') && activeUser && (
+            <div className="space-y-4" data-delivery-ready={execDone}>
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 {/* Left: Local Offline SVG QR Code Card */}
                 <div className="lg:col-span-4 m-card p-5 flex flex-col items-center justify-between gap-3">
@@ -3629,7 +3637,7 @@ export const DroolModePage: React.FC<{
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={() => onNavigate('users')}
+                    onClick={() => leaveRun(() => onNavigate('users'))}
                     className="px-4 py-2 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5"
                   >
                     <Users className="w-3.5 h-3.5" />
@@ -3637,7 +3645,7 @@ export const DroolModePage: React.FC<{
                   </button>
                   <button
                     type="button"
-                    onClick={() => onNavigate('nodes')}
+                    onClick={() => leaveRun(() => onNavigate('nodes'))}
                     className="px-4 py-2 rounded-xl m-subtle text-xs font-semibold inline-flex items-center gap-1.5"
                   >
                     <Radio className="w-3.5 h-3.5" />
@@ -3645,12 +3653,7 @@ export const DroolModePage: React.FC<{
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setStage(0)
-                      setExecDone(false)
-                      setExecSteps([])
-                      setDeliveredUsers([])
-                    }}
+                    onClick={() => leaveRun(() => setStage(0))}
                     className="px-4 py-2 rounded-xl m-card border m-border text-xs font-medium"
                   >
                     再搭一组新方案

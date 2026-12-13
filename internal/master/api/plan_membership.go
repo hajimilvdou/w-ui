@@ -16,6 +16,8 @@ var errPlanMissing = errors.New("所选套餐不存在")
 
 func writePlanError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errWizardPlanInUse):
+		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, errPlanMissing), errors.Is(err, store.ErrInvalidExpiry),
 		errors.Is(err, errTemplateMissing), errors.Is(err, errTemplateMapping):
 		writeErr(w, http.StatusBadRequest, err.Error())

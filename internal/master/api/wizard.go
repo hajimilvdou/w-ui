@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -565,19 +566,35 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 	}
 }
 
+var errWizardPlanInUse = errors.New("此套餐已有用户，已停止重复开户。请到用户管理核对账号，若未收到初始密码可重置密码")
+
+// --- 向导专用套餐只开一批账号。预检节省密码计算，事务内复查处理并发重试 ---
+func requireEmptyWizardPlan(db *gorm.DB, planID uint) error {
+	var users []store.User
+	result := db.Select("id").Where("plan_id = ?", planID).Limit(1).Find(&users)
+	if result.Error != nil {
+		return result.Error
+	}
+	if len(users) > 0 {
+		return errWizardPlanInUse
+	}
+	return nil
+}
+
 func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 	st := deps.Store
 	h := deps.Hub
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var req struct {
-			PlanID      uint   `json:"plan_id"`
-			Prefix      string `json:"prefix"`
-			Count       int    `json:"count"`
-			ExpireDays  int    `json:"expire_days"`
-			NeverExpire bool   `json:"never_expire"`
-			Remark      string `json:"remark"`
-			ExactSingle bool   `json:"exact_single"` // When count==1, use exact Prefix if unused
+			PlanID           uint   `json:"plan_id"`
+			Prefix           string `json:"prefix"`
+			Count            int    `json:"count"`
+			ExpireDays       int    `json:"expire_days"`
+			NeverExpire      bool   `json:"never_expire"`
+			Remark           string `json:"remark"`
+			ExactSingle      bool   `json:"exact_single"` // When count==1, use exact Prefix if unused
+			RequireEmptyPlan bool   `json:"require_empty_plan"`
 		}
 		if err := readJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json payload")
@@ -600,6 +617,12 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 		if err := requirePlan(db, req.PlanID); err != nil {
 			writePlanError(w, err)
 			return
+		}
+		if req.RequireEmptyPlan {
+			if err := requireEmptyWizardPlan(db, req.PlanID); err != nil {
+				writePlanError(w, err)
+				return
+			}
 		}
 
 		// Pre-generate credentials & bcrypt hashes OUTSIDE the SQLite transaction so we never
@@ -645,6 +668,11 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 		created := make([]createdItem, 0, req.Count)
 
 		_, err := createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expAt *time.Time) error {
+			if req.RequireEmptyPlan {
+				if err := requireEmptyWizardPlan(tx, plan.ID); err != nil {
+					return err
+				}
+			}
 			var existingNames []string
 			if err := tx.Model(&store.User{}).Where("username LIKE ?", prefix+"%").Pluck("username", &existingNames).Error; err != nil {
 				return err
@@ -727,6 +755,7 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 			})
 		}
 
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"count":     len(out),
 			"plan_id":   req.PlanID,
