@@ -48,6 +48,15 @@ func (m *brutalInboundManager) Stop() {
 	}
 }
 
+type brutalInboundPlan struct {
+	proxies       []brutal.ProxySpec
+	companionTags map[string][]string
+}
+
+func newBrutalInboundPlan() *brutalInboundPlan {
+	return &brutalInboundPlan{companionTags: make(map[string][]string)}
+}
+
 // PrepareInbounds inspects cfg.Inbounds and rewrites any TCP-capable Xray inbound that has
 // settings_json.tcpBrutal.enabled == true so that:
 //  1. Xray binds 127.0.0.1:<ephemeral_port> with streamSettings.sockopt.acceptProxyProtocol = true
@@ -56,22 +65,18 @@ func (m *brutalInboundManager) Stop() {
 //     on the original public port so UDP relay keeps working seamlessly alongside TCP Brutal.
 //
 // AnyTLS inbounds are NOT proxied here because anytlsInbound attaches Brutal directly on Accept().
-func (m *brutalInboundManager) PrepareInbounds(cfg *protocol.ConfigSyncPayload) (*protocol.ConfigSyncPayload, []brutal.ProxySpec, error) {
-	if cfg == nil {
-		return nil, nil, nil
-	}
-	ctrl := m.Controller()
-	if ctrl == nil {
-		return cfg, nil, nil
+func (m *brutalInboundManager) PrepareInbounds(cfg *protocol.ConfigSyncPayload) (*protocol.ConfigSyncPayload, *brutalInboundPlan, error) {
+	if cfg == nil || m.Controller() == nil {
+		return cfg, newBrutalInboundPlan(), nil
 	}
 	return prepareBrutalInbounds(cfg, allocLoopbackTCPPort)
 }
 
-func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int, error)) (*protocol.ConfigSyncPayload, []brutal.ProxySpec, error) {
+func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int, error)) (*protocol.ConfigSyncPayload, *brutalInboundPlan, error) {
 	out := *cfg
 	out.Inbounds = make([]protocol.InboundRuntimeSpec, 0, len(cfg.Inbounds))
 	out.ChainOutbounds = append([]protocol.ChainOutboundSpec(nil), cfg.ChainOutbounds...)
-	var planned []brutal.ProxySpec
+	planned := newBrutalInboundPlan()
 
 	chainByTag := make(map[string]protocol.ChainOutboundSpec, len(cfg.ChainOutbounds))
 	for _, ch := range cfg.ChainOutbounds {
@@ -124,6 +129,8 @@ func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int
 				udpSpec.Tag = spec.Tag + "__udp"
 				udpSpec.SettingsJSON = udpBytes
 				out.Inbounds = append(out.Inbounds, udpSpec)
+				// --- 只关联实际生成的入站，独立入站也可能使用同样的后缀 ---
+				planned.companionTags[spec.Tag] = []string{udpSpec.Tag}
 				if ch, ok := chainByTag[spec.Tag]; ok {
 					chCopy := ch
 					chCopy.TransitInboundTag = udpSpec.Tag
@@ -148,7 +155,7 @@ func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int
 		tcpSpec.SettingsJSON = tcpBytes
 		out.Inbounds = append(out.Inbounds, tcpSpec)
 
-		planned = append(planned, brutal.ProxySpec{
+		planned.proxies = append(planned.proxies, brutal.ProxySpec{
 			Key:           "inbound:" + spec.Tag,
 			Kind:          "inbound",
 			Name:          spec.Tag,

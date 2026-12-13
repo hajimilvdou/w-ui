@@ -106,10 +106,10 @@ func TestOfflineEntryReceiver(t *testing.T) {
 func TestOfflineEntryBrutal(t *testing.T) {
 	spec := protocol.InboundRuntimeSpec{Tag: "entry", Protocol: "ss", EntryIPMode: protocol.IPModeV6Only, ListenPort: 8443, SettingsJSON: []byte(`{"tcpBrutal":{"enabled":true},"streamSettings":{"sockopt":{"v6only":true}}}`)}
 	cfg, plans, err := prepareBrutalInbounds(&protocol.ConfigSyncPayload{Inbounds: []protocol.InboundRuntimeSpec{spec}}, func() (int, error) { return 12345, nil })
-	if err != nil || len(plans) != 1 || len(cfg.Inbounds) != 2 {
+	if err != nil || len(plans.proxies) != 1 || len(cfg.Inbounds) != 2 {
 		t.Fatalf("无法生成接管计划 %v", err)
 	}
-	if plans[0].ListenNetwork != "tcp6" || plans[0].ListenAddr != "::" || cfg.Inbounds[0].EntryIPMode != spec.EntryIPMode || cfg.Inbounds[0].ListenPort != spec.ListenPort {
+	if plans.proxies[0].ListenNetwork != "tcp6" || plans.proxies[0].ListenAddr != "::" || cfg.Inbounds[0].EntryIPMode != spec.EntryIPMode || cfg.Inbounds[0].ListenPort != spec.ListenPort {
 		t.Error("TCP 接管或 UDP 伴随入站未保留公网地址族")
 	}
 	tcp, err := buildInboundJSON(cfg.Inbounds[1], nil)
@@ -127,7 +127,7 @@ func TestOfflineEntryBrutalOverride(t *testing.T) {
 	spec := protocol.InboundRuntimeSpec{Tag: "local", Protocol: "ss", EntryIPMode: protocol.IPModeV6Only, ListenPort: 8443, SettingsJSON: []byte(`{"Listen":"::1","tcpBrutal":{"enabled":true},"nested":{"id":9007199254740993}}`)}
 	source := &protocol.ConfigSyncPayload{Inbounds: []protocol.InboundRuntimeSpec{spec}}
 	cfg, plans, err := prepareBrutalInbounds(source, func() (int, error) { return 12345, nil })
-	if err != nil || len(plans) != 1 || plans[0].ListenAddr != "::1" || len(cfg.Inbounds) != 2 {
+	if err != nil || len(plans.proxies) != 1 || plans.proxies[0].ListenAddr != "::1" || len(cfg.Inbounds) != 2 {
 		t.Fatalf("接管时丢失指定回环地址，错误 %v", err)
 	}
 	for i, host := range []string{"::1", netip.AddrFrom4([4]byte{127, 0, 0, 1}).String()} {

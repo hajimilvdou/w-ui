@@ -227,7 +227,7 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 	}
 
 	// Start public transparent TCP Brutal / Skyline listeners forwarding into Xray loopback ports.
-	if err := e.brutalMgr.StartPlanned(runCtx, plannedBrutal); err != nil {
+	if err := e.brutalMgr.StartPlanned(runCtx, plannedBrutal.proxies); err != nil {
 		return err
 	}
 
@@ -241,8 +241,14 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 
 	e.lastCfg = cloneProxyConfig(cfg)
 	e.bootID = uuid.NewString()
+	e.recordInboundsLocked(cfg, plannedBrutal.companionTags)
+	return nil
+}
+
+// --- 启动成功后统一发布主入站、伴随处理器和已生效的用户集合 ---
+func (e *Engine) recordInboundsLocked(cfg *protocol.ConfigSyncPayload, companions map[string][]string) {
 	e.inbMeta = make(map[string]protocol.InboundRuntimeSpec, len(cfg.Inbounds))
-	e.companionTags = make(map[string][]string)
+	e.companionTags = companions
 	e.appliedInboundUsers = make(map[string]map[string]struct{}, len(cfg.Inbounds))
 	e.aclNeedsReload = false
 
@@ -257,16 +263,6 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 		}
 		e.appliedInboundUsers[spec.Tag] = applied
 	}
-	// Record companion UDP inbound tags synthesized by brutalMgr.PrepareInbounds (e.g. "<tag>__udp").
-	for _, bspec := range brutalCfg.Inbounds {
-		if strings.HasSuffix(bspec.Tag, "__udp") {
-			baseTag := strings.TrimSuffix(bspec.Tag, "__udp")
-			if _, ok := e.inbMeta[baseTag]; ok {
-				e.companionTags[baseTag] = append(e.companionTags[baseTag], bspec.Tag)
-			}
-		}
-	}
-	return nil
 }
 
 func (e *Engine) targetHandlerTagsLocked(baseTag string) []string {
