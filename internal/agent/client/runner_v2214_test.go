@@ -224,10 +224,7 @@ func TestB10SnapshotBillingToQueueCapturesConsistentDateAndMillis(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.nicBillingMu.Lock()
-	r.nicRxAccum = 1024
-	r.nicTxAccum = 2048
-	r.nicBillingMu.Unlock()
+	installOfflineNIC(r).add(1024, 2048)
 
 	before := time.Now().UTC().UnixMilli()
 	r.snapshotBillingToQueue(7)

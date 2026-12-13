@@ -50,15 +50,11 @@ type diskCounters struct {
 // Collector gathers lightweight Linux hardware, disk I/O, socket, swap, optional GPU, and NIC metrics
 // from /proc + /sys + statfs and runs periodic TCPing / ICMP probes with zero external runtime dependencies.
 type Collector struct {
-	mu             sync.Mutex
-	nicFilter      []string
-	filterVersion  uint64
+	mu sync.Mutex
+	nicMeter
 	prevCPUIdle    uint64
 	prevCPUTotal   uint64
 	hasPrevCPU     bool
-	prevNetIn      uint64
-	prevNetOut     uint64
-	hasPrevNet     bool
 	prevDisk       diskCounters
 	prevSampleAt   time.Time
 	hasPrev        bool
@@ -75,23 +71,9 @@ func NewCollector() *Collector {
 	return &Collector{}
 }
 
-// SetNICFilter sets an optional comma-separated NIC whitelist (e.g. "eth0" or "eth0,ens3").
-// Empty filter restores automatic physical interface aggregation.
-func (c *Collector) SetNICFilter(filter string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var list []string
-	for _, part := range strings.Split(filter, ",") {
-		if s := strings.TrimSpace(part); s != "" {
-			list = append(list, s)
-		}
-	}
-	// Reset previous NIC counters if filter changed to avoid artificial delta spikes.
-	if strings.Join(c.nicFilter, ",") != strings.Join(list, ",") {
-		c.nicFilter = list
-		c.filterVersion++
-		c.hasPrevNet = false
-	}
+// NewCollectorWithNICSource 允许离线使用模拟的 /proc/net/dev 数据。
+func NewCollectorWithNICSource(read func() ([]byte, error)) *Collector {
+	return &Collector{nicMeter: nicMeter{read: read}}
 }
 
 // SampleHardware reads CPU%, RAM, Swap, Disk (/), Disk I/O, Load 1/5/15, Processes, TCP/UDP sockets,
@@ -114,8 +96,6 @@ func (c *Collector) SampleHardwareDetailed(nodeID uint, agentVersion string) (pa
 	curDisk, diskOK := readProcDiskStats()
 
 	c.mu.Lock()
-	nicFilter := append([]string(nil), c.nicFilter...)
-	filterVer := c.filterVersion
 	if c.specLoadedAt.IsZero() || now.Sub(c.specLoadedAt) > 10*time.Minute {
 		c.spec = readStaticSpecs()
 		c.specLoadedAt = now
@@ -123,11 +103,10 @@ func (c *Collector) SampleHardwareDetailed(nodeID uint, agentVersion string) (pa
 	spec := c.spec
 	c.mu.Unlock()
 
-	netIn, netOut, netOK := readProcNetDev(nicFilter)
+	nic := c.sampleNIC()
 
 	c.mu.Lock()
 	var cpuPct float64
-	var upBps, downBps int64
 	var diskReadBps, diskWriteBps int64
 	var diskReadIOPS, diskWriteIOPS, diskUtilPct float64
 
@@ -143,20 +122,6 @@ func (c *Collector) SampleHardwareDetailed(nodeID uint, agentVersion string) (pa
 				cpuPct = float64(dTotal-dIdle) / float64(dTotal) * 100.0
 			}
 		}
-		if netOK && c.hasPrevNet && filterVer == c.filterVersion {
-			var dIn, dOut uint64
-			if netIn >= c.prevNetIn {
-				dIn = netIn - c.prevNetIn
-			}
-			if netOut >= c.prevNetOut {
-				dOut = netOut - c.prevNetOut
-			}
-			downBps = int64(float64(dIn) / elapsed)
-			upBps = int64(float64(dOut) / elapsed)
-			nicRxDelta = int64(dIn)
-			nicTxDelta = int64(dOut)
-		}
-
 		if diskOK && c.hasPrevDisk {
 			if curDisk.sectorsRead >= c.prevDisk.sectorsRead {
 				diskReadBps = int64(float64((curDisk.sectorsRead-c.prevDisk.sectorsRead)*512) / elapsed)
@@ -183,15 +148,6 @@ func (c *Collector) SampleHardwareDetailed(nodeID uint, agentVersion string) (pa
 		c.prevCPUIdle = idle
 		c.prevCPUTotal = total
 		c.hasPrevCPU = true
-	}
-	if netOK && filterVer == c.filterVersion {
-		c.prevNetIn = netIn
-		c.prevNetOut = netOut
-		c.hasPrevNet = true
-	} else if !netOK && c.hasPrevNet {
-		// Preserve last known cumulative NIC totals on transient read error.
-		netIn = c.prevNetIn
-		netOut = c.prevNetOut
 	}
 	if diskOK {
 		c.prevDisk = curDisk
@@ -244,10 +200,10 @@ func (c *Collector) SampleHardwareDetailed(nodeID uint, agentVersion string) (pa
 		Load5:          l5,
 		Load15:         l15,
 		UptimeSec:      uptimeSec,
-		NetUpBps:       upBps,
-		NetDownBps:     downBps,
-		NetOutTotal:    netOut,
-		NetInTotal:     netIn,
+		NetUpBps:       nic.upBps,
+		NetDownBps:     nic.downBps,
+		NetOutTotal:    nic.total.tx,
+		NetInTotal:     nic.total.rx,
 		TCPConns:       tcpConns,
 		UDPConns:       udpConns,
 		Processes:      procs,
@@ -262,7 +218,7 @@ func (c *Collector) SampleHardwareDetailed(nodeID uint, agentVersion string) (pa
 		GPUMemTotal:    gpu.MemTotal,
 		GPUTempC:       gpu.TempC,
 		AgentVersion:   agentVersion,
-	}, nicRxDelta, nicTxDelta
+	}, nic.rx, nic.tx
 }
 
 // ProbeCarrier 采集一个测点的延时。
@@ -779,60 +735,6 @@ func readProcUptime() uint64 {
 	}
 	v, _ := strconv.ParseFloat(fields[0], 64)
 	return uint64(v)
-}
-
-func isExcludedVirtualNIC(iface string) bool {
-	if iface == "lo" {
-		return true
-	}
-	for _, p := range []string{
-		"docker", "veth", "br-", "virbr", "tun", "tap", "wg",
-		"warp", "tailscale", "zt", "cni", "flannel", "cali", "podman", "bond",
-	} {
-		if strings.HasPrefix(iface, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func readProcNetDev(nicFilter []string) (rxBytes, txBytes uint64, ok bool) {
-	f, err := os.Open("/proc/net/dev")
-	if err != nil {
-		return 0, 0, false
-	}
-	defer func() { _ = f.Close() }()
-	filterSet := make(map[string]struct{}, len(nicFilter))
-	for _, n := range nicFilter {
-		filterSet[n] = struct{}{}
-	}
-	parsed := false
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		idx := strings.IndexByte(line, ':')
-		if idx <= 0 {
-			continue
-		}
-		iface := strings.TrimSpace(line[:idx])
-		if len(filterSet) > 0 {
-			if _, ok := filterSet[iface]; !ok {
-				continue
-			}
-		} else if isExcludedVirtualNIC(iface) {
-			continue
-		}
-		fields := strings.Fields(line[idx+1:])
-		if len(fields) < 10 {
-			continue
-		}
-		rx, _ := strconv.ParseUint(fields[0], 10, 64)
-		tx, _ := strconv.ParseUint(fields[8], 10, 64)
-		rxBytes += rx
-		txBytes += tx
-		parsed = true
-	}
-	return rxBytes, txBytes, parsed
 }
 
 func sampleNvidiaGPU() (gpuSnapshot, bool) {

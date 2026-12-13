@@ -79,10 +79,6 @@ type Runner struct {
 	lastCarriers     []protocol.CarrierSample
 	lastProxyHash    string
 	hadPortHopRules  bool
-	nicBillingMu     sync.Mutex
-	nicRxAccum       int64
-	nicTxAccum       int64
-	peakSpeedBps     int64
 	watchLive        atomic.Bool
 	monitorOnly      atomic.Bool
 	telemetrySec     atomic.Int64
@@ -186,7 +182,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	// 1. Offline survival: immediately start embedded Xray from last known-good snapshot.json (unless monitor-only).
-	if snap, err := r.snapStore.LoadConfig(); err == nil {
+	if snap, err := r.snapStore.LoadConfig(); err != nil {
+		r.collector.SetNICFilter("")
+	} else {
 		r.collector.SetNICFilter(snap.NICInterface)
 		r.applyTargets(snap.ProbeTargets)
 		if snap.TelemetrySec > 0 {
@@ -1090,16 +1088,7 @@ func (r *Runner) telemetryLoop(session *controlSession, nodeID uint) {
 				curTelSec = nextSec
 				ticker.Reset(time.Duration(curTelSec) * time.Second)
 			}
-			tp, rxDelta, txDelta := r.collector.SampleHardwareDetailed(nodeID, r.cfg.AgentVersion)
-			r.nicBillingMu.Lock()
-			if rxDelta > 0 {
-				r.nicRxAccum += rxDelta
-			}
-			if txDelta > 0 {
-				r.nicTxAccum += txDelta
-			}
-			r.peakSpeedBps = max(r.peakSpeedBps, tp.NetUpBps+tp.NetDownBps)
-			r.nicBillingMu.Unlock()
+			tp, _, _ := r.collector.SampleHardwareDetailed(nodeID, r.cfg.AgentVersion)
 
 			if !r.monitorOnly.Load() {
 				rt := r.engine.ActiveStats(true)
@@ -1184,10 +1173,8 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) {
 	}
 
 	bootID, deltas, proxyBytes, chainBytes := r.engine.SnapshotFullBilling()
-	r.nicBillingMu.Lock()
-	nicRxBytes, nicTxBytes, peak := r.nicRxAccum, r.nicTxAccum, r.peakSpeedBps
-	r.nicRxAccum, r.nicTxAccum, r.peakSpeedBps = 0, 0, 0
-	r.nicBillingMu.Unlock()
+	// --- 仅在队列可接收时结算，断线或重连不影响网卡计费窗口 ---
+	nicRxBytes, nicTxBytes, peak := r.collector.DrainNICBilling()
 	nicBytes := nicRxBytes + nicTxBytes
 
 	if nicBytes == 0 && proxyBytes == 0 && chainBytes == 0 && len(deltas) == 0 {

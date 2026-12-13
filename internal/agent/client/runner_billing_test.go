@@ -4,24 +4,53 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"w-ui/internal/agent/probe"
 	"w-ui/internal/core/xray"
 	"w-ui/pkg/protocol"
 )
 
+// --- 只推进模拟累计读数，是否结算、何时清空都由正式的采集器决定 ---
+type offlineNIC struct {
+	mu     sync.Mutex
+	rx, tx int64
+	reads  int
+}
+
+func installOfflineNIC(r *Runner) *offlineNIC {
+	n := &offlineNIC{}
+	r.collector = probe.NewCollectorWithNICSource(func() ([]byte, error) {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		n.reads++
+		return fmt.Appendf(nil, "test0: %d 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0\n", n.rx, n.tx), nil
+	})
+	r.collector.SetNICFilter("test0")
+	return n
+}
+
+func (n *offlineNIC) add(rx, tx int64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.rx += rx
+	n.tx += tx
+}
+
 func TestOfflineBillingRestartAfterQueueFull(t *testing.T) {
 	dir := queueTestDir(t)
 	r := &Runner{engine: xray.NewEngine(), snapStore: fullTrafficQueue(t, dir), processBootID: "before"}
-	r.nicRxAccum, r.nicTxAccum = 70, 30
+	nic := installOfflineNIC(r)
+	nic.add(70, 30)
 	r.snapshotBillingToQueue(7)
-	r.nicRxAccum = 12
+	nic.add(12, 0)
 	r.snapshotBillingToQueue(7)
-	if r.nicRxAccum != 12 || r.reportSeq.Load() != 1 {
+	if nic.reads != 2 || r.reportSeq.Load() != 1 {
 		t.Fatal("队列已满时重复提取了新流量")
 	}
 
@@ -30,9 +59,11 @@ func TestOfflineBillingRestartAfterQueueFull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r = &Runner{engine: xray.NewEngine(), snapStore: store, processBootID: "after", nicRxAccum: 23}
+	r = &Runner{engine: xray.NewEngine(), snapStore: store, processBootID: "after"}
+	nic = installOfflineNIC(r)
+	nic.add(23, 0)
 	r.snapshotBillingToQueue(7)
-	if r.nicRxAccum != 23 || r.reportSeq.Load() != 0 {
+	if nic.reads != 1 || r.reportSeq.Load() != 0 {
 		t.Error("重启后新流量抢占了旧批次的位置")
 	}
 	ack := func(id string) {
@@ -83,10 +114,8 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 	if err := os.Mkdir(tmpBlocker, 0o700); err != nil {
 		t.Fatalf("mkdir blocker: %v", err)
 	}
-	r.nicBillingMu.Lock()
-	r.nicRxAccum = 1024
-	r.nicTxAccum = 3072
-	r.nicBillingMu.Unlock()
+	nic := installOfflineNIC(r)
+	nic.add(1024, 3072)
 
 	r.snapshotBillingToQueue(42)
 	if r.billingRetry == nil {
@@ -99,19 +128,13 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 	}
 
 	// Accumulate fresh traffic while first batch is still pending retry; it must stay in counters until retry succeeds.
-	r.nicBillingMu.Lock()
-	r.nicRxAccum = 512
-	r.nicTxAccum = 1536
-	r.nicBillingMu.Unlock()
+	nic.add(512, 1536)
 	r.snapshotBillingToQueue(42)
 	if r.billingRetry == nil || r.billingRetry.BatchID != firstBatchID || r.billingRetry.Seq != firstSeq {
 		t.Fatalf("expected retry slot unchanged while disk still failing")
 	}
-	r.nicBillingMu.Lock()
-	gotSum := r.nicRxAccum + r.nicTxAccum
-	r.nicBillingMu.Unlock()
-	if gotSum != 2048 {
-		t.Fatalf("expected new counter delta preserved while retry failing, got %d", gotSum)
+	if nic.reads != 2 {
+		t.Fatal("持久化重试失败时不应再提取新流量")
 	}
 
 	// Restore disk writability: next snapshot must persist the original batch with same BatchID/Seq AND enqueue fresh delta.
@@ -207,16 +230,13 @@ func TestOfflineBillingQueueFullConcurrentNICAndDuplicateAckNoRewrite(t *testing
 	r.nodeID = 7
 
 	// 1. Concurrent NIC sampling and billing snapshot must always produce NICDeltaBytes == Rx + Tx.
+	nic := installOfflineNIC(r)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 40; i++ {
-			r.nicBillingMu.Lock()
-			r.nicRxAccum += 100
-			r.nicTxAccum += 250
-			r.peakSpeedBps = max(r.peakSpeedBps, int64(i*10))
-			r.nicBillingMu.Unlock()
+			nic.add(100, 250)
 		}
 	}()
 	go func() {
