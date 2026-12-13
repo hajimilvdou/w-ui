@@ -63,7 +63,10 @@ func (m *brutalInboundManager) PrepareInbounds(cfg *protocol.ConfigSyncPayload) 
 	if ctrl == nil {
 		return cfg, nil, nil
 	}
+	return prepareBrutalInbounds(cfg, allocLoopbackTCPPort)
+}
 
+func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int, error)) (*protocol.ConfigSyncPayload, []brutal.ProxySpec, error) {
 	out := *cfg
 	out.Inbounds = make([]protocol.InboundRuntimeSpec, 0, len(cfg.Inbounds))
 	out.ChainOutbounds = append([]protocol.ChainOutboundSpec(nil), cfg.ChainOutbounds...)
@@ -82,27 +85,18 @@ func (m *brutalInboundManager) PrepareInbounds(cfg *protocol.ConfigSyncPayload) 
 			continue
 		}
 
-		// Allocate a free local loopback port for Xray's internal listener.
-		internalPort, err := allocLoopbackTCPPort()
-		if err != nil {
-			return nil, nil, fmt.Errorf("alloc brutal loopback port for %q: %w", spec.Tag, err)
-		}
-
 		extra := map[string]any{}
 		if len(spec.SettingsJSON) > 0 {
 			_ = json.Unmarshal(spec.SettingsJSON, &extra)
 		}
 
-		// Determine public bind address matching W-UI EntryIPMode & optional explicit override.
-		publicHost := ListenAddressForEntry(spec.EntryIPMode)
-		if override, ok := extra["listen"].(string); ok && strings.TrimSpace(override) != "" {
-			publicHost = strings.TrimSpace(override)
+		listenNet, publicHost, err := entryListener(spec.EntryIPMode, extra)
+		if err != nil {
+			return nil, nil, fmt.Errorf("brutal inbound %q: %w", spec.Tag, err)
 		}
-		listenNet := "tcp"
-		if publicHost == "0.0.0.0" || spec.EntryIPMode == protocol.IPModeV4Only {
-			listenNet = "tcp4"
-		} else if spec.EntryIPMode == protocol.IPModeV6Only {
-			listenNet = "tcp6"
+		internalPort, err := allocate()
+		if err != nil {
+			return nil, nil, fmt.Errorf("alloc brutal loopback port for %q: %w", spec.Tag, err)
 		}
 
 		// If Shadowsocks/SS2022 serves both TCP and UDP, keep UDP directly on the public port via a companion spec.
@@ -137,6 +131,8 @@ func (m *brutalInboundManager) PrepareInbounds(cfg *protocol.ConfigSyncPayload) 
 		tcpBytes, _ := json.Marshal(tcpExtra)
 
 		tcpSpec := spec
+		// --- 公网端已限制地址族，内部固定走 IPv4 回环，PROXY 头仍可携带 IPv6 ---
+		tcpSpec.EntryIPMode = protocol.IPModeDualPreferV4
 		tcpSpec.ListenPort = internalPort
 		tcpSpec.SettingsJSON = tcpBytes
 		out.Inbounds = append(out.Inbounds, tcpSpec)

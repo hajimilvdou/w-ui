@@ -88,6 +88,31 @@ func TestOfflineInboundCreateAtomic(t *testing.T) {
 	}
 }
 
+func TestOfflineInboundEntryAddress(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	db := st.DB()
+	node := store.Node{Name: "offline", ConfigVersion: 5}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	body := func(mode string) string {
+		return fmt.Sprintf(`{"NodeID":%d,"Protocol":"anytls","Tag":"entry","ListenPort":8443,"EntryIPMode":%q,"SettingsJSON":%q}`, node.ID, mode, `{"listen":"::1"}`)
+	}
+	send(http.MethodPost, "", body("ipv4_only"), http.StatusBadRequest)
+	send(http.MethodPost, "", body("ipv6_only"), http.StatusCreated)
+	var item store.Inbound
+	if err := db.First(&item).Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, fmt.Sprintf("/%d", item.ID), `{"entry_ip_mode":"ipv4_only"}`, http.StatusBadRequest)
+	if err := db.First(&item, item.ID).Error; err != nil || item.EntryIPMode != "ipv6_only" {
+		t.Fatalf("冲突编辑未回滚 %v", err)
+	}
+	if err := db.First(&node, node.ID).Error; err != nil || node.ConfigVersion != 6 {
+		t.Fatalf("失败的写入不应增加版本号 %d，错误 %v", node.ConfigVersion, err)
+	}
+}
+
 func TestOfflineInboundPortHop(t *testing.T) {
 	st, send := offlineInboundRouter(t)
 	db := st.DB()

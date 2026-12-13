@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,24 +68,9 @@ func startTransparentProxy(parentCtx context.Context, ctrl *Controller, spec Pro
 		return nil, errors.New("invalid TCP forwarding target")
 	}
 
-	network := spec.ListenNetwork
-	if network == "" {
-		if spec.ListenAddr == "0.0.0.0" {
-			network = "tcp4"
-		} else if spec.ListenAddr == "::" || strings.Contains(spec.ListenAddr, ":") {
-			network = "tcp"
-		} else {
-			network = "tcp"
-		}
-	}
-	bindAddr := net.JoinHostPort(spec.ListenAddr, strconv.Itoa(spec.ListenPort))
-	ln, err := net.Listen(network, bindAddr)
-	if err != nil && (spec.ListenAddr == "::" || spec.ListenAddr == "") {
-		// Fallback to IPv4-only when IPv6 is disabled on the host.
-		ln, err = net.Listen("tcp4", net.JoinHostPort("0.0.0.0", strconv.Itoa(spec.ListenPort)))
-	}
+	ln, err := listenTCP(spec.ListenNetwork, spec.ListenAddr, spec.ListenPort, net.Listen)
 	if err != nil {
-		return nil, fmt.Errorf("brutal proxy listen %s: %w", bindAddr, err)
+		return nil, err
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)

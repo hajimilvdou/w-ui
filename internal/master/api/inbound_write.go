@@ -103,6 +103,9 @@ func validateInboundPorts(tx *gorm.DB, row *store.Inbound) error {
 		return nil
 	}
 	spec := inboundPortSpec(row)
+	if err := spec.ValidateEntryListen(); err != nil {
+		return err
+	}
 	start, end, err := spec.PortHopPorts()
 	if err != nil {
 		return err
@@ -168,7 +171,7 @@ func bumpInboundVersions(tx *gorm.DB, before, after uint) ([]uint, error) {
 
 func writeInboundError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, errInboundPort), errors.Is(err, errInboundNode),
+	case errors.Is(err, errInboundPort), errors.Is(err, errInboundNode), errors.Is(err, protocol.ErrEntryListen),
 		errors.Is(err, protocol.ErrPortHopRange), errors.Is(err, protocol.ErrPortHopTarget):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, errInboundChanged), errors.Is(err, errInboundLinked),

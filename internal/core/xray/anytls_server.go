@@ -217,13 +217,9 @@ func startAnyTLSInbound(parentCtx context.Context, spec protocol.InboundRuntimeS
 
 	padBytes := parseAnyTLSPaddingScheme(extra)
 
-	listenHost := ListenAddressForEntry(spec.EntryIPMode)
-	if override, ok := extra["listen"].(string); ok && strings.TrimSpace(override) != "" {
-		listenHost = strings.TrimSpace(override)
-	}
-	network := "tcp"
-	if listenHost == "0.0.0.0" || spec.EntryIPMode == protocol.IPModeV4Only {
-		network = "tcp4"
+	network, listenHost, err := entryListener(spec.EntryIPMode, extra)
+	if err != nil {
+		return nil, err
 	}
 	addr := net.JoinHostPort(listenHost, strconv.Itoa(spec.ListenPort))
 	ln, err := net.Listen(network, addr)

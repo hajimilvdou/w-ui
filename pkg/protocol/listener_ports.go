@@ -14,6 +14,58 @@ import (
 // ErrCustomTCPConflict 表示启用的自定义转发规则无法同时生效。
 var ErrCustomTCPConflict = errors.New("自定义 TCP 转发冲突")
 
+// ErrEntryListen 表示监听地址无法用于指定的入口模式。
+var ErrEntryListen = errors.New("监听地址无效或与入口 IP 模式冲突")
+
+// EntryListenHost 统一面板校验和节点绑定规则，空返回值表示使用默认监听地址。
+func (mode IPStackMode) EntryListenHost(value any) (string, error) {
+	host, ok := value.(string)
+	if !ok && value != nil {
+		return "", ErrEntryListen
+	}
+	host = strings.TrimSpace(host)
+	switch mode {
+	case "", IPModeDualPreferV4, IPModeDualPreferV6:
+		return host, nil
+	case IPModeV4Only, IPModeV6Only:
+	default:
+		return "", ErrEntryListen
+	}
+	v6 := mode == IPModeV6Only
+	if strings.EqualFold(host, "localhost") {
+		if v6 {
+			return netip.IPv6Loopback().String(), nil
+		}
+		return netip.AddrFrom4([4]byte{127, 0, 0, 1}).String(), nil
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		// --- 域名由对应地址族的监听器解析，校验阶段不查询 DNS ---
+		return host, nil
+	}
+	addr = addr.Unmap()
+	// --- 切换模式时兼容旧通配符，具体地址不能被扩大为全网监听 ---
+	if addr.IsUnspecified() {
+		return "", nil
+	}
+	if addr.Is6() != v6 {
+		return "", ErrEntryListen
+	}
+	return addr.String(), nil
+}
+
+// ValidateEntryListen 在配置写入或下发前拦截与入口模式冲突的地址。
+func (inb *InboundRuntimeSpec) ValidateEntryListen() error {
+	var opt struct {
+		Listen any `json:"listen"`
+	}
+	if len(inb.SettingsJSON) > 0 && json.Unmarshal(inb.SettingsJSON, &opt) != nil {
+		return ErrEntryListen
+	}
+	_, err := inb.EntryIPMode.EntryListenHost(opt.Listen)
+	return err
+}
+
 // EffectiveID 为未指定编号的旧规则生成与节点一致的标识，index 从零开始。
 func (cp CustomBrutalPort) EffectiveID(index int) string {
 	if id := strings.TrimSpace(cp.ID); id != "" {
@@ -105,6 +157,11 @@ func (cp CustomBrutalPort) localTargetPort(index int) (int, error) {
 func (cfg *ConfigSyncPayload) ValidateListenerPorts() error {
 	if cfg.MonitorOnly {
 		return nil
+	}
+	for i := range cfg.Inbounds {
+		if err := cfg.Inbounds[i].ValidateEntryListen(); err != nil {
+			return fmt.Errorf("入站 %q：%w", cfg.Inbounds[i].Tag, err)
+		}
 	}
 	if err := cfg.ValidatePortHopping(); err != nil {
 		return err

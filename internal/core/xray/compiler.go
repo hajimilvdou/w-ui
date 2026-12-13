@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 
@@ -116,6 +117,26 @@ func ListenAddressForEntry(mode protocol.IPStackMode) string {
 	}
 }
 
+// --- 原生入站、AnyTLS 和 TCP 接管共用入口选择，明确单栈时不探测宿主机 ---
+func entryListener(mode protocol.IPStackMode, extra map[string]any) (network, host string, err error) {
+	host, err = mode.EntryListenHost(extra["listen"])
+	if err != nil {
+		return "", "", err
+	}
+	if host == "" {
+		host = ListenAddressForEntry(mode)
+	}
+	switch {
+	case mode == protocol.IPModeV6Only:
+		network = "tcp6"
+	case mode == protocol.IPModeV4Only || host == netip.IPv4Unspecified().String():
+		network = "tcp4"
+	default:
+		network = "tcp"
+	}
+	return network, host, nil
+}
+
 // CompileConfig translates W-UI's ConfigSyncPayload into an Xray-core protobuf Config assuming dual-stack.
 func CompileConfig(cfg *protocol.ConfigSyncPayload) (*CompiledConfig, error) {
 	return CompileConfigWithEgress(cfg, EgressCapabilities{HasIPv4: true, HasIPv6: true})
@@ -147,8 +168,9 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 	for _, spec := range cfg.Inbounds {
 		chain, isChain := chainByInboundTag[spec.Tag]
 		tagMeta[spec.Tag] = inboundMeta{
-			InboundID: spec.InboundID,
-			IsChain:   isChain,
+			InboundID:   spec.InboundID,
+			IsChain:     isChain,
+			EntryIPMode: spec.EntryIPMode,
 		}
 
 		// Routing rule is ALWAYS emitted — including for in-process AnyTLS inbounds whose streams
@@ -166,6 +188,9 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 
 		// AnyTLS listeners are served natively by anytlsManager (github.com/anytls/sing-anytls).
 		if strings.EqualFold(strings.TrimSpace(spec.Protocol), "anytls") {
+			if err := spec.ValidateEntryListen(); err != nil {
+				return nil, fmt.Errorf("compile inbound %q: %w", spec.Tag, err)
+			}
 			anyTLSInbounds = append(anyTLSInbounds, spec)
 			continue
 		}
@@ -270,9 +295,9 @@ func buildInboundJSON(spec protocol.InboundRuntimeSpec, users []protocol.UserPol
 		_ = json.Unmarshal(spec.SettingsJSON, &extra)
 	}
 
-	listenAddr := ListenAddressForEntry(spec.EntryIPMode)
-	if override, ok := extra["listen"].(string); ok && strings.TrimSpace(override) != "" {
-		listenAddr = strings.TrimSpace(override)
+	_, listenAddr, err := entryListener(spec.EntryIPMode, extra)
+	if err != nil {
+		return nil, err
 	}
 
 	protoName := strings.ToLower(strings.TrimSpace(spec.Protocol))
@@ -478,7 +503,23 @@ func buildInboundJSON(spec protocol.InboundRuntimeSpec, users []protocol.UserPol
 		},
 	}
 
-	if ss := normalizeStreamSettings(spec, xrayProto, extra); len(ss) > 0 {
+	ss := normalizeStreamSettings(spec, xrayProto, extra)
+	wantProxyProto, _ := extra["__wui_accept_proxy_protocol"].(bool)
+	so, _ := ss["sockopt"].(map[string]any)
+	if wantProxyProto || spec.EntryIPMode == protocol.IPModeV6Only || spec.EntryIPMode == protocol.IPModeV4Only && so != nil {
+		if ss == nil {
+			ss = map[string]any{}
+		}
+		if so == nil {
+			so = map[string]any{}
+		}
+		if wantProxyProto {
+			so["acceptProxyProtocol"] = true
+		}
+		so["v6only"] = spec.EntryIPMode == protocol.IPModeV6Only
+		ss["sockopt"] = so
+	}
+	if len(ss) > 0 {
 		obj["streamSettings"] = ss
 	}
 	return obj, nil
@@ -491,17 +532,8 @@ func randomPlaceholderSecret() string {
 }
 
 func normalizeStreamSettings(spec protocol.InboundRuntimeSpec, xrayProto string, extra map[string]any) map[string]any {
-	wantProxyProto, _ := extra["__wui_accept_proxy_protocol"].(bool)
 	if xrayProto == "socks" || xrayProto == "http" {
-		if !wantProxyProto {
-			return nil
-		}
-		return map[string]any{
-			"network": "tcp",
-			"sockopt": map[string]any{
-				"acceptProxyProtocol": true,
-			},
-		}
+		return nil
 	}
 
 	ss := map[string]any{}
@@ -744,18 +776,6 @@ func normalizeStreamSettings(spec protocol.InboundRuntimeSpec, xrayProto string,
 		ss["tlsSettings"] = ts
 	}
 
-	if wantProxyProto {
-		so, _ := ss["sockopt"].(map[string]any)
-		if so == nil {
-			so = map[string]any{}
-		}
-		so["acceptProxyProtocol"] = true
-		ss["sockopt"] = so
-	}
-
-	if xrayProto == "shadowsocks" && len(ss) == 0 {
-		return nil
-	}
 	return ss
 }
 

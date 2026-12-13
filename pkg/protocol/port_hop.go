@@ -136,7 +136,11 @@ func (inb *InboundRuntimeSpec) listensOnUDP(ipv6 bool) bool {
 		return false
 	}
 	v4, v6 := inb.EntryIPMode.PortHopFamilies()
-	if addr, err := netip.ParseAddr(listen); err == nil {
+	if strings.EqualFold(listen, "localhost") {
+		return false
+	}
+	host, _ := inb.EntryIPMode.EntryListenHost(listen)
+	if addr, err := netip.ParseAddr(host); err == nil {
 		addr = addr.Unmap()
 		if addr.IsLoopback() {
 			return false

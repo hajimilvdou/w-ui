@@ -2,6 +2,8 @@ package protocol
 
 import (
 	"errors"
+	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -39,6 +41,8 @@ func TestPortHopConflict(t *testing.T) {
 		{"SOCKS 开启 UDP", "socks5", "", `{"udp":true}`, 20010, "", true},
 		{"SOCKS 默认关闭 UDP", "socks", "", "{}", 20010, "", false},
 		{"指定回环", "hysteria2", "", `{"listen":"::1"}`, 20001, "", false},
+		{"切换到仅 IPv6", "ss", "", fmt.Sprintf(`{"listen":%q}`, netip.IPv4Unspecified().String()), 20001, IPModeV6Only, false},
+		{"切换到仅 IPv4", "ss", "", `{"listen":"::"}`, 20001, IPModeV4Only, true},
 		{"指定其他地址族", "ss", "", `{"listen":"2001:db8::1"}`, 20001, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

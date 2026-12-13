@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"w-ui/internal/core"
+	"w-ui/pkg/protocol"
 )
 
 type wuiDispatcherCtxKey struct{}
@@ -50,8 +51,9 @@ func init() {
 }
 
 type inboundMeta struct {
-	InboundID uint
-	IsChain   bool
+	InboundID   uint
+	IsChain     bool
+	EntryIPMode protocol.IPStackMode
 }
 
 // WuiDispatcher wraps Xray's DefaultDispatcher to intercept every proxied user connection
@@ -89,16 +91,31 @@ func (d *WuiDispatcher) Close() error {
 	return d.base.Close()
 }
 
-func (d *WuiDispatcher) lookupMeta(tag string) inboundMeta {
+// --- 通配监听可能被系统扩展到双栈，分发前按本地端点复核，避免误用转发的客户端 IP ---
+func (d *WuiDispatcher) lookupMeta(inb *session.Inbound) (inboundMeta, error) {
+	if inb == nil {
+		return inboundMeta{}, nil
+	}
 	d.mu.RLock()
-	m := d.tagMeta[tag]
+	m := d.tagMeta[inb.Tag]
 	d.mu.RUnlock()
-	return m
+	if addr := inb.Local.Address; addr != nil {
+		family := addr.Family()
+		if m.EntryIPMode == protocol.IPModeV4Only && family.IsIPv6() ||
+			m.EntryIPMode == protocol.IPModeV6Only && family.IsIPv4() {
+			return inboundMeta{}, protocol.ErrEntryListen
+		}
+	}
+	return m, nil
 }
 
 // Dispatch intercepts standard Xray proxy sessions.
 func (d *WuiDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
 	inb := session.InboundFromContext(ctx)
+	meta, err := d.lookupMeta(inb)
+	if err != nil {
+		return nil, err
+	}
 	if inb == nil || inb.User == nil || inb.User.Email == "" {
 		return d.base.Dispatch(ctx, dest)
 	}
@@ -106,7 +123,6 @@ func (d *WuiDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*t
 	// Prevent kernel splice from bypassing per-user rate limit & atomic byte counting.
 	inb.CanSpliceCopy = 3
 
-	meta := d.lookupMeta(inb.Tag)
 	clientAddr := ""
 	if inb.Source.IsValid() && inb.Source.Address != nil {
 		clientAddr = inb.Source.Address.String()
@@ -158,13 +174,16 @@ func (d *WuiDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*t
 // DispatchLink intercepts direct-link sessions (used by Vision/XHTTP/UDP paths).
 func (d *WuiDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
 	inb := session.InboundFromContext(ctx)
+	meta, err := d.lookupMeta(inb)
+	if err != nil {
+		return err
+	}
 	if inb == nil || inb.User == nil || inb.User.Email == "" {
 		return d.base.DispatchLink(ctx, dest, link)
 	}
 
 	inb.CanSpliceCopy = 3
 
-	meta := d.lookupMeta(inb.Tag)
 	clientAddr := ""
 	if inb.Source.IsValid() && inb.Source.Address != nil {
 		clientAddr = inb.Source.Address.String()
