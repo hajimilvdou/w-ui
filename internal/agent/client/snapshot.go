@@ -11,15 +11,18 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sync"
 
 	"w-ui/pkg/protocol"
 )
 
 const (
-	snapshotFileName       = "snapshot.json"
-	pendingTrafficFileName = "pending_traffic.json"
-	maxPendingBatches      = 240 // ~2 hours of 30s batches protects cheap VPS disks
+	snapshotFileName        = "snapshot.json"
+	pendingTrafficFileName  = "pending_traffic.json"
+	deferredTrafficFileName = pendingTrafficFileName + ".retry"
+	maxPendingBatches       = 240 // ~2 hours of 30s batches protects cheap VPS disks
 )
 
 // SnapshotStore atomically persists the last known-good ConfigSyncPayload and un-ACKed
@@ -90,8 +93,17 @@ func hasBatchIdentity(batch *protocol.TrafficReportPayload) bool {
 	return batch.BatchID != "" && batch.Seq > 0
 }
 
+func hasReplayIdentity(batch *protocol.TrafficReportPayload) bool {
+	return batch.NodeID != 0 && batch.XrayBootID != "" && hasBatchIdentity(batch)
+}
+
 // EnqueueTrafficBatch appends an un-ACKed TrafficReport to the bounded offline replay queue.
 func (s *SnapshotStore) EnqueueTrafficBatch(batch protocol.TrafficReportPayload) error {
+	return s.enqueueTrafficBatch(batch, false)
+}
+
+// --- 已从计数器取出的批次可使用唯一的磁盘重试位，普通入队仍遵守原容量上限 ---
+func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload, allowDefer bool) error {
 	if !hasBatchIdentity(&batch) {
 		return errors.New("计费批次缺少标识或序号")
 	}
@@ -102,17 +114,68 @@ func (s *SnapshotStore) EnqueueTrafficBatch(batch protocol.TrafficReportPayload)
 	if err != nil {
 		return err
 	}
-	if len(queue) >= maxPendingBatches {
+	if i := trafficBatchIndex(queue, batch.BatchID); i >= 0 {
+		if !reflect.DeepEqual(queue[i], batch) {
+			return errors.New("同一计费批次标识对应不同数据")
+		}
+		return nil
+	}
+	busy, err := s.deferredPendingLocked()
+	if err != nil {
+		return err
+	}
+	if busy {
 		return errTrafficQueueFull
 	}
+	if len(queue) >= maxPendingBatches {
+		if !allowDefer {
+			return errTrafficQueueFull
+		}
+		if !hasReplayIdentity(&batch) {
+			return errors.New("待恢复的计费批次标识不完整")
+		}
+		data, err := json.Marshal(batch)
+		if err != nil {
+			return err
+		}
+		return atomicWriteFile(filepath.Join(s.dataDir, deferredTrafficFileName), data)
+	}
 	return s.writePendingLocked(append(queue, batch))
+}
+
+func trafficBatchIndex(queue []protocol.TrafficReportPayload, id string) int {
+	for i := range queue {
+		if queue[i].BatchID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// --- 重试位占用时只查文件状态，不反复解析整条满队列 ---
+func (s *SnapshotStore) deferredPending() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deferredPendingLocked()
+}
+
+func (s *SnapshotStore) deferredPendingLocked() (bool, error) {
+	_, err := os.Stat(filepath.Join(s.dataDir, deferredTrafficFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // PendingTrafficBatches returns a copy of all un-ACKed TrafficReport batches in FIFO order.
 func (s *SnapshotStore) PendingTrafficBatches() ([]protocol.TrafficReportPayload, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.readPendingLocked()
+	queue, err := s.readPendingLocked()
+	if err != nil || len(queue) >= maxPendingBatches {
+		return queue, err
+	}
+	return s.commitTrafficLocked(queue, -1)
 }
 
 // AckTrafficBatch removes batchID from the offline replay queue once Master confirms persistence.
@@ -124,16 +187,60 @@ func (s *SnapshotStore) AckTrafficBatch(batchID string) error {
 	if err != nil {
 		return err
 	}
-	filtered := queue[:0]
-	for _, b := range queue {
-		if b.BatchID != batchID {
-			filtered = append(filtered, b)
-		}
-	}
-	if len(filtered) == len(queue) {
+	i := trafficBatchIndex(queue, batchID)
+	if i < 0 {
 		return nil
 	}
-	return s.writePendingLocked(filtered)
+	_, err = s.commitTrafficLocked(queue, i)
+	return err
+}
+
+// --- 主队列已写入、重试文件尚未清理时崩溃。先核对两份数据，再处理本次回执 ---
+func readDeferredTraffic(path string, queue []protocol.TrafficReportPayload) (*protocol.TrafficReportPayload, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var retry protocol.TrafficReportPayload
+	if err := json.Unmarshal(data, &retry); err != nil || !hasReplayIdentity(&retry) {
+		return nil, errors.New("待恢复的计费批次无效，已保留原文件")
+	}
+	if i := trafficBatchIndex(queue, retry.BatchID); i >= 0 {
+		if !reflect.DeepEqual(queue[i], retry) {
+			return nil, errors.New("计费重试批次与主队列冲突，已保留原文件")
+		}
+		return nil, os.Remove(path)
+	}
+	return &retry, nil
+}
+
+// --- 确认旧批次和补入重试批次共用一次原子替换。ackIndex 为 -1 表示只做恢复 ---
+func (s *SnapshotStore) commitTrafficLocked(queue []protocol.TrafficReportPayload, ackIndex int) ([]protocol.TrafficReportPayload, error) {
+	path := filepath.Join(s.dataDir, deferredTrafficFileName)
+	retry, err := readDeferredTraffic(path, queue)
+	if err != nil {
+		return nil, err
+	}
+	if ackIndex >= 0 {
+		queue = slices.Delete(queue, ackIndex, ackIndex+1)
+	} else if retry == nil {
+		return queue, nil
+	}
+	if retry != nil {
+		queue = append(queue, *retry)
+	}
+	if err := s.writePendingLocked(queue); err != nil {
+		return nil, err
+	}
+	if retry != nil {
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	}
+	return queue, nil
 }
 
 func (s *SnapshotStore) readPendingLocked() ([]protocol.TrafficReportPayload, error) {
@@ -180,7 +287,7 @@ func (s *SnapshotStore) recoverTruncatedQueueLocked(path string, data []byte) ([
 		if err != nil {
 			return nil, fmt.Errorf("计费队列中段损坏，已保留原文件: %w", err)
 		}
-		if batch.NodeID == 0 || batch.XrayBootID == "" || !hasBatchIdentity(&batch) {
+		if !hasReplayIdentity(&batch) {
 			return nil, errors.New("计费批次标识不完整，已保留原文件")
 		}
 		queue = append(queue, batch)

@@ -1168,11 +1168,19 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) {
 
 	// Retry any previously unpersisted batch with the same BatchID/Seq before draining fresh counters.
 	if batch := r.billingRetry; batch != nil {
-		if err := r.snapStore.EnqueueTrafficBatch(*batch); err != nil {
+		if err := r.snapStore.enqueueTrafficBatch(*batch, true); err != nil {
 			log.Printf("[agent] 重试保存计费批次 %s: %v", batch.BatchID, err)
 			return
 		}
 		r.billingRetry = nil
+	}
+
+	// --- 满队列的下一批已独立落盘。待确认释放位置前，新增流量继续留在计数器 ---
+	if busy, err := r.snapStore.deferredPending(); err != nil {
+		log.Printf("[agent] 检查计费重试位失败: %v", err)
+		return
+	} else if busy {
+		return
 	}
 
 	bootID, deltas, proxyBytes, chainBytes := r.engine.SnapshotFullBilling()
@@ -1224,7 +1232,7 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) {
 		PeakSpeedBps:     peak,
 		UserDeltas:       userDeltas,
 	}
-	if err := r.snapStore.EnqueueTrafficBatch(batch); err != nil {
+	if err := r.snapStore.enqueueTrafficBatch(batch, true); err != nil {
 		r.billingRetry = &batch
 		log.Printf("[agent] 保存计费批次 %s 失败，保留待重试: %v", batch.BatchID, err)
 	}

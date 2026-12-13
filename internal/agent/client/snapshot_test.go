@@ -3,13 +3,145 @@ package client
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"testing"
 
 	"w-ui/internal/core"
 	"w-ui/pkg/protocol"
 )
+
+// --- 一次写入满队列，避免用逐批重写的方式准备测试数据 ---
+func fullTrafficQueue(t *testing.T, dir string) *SnapshotStore {
+	t.Helper()
+	s, err := NewSnapshotStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := make([]protocol.TrafficReportPayload, maxPendingBatches)
+	for i := range queue {
+		queue[i] = protocol.TrafficReportPayload{
+			NodeID: 7, XrayBootID: "older", Seq: int64(i + 1), BatchID: strconv.Itoa(i + 1), NICDeltaBytes: 1,
+		}
+	}
+	if err := s.writePendingLocked(queue); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestSnapshotDeferredTrafficCommit(t *testing.T) {
+	dir := t.TempDir()
+	s := fullTrafficQueue(t, dir)
+	batch := protocol.TrafficReportPayload{
+		NodeID: 7, XrayBootID: "older", Seq: maxPendingBatches + 1, BatchID: "last",
+		StatDate: "2026-01-01", CapturedAtUnixMS: 1234, ProxyBytes: 18, ChainBytes: 2,
+		UserDeltas: []protocol.UserTrafficDelta{{UserID: 2, InboundID: 3, UpBytes: 17, DownBytes: 3}},
+	}
+	if err := s.enqueueTrafficBatch(batch, true); err != nil {
+		t.Fatal(err)
+	}
+	other := batch
+	other.BatchID = "newer"
+	other.Seq++
+	if err := s.enqueueTrafficBatch(other, true); !errors.Is(err, errTrafficQueueFull) {
+		t.Fatalf("不能覆盖已有的重试批次: %v", err)
+	}
+	retryPath := filepath.Join(dir, deferredTrafficFileName)
+	saved, err := os.ReadFile(retryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// --- 提交失败必须同时保留队首和等待补入的批次 ---
+	blocker := filepath.Join(dir, pendingTrafficFileName+".tmp")
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AckTrafficBatch("1"); err == nil {
+		t.Fatal("主队列未写入却返回成功")
+	}
+	if pending, err := s.PendingTrafficBatches(); err != nil || len(pending) != maxPendingBatches || pending[0].BatchID != "1" {
+		t.Fatalf("写入失败导致队首丢失: %v", err)
+	}
+	if data, err := os.ReadFile(retryPath); err != nil || !bytes.Equal(data, saved) {
+		t.Fatal("重试批次被修改")
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AckTrafficBatch("1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(retryPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("重试文件应在提交后清除")
+	}
+	pending, err := s.PendingTrafficBatches()
+	if err != nil || len(pending) != maxPendingBatches || !reflect.DeepEqual(pending[len(pending)-1], batch) {
+		t.Fatalf("补入批次内容变化: %v", err)
+	}
+
+	// --- 模拟主队列已落盘、旧文件尚未删除时中断，确认最后一批不能使它重新入队 ---
+	if err := os.WriteFile(retryPath, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewSnapshotStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.AckTrafficBatch(batch.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = reopened.PendingTrafficBatches()
+	if err != nil || len(pending) != maxPendingBatches-1 || trafficBatchIndex(pending, batch.BatchID) >= 0 {
+		t.Fatalf("恢复时重复补入: %v", err)
+	}
+}
+
+func TestSnapshotDeferredTrafficConflict(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewSnapshotStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := protocol.TrafficReportPayload{NodeID: 7, XrayBootID: "boot", Seq: 1, BatchID: "original", ProxyBytes: 9}
+	for range 2 {
+		if err := s.EnqueueTrafficBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := s.PendingTrafficBatches(); err != nil || len(got) != 1 {
+		t.Fatalf("重复入队: %v", err)
+	}
+	batch.ProxyBytes++
+	if err := s.EnqueueTrafficBatch(batch); err == nil {
+		t.Fatal("同一标识的数据冲突被忽略")
+	}
+	conflict, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryPath := filepath.Join(dir, deferredTrafficFileName)
+	for _, data := range [][]byte{conflict, []byte("{"), []byte("{}")} {
+		if err := os.WriteFile(retryPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AckTrafficBatch(batch.BatchID); err == nil {
+			t.Fatal("异常重试数据未报告")
+		}
+		if got, err := os.ReadFile(retryPath); err != nil || !bytes.Equal(got, data) {
+			t.Fatal("异常文件未保留")
+		}
+	}
+	if err := os.Remove(retryPath); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.PendingTrafficBatches(); err != nil || len(got) != 1 || got[0].ProxyBytes != 9 {
+		t.Fatal("原队列未保留")
+	}
+}
 
 func TestSnapshotQuotaAckOfflineRecovery(t *testing.T) {
 	dir := t.TempDir()

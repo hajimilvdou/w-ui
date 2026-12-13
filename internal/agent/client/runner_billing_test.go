@@ -10,8 +10,60 @@ import (
 	"testing"
 	"time"
 
+	"w-ui/internal/core/xray"
 	"w-ui/pkg/protocol"
 )
+
+func TestOfflineBillingRestartAfterQueueFull(t *testing.T) {
+	dir := t.TempDir()
+	r := &Runner{engine: xray.NewEngine(), snapStore: fullTrafficQueue(t, dir), processBootID: "before"}
+	r.nicRxAccum, r.nicTxAccum = 70, 30
+	r.snapshotBillingToQueue(7)
+	r.nicRxAccum = 12
+	r.snapshotBillingToQueue(7)
+	if r.nicRxAccum != 12 || r.reportSeq.Load() != 1 {
+		t.Fatal("队列已满时重复提取了新流量")
+	}
+
+	// --- 重新构造进程状态，只允许通过持久化文件找回原批次 ---
+	store, err := NewSnapshotStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = &Runner{engine: xray.NewEngine(), snapStore: store, processBootID: "after", nicRxAccum: 23}
+	r.snapshotBillingToQueue(7)
+	if r.nicRxAccum != 23 || r.reportSeq.Load() != 0 {
+		t.Error("重启后新流量抢占了旧批次的位置")
+	}
+	ack := func(id string) {
+		t.Helper()
+		env, err := protocol.NewEnvelope(protocol.MsgTrafficAck, id, protocol.TrafficAckPayload{BatchID: id, OK: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.handleMasterFrame(t.Context(), env, func(*protocol.Envelope) error { return nil })
+	}
+	ack("1")
+	ack("1")
+	pending, err := store.PendingTrafficBatches()
+	if err != nil || len(pending) != maxPendingBatches || pending[0].BatchID != "2" {
+		t.Fatalf("恢复后队列异常: %d, %v", len(pending), err)
+	}
+	last := pending[len(pending)-1]
+	if last.XrayBootID != "before" || last.Seq != 1 || last.NICDeltaBytes != 100 || last.NICRxDeltaBytes != 70 || last.NICTxDeltaBytes != 30 {
+		t.Fatal("重启前的待重试批次没有按原始数据恢复")
+	}
+	ack("2")
+	r.snapshotBillingToQueue(7)
+	pending, err = store.PendingTrafficBatches()
+	if err != nil || len(pending) != maxPendingBatches {
+		t.Fatalf("新批次未正常入队: %v", err)
+	}
+	tail := pending[len(pending)-1]
+	if tail.XrayBootID != "after" || tail.Seq != 1 || tail.NICDeltaBytes != 23 || pending[len(pending)-2].BatchID != last.BatchID {
+		t.Fatal("重启后批次顺序或累计流量错误")
+	}
+}
 
 func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 	dir := t.TempDir()
