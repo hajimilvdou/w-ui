@@ -438,19 +438,28 @@ func (a *anytlsInbound) serveConn(rawConn net.Conn) {
 	_ = svc.NewConnection(a.ctx, tlsConn, src, nil)
 }
 
-// NewConnectionEx implements sing's N.TCPConnectionHandlerEx for every AnyTLS multiplexed stream.
+var errAnyTLSStreamRejected = errors.New("stream rejected")
+
+// NewConnectionEx 为每条 AnyTLS 流独立确认握手并管理转发生命周期。
 func (a *anytlsInbound) NewConnectionEx(ctx context.Context, stream net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	streamCtx, streamCancel := context.WithCancel(ctx)
+	reported := false
+	var reportErr error
 	defer func() {
 		streamCancel()
+		if !reported {
+			// --- 拒绝时只发送通用错误，避免将内部策略和目标信息交给对端 ---
+			N.CloseOnHandshakeFailure(stream, onClose, errAnyTLSStreamRejected)
+			return
+		}
 		_ = stream.Close()
 		if onClose != nil {
-			onClose(nil)
+			onClose(reportErr)
 		}
 	}()
 
 	userUUID, ok := singAuth.UserFromContext[string](streamCtx)
-	if !ok || userUUID == "" || a.inst == nil {
+	if !ok || userUUID == "" || a.inst == nil || streamCtx.Err() != nil {
 		return
 	}
 
@@ -469,23 +478,33 @@ func (a *anytlsInbound) NewConnectionEx(ctx context.Context, stream net.Conn, so
 	}
 	dialCtx := xsession.ContextWithInbound(streamCtx, inbSession)
 
-	// Check for sing-box / Mihomo UDP-over-TCP (UoT) magic destination.
-	if destination.Fqdn == uot.MagicAddress || destination.Fqdn == uot.LegacyMagicAddress {
-		a.handleUoT(dialCtx, stream, destination.Fqdn == uot.LegacyMagicAddress)
-		return
+	legacy := destination.Fqdn == uot.LegacyMagicAddress
+	isUoT := legacy || destination.Fqdn == uot.MagicAddress
+	var upConn net.Conn
+	if !isUoT {
+		target := socksaddrToXrayDest(xnet.Network_TCP, destination)
+		if !target.IsValid() || target.Port == 0 {
+			return
+		}
+		var err error
+		upConn, err = xcore.Dial(dialCtx, a.inst, target)
+		if err != nil {
+			return
+		}
+		defer upConn.Close()
 	}
 
-	target := socksaddrToXrayDest(xnet.Network_TCP, destination)
-	if !target.IsValid() {
+	// --- v2 复用连接等不到确认会关闭整个会话。UoT 请求头可能随首包才到 ---
+	reported = true
+	if ack, ok := stream.(N.HandshakeSuccess); ok {
+		if reportErr = ack.HandshakeSuccess(); reportErr != nil {
+			return
+		}
+	}
+	if isUoT {
+		a.handleUoT(dialCtx, stream, legacy)
 		return
 	}
-
-	upConn, err := xcore.Dial(dialCtx, a.inst, target)
-	if err != nil {
-		return
-	}
-	defer upConn.Close()
-
 	relayBidirectional(dialCtx, stream, upConn, &relayBufPool32K)
 }
 

@@ -17,6 +17,8 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+const uotIdleTimeout = time.Minute
+
 // --- UoT 写入包含帧头，短写后不能再拼接下一帧 ---
 type uotStream struct{ net.Conn }
 
@@ -40,7 +42,7 @@ type uotSession struct {
 
 func (s *uotSession) touch() {
 	if s.idle != nil {
-		s.idle.Reset(time.Minute)
+		s.idle.Reset(uotIdleTimeout)
 	}
 }
 
@@ -52,9 +54,13 @@ func (a *anytlsInbound) handleUoT(parent context.Context, stream net.Conn, legac
 	defer stop()
 	req := &uot.Request{}
 	if !legacy {
+		// --- 只限制当前流的请求头读取，后续数据沿用各模式的空闲策略 ---
+		if err := stream.SetReadDeadline(time.Now().Add(uotIdleTimeout)); err != nil {
+			return
+		}
 		var err error
 		req, err = uot.ReadRequest(stream)
-		if err != nil {
+		if err != nil || stream.SetReadDeadline(time.Time{}) != nil {
 			return
 		}
 	}
@@ -70,7 +76,7 @@ func (a *anytlsInbound) handleUoT(parent context.Context, stream net.Conn, legac
 	target := req.Destination
 	if !s.connected {
 		// --- 多目标模式用首包建立一条受计费和访问控制的会话，保留空闲回收 ---
-		s.idle = time.AfterFunc(time.Minute, cancel)
+		s.idle = time.AfterFunc(uotIdleTimeout, cancel)
 		defer s.idle.Stop()
 		var err error
 		target, err = s.readPacket(ctx)

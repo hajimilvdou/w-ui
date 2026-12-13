@@ -35,9 +35,13 @@ func (d *offlineUDPDispatcher) Dispatch(context.Context, xnet.Destination) (*tra
 	return d.link, nil
 }
 
-func offlineUoT(t *testing.T, req uot.Request, legacy bool) (*uot.Conn, context.CancelFunc, <-chan struct{}) {
+func offlineAnyTLS(t *testing.T) *anytlsInbound {
 	t.Helper()
 	r, w := pipe.New()
+	t.Cleanup(func() {
+		r.Interrupt()
+		_ = w.Close()
+	})
 	inst := new(xcore.Instance)
 	if err := inst.AddFeature(&offlineUDPDispatcher{link: &transport.Link{Reader: r, Writer: w}}); err != nil {
 		t.Fatal(err)
@@ -50,6 +54,12 @@ func offlineUoT(t *testing.T, req uot.Request, legacy bool) (*uot.Conn, context.
 		}
 		return []netip.Addr{testDNSv4, testDNSv6}, nil
 	})
+	return a
+}
+
+func offlineUoT(t *testing.T, req uot.Request, legacy bool) (*uot.Conn, context.CancelFunc, <-chan struct{}) {
+	t.Helper()
+	a := offlineAnyTLS(t)
 	server, client := net.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -57,8 +67,6 @@ func offlineUoT(t *testing.T, req uot.Request, legacy bool) (*uot.Conn, context.
 		cancel()
 		_ = client.Close()
 		_ = server.Close()
-		r.Interrupt()
-		_ = w.Close()
 		select {
 		case <-done:
 		case <-time.After(time.Second):
