@@ -207,6 +207,16 @@ func TestOfflineSnapshotLocalMonitorOnly(t *testing.T) {
 }
 
 func TestOfflineSnapshotPortHop(t *testing.T) {
+	t.Run("范围无效", func(t *testing.T) {
+		checkSnapshotPortHop(t, "23000-22000", protocol.ErrPortHopRange)
+	})
+	t.Run("端点重叠", func(t *testing.T) {
+		checkSnapshotPortHop(t, "21000-23000", protocol.ErrPortHopConflict)
+	})
+}
+
+func checkSnapshotPortHop(t *testing.T, invalid string, want error) {
+	t.Helper()
 	dir := queueTestDir(t)
 	store := openOfflineStore(t, dir)
 	cfg := protocol.ConfigSyncPayload{
@@ -225,17 +235,17 @@ func TestOfflineSnapshotPortHop(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Version++
-	cfg.Inbounds[1].PortHopRange = "23000-22000"
+	cfg.Inbounds[1].PortHopRange = invalid
 	bad, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// --- 在线入口必须在修改运行状态前拒绝整份配置，直接存盘也不能使旧快照失效 ---
 	var live protocol.ConfigSyncPayload
-	if err := store.decodeNodeConfig(bad, &live); err == nil || !strings.Contains(err.Error(), "second") {
+	if err := store.decodeNodeConfig(bad, &live); !errors.Is(err, want) || !strings.Contains(err.Error(), "second") {
 		t.Errorf("未定位错误入站: %v", err)
 	}
-	if err := store.SaveConfig(&cfg); err == nil {
+	if err := store.SaveConfig(&cfg); !errors.Is(err, want) {
 		t.Error("错误范围覆盖了快照")
 	}
 	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, before) {
@@ -247,7 +257,7 @@ func TestOfflineSnapshotPortHop(t *testing.T) {
 	if err := os.WriteFile(path, bad, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if snap, err := store.loadOfflineConfig(); err == nil || snap != nil {
+	if snap, err := store.loadOfflineConfig(); !errors.Is(err, want) || snap != nil {
 		t.Error("旧版错误快照仍能用于离线启动")
 	}
 	store.forceMonitorOnly = true

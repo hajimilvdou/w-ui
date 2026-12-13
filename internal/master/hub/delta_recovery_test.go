@@ -23,6 +23,12 @@ func TestOfflinePortHopConfig(t *testing.T) {
 	if frame != nil || !errors.Is(err, protocol.ErrPortHopRange) || st.LastConfigError == "" || ac.latestConfigID != "bad" {
 		t.Fatalf("未拦截或记录旧配置错误: %v", err)
 	}
+	cfg.Inbounds[0].PortHopRange = "20000-20010"
+	cfg.Inbounds = append(cfg.Inbounds, protocol.InboundRuntimeSpec{Tag: "other", Protocol: "hysteria2", ListenPort: 20010})
+	frame, err = h.configFrame(ac, "conflict", cfg)
+	if frame != nil || !errors.Is(err, protocol.ErrPortHopConflict) || st.LastConfigError != err.Error() || ac.latestConfigID != "conflict" {
+		t.Fatalf("主控未拦截监听端口冲突: %v", err)
+	}
 	cfg.Inbounds[0].PortHopRange = ""
 	if frame, err := h.configFrame(ac, "fixed", cfg); err != nil || frame == nil || frame.ID != "fixed" {
 		t.Fatalf("未恢复配置下发: %v", err)

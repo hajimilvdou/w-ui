@@ -1337,12 +1337,13 @@ func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) error {
 		if s == 0 {
 			continue
 		}
+		v4, v6 := inb.EntryIPMode.PortHopFamilies()
 		rules = append(rules, firewall.HopRule{
 			StartPort:   s,
 			EndPort:     e,
 			ListenPort:  inb.ListenPort,
-			DisableIPv4: inb.EntryIPMode == protocol.IPModeV6Only,
-			EnableIPv6:  inb.EntryIPMode != protocol.IPModeV4Only,
+			DisableIPv4: !v4,
+			EnableIPv6:  v6,
 		})
 	}
 	if _, err := r.fwMgr.SyncManaged(r.cfg.DataDir, rules); err != nil {

@@ -119,6 +119,10 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			if err := createWithOverrides(tx, &inb, overrides); err != nil {
 				return err
 			}
+			inb.Enabled = wantEnabled
+			if err := validateInboundPorts(tx, &inb); err != nil {
+				return err
+			}
 			var err error
 			syncIDs, err = bumpInboundVersions(tx, 0, inb.NodeID)
 			return err
@@ -127,7 +131,6 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeInboundError(w, err)
 			return
 		}
-		inb.Enabled = wantEnabled
 		pushAffectedNodeConfigs(h, syncIDs)
 		auditAdmin(r, st, "inbound.create", inb.Name, fmt.Sprintf("创建节点 id=%d proto=%s port=%d node_id=%d", inb.ID, inb.Protocol, inb.ListenPort, inb.NodeID))
 		writeJSON(w, http.StatusCreated, inb)
@@ -206,15 +209,8 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			if err := tx.First(&reloaded, id).Error; err != nil {
 				return err
 			}
-			// --- 旧记录可能带有非法范围。允许停用，重新启用前必须修正 ---
-			if reloaded.Enabled {
-				spec := protocol.InboundRuntimeSpec{
-					Tag: reloaded.Tag, Protocol: reloaded.Protocol,
-					ListenPort: reloaded.ListenPort, PortHopRange: reloaded.PortHopRange,
-				}
-				if _, _, err := spec.PortHopPorts(); err != nil {
-					return err
-				}
+			if err := validateInboundPorts(tx, &reloaded); err != nil {
+				return err
 			}
 			if current.NodeID != reloaded.NodeID {
 				var links int64

@@ -11,6 +11,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 )
 
@@ -88,6 +89,53 @@ func validateInboundPatch(patch map[string]any) error {
 	return nil
 }
 
+func inboundPortSpec(row *store.Inbound) protocol.InboundRuntimeSpec {
+	return protocol.InboundRuntimeSpec{
+		Tag: row.Tag, Protocol: row.Protocol, ListenPort: row.ListenPort,
+		PortHopRange: row.PortHopRange, EntryIPMode: protocol.IPStackMode(row.EntryIPMode),
+		SettingsJSON: json.RawMessage(row.SettingsJSON),
+	}
+}
+
+// --- 在写事务内核对目标节点，只判断此次变动涉及的冲突，允许逐条修复历史数据 ---
+func validateInboundPorts(tx *gorm.DB, row *store.Inbound) error {
+	if !row.Enabled {
+		return nil
+	}
+	spec := inboundPortSpec(row)
+	start, end, err := spec.PortHopPorts()
+	if err != nil {
+		return err
+	}
+	q := tx.Where("node_id = ? AND id <> ? AND enabled = ?", row.NodeID, row.ID, true)
+	const fields = "tag, protocol, listen_port, entry_ip_mode, port_hop_range"
+	if start == 0 {
+		q = q.Select(fields).Where("port_hop_range <> ''")
+	} else {
+		// --- 仅对落入新范围的监听端口读取协议设置 ---
+		q = q.Select(fields+", CASE WHEN listen_port BETWEEN ? AND ? THEN settings_json ELSE '' END AS settings_json", start, end).
+			Where("(port_hop_range <> '' OR listen_port BETWEEN ? AND ?)", start, end)
+	}
+	var peers []store.Inbound
+	if err := q.Order("id").Find(&peers).Error; err != nil {
+		return err
+	}
+	pair := protocol.ConfigSyncPayload{Inbounds: []protocol.InboundRuntimeSpec{spec, {}}}
+	for i := range peers {
+		pair.Inbounds[1] = inboundPortSpec(&peers[i])
+		err := pair.ValidatePortHopping()
+		if errors.Is(err, protocol.ErrPortHopRange) || errors.Is(err, protocol.ErrPortHopTarget) {
+			// --- 当前入站已经单独校验。旧入站的范围无效时仍须保护它的监听端口 ---
+			pair.Inbounds[1].PortHopRange = ""
+			err = pair.ValidatePortHopping()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // --- 归属变更时两端各更新一次，目标服务器必须实际存在 ---
 func bumpInboundVersions(tx *gorm.DB, before, after uint) ([]uint, error) {
 	ids, err := bumpAffectedNodeVersions(tx, map[uint]struct{}{before: {}, after: {}})
@@ -105,7 +153,7 @@ func writeInboundError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errInboundPort), errors.Is(err, errInboundNode),
 		errors.Is(err, protocol.ErrPortHopRange), errors.Is(err, protocol.ErrPortHopTarget):
 		writeErr(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, errInboundChanged), errors.Is(err, errInboundLinked):
+	case errors.Is(err, errInboundChanged), errors.Is(err, errInboundLinked), errors.Is(err, protocol.ErrPortHopConflict):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		writeErr(w, http.StatusNotFound, "入站不存在")

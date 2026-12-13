@@ -143,6 +143,71 @@ func TestOfflineInboundPortHop(t *testing.T) {
 	check("", 9)
 }
 
+func TestOfflineInboundPortHopConflict(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	db := st.DB()
+	nodes := []store.Node{{Name: "first", ConfigVersion: 3}, {Name: "other", ConfigVersion: 5}}
+	if err := db.Create(&nodes).Error; err != nil {
+		t.Fatal(err)
+	}
+	id, other := nodes[0].ID, nodes[1].ID
+	rows := []store.Inbound{
+		{NodeID: id, Tag: "base", Protocol: "hysteria2", ListenPort: 8443, PortHopRange: "20000-20010", EntryIPMode: "ipv4_only"},
+		{NodeID: id, Tag: "dual", Protocol: "socks5", ListenPort: 20001, SettingsJSON: `{"udp":false}`},
+		{NodeID: other, Tag: "move", Protocol: "hysteria2", ListenPort: 9443, PortHopRange: "20010-20020"},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	create := func(tag string, enabled bool, mode string, want int) {
+		t.Helper()
+		send(http.MethodPost, "", fmt.Sprintf(`{"NodeID":%d,"Tag":%q,"Protocol":"hysteria2","ListenPort":9444,"PortHopRange":"20010-20011","Enabled":%t,"EntryIPMode":%q}`, id, tag, enabled, mode), want)
+	}
+	create("overlap", true, "ipv4_only", http.StatusConflict)
+	create("disabled", false, "ipv4_only", http.StatusCreated)
+	create("separate", true, "ipv6_only", http.StatusCreated)
+	edit := func(tag, body string, status int) store.Inbound {
+		t.Helper()
+		var item store.Inbound
+		if err := db.Where("tag = ?", tag).First(&item).Error; err != nil {
+			t.Fatal(err)
+		}
+		send(http.MethodPut, fmt.Sprintf("/%d", item.ID), body, status)
+		var after store.Inbound
+		if err := db.First(&after, item.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		return after
+	}
+	if edit("disabled", `{"enabled":true}`, http.StatusConflict).Enabled {
+		t.Error("冲突入站被启用")
+	}
+	if edit("separate", `{"entry_ip_mode":"dual_prefer_v4"}`, http.StatusConflict).EntryIPMode != "ipv6_only" {
+		t.Error("冲突修改未回滚")
+	}
+	if edit("dual", `{"settings_json":"{\"udp\":true}"}`, http.StatusConflict).SettingsJSON != rows[1].SettingsJSON {
+		t.Error("切换 UDP 的冲突未回滚")
+	}
+	if edit("move", fmt.Sprintf(`{"node_id":%d}`, id), http.StatusConflict).NodeID != other {
+		t.Error("迁移未回滚")
+	}
+	var versions []int64
+	var count int64
+	if err := db.Model(&store.Inbound{}).Count(&count).Error; err != nil || count != 5 {
+		t.Fatalf("冲突创建残留记录: %d %v", count, err)
+	}
+	if err := db.Model(&store.Node{}).Order("id").Pluck("config_version", &versions).Error; err != nil || len(versions) != 2 || versions[0] != 5 || versions[1] != 5 {
+		t.Fatalf("冲突操作更改了版本: %v %v", versions, err)
+	}
+	edit("base", `{"enabled":false}`, http.StatusOK)
+	edit("disabled", `{"enabled":true}`, http.StatusOK)
+	// --- 范围覆盖已有监听时也要读取对方设置，纯 TCP 可复用相同端口 ---
+	edit("dual", `{"settings_json":"{\"udp\":true}"}`, http.StatusOK)
+	edit("disabled", `{"port_hop_range":"20001-20002"}`, http.StatusConflict)
+	edit("dual", `{"settings_json":"{\"udp\":false}"}`, http.StatusOK)
+	edit("disabled", `{"port_hop_range":"20001-20002"}`, http.StatusOK)
+}
+
 func TestOfflineInboundEditAtomic(t *testing.T) {
 	st, send := offlineInboundRouter(t)
 	db := st.DB()
