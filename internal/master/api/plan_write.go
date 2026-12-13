@@ -1,0 +1,102 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+
+	"w-ui/internal/master/store"
+)
+
+// --- 创建和编辑使用相同的字段类型。直接解码整数，避免字节额度经过浮点数 ---
+func readPlanFields(r *http.Request) (store.Plan, []string, error) {
+	p := store.Plan{MonthlyResetEnabled: true}
+	var raw map[string]json.RawMessage
+	if err := readJSON(r, &raw); err != nil || raw == nil {
+		return p, nil, errors.New("套餐数据格式错误")
+	}
+	values := make(map[string]json.RawMessage, len(raw))
+	for name, value := range raw {
+		key := strings.ToLower(strings.ReplaceAll(name, "_", ""))
+		if _, ok := values[key]; ok {
+			return p, nil, errors.New("套餐字段重复，请检查提交内容")
+		}
+		values[key] = value
+	}
+	fields := make([]string, 0, len(values))
+	for name, dest := range map[string]any{
+		"Name": &p.Name, "Description": &p.Description,
+		"TrafficLimitBytes": &p.TrafficLimitBytes, "TrafficCalcMode": &p.TrafficCalcMode,
+		"MonthlyResetEnabled": &p.MonthlyResetEnabled, "ResetMode": &p.ResetMode, "ResetDay": &p.ResetDay,
+		"ExpireAction": &p.ExpireAction, "DefaultExpireDays": &p.DefaultExpireDays,
+		"SpeedLimitKbps": &p.SpeedLimitKbps, "MaxConnections": &p.MaxConnections, "MaxOnlineIPs": &p.MaxOnlineIPs,
+		"OverLimitAction": &p.OverLimitAction, "AutoThrottleRulesJSON": &p.AutoThrottleRulesJSON,
+		"ForwardQuotaJSON": &p.ForwardQuotaJSON, "UsePlanNodeNames": &p.UsePlanNodeNames,
+		"DefaultTemplateID": &p.DefaultTemplateID, "ClientTemplatesJSON": &p.ClientTemplatesJSON,
+		"NodeTagsJSON": &p.NodeTagsJSON, "NodeOverridesJSON": &p.NodeOverridesJSON,
+	} {
+		value, ok := values[strings.ToLower(name)]
+		if !ok {
+			continue
+		}
+		if string(value) == "null" || json.Unmarshal(value, dest) != nil {
+			return p, nil, fmt.Errorf("套餐字段 %s 格式错误", name)
+		}
+		fields = append(fields, name)
+	}
+	p.Name = strings.TrimSpace(p.Name)
+	if slices.Contains(fields, "Name") && p.Name == "" {
+		return p, nil, errors.New("套餐名称不能为空")
+	}
+	if p.TrafficLimitBytes < 0 || p.SpeedLimitKbps < 0 || p.MaxConnections < 0 || p.MaxOnlineIPs < 0 {
+		return p, nil, errors.New("套餐额度、速率和连接限制不能为负数")
+	}
+	if _, err := store.ExpiryAfterDays(time.Now(), p.DefaultExpireDays); err != nil {
+		return p, nil, err
+	}
+	return p, fields, nil
+}
+
+// --- 只写明确提交的列，保留零值。资料编辑和空套餐不触发节点全量同步 ---
+func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string) (bool, error) {
+	var sync bool
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var existing store.Plan
+		if err := tx.Select("id").First(&existing, id).Error; err != nil {
+			return err
+		}
+		if len(fields) == 0 {
+			return nil
+		}
+		if err := requireSingleWrite(tx.Model(&existing).Select(fields).Updates(p)); err != nil {
+			return err
+		}
+		affectsUsers := slices.ContainsFunc(fields, func(field string) bool {
+			switch field {
+			case "TrafficLimitBytes", "SpeedLimitKbps", "TrafficCalcMode", "MaxConnections", "MaxOnlineIPs", "OverLimitAction", "NodeTagsJSON", "NodeOverridesJSON":
+				return true
+			}
+			return false
+		})
+		if !affectsUsers {
+			return nil
+		}
+		var members []uint
+		if err := tx.Model(&store.User{}).Where("plan_id = ?", id).Limit(1).Pluck("id", &members).Error; err != nil {
+			return err
+		}
+		if len(members) == 0 {
+			return nil
+		}
+		_, err := bumpStaticAuthVersions(tx)
+		sync = err == nil
+		return err
+	})
+	return sync && err == nil, err
+}

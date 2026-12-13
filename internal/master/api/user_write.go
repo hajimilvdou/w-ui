@@ -18,24 +18,28 @@ func saveUserChange(db *gorm.DB, change func(*gorm.DB) error) ([]uint, error) {
 		if err := change(tx); err != nil {
 			return err
 		}
-		var nodes []uint
-		if err := tx.Model(&store.Inbound{}).Distinct("node_id").
-			Where("enabled = ? AND lower(trim(protocol)) IN ?", true, []string{"socks5", "socks", "http"}).
-			Pluck("node_id", &nodes).Error; err != nil {
-			return err
-		}
-		affected := make(map[uint]struct{}, len(nodes))
-		for _, id := range nodes {
-			affected[id] = struct{}{}
-		}
 		var err error
-		ids, err = bumpAffectedNodeVersions(tx, affected)
+		ids, err = bumpStaticAuthVersions(tx)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return ids, nil
+}
+
+func bumpStaticAuthVersions(tx *gorm.DB) ([]uint, error) {
+	var nodes []uint
+	if err := tx.Model(&store.Inbound{}).Distinct("node_id").
+		Where("enabled = ? AND lower(trim(protocol)) IN ?", true, []string{"socks5", "socks", "http"}).
+		Pluck("node_id", &nodes).Error; err != nil {
+		return nil, err
+	}
+	affected := make(map[uint]struct{}, len(nodes))
+	for _, id := range nodes {
+		affected[id] = struct{}{}
+	}
+	return bumpAffectedNodeVersions(tx, affected)
 }
 
 func writeCurrentUser(tx *gorm.DB, user store.User, patch map[string]any) error {

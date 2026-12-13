@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
@@ -31,28 +31,17 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, list)
 	})
 	pr.Post("/api/plans", func(w http.ResponseWriter, r *http.Request) {
-		var payload struct {
-			store.Plan
-			MonthlyResetEnabled *bool `json:"MonthlyResetEnabled"`
-			DefaultExpireDays   *int  `json:"DefaultExpireDays"`
+		p, fields, err := readPlanFields(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
 		}
-		if err := readJSON(r, &payload); err != nil || strings.TrimSpace(payload.Name) == "" {
+		if p.Name == "" {
 			writeErr(w, http.StatusBadRequest, "套餐名称不能为空")
 			return
 		}
-		p := payload.Plan
-		if payload.DefaultExpireDays != nil {
-			if _, err := store.ExpiryAfterDays(time.Now(), *payload.DefaultExpireDays); err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			p.DefaultExpireDays = *payload.DefaultExpireDays
-		}
-		wantReset := true
-		if payload.MonthlyResetEnabled != nil {
-			wantReset = *payload.MonthlyResetEnabled
-		}
-		p.MonthlyResetEnabled = wantReset
+		wantReset := p.MonthlyResetEnabled
+		permanent := slices.Contains(fields, "DefaultExpireDays") && p.DefaultExpireDays == 0
 		if p.TrafficCalcMode == "" {
 			p.TrafficCalcMode = "both"
 		}
@@ -88,7 +77,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		if !wantReset {
 			overrides["monthly_reset_enabled"] = false
 		}
-		if payload.DefaultExpireDays != nil && *payload.DefaultExpireDays == 0 {
+		if permanent {
 			overrides["default_expire_days"] = 0
 		}
 		if err := createWithOverrides(st.DB().WithContext(r.Context()), &p, overrides); err != nil {
@@ -96,45 +85,29 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		p.MonthlyResetEnabled = wantReset
-		if payload.DefaultExpireDays != nil {
-			p.DefaultExpireDays = *payload.DefaultExpireDays
+		if permanent {
+			p.DefaultExpireDays = 0
 		}
 		auditAdmin(r, st, "plan.create", p.Name, fmt.Sprintf("创建套餐 id=%d", p.ID))
 		writeJSON(w, http.StatusCreated, p)
 	})
 	pr.Put("/api/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var patch map[string]any
-		if err := readJSON(r, &patch); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid json")
+		p, fields, err := readPlanFields(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		stripProtectedKeys(patch, "id", "created_at", "updated_at")
-		for _, key := range []string{"default_expire_days", "DefaultExpireDays"} {
-			raw, exists := patch[key]
-			if !exists {
-				continue
-			}
-			value, ok := raw.(float64)
-			if !ok || value != float64(int(value)) {
-				writeErr(w, http.StatusBadRequest, "套餐有效天数必须是整数")
-				return
-			}
-			if _, err := store.ExpiryAfterDays(time.Now(), int(value)); err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
-				return
-			}
-		}
-		result := st.DB().WithContext(r.Context()).Model(&store.Plan{}).Where("id = ?", id).Updates(patch)
-		if result.Error != nil {
-			writePlanError(w, result.Error)
-			return
-		}
-		if result.RowsAffected == 0 {
+		sync, err := savePlanEdit(st.DB().WithContext(r.Context()), id, &p, fields)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "套餐不存在")
 			return
 		}
-		if h != nil {
+		if err != nil {
+			writePlanError(w, err)
+			return
+		}
+		if sync && h != nil {
 			go h.BroadcastConfigSync(context.Background())
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})

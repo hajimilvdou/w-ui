@@ -17,6 +17,7 @@ import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { ChainRouteModel, PlanModel, SubTemplateModel, ToastFn } from '../types'
+import { changedPlanFields, planLimitDraft, planLimitFields } from './planLimits'
 
 interface CatalogNodeItem {
   key: string
@@ -270,7 +271,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     <div>
                       <div className="m-muted">限速策略</div>
                       <div className="font-mono font-semibold mt-0.5">
-                        {p.SpeedLimitKbps > 0 ? `${(p.SpeedLimitKbps / 1000).toFixed(0)} Mbps` : '不限速'}
+                        {p.SpeedLimitKbps > 0 ? `${p.SpeedLimitKbps / 1000} Mbps` : '不限速'}
                         {rules.length > 0 && <span className="ml-1 text-[10px] m-muted">+{rules.length} 规则</span>}
                       </div>
                     </div>
@@ -366,7 +367,7 @@ const ToggleSwitch: React.FC<{ checked: boolean; onChange: (v: boolean) => void;
 interface PlanDraft {
   name: string
   desc: string
-  quotaGB: number
+  quotaGB: string
   calcMode: string
   clientTemplates: Record<string, number>
   defaultTplID: number
@@ -375,7 +376,7 @@ interface PlanDraft {
   resetMode: string
   resetDay: number
   expireAction: string
-  speedMbps: number
+  speedMbps: string
   maxConns: number
   maxIPs: number
   overLimitAction: string
@@ -410,7 +411,7 @@ function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem
   return {
     name: plan?.Name || '',
     desc: plan?.Description || '',
-    quotaGB: plan ? Math.round(plan.TrafficLimitBytes / 1073741824) : 300,
+    ...(plan ? planLimitDraft(plan.TrafficLimitBytes, plan.SpeedLimitKbps) : { quotaGB: '300', speedMbps: '0' }),
     calcMode: plan?.TrafficCalcMode || 'both',
     clientTemplates,
     defaultTplID: plan?.DefaultTemplateID || 0,
@@ -419,7 +420,6 @@ function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem
     resetMode: plan?.ResetMode || 'fixed_day',
     resetDay: plan?.ResetDay || 1,
     expireAction: plan?.ExpireAction || 'disable',
-    speedMbps: plan ? Math.round(plan.SpeedLimitKbps / 1000) : 0,
     maxConns: plan?.MaxConnections || 0,
     maxIPs: plan?.MaxOnlineIPs ?? 0,
     overLimitAction: plan?.OverLimitAction || 'reject_new',
@@ -535,7 +535,7 @@ const PlanEditorModal: React.FC<{
     {
       id: 'basic',
       label: '基本信息',
-      sub: `${draft.name || '未命名'} · ${draft.quotaGB > 0 ? `${draft.quotaGB} GB` : '不限'} · ${calcModeShort(draft.calcMode)}`,
+        sub: `${draft.name || '未命名'} · ${Number(draft.quotaGB) > 0 ? `${draft.quotaGB} GB` : '不限'} · ${calcModeShort(draft.calcMode)}`,
     },
     {
       id: 'template',
@@ -550,7 +550,7 @@ const PlanEditorModal: React.FC<{
     {
       id: 'limits',
       label: '限速与连接',
-      sub: `${draft.speedMbps > 0 ? `${draft.speedMbps}M` : '不限速'} · ${draft.maxConns > 0 ? `${draft.maxConns}连接` : '连接不限'} · ${draft.maxIPs > 0 ? `${draft.maxIPs} IP` : 'IP 不限'}`,
+        sub: `${Number(draft.speedMbps) > 0 ? `${draft.speedMbps}M` : '不限速'} · ${draft.maxConns > 0 ? `${draft.maxConns}连接` : '连接不限'} · ${draft.maxIPs > 0 ? `${draft.maxIPs} IP` : 'IP 不限'}`,
     },
     {
       id: 'forward',
@@ -629,15 +629,8 @@ const PlanEditorModal: React.FC<{
     })
   }
 
-  const save = async () => {
-    if (!draft.name.trim()) {
-      setSection('basic')
-      notify('套餐名称不能为空', 'err')
-      return
-    }
-    setSaving(true)
-    const bytes = draft.quotaGB > 0 ? Math.round(draft.quotaGB * 1073741824) : 0
-    const kbps = draft.speedMbps > 0 ? Math.round(draft.speedMbps * 1000) : 0
+  // --- 新建和编辑共用序列化，比较前后快照时使用同一份节点目录 ---
+  const planFields = (draft: PlanDraft) => {
     const tags = draft.tagsStr
       .split(/[,，]/)
       .map((s) => s.trim())
@@ -655,62 +648,46 @@ const PlanEditorModal: React.FC<{
       if (Number(v) > 0) cleanClientTpls[k] = Number(v)
     })
 
+    return {
+      Name: draft.name.trim(),
+      Description: draft.desc.trim(),
+      TrafficCalcMode: draft.calcMode,
+      MonthlyResetEnabled: draft.monthlyResetEnabled,
+      ResetMode: draft.resetMode,
+      ResetDay: Math.max(1, Math.min(31, Number(draft.resetDay) || 1)),
+      ExpireAction: draft.expireAction,
+      DefaultExpireDays: Math.max(0, Number(draft.expireDays) || 0),
+      MaxConnections: Math.max(0, Number(draft.maxConns) || 0),
+      MaxOnlineIPs: Math.max(0, Number(draft.maxIPs) || 0),
+      OverLimitAction: draft.overLimitAction,
+      AutoThrottleRulesJSON: JSON.stringify(draft.autoThrottleRules),
+      ForwardQuotaJSON: JSON.stringify(draft.forwardQuota),
+      UsePlanNodeNames: draft.usePlanNodeNames,
+      DefaultTemplateID: Number(draft.defaultTplID) || 0,
+      ClientTemplatesJSON: JSON.stringify(cleanClientTpls),
+      NodeTagsJSON: JSON.stringify(tags),
+      NodeOverridesJSON: JSON.stringify(nodeOverridesPayload),
+    }
+  }
+
+  const save = async () => {
+    if (!draft.name.trim()) {
+      setSection('basic')
+      notify('套餐名称不能为空', 'err')
+      return
+    }
+    setSaving(true)
     try {
-      if (plan) {
-        await apiFetch(`./api/plans/${plan.ID}`, {
-          method: 'PUT',
-          body: JSON.stringify({
-            name: draft.name.trim(),
-            description: draft.desc.trim(),
-            traffic_limit_bytes: bytes,
-            traffic_calc_mode: draft.calcMode,
-            monthly_reset_enabled: draft.monthlyResetEnabled,
-            reset_mode: draft.resetMode,
-            reset_day: Math.max(1, Math.min(31, Number(draft.resetDay) || 1)),
-            expire_action: draft.expireAction,
-            default_expire_days: Math.max(0, Number(draft.expireDays) || 0),
-            speed_limit_kbps: kbps,
-            max_connections: Math.max(0, Number(draft.maxConns) || 0),
-            max_online_ips: Math.max(0, Number(draft.maxIPs) || 0),
-            over_limit_action: draft.overLimitAction,
-            auto_throttle_rules_json: JSON.stringify(draft.autoThrottleRules),
-            forward_quota_json: JSON.stringify(draft.forwardQuota),
-            use_plan_node_names: draft.usePlanNodeNames,
-            default_template_id: Number(draft.defaultTplID) || 0,
-            client_templates_json: JSON.stringify(cleanClientTpls),
-            node_tags_json: JSON.stringify(tags),
-            node_overrides_json: JSON.stringify(nodeOverridesPayload),
-          }),
-        })
-        notify('套餐模板已保存并实时同步至所有在线节点')
-      } else {
-        await apiFetch('./api/plans', {
-          method: 'POST',
-          body: JSON.stringify({
-            Name: draft.name.trim(),
-            Description: draft.desc.trim(),
-            TrafficLimitBytes: bytes,
-            TrafficCalcMode: draft.calcMode,
-            MonthlyResetEnabled: draft.monthlyResetEnabled,
-            ResetMode: draft.resetMode,
-            ResetDay: Math.max(1, Math.min(31, Number(draft.resetDay) || 1)),
-            ExpireAction: draft.expireAction,
-            DefaultExpireDays: Math.max(0, Number(draft.expireDays) || 0),
-            SpeedLimitKbps: kbps,
-            MaxConnections: Math.max(0, Number(draft.maxConns) || 0),
-            MaxOnlineIPs: Math.max(0, Number(draft.maxIPs) || 0),
-            OverLimitAction: draft.overLimitAction,
-            AutoThrottleRulesJSON: JSON.stringify(draft.autoThrottleRules),
-            ForwardQuotaJSON: JSON.stringify(draft.forwardQuota),
-            UsePlanNodeNames: draft.usePlanNodeNames,
-            DefaultTemplateID: Number(draft.defaultTplID) || 0,
-            ClientTemplatesJSON: JSON.stringify(cleanClientTpls),
-            NodeTagsJSON: JSON.stringify(tags),
-            NodeOverridesJSON: JSON.stringify(nodeOverridesPayload),
-          }),
-        })
-        notify('套餐模板创建成功')
+      const fields = planFields(draft)
+      const payload = {
+        ...(plan ? changedPlanFields(fields, planFields(initialDraft)) : fields),
+        ...planLimitFields(draft, plan ? initialDraft : undefined),
       }
+      await apiFetch(plan ? `./api/plans/${plan.ID}` : './api/plans', {
+        method: plan ? 'PUT' : 'POST',
+        body: JSON.stringify(payload),
+      })
+      notify(plan ? '套餐模板已保存' : '套餐模板创建成功')
       onSaved()
     } catch (err: any) {
       notify(err.message, 'err')
@@ -825,8 +802,9 @@ const PlanEditorModal: React.FC<{
                     type="number"
                     min={0}
                     className="m-input w-full font-mono"
+                    step="any"
                     value={draft.quotaGB}
-                    onChange={(e) => patch({ quotaGB: Math.max(0, Number(e.target.value)) })}
+                    onChange={(e) => patch({ quotaGB: e.target.value })}
                   />
                   <div className="text-[11px] m-muted mt-1">填 0 表示不限制月流量额度</div>
                 </div>
@@ -1062,8 +1040,9 @@ const PlanEditorModal: React.FC<{
                       type="number"
                       min={0}
                       className="m-input w-full font-mono"
+                      step="0.001"
                       value={draft.speedMbps}
-                      onChange={(e) => patch({ speedMbps: Math.max(0, Number(e.target.value)) })}
+                      onChange={(e) => patch({ speedMbps: e.target.value })}
                       placeholder="0 表示不限速"
                     />
                     <div className="text-[10px] m-muted mt-1">
