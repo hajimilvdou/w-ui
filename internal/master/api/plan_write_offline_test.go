@@ -96,6 +96,7 @@ func TestOfflinePlanWriteRejectInvalid(t *testing.T) {
 	}
 	path := fmt.Sprintf("plans/%d", p.ID)
 	for _, field := range []string{
+		`"ExpireAction":"renew"`, `"expire_action":" "`, `"OverLimitAction":"disable"`, `"over_limit_action":""`,
 		`"TrafficCalcMode":"max"`, `"traffic_calc_mode":"invalid"`, `"traffic_calc_mode":" "`, `"TrafficCalcMode":null`,
 		`"ResetDay":0`, `"reset_day":-1`, `"reset_day":32`, `"ResetDay":1.5`, `"reset_mode":"unknown"`, `"ResetMode":""`,
 		`"traffic_limit_bytes":1.5`, `"TrafficLimitBytes":-1`, `"MaxOnlineIPs":-1`, `"max_connections":-1`, `"speed_limit_kbps":-1`, `"SpeedLimitKbps":null`, `"speed_limit_kbps":0,"SpeedLimitKbps":1`, `"max_connections":"2"`, `"traffic_limit_bytes":9223372036854775808`,
@@ -108,6 +109,30 @@ func TestOfflinePlanWriteRejectInvalid(t *testing.T) {
 	if err := st.DB().Find(&got).Error; err != nil || len(got) != 1 || got[0].Name != p.Name || got[0].SpeedLimitKbps != 256 {
 		t.Fatalf("invalid edit persisted: %v", err)
 	}
+}
+
+func TestOfflinePlanActions(t *testing.T) {
+	st, send := offlinePlanRouter(t)
+	send(http.MethodPost, "plans", `{"Name":"actions","ExpireAction":" AUTO_RENEW ","over_limit_action":" KICK_OLDEST "}`, http.StatusCreated)
+	read := func(expiry, limit string) uint {
+		t.Helper()
+		var plan store.Plan
+		if err := st.DB().First(&plan).Error; err != nil || plan.ExpireAction != expiry || plan.OverLimitAction != limit {
+			t.Fatalf("套餐策略应为 %s / %s，实际 %s / %s，错误 %v", expiry, limit, plan.ExpireAction, plan.OverLimitAction, err)
+		}
+		return plan.ID
+	}
+	id := read("auto_renew", "kick_oldest")
+	path := fmt.Sprintf("plans/%d", id)
+	send(http.MethodPut, path, `{"expire_action":"Throttle","OverLimitAction":"Warn_Only"}`, http.StatusOK)
+	read("throttle", "warn_only")
+	send(http.MethodPut, path, `{"ExpireAction":"disable","OverLimitAction":"reject_new"}`, http.StatusOK)
+	read("disable", "reject_new")
+	if err := st.DB().Model(&store.Plan{}).Where("id = ?", id).Update("expire_action", "legacy").Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, path, `{"Name":"renamed"}`, http.StatusOK)
+	read("legacy", "reject_new")
 }
 
 func TestOfflinePlanNodeBillingNumbers(t *testing.T) {

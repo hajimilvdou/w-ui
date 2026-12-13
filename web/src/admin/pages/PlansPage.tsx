@@ -34,13 +34,13 @@ const CALC_MODE_OPTIONS = [
 const EXPIRE_ACTION_OPTIONS = [
   { value: 'disable', label: '到期后停用', description: '到达过期时间立即阻断连接并暂停订阅' },
   { value: 'throttle', label: '到期后保留启用状态', description: '过期后暂停代理访问，保留账号启用状态，续期后恢复' },
-  { value: 'auto_renew', label: '到期后自动续期重置', description: '到期自动顺延一个计量周期并清零已用流量' },
+  { value: 'auto_renew', label: '到期后自动续期重置', description: '从巡检处理时起按套餐默认天数续期，并清零已用流量' },
 ]
 
 const OVER_LIMIT_OPTIONS = [
   { value: 'reject_new', label: '拒绝新连接', description: '超限时拒绝新入站会话，保留已有连接' },
   { value: 'kick_oldest', label: '踢掉最早连接', description: '允许新设备接入并断开最早的旧会话' },
-  { value: 'warn_only', label: '仅告警不阻断', description: '仅在控制台仪表盘记录超限告警' },
+  { value: 'warn_only', label: '允许超限', description: '连接数或在线 IP 超限时仍允许接入，当前版本不会生成超限告警' },
 ]
 
 const CLIENT_TEMPLATE_ROWS = [
@@ -1088,7 +1088,11 @@ const PlanEditorModal: React.FC<{
                       onChange={(v) => patch({ overLimitAction: v })}
                       options={OVER_LIMIT_OPTIONS}
                     />
-                    <div className="text-[10px] m-muted mt-1">连接数与在线 IP 上限均为 0 (不限) 时此选项不生效。</div>
+                    <div className="text-[10px] m-muted mt-1">
+                      {maxConns === 0 && maxIPs === 0
+                        ? '连接数与在线 IP 上限均为 0 (不限) 时此选项不生效。'
+                        : OVER_LIMIT_OPTIONS.find((o) => o.value === draft.overLimitAction)?.description}
+                    </div>
                   </div>
                 </div>
 

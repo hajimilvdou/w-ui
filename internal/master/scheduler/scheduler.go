@@ -145,34 +145,48 @@ func updateUserBatch(tx *gorm.DB, ids []uint, patch map[string]any) error {
 }
 
 // --- 两次巡检共享续期判断。同一周期统一更新，避免再进入月度补算 ---
-type renewalGroups map[int][]uint
+type renewalGroups map[int][]*store.User
 
 func (groups renewalGroups) collect(u *store.User, now time.Time) bool {
 	if u.Plan.ExpireAction != "auto_renew" || !u.ExpiredAt(now) {
 		return false
 	}
 	days := u.Plan.DefaultExpireDays
-	if days <= 0 {
+	if days == 0 {
 		days = 30
 	}
-	groups[days] = append(groups[days], u.ID)
+	groups[days] = append(groups[days], u)
 	return true
 }
 
-func (groups renewalGroups) apply(tx *gorm.DB, now time.Time) error {
-	for days, ids := range groups {
+// --- 在当前批次内完成分组和写入，不跨批保留用户指针。只有到期巡检汇总拦截名单 ---
+func (groups renewalGroups) apply(tx *gorm.DB, now time.Time, expired map[uint]int64) (bool, error) {
+	renewed := false
+	for days, users := range groups {
 		next, err := store.ExpiryAfterDays(now, days)
 		if err != nil {
-			return fmt.Errorf("自动续期 %d 天: %w", days, err)
+			// 旧数据或日期越界只影响该组，不清零用量，修正后由下一次巡检重试。
+			log.Printf("[scheduler] 跳过 %d 个到期账号的自动续期，套餐示例 ID %d，天数 %d: %v", len(users), users[0].PlanID, days, err)
+			if expired != nil {
+				for _, u := range users {
+					expired[u.ID] = u.ExpireAt.UTC().Unix()
+				}
+			}
+			continue
+		}
+		ids := make([]uint, len(users))
+		for i, u := range users {
+			ids[i] = u.ID
 		}
 		patch := store.QuotaResetStamp(now)
 		patch["expire_at"] = next
 		patch["traffic_used_bytes"] = 0
 		if err := updateUserBatch(tx, ids, patch); err != nil {
-			return fmt.Errorf("自动续期失败: %w", err)
+			return false, fmt.Errorf("自动续期失败: %w", err)
 		}
+		renewed = true
 	}
-	return nil
+	return renewed, nil
 }
 
 // EnforceExpiredUsers immediately kicks newly expired users (or rolls over auto_renew plans) every 5 minutes.
@@ -209,10 +223,11 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 					}
 					expired[u.ID] = u.ExpireAt.UTC().Unix()
 				}
-				if err := renewals.apply(tx, now); err != nil {
+				applied, err := renewals.apply(tx, now, expired)
+				if err != nil {
 					return err
 				}
-				renewed = renewed || len(renewals) > 0
+				renewed = renewed || applied
 				return updateUserBatch(tx, disable, map[string]any{"enabled": false})
 			}).Error
 	})
@@ -361,10 +376,11 @@ func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) 
 				}
 				groups[due] = append(groups[due], u.ID)
 			}
-			if err := renewals.apply(tx, now); err != nil {
+			applied, err := renewals.apply(tx, now, nil)
+			if err != nil {
 				return err
 			}
-			changed = changed || len(renewals) > 0
+			changed = changed || applied
 			for due, ids := range groups {
 				if err := rebuildMonthlyUsage(tx, ids, due, today); err != nil {
 					return err

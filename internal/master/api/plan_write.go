@@ -86,6 +86,23 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 			return p, nil, errors.New("套餐流量模式请选择双向、双向双倍、仅上行或仅下行")
 		}
 	}
+	// --- 调度器与节点按策略名精确匹配，省略字段时保留旧值 ---
+	if slices.Contains(fields, "ExpireAction") {
+		p.ExpireAction = strings.ToLower(strings.TrimSpace(p.ExpireAction))
+		switch p.ExpireAction {
+		case "disable", "throttle", "auto_renew":
+		default:
+			return p, nil, errors.New("到期处理请选择停用、保留启用状态或自动续期")
+		}
+	}
+	if slices.Contains(fields, "OverLimitAction") {
+		p.OverLimitAction = strings.ToLower(strings.TrimSpace(p.OverLimitAction))
+		switch p.OverLimitAction {
+		case "reject_new", "kick_oldest", "warn_only":
+		default:
+			return p, nil, errors.New("连接数或在线 IP 超限时请选择拒绝新连接、断开旧连接或允许超限")
+		}
+	}
 	// --- 省略重置日时沿用原值或建表默认值，显式填写必须与实际调度范围一致 ---
 	if slices.Contains(fields, "ResetDay") && (p.ResetDay < 1 || p.ResetDay > 31) {
 		return p, nil, errors.New("每月重置日必须为 1 到 31 的整数")
