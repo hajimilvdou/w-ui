@@ -12,8 +12,9 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react'
-import { apiFetch, copyToClipboard, formatBytes, formatShortDate, formatSpeed } from '@shared/format'
+import { ApiHTTPError, apiFetch, copyToClipboard, formatBytes, formatShortDate, formatSpeed } from '@shared/format'
 import { prepareUserAction, userSelection, type UserAction } from './userActions'
+import { createUser, enrollmentExpiry, saveUserEdit, userPassword, type CreatedUserInfo } from './userForm'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { Modal } from '@shared/Modal'
 import { TableSkeleton } from '@shared/PageSkeleton'
@@ -50,7 +51,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [batchBusy, setBatchBusy] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [editingUser, setEditingUser] = useState<UserSummary | null>(null)
-  const [createdInfo, setCreatedInfo] = useState<{ username: string; password: string; subUrl: string } | null>(null)
+  const [createdInfo, setCreatedInfo] = useState<CreatedUserInfo | null>(null)
   const [uriModal, setUriModal] = useState<{ username: string; base64: string; count: number } | null>(null)
 
   const load = async (fresh = true) => {
@@ -592,15 +593,14 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           plans={plans}
           notify={notify}
           onClose={() => setAddOpen(false)}
-          onCreated={(res) => {
+          onPlanConflict={() => {
+            clearSwrCache(['./api/plans'])
+            return load()
+          }}
+          onCreated={(info) => {
             setAddOpen(false)
             load()
-            const subUrl = res.sub_url || `${window.location.origin}/s/${res.user.SubToken}`
-            setCreatedInfo({
-              username: res.user.Username,
-              password: res.initial_password,
-              subUrl,
-            })
+            setCreatedInfo(info)
           }}
         />
       )}
@@ -651,6 +651,10 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               <span className="font-semibold">{createdInfo.username}</span>
             </div>
             <div className="flex justify-between">
+              <span className="m-muted font-sans">到期时间</span>
+              <span>{formatShortDate(createdInfo.expireAt)}</span>
+            </div>
+            <div className="flex justify-between">
               <span className="m-muted font-sans">自助门户初始密码</span>
               <span className="font-semibold" style={{ color: 'var(--m-rose)' }}>
                 {createdInfo.password}
@@ -694,6 +698,30 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   )
 }
 
+// --- 提交期间锁定本次草稿与所有关闭入口，失败后继续编辑原值 ---
+function useUserSubmit(onClose: () => void, notify: ToastFn, save: () => Promise<void>) {
+  const pending = useRef(false)
+  const [saving, setSaving] = useState(false)
+  const close = () => {
+    if (!pending.current) onClose()
+  }
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (pending.current) return
+    pending.current = true
+    setSaving(true)
+    try {
+      await save()
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : '用户保存失败', 'err')
+    } finally {
+      pending.current = false
+      setSaving(false)
+    }
+  }
+  return { saving, close, submit }
+}
+
 const EditUserModal: React.FC<{
   user: UserSummary
   plans: PlanModel[]
@@ -706,41 +734,27 @@ const EditUserModal: React.FC<{
   const [planId, setPlanId] = useState(user.plan_id)
   const [newPassword, setNewPassword] = useState('')
   const [subEnabled, setSubEnabled] = useState(user.sub_enabled)
-  const initialLimits = planLimitDraft(user.traffic_limit_override, user.speed_limit_override)
+  const [initialLimits] = useState(() => planLimitDraft(user.traffic_limit_override, user.speed_limit_override))
   const [limits, setLimits] = useState(initialLimits)
   const plan = plans.find((p) => p.ID === planId)
-  const [saving, setSaving] = useState(false)
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const trimmedPwd = newPassword.trim()
-    if (trimmedPwd.length > 0 && trimmedPwd.length < 4) {
-      notify('新密码至少需要 4 位字符（留空则不修改密码）', 'err')
+  const { saving, close, submit } = useUserSubmit(onClose, notify, async () => {
+    if (planId !== user.plan_id && !plan) throw new Error('请选择当前可用的套餐')
+    const profile = changedFields(
+      { nickname: nickname.trim(), remark: remark.trim(), plan_id: planId, sub_enabled: subEnabled },
+      { nickname: user.nickname.trim(), remark: user.remark.trim(), plan_id: user.plan_id, sub_enabled: user.sub_enabled }
+    )
+    const patch = { ...profile, ...userLimitFields(limits, initialLimits), password: userPassword(newPassword) || undefined }
+    if (!(await saveUserEdit(user.id, patch))) {
+      notify('当前用户没有待保存的修改')
       return
     }
-    setSaving(true)
-    try {
-      const profile = changedFields(
-        { nickname: nickname.trim(), remark: remark.trim(), plan_id: planId, sub_enabled: subEnabled },
-        { nickname: user.nickname.trim(), remark: user.remark.trim(), plan_id: user.plan_id, sub_enabled: user.sub_enabled }
-      )
-      const patch = { ...profile, ...userLimitFields(limits, initialLimits), password: trimmedPwd || undefined }
-      await apiFetch(`./api/users/${user.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(patch),
-      })
-      notify('用户信息已保存')
-      onSaved()
-    } catch (err: any) {
-      notify(err.message, 'err')
-    } finally {
-      setSaving(false)
-    }
-  }
+    notify('用户信息已保存')
+    onSaved()
+  })
 
   return (
-    <Modal open onClose={onClose} title={`编辑用户 · ${user.username}`} maxWidthClass="max-w-xl">
-      <form onSubmit={submit} className="space-y-4 text-[13px]">
+    <Modal open onClose={close} hideCloseButton={saving} title={`编辑用户 · ${user.username}`} maxWidthClass="max-w-xl">
+      <form inert={saving} onSubmit={submit} className="space-y-4 text-[13px]">
         <div className="space-y-3.5">
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -791,6 +805,7 @@ const EditUserModal: React.FC<{
             <label className="block m-muted mb-1">重置门户密码 (留空不修改，至少 4 位)</label>
             <input
               type="password"
+              autoComplete="new-password"
               className="m-input w-full font-mono"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
@@ -807,7 +822,7 @@ const EditUserModal: React.FC<{
           </label>
         </div>
         <div className="flex justify-end gap-2.5 pt-2">
-          <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl m-subtle cursor-pointer">
+          <button type="button" onClick={close} className="px-4 py-2 rounded-xl m-subtle cursor-pointer">
             取消
           </button>
           <button type="submit" disabled={saving} className="px-5 py-2 rounded-xl m-cocoa font-medium cursor-pointer">
@@ -823,53 +838,32 @@ const AddUserModal: React.FC<{
   plans: PlanModel[]
   notify: ToastFn
   onClose: () => void
-  onCreated: (res: any) => void
-}> = ({ plans, notify, onClose, onCreated }) => {
+  onCreated: (info: CreatedUserInfo) => void
+  onPlanConflict: () => Promise<void>
+}> = ({ plans, notify, onClose, onCreated, onPlanConflict }) => {
   const [username, setUsername] = useState('')
   const [nickname, setNickname] = useState('')
   const [remark, setRemark] = useState('')
   const [password, setPassword] = useState('')
   const [planId, setPlanId] = useState<number>(plans[0]?.ID || 0)
-  const [expireDays, setExpireDays] = useState(30)
+  const plan = plans.find(p => p.ID === planId)
+  const [expireDays, setExpireDays] = useState('')
   const [neverExpire, setNeverExpire] = useState(false)
-  const [saving, setSaving] = useState(false)
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!username.trim() || !planId) {
-      notify('请填写用户名并选择套餐', 'err')
-      return
-    }
-    if (password.trim().length > 0 && password.trim().length < 4) {
-      notify('密码至少需要 4 位（留空自动生成随机密码）', 'err')
-      return
-    }
-    setSaving(true)
+  const { saving, close, submit } = useUserSubmit(onClose, notify, async () => {
+    const expiry = enrollmentExpiry(plan, expireDays, neverExpire)
     try {
-      const res = await apiFetch('./api/users', {
-        method: 'POST',
-        body: JSON.stringify({
-          username: username.trim(),
-          nickname: nickname.trim(),
-          remark: remark.trim(),
-          password: password.trim(),
-          plan_id: Number(planId),
-          expire_days: neverExpire ? 0 : Math.max(0, Number(expireDays) || 0),
-          never_expire: neverExpire,
-        }),
-      })
-      onCreated(res)
-    } catch (err: any) {
-      notify(err.message, 'err')
-    } finally {
-      setSaving(false)
+      onCreated(await createUser({ username, nickname, remark, password }, expiry))
+    } catch (err) {
+      if (err instanceof ApiHTTPError && err.status === 409) await onPlanConflict()
+      throw err
     }
-  }
+  })
 
   return (
     <Modal
       open
-      onClose={onClose}
+      onClose={close}
+      hideCloseButton={saving}
       title={
         <div className="flex items-center gap-2">
           <UserPlus className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
@@ -878,7 +872,7 @@ const AddUserModal: React.FC<{
       }
       maxWidthClass="max-w-xl"
     >
-      <form onSubmit={submit} className="space-y-4 text-[13px]">
+      <form inert={saving} onSubmit={submit} className="space-y-4 text-[13px]">
         <div className="space-y-3.5">
           <div>
             <label className="block m-muted mb-1">登录账号 *</label>
@@ -891,7 +885,7 @@ const AddUserModal: React.FC<{
             </div>
             <div>
               <label className="block m-muted mb-1">门户密码 (留空随机)</label>
-              <input className="m-input w-full font-mono" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="留空自动生成" />
+            <input type="password" autoComplete="new-password" className="m-input w-full font-mono" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="留空自动生成" />
             </div>
           </div>
           <div className="grid grid-cols-2 gap-3">
@@ -909,15 +903,19 @@ const AddUserModal: React.FC<{
               />
             </div>
             <div>
-              <label className="block m-muted mb-1">初始有效期 (天, 0=跟随套餐默认)</label>
+              <label className="block m-muted mb-1">初始有效期（天）</label>
               <input
                 type="number"
                 min={0}
                 disabled={neverExpire}
                 className="m-input w-full font-mono disabled:opacity-50"
-                value={neverExpire ? 0 : expireDays}
-                onChange={(e) => setExpireDays(Number(e.target.value))}
+                value={neverExpire ? '' : expireDays}
+                placeholder={neverExpire ? '永久有效' : '留空或填 0 跟随套餐'}
+                onChange={(e) => setExpireDays(e.target.value)}
               />
+              {plan && !neverExpire && (
+                <p className="mt-1 text-xs m-muted">套餐默认有效期为{plan.DefaultExpireDays ? ` ${plan.DefaultExpireDays} 天` : '永久'}，留空或填 0 时生效。</p>
+              )}
             </div>
           </div>
           <label className="flex items-center gap-2 cursor-pointer text-xs">
@@ -935,7 +933,7 @@ const AddUserModal: React.FC<{
           </div>
         </div>
         <div className="flex justify-end gap-2.5 pt-2">
-          <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl m-subtle cursor-pointer">
+          <button type="button" onClick={close} className="px-4 py-2 rounded-xl m-subtle cursor-pointer">
             取消
           </button>
           <button type="submit" disabled={saving} className="px-5 py-2 rounded-xl m-cocoa font-medium cursor-pointer">

@@ -807,8 +807,7 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 			})
 		}
 
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusCreated, map[string]any{
+		writeUserDetails(w, http.StatusCreated, map[string]any{
 			"count":     len(out),
 			"plan_id":   req.PlanID,
 			"plan_name": created[0].User.Plan.Name,

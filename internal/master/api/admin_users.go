@@ -17,6 +17,12 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+// --- 含用户交付信息的响应不得由浏览器或中间缓存保存 ---
+func writeUserDetails(w http.ResponseWriter, code int, data any) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, code, data)
+}
+
 func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
@@ -79,18 +85,19 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				"online_ips":             live.OnlineIPs,
 			})
 		}
-		writeJSON(w, http.StatusOK, out)
+		writeUserDetails(w, http.StatusOK, out)
 	})
 
 	pr.Post("/api/users", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Username    string `json:"username"`
-			Nickname    string `json:"nickname"`
-			Remark      string `json:"remark"`
-			Password    string `json:"password"`
-			PlanID      uint   `json:"plan_id"`
-			ExpireDays  int    `json:"expire_days"`
-			NeverExpire bool   `json:"never_expire"`
+			Username            string `json:"username"`
+			Nickname            string `json:"nickname"`
+			Remark              string `json:"remark"`
+			Password            string `json:"password"`
+			PlanID              uint   `json:"plan_id"`
+			ExpireDays          int    `json:"expire_days"`
+			NeverExpire         bool   `json:"never_expire"`
+			ExpectedDefaultDays *int   `json:"expected_default_expire_days"`
 		}
 		if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Username) == "" || req.PlanID == 0 {
 			writeErr(w, http.StatusBadRequest, "用户名和套餐不能为空")
@@ -102,7 +109,12 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		if req.Password == "" {
-			req.Password, _ = protocol.GenerateSecureToken(8)
+			generated, err := protocol.GenerateSecureToken(8)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "生成初始密码失败")
+				return
+			}
+			req.Password = generated
 		}
 		if len(req.Password) < 4 {
 			writeErr(w, http.StatusBadRequest, "用户密码至少 4 位")
@@ -117,7 +129,11 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "密码加密失败: "+err.Error())
 			return
 		}
-		subTok, _ := protocol.GenerateSecureToken(16)
+		subTok, err := protocol.GenerateSecureToken(16)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "生成订阅令牌失败")
+			return
+		}
 
 		u := store.User{
 			Username:     strings.TrimSpace(req.Username),
@@ -131,6 +147,10 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			SubEnabled:   true,
 		}
 		nodeIDs, err := createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expiry *time.Time) error {
+			// --- 仅继承模式依赖预览的套餐有效期，旧客户端仍使用事务内的最新值 ---
+			if !req.NeverExpire && req.ExpireDays == 0 && req.ExpectedDefaultDays != nil && *req.ExpectedDefaultDays != plan.DefaultExpireDays {
+				return errPlanExpiryChanged
+			}
 			u.ExpireAt = expiry
 			if err := requireSingleWrite(tx.Create(&u)); err != nil {
 				return err
@@ -145,7 +165,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		pushCommittedUser(u, nodeIDs)
 		auditAdmin(r, st, "user.create", u.Username, fmt.Sprintf("创建用户 id=%d plan=%s", u.ID, u.Plan.Name))
 		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
-		writeJSON(w, http.StatusCreated, map[string]any{
+		writeUserDetails(w, http.StatusCreated, map[string]any{
 			"user":             u,
 			"initial_password": req.Password,
 			"sub_url":          subOrigin + "/s/" + u.SubToken,
@@ -317,7 +337,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		auditAdmin(r, st, "user.reset_token", fmt.Sprintf("user#%d", id), "管理员重置订阅令牌")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sub_token": tok})
+		writeUserDetails(w, http.StatusOK, map[string]any{"ok": true, "sub_token": tok})
 	})
 
 	pr.Get("/api/users/{id}/uris", func(w http.ResponseWriter, r *http.Request) {
@@ -333,7 +353,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "生成订阅链接失败")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"count": len(nodes), "base64": string(body), "nodes": nodes})
+		writeUserDetails(w, http.StatusOK, map[string]any{"count": len(nodes), "base64": string(body), "nodes": nodes})
 	})
 
 	pr.Delete("/api/users/{id}", func(w http.ResponseWriter, r *http.Request) {

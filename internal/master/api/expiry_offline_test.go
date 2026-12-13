@@ -45,6 +45,51 @@ func offlineAdminRouter(t *testing.T, register func(chi.Router, AdminDeps)) (*st
 	return st, send
 }
 
+func TestOfflineUserEnrollmentExpiry(t *testing.T) {
+	st, send := offlinePlanRouter(t)
+	plan := store.Plan{Name: "weekly", DefaultExpireDays: 7}
+	if err := st.DB().Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	// --- 旧预览为永久，实际已变更为 7 天。冲突时不能留下账号，核对后可原名重试 ---
+	create := func(name string, expected, days int, permanent bool, status int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"username":%q,"plan_id":%d,"expected_default_expire_days":%d,"expire_days":%d,"never_expire":%t}`,
+			name, plan.ID, expected, days, permanent)
+		res := send(http.MethodPost, "users", body, status)
+		if status != http.StatusCreated {
+			return
+		}
+		var reply struct{ User store.User }
+		if err := json.Unmarshal(res.Body.Bytes(), &reply); err != nil || res.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("开户回执格式或缓存设置不正确 %v", err)
+		}
+		u := reply.User
+		if u.ID == 0 || u.Username != name || u.PlanID != plan.ID || u.CreatedAt.IsZero() {
+			t.Fatal("开户回执不匹配")
+		}
+		if permanent {
+			if u.ExpireAt != nil {
+				t.Fatal("明确指定永久时不应继承套餐天数")
+			}
+			return
+		}
+		if days == 0 {
+			days = plan.DefaultExpireDays
+		}
+		if u.ExpireAt == nil || u.ExpireAt.Sub(u.CreatedAt.UTC().AddDate(0, 0, days)).Abs() > time.Minute {
+			t.Fatalf("未使用预期的 %d 天有效期", days)
+		}
+	}
+	create("member", 0, 0, false, http.StatusConflict)
+	create("member", 7, 0, false, http.StatusCreated)
+	create("manual", 30, 90, false, http.StatusCreated)
+	create("permanent", 30, 0, true, http.StatusCreated)
+	if send(http.MethodGet, "users", "", http.StatusOK).Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("用户列表不应被缓存")
+	}
+}
+
 func TestOfflinePlanExpiryDefaults(t *testing.T) {
 	st, send := offlinePlanRouter(t)
 	create := func(body string, days int, monthly bool) store.Plan {
