@@ -20,7 +20,7 @@ interface SecurityAuditPanelProps {
   settings: Record<string, string>
   setVal: (k: string, v: string) => void
   saving: boolean
-  saveSettings: (keys: string[]) => Promise<void>
+  saveSettings: (keys: readonly string[]) => Promise<boolean>
   notify: ToastFn
   onOpenCerts?: () => void
   onRevokedAll?: () => void

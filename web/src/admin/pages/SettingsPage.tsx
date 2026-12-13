@@ -38,6 +38,7 @@ import { ProbeIntegrationsCard } from './ProbeIntegrationsCard'
 import { ProbeTrafficValuePanel } from './ProbeTrafficValuePanel'
 import { AlertSettingsPanel } from './AlertSettingsPanel'
 import { agentReleaseRequest, masterReleaseRequest, releaseLabel, validDigest, type ReleaseCheck } from './settings/releaseCheck'
+import { confirmedSettings, SettingsDraft } from './settings/settingsDraft'
 import { SkinsPanel } from './settings/SkinsPanel'
 import { SecurityAuditPanel } from './settings/SecurityAuditPanel'
 import { BackupRestorePanel } from './settings/BackupRestorePanel'
@@ -68,7 +69,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const cachedSkins = readSwrCache<{ active_skin_id: string; skins: ProbeSkinModel[] }>('./api/probe-skins')
   const cachedSettings = readSwrCache<Record<string, string>>('./api/settings')
   const [tab, setTabState] = useState<SettingsSubTab>(initialTab || 'probe')
-  const [settings, setSettings] = useState<Record<string, string>>(() => cachedSettings || {})
+  const draftRef = useRef<SettingsDraft | null>(null)
+  if (!draftRef.current) draftRef.current = new SettingsDraft(cachedSettings || {})
+  const draft = draftRef.current
+  const [settings, setSettings] = useState(() => draft.values)
+  const [loadError, setLoadError] = useState(false)
   const [skins, setSkins] = useState<ProbeSkinModel[]>(() => cachedSkins?.skins || [])
   const [activeSkinId, setActiveSkinId] = useState<string>(() => cachedSkins?.active_skin_id || '')
   const [targets, setTargets] = useState<ProbeTargetModel[]>(() => readSwrCache<ProbeTargetModel[]>('./api/probe-targets') || [])
@@ -156,7 +161,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const masterSwapBusyRef = useRef(false)
   const restartPollRef = useRef<number | null>(null)
   const restartRequestRef = useRef<AbortController | null>(null)
-  const dirtyKeysRef = useRef<Set<string>>(new Set())
   const masterSwapBusy = updatingMaster || Boolean(restartingMsg)
 
   const stopRestartPoll = () => {
@@ -259,8 +263,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   }
 
-  const settingsRef = useRef<Record<string, string>>(cachedSettings || {})
-
   const loadTargets = async () => {
     try {
       const pts = await fetchSwr<ProbeTargetModel[]>('./api/probe-targets')
@@ -271,42 +273,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   }
 
-  const loadAll = async () => {
+  // --- 设置单独加载，避免等待皮肤或版本接口后用旧值覆盖刚保存的内容 ---
+  const loadSettings = async () => {
+    const url = './api/settings'
+    setLoadError(false)
     try {
-      const [st, sk, pts, ver] = await Promise.all([
-        fetchSwr<Record<string, string>>('./api/settings'),
-        fetchSwr<{ active_skin_id: string; skins: ProbeSkinModel[] }>('./api/probe-skins'),
-        fetchSwr<ProbeTargetModel[]>('./api/probe-targets'),
-        fetchSwr<any>('./api/system/version').catch(() => null),
-      ])
-      const mergedSt: Record<string, string> = { ...(st || {}) }
-      dirtyKeysRef.current.forEach((k) => {
-        if (settingsRef.current[k] !== undefined) {
-          mergedSt[k] = settingsRef.current[k]
-        }
-      })
-      settingsRef.current = mergedSt
-      setSettings(mergedSt)
+      const incoming = await fetchSwr<Record<string, string>>(url)
+      setSettings(draft.refresh(readSwrCache(url) ?? incoming))
+      setLoaded(true)
+    } catch (err: any) {
+      setLoadError(true)
+      if (err?.name !== 'AbortError') notify(err.message, 'err')
+    }
+  }
+
+  const loadSkins = async () => {
+    try {
+      const sk = await fetchSwr<{ active_skin_id: string; skins: ProbeSkinModel[] }>('./api/probe-skins')
       setSkins(sk?.skins || [])
       setActiveSkinId(sk?.active_skin_id || '')
-      setTargets(pts || [])
-      if (ver) setSysVer(ver)
     } catch (err: any) {
-      if (err?.name === 'AbortError') return
-      notify(err.message, 'err')
-    } finally {
-      setLoaded(true)
+      if (err?.name !== 'AbortError') notify(err.message, 'err')
     }
+  }
+
+  const loadAll = async () => {
+    await Promise.all([loadSettings(), loadSkins(), loadTargets(), loadVersion()])
   }
 
   useEffect(() => {
     loadAll()
   }, [])
 
-  const setVal = (k: string, v: string) => {
-    dirtyKeysRef.current.add(k)
-    settingsRef.current = { ...settingsRef.current, [k]: v }
-    setSettings((prev) => ({ ...prev, [k]: v }))
+  const setVal = (key: string, value: string) => {
+    setSettings(draft.edit(key, value))
   }
 
   const publishSavedSettings = (
@@ -321,48 +321,38 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       clearSwrCache([url])
     }
 
-    const draft = { ...settingsRef.current }
-    for (const [key, value] of Object.entries(confirmed)) {
-      if (!dirtyKeysRef.current.has(key) || draft[key] === sent[key]) {
-        draft[key] = value
-        dirtyKeysRef.current.delete(key)
-      }
-    }
-    settingsRef.current = draft
-    setSettings(draft)
+    setSettings(draft.publish(confirmed, sent))
   }
 
-  const saveSettings = async (keys: string[]) => {
+  const saveSettings = async (keys: readonly string[]): Promise<boolean> => {
+    const payload = draft.begin(keys)
+    if (!payload) return false
+    if (!Object.keys(payload).length) {
+      notify('当前分组没有待保存的修改')
+      return false
+    }
     setSaving(true)
     const oldPath = window.location.pathname.replace(/\/+$/, '')
-    const cur = settingsRef.current
-    const payload: Record<string, string> = {}
-    keys.forEach((k) => {
-      if (cur[k] !== undefined) payload[k] = cur[k]
-    })
     try {
       const res = await apiFetch('./api/settings', {
         method: 'PUT',
         body: JSON.stringify(payload),
       })
-      const confirmed = { ...payload }
-      if (payload.admin_path !== undefined && typeof res.admin_path === 'string') {
-        confirmed.admin_path = res.admin_path
-      }
-      if (payload.user_path !== undefined && typeof res.user_path === 'string') {
-        confirmed.user_path = res.user_path
-      }
+      const confirmed = confirmedSettings(payload, res)
       publishSavedSettings(confirmed, payload)
-      notify('系统设置已热重载生效')
-      if (res?.admin_path && payload.admin_path && res.admin_path !== oldPath) {
-        notify(`后台安全路径已更新为 ${res.admin_path}，正在跳转...`)
+      notify(draft.hasEdits(keys) ? '已保存提交时的设置，之后的修改仍需保存' : '系统设置已热重载生效')
+      if (payload.admin_path && res.admin_path && confirmed.admin_path !== oldPath) {
+        notify(`后台安全路径已更新为 ${confirmed.admin_path}，正在跳转...`)
         setTimeout(() => {
-          window.location.href = res.admin_path + '/'
+          window.location.href = confirmed.admin_path + '/'
         }, 700)
       }
+      return true
     } catch (err: any) {
       notify(err.message, 'err')
+      return false
     } finally {
+      draft.finish()
       setSaving(false)
     }
   }
@@ -562,7 +552,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       </div>
 
       {!loaded && tab !== 'alerts' && tab !== 'backup' ? (
-        <SplitPaneSkeleton />
+        loadError ? (
+          <div role="alert" className="m-card p-5 flex items-center gap-3">
+            设置加载失败，请重新读取后再编辑。
+            <button type="button" onClick={loadSettings} className="m-cocoa rounded-xl px-3 py-1.5 cursor-pointer">重新加载</button>
+          </div>
+        ) : <SplitPaneSkeleton />
       ) : (
       <>
       {/* ==================== TAB 1: PROBE SETTINGS (OPTIONAL MODULE MASTER SWITCH + GLOBAL + TARGETS + INTEGRATIONS) ==================== */}
@@ -1285,7 +1280,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <button
               disabled={saving}
               onClick={async () => {
-                await saveSettings([
+                const saved = await saveSettings([
                   'sub_global_enabled',
                   'sub_hardened_security',
                   'sub_block_quic',
@@ -1295,6 +1290,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   'sub_skip_valid_ca_pin',
                   'external_node_filter_regex',
                 ])
+                if (!saved) return
                 apiFetch('./api/sub-ip-cert/status')
                   .then((res) => setIpCert(res as SubIPCertStatus))
                   .catch(() => {})
@@ -1559,9 +1555,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={() => {
-                    if (!settingsRef.current.system_update_repo) {
-                      setVal('system_update_repo', updateRepo.trim() || 'hajimilvdou/w-ui')
+                    if (!updateRepo.trim()) {
+                      setVal('system_update_repo', 'hajimilvdou/w-ui')
                     }
                     saveSettings(['system_update_repo', 'system_update_manifest_url'])
                   }}

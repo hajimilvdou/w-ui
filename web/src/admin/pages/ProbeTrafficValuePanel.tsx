@@ -16,6 +16,7 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { RegionFlag } from '@shared/Flags'
 import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import type { NodeSummary, ToastFn } from '../types'
+import { assetSettings } from './settings/settingsDraft'
 
 const GIB = 1073741824
 const TIB = 1024 * GIB
@@ -247,7 +248,7 @@ function nodeToDraft(n: NodeSummary): NodeDraft {
 interface Props {
   settings: Record<string, string>
   setVal: (k: string, v: string) => void
-  saveSettings: (keys: string[]) => Promise<void>
+  saveSettings: (keys: readonly string[]) => Promise<boolean>
   saving: boolean
   notify: ToastFn
 }
@@ -365,17 +366,6 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
     lastSerializedFxRef.current = serialized
     setVal('fx_rates_json', serialized)
     notify('已填入默认汇率表，点击「保存价值与汇率设置」后生效')
-  }
-
-  const saveAssetAndFxSettings = async () => {
-    await saveSettings([
-      'probe_show_billing',
-      'probe_asset_currency',
-      'probe_asset_period',
-      'probe_show_remaining_value',
-      'fx_rates_json',
-    ])
-    await loadNodes()
   }
 
   const toggleExpand = (n: NodeSummary) => {
@@ -581,7 +571,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
             type="button"
             disabled={saving}
             data-save-asset-fx-btn="true"
-            onClick={saveAssetAndFxSettings}
+            onClick={() => saveSettings(assetSettings)}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-cocoa font-medium cursor-pointer disabled:opacity-60"
           >
             <Save className="w-3.5 h-3.5" />
@@ -589,7 +579,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
           </button>
           {settings.probe_show_billing !== 'true' && (
             <span className="text-[11.5px] m-muted">
-              提示：当前上方「公开显示服务器价格与资产概览」未勾选，勾选后公共探针将对外展示资产与价值徽章。
+              如需公开资产与价值徽章，请在上方勾选「公开显示 VPS 续费价格与资产概览」，再保存探针全局设置。
             </span>
           )}
         </div>

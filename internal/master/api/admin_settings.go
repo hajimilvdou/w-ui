@@ -342,6 +342,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		delete(req, store.SettingActiveProbeSkin)
 
 		// --- 写入前统一校验，避免部分设置生效或定时任务读到无效天数 ---
+		normalized := make(map[string]string)
 		for _, key := range []string{store.SettingLatencyRetentionDays, store.SettingMetricsRetentionDays, store.SettingTrafficRetentionDays} {
 			if raw, ok := req[key]; ok {
 				days, err := store.ParseRetentionDays(raw)
@@ -350,6 +351,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 					return
 				}
 				req[key] = strconv.Itoa(days)
+				normalized[key] = req[key]
 			}
 		}
 
@@ -437,8 +439,10 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			keysChanged = append(keysChanged, k)
 		}
 		auditAdmin(r, st, "settings.update", fmt.Sprintf("%d keys", len(keysChanged)), strings.Join(keysChanged, ", "))
+		// --- 只回传已规范化的留存字段，避免把密码等提交内容带回响应 ---
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":            true,
+			"normalized":    normalized,
 			"admin_path":    adminPath,
 			"user_path":     userPath,
 			"probe_enabled": probeEnabled,
