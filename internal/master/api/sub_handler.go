@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 
@@ -35,8 +36,26 @@ func (h *SubHandler) SetSubIPCert(httpsRT *gateway.HTTPSRuntime, subIPMgr *SubIP
 	h.subIPMgr = subIPMgr
 }
 
+// --- 订阅凭据随账号到期失效。临时额度封锁由节点执行，恢复后无需重新导入 ---
+func canPullSubscription(user *store.User, now time.Time) bool {
+	return user.SubEnabled && user.ProxyEnabledAt(now)
+}
+
+func subscriptionServiceEnabled(ctx context.Context, st *store.Store) bool {
+	return strings.EqualFold(st.GetSetting(ctx, store.SettingSubGlobalEnabled, "true"), "true")
+}
+
+func subscriptionRequiresHTTPS(ctx context.Context, st *store.Store) bool {
+	return strings.EqualFold(st.GetSetting(ctx, store.SettingSubForceHTTPS, "false"), "true")
+}
+
+func subscriptionTransportAllowed(ctx context.Context, st *store.Store, https bool) bool {
+	return subscriptionServiceEnabled(ctx, st) && (https || !subscriptionRequiresHTTPS(ctx, st))
+}
+
 func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	w.Header().Set("Cache-Control", "no-store")
 
 	token := strings.TrimPrefix(r.URL.Path, "/s/")
 	token = strings.Trim(token, "/")
@@ -53,9 +72,7 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	release := h.store.HoldUserPortalState()
 	defer release()
 
-	if !strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubGlobalEnabled, "true"), "true") ||
-		(strings.EqualFold(h.store.GetSetting(ctx, store.SettingSubForceHTTPS, "false"), "true") &&
-			!gateway.RequestIsHTTPS(r)) {
+	if !subscriptionTransportAllowed(ctx, h.store, gateway.RequestIsHTTPS(r)) {
 		release()
 		gateway.Silent404(w)
 		return
@@ -83,7 +100,7 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := tx.Preload("Plan").First(&user, "sub_token = ?", token).Error; err != nil {
 			return err
 		}
-		if !user.Enabled || !user.SubEnabled {
+		if !canPullSubscription(&user, time.Now()) {
 			return gorm.ErrRecordNotFound
 		}
 		return applySubscriptionTemplate(tx, &user, &opts, family)
@@ -113,6 +130,12 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// --- 大订阅渲染可能跨过有效期边界，写入响应前再核对一次 ---
+	if user.ExpiredAt(time.Now()) || !subscriptionTransportAllowed(ctx, h.store, gateway.RequestIsHTTPS(r)) {
+		gateway.Silent404(w)
+		return
+	}
+
 	// Standard Subscription-Userinfo header so Clash / Shadowrocket / sing-box show quota & expiry.
 	var expireUnix int64
 	if user.ExpireAt != nil {
@@ -121,7 +144,6 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Subscription-Userinfo", sub.SubscriptionUserinfoHeader(0, user.TrafficUsedBytes, user.EffectiveTrafficLimit(), expireUnix))
 	w.Header().Set("Profile-Update-Interval", "12")
-	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }
@@ -154,19 +176,6 @@ func loadUserNodes(ctx context.Context, st *store.Store, user *store.User, prepa
 		return nil, err
 	}
 	return nodes, nil
-}
-
-// --- 用户中心和管理端导出共用读取路径，仅用户中心需要可见模板列表 ---
-func loadUserNodesByID(ctx context.Context, st *store.Store, id uint, user *store.User, templates *[]store.SubTemplate) ([]sub.ProxyNodeIR, error) {
-	return loadUserNodes(ctx, st, user, func(tx *gorm.DB) error {
-		if err := tx.Preload("Plan").First(user, id).Error; err != nil {
-			return err
-		}
-		if templates == nil {
-			return nil
-		}
-		return tx.Select("id", "name", "client_family").Where("user_visible = ?", true).Order("id asc").Find(templates).Error
-	})
 }
 
 func writeSubscriptionReadError(w http.ResponseWriter, err error) {

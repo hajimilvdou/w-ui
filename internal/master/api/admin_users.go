@@ -358,7 +358,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Get("/api/users/{id}/uris", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var u store.User
-		nodes, err := loadUserNodesByID(r.Context(), st, id, &u, nil)
+		nodes, err := loadUserNodes(r.Context(), st, &u, func(tx *gorm.DB) error {
+			return tx.Preload("Plan").First(&u, id).Error
+		})
 		if err != nil {
 			writeSubscriptionReadError(w, err)
 			return

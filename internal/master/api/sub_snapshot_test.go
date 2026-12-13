@@ -121,9 +121,8 @@ func TestSubscriptionReadFailures(t *testing.T) {
 	if resp := f.pull("base64"); resp.Code != http.StatusOK || resp.Body.Len() == 0 {
 		t.Fatal("纯链接订阅不应依赖模板")
 	}
-	var user store.User
-	var templates []store.SubTemplate
-	if _, err := loadUserNodesByID(t.Context(), f.st, f.user.ID, &user, &templates); err == nil {
+	claims := &AuthClaims{SubjectID: f.user.ID, Epoch: f.user.SessionEpoch}
+	if _, err := loadPortalProfile(t.Context(), f.st, claims); err == nil {
 		t.Fatal("用户中心未传递模板读取错误")
 	}
 	router := chi.NewRouter()

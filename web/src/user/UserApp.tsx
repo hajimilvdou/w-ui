@@ -24,6 +24,7 @@ import { QrCodeBox } from '@shared/QrCodeBox'
 import { SkinPicker, SkinSvgFilters } from '@shared/SkinPicker'
 import { SkinSelect } from '@shared/SkinSelect'
 import { SkinMeterBar, StatusTooltipHost } from '@shared/StatusBlocks'
+import { portalStatus } from './portalStatus'
 import {
   applyDocumentSkin,
   loadStoredSkin,
@@ -209,7 +210,7 @@ const UserPortalInner: React.FC = () => {
   useEffect(() => {
     if (!isLoggedIn) return
     const refresh = () => {
-      if (document.visibilityState === 'visible' && !profileRequestRef.current) {
+      if (document.visibilityState === 'visible' && !profileRequestRef.current && !authBusyRef.current) {
         void loadMe(false)
       }
     }
@@ -266,16 +267,18 @@ const UserPortalInner: React.FC = () => {
     }
   }
 
+  // --- 个人订阅开关与实际下发权限分开，暂停期间仍可重置泄露的链接 ---
+  const { canImport, usedPct, resetLabel } = portalStatus(profile)
   const buildSubUrl = useCallback(
     (suffix: string) => {
-      if (!profile) return ''
+      if (!canImport || !profile) return ''
       return suffix && suffix !== 'auto' ? `${profile.sub_url}?t=${suffix}` : profile.sub_url
     },
-    [profile]
+    [canImport, profile]
   )
 
   const copyLink = async (suffix: string, label: string) => {
-    if (!profile) return
+    if (!canImport) return
     setErr('')
     const url = buildSubUrl(suffix)
     const ok = await copyToClipboard(url)
@@ -324,28 +327,37 @@ const UserPortalInner: React.FC = () => {
 
   const onResetToken = async () => {
     if (authBusyRef.current) return
+    const reqSeq = sessionSeqRef.current
+    const isCurrent = () => reqSeq === sessionSeqRef.current
     const ok = await confirm({
       title: '重置专属订阅链接',
       message: '确认重置订阅链接？重置后旧链接会立即失效，需要在所有客户端重新导入新链接。',
       confirmLabel: '确认重置',
       danger: true,
     })
-    if (!ok || authBusyRef.current || !allowProfileReads.current) return
+    if (!ok || !isCurrent() || authBusyRef.current || !allowProfileReads.current) return
     authBusyRef.current = true
     setPortalEditBusy(true)
     cancelProfileRead()
-    const reqSeq = sessionSeqRef.current
-    const isCurrent = () => reqSeq === sessionSeqRef.current
     setErr('')
     setNotice('')
     try {
-      await apiFetch('./api/me/reset-token', { method: 'POST' }, isCurrent)
+      const reply = await apiFetch<{ ok: boolean; sub_url: string }>('./api/me/reset-token', { method: 'POST' }, isCurrent)
       if (!isCurrent()) return
-      setNotice('已生成全新 32 位订阅链接，旧链接已立即失效')
-      if (allowProfileReads.current) await loadMe()
+      if (reply?.ok !== true || typeof reply.sub_url !== 'string') {
+        throw new Error('无法确认重置结果，请刷新核对后再操作')
+      }
+      setProfile(prev => prev ? { ...prev, sub_url: reply.sub_url } : prev)
+      setCopiedFmt('')
+      setNotice(reply.sub_url ? '旧链接已失效，请重新导入新链接' : '旧链接已失效，订阅恢复后可获取新链接')
     } catch (ex: any) {
-      if (isCurrent()) setErr(ex.message)
+      if (isCurrent()) {
+        setProfile(prev => prev ? { ...prev, sub_url: '' } : prev)
+        setErr(ex.message || '重置结果未确认，请刷新核对')
+      }
     } finally {
+      // --- 丢失回包时也要核对服务端结果，避免继续复制旧链接或重复重置 ---
+      if (isCurrent() && allowProfileReads.current) await loadMe(false)
       authBusyRef.current = false
       setPortalEditBusy(false)
     }
@@ -398,7 +410,7 @@ const UserPortalInner: React.FC = () => {
   }
 
   const deepLinks = useMemo(() => {
-    if (!profile) return null
+    if (!canImport || !profile) return null
     const subAuto = buildSubUrl('')
     const subClash = buildSubUrl('clash')
     const subSurge = buildSubUrl('surge')
@@ -416,12 +428,7 @@ const UserPortalInner: React.FC = () => {
       qrValue: qrFormat === 'base64' ? `sub://${srPayload}` : buildSubUrl(qrFormat === 'auto' ? '' : qrFormat),
       subAuto,
     }
-  }, [profile, buildSubUrl, qrFormat])
-
-  const usedPct =
-    profile && profile.traffic_limit_bytes > 0
-      ? Math.min(100, (profile.traffic_used_bytes / profile.traffic_limit_bytes) * 100)
-      : 0
+  }, [canImport, profile, buildSubUrl, qrFormat])
 
   const speedLimitLabel =
     !profile || profile.speed_limit_kbps <= 0
@@ -577,7 +584,7 @@ const UserPortalInner: React.FC = () => {
               <div>
                 <div className="text-base font-bold">你好，{profile.nickname || profile.username}</div>
                 <div className="text-xs m-muted mt-0.5">
-                  套餐：{profile.plan_name} · 可用节点 {profile.node_count} 个
+                  套餐：{profile.plan_name} · 订阅节点 {profile.node_count} 个
                 </div>
               </div>
               <span className="px-3 py-1 rounded-full m-rose-pill text-xs font-semibold">{speedLimitLabel}</span>
@@ -592,16 +599,18 @@ const UserPortalInner: React.FC = () => {
                     / {profile.traffic_limit_bytes > 0 ? formatBytes(profile.traffic_limit_bytes) : '不限'}
                   </span>
                 </div>
-                <SkinMeterBar
-                  pct={usedPct}
-                  color={usedPct >= 95 ? 'var(--m-danger)' : usedPct >= 80 ? 'var(--m-amber)' : 'var(--m-teal)'}
-                  label="本周期已用流量"
-                  valueText={`${formatBytes(profile.traffic_used_bytes)} / ${profile.traffic_limit_bytes > 0 ? formatBytes(profile.traffic_limit_bytes) : '不限'}`}
-                  detailText={`已消耗 ${usedPct.toFixed(1)}% · 每月 ${profile.reset_day} 日重置`}
-                />
+                {profile.traffic_limit_bytes > 0 && (
+                  <SkinMeterBar
+                    pct={usedPct}
+                    color={usedPct >= 95 ? 'var(--m-danger)' : usedPct >= 80 ? 'var(--m-amber)' : 'var(--m-teal)'}
+                    label="本周期已用流量"
+                    valueText={`${formatBytes(profile.traffic_used_bytes)} / ${formatBytes(profile.traffic_limit_bytes)}`}
+                    detailText={`已消耗 ${usedPct.toFixed(1)}% · ${resetLabel}`}
+                  />
+                )}
                 {/* U10: Traffic Reset Countdown */}
                 <div className="flex items-center justify-between gap-2 m-muted">
-                  <span>{profile.monthly_reset_enabled === false ? '周期不自动重置' : `每月 ${profile.reset_day} 日重置`}</span>
+                  <span>{resetLabel}</span>
                   {profile.monthly_reset_enabled !== false && typeof profile.days_until_reset === 'number' && (
                     <span
                       data-reset-countdown="true"
@@ -636,9 +645,10 @@ const UserPortalInner: React.FC = () => {
                 <div className="skin-kpi-num text-base font-bold font-mono">{formatShortDate(profile.expire_at)}</div>
                 <div
                   className="flex items-center gap-1.5 pt-1"
-                  style={{ color: profile.sub_enabled ? 'var(--m-teal)' : 'var(--m-danger)' }}
+                  style={{ color: canImport ? 'var(--m-teal)' : 'var(--m-danger)' }}
                 >
-                  <ShieldCheck size={14} /> <span>{profile.sub_enabled ? '订阅通道正常' : '订阅已暂停'}</span>
+                  {canImport ? <ShieldCheck size={14} /> : <ShieldAlert size={14} />}
+                  <span>{canImport ? '订阅可更新' : '订阅已暂停'}</span>
                 </div>
               </div>
             </div>
@@ -860,36 +870,42 @@ const UserPortalInner: React.FC = () => {
                 </button>
               </div>
 
-              <div className="flex flex-wrap gap-2">
-                <input readOnly value={profile.sub_url} className="m-input flex-1 min-w-[240px] font-mono" />
-                <button
-                  type="button"
-                  onClick={() => copyLink('', 'auto')}
-                  className="px-4 py-2 rounded-full m-cocoa font-semibold flex items-center gap-1.5 cursor-pointer"
-                >
-                  {copiedFmt === 'auto' ? <Check size={13} /> : <Copy size={13} />}
-                  <span>{copiedFmt === 'auto' ? '已复制' : '复制通用订阅'}</span>
-                </button>
-              </div>
+              {canImport ? (
+                <>
+                  <div className="flex flex-wrap gap-2">
+                    <input readOnly value={profile.sub_url} className="m-input flex-1 min-w-[240px] font-mono" />
+                    <button
+                      type="button"
+                      onClick={() => copyLink('', 'auto')}
+                      className="px-4 py-2 rounded-full m-cocoa font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedFmt === 'auto' ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{copiedFmt === 'auto' ? '已复制' : '复制通用订阅'}</span>
+                    </button>
+                  </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="m-muted">指定格式复制：</span>
-                {[
-                  ['clash', 'Clash / Mihomo'],
-                  ['surge', 'Surge 托管配置'],
-                  ['singbox', 'sing-box JSON'],
-                  ['base64', 'Shadowrocket / 通用 Base64'],
-                ].map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => copyLink(key, key)}
-                    className="px-3 py-1 rounded-full m-subtle cursor-pointer hover:opacity-80"
-                  >
-                    {copiedFmt === key ? '已复制' : label}
-                  </button>
-                ))}
-              </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="m-muted">指定格式复制：</span>
+                    {[
+                      ['clash', 'Clash / Mihomo'],
+                      ['surge', 'Surge 托管配置'],
+                      ['singbox', 'sing-box JSON'],
+                      ['base64', 'Shadowrocket / 通用 Base64'],
+                    ].map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => copyLink(key, key)}
+                        className="px-3 py-1 rounded-full m-subtle cursor-pointer hover:opacity-80"
+                      >
+                        {copiedFmt === key ? '已复制' : label}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <p className="m-muted">订阅暂停期间无法复制或导入链接，仍可重置旧链接。恢复后请刷新页面。</p>
+              )}
 
               <div className="pt-3 border-t m-border flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">

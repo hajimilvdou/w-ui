@@ -29,9 +29,56 @@ func userSessionIsCurrent(ctx context.Context, st *store.Store, claims *AuthClai
 	return err == nil && user.Enabled && user.SessionEpoch == claims.Epoch
 }
 
+type portalProfile struct {
+	user      store.User
+	templates []store.SubTemplate
+	nodeCount int
+}
+
+// --- 在同一份数据库快照中校验会话并读取资料，避免旧会话读到轮换后的链接 ---
+func loadPortalProfile(ctx context.Context, st *store.Store, claims *AuthClaims) (portalProfile, error) {
+	var profile portalProfile
+	err := st.ReadDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := store.UserSessionScope(tx, claims.SubjectID, claims.Epoch).
+			Preload("Plan").First(&profile.user).Error; err != nil {
+			return err
+		}
+		if err := tx.Select("id", "name", "client_family").Where("user_visible = ?", true).
+			Order("id asc").Find(&profile.templates).Error; err != nil {
+			return err
+		}
+		if !canPullSubscription(&profile.user, time.Now()) || !subscriptionServiceEnabled(ctx, st) {
+			return nil
+		}
+		nodes, err := buildUserNodesIR(tx, &profile.user)
+		profile.nodeCount = len(nodes)
+		return err
+	})
+	return profile, err
+}
+
 // NewUserRouterWithSubIP constructs the Friend Self-Service API wired with HTTPS / IP-cert origin resolution.
 func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, httpsRT *gateway.HTTPSRuntime, subIPMgr *SubIPCertManager) http.Handler {
 	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			next.ServeHTTP(w, r)
+		})
+	})
+
+	// --- 以实际生成的订阅地址判断 HTTPS，兼容从明文管理入口取得加密订阅 ---
+	subscriptionURL := func(r *http.Request, user *store.User, now time.Time) string {
+		ctx := r.Context()
+		if !canPullSubscription(user, now) || !subscriptionServiceEnabled(ctx, st) {
+			return ""
+		}
+		origin := ResolveSubscriptionOrigin(ctx, st, httpsRT, subIPMgr, r)
+		if !subscriptionTransportAllowed(ctx, st, strings.HasPrefix(origin, "https://")) {
+			return ""
+		}
+		return origin + "/s/" + user.SubToken
+	}
 
 	r.Get("/api/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -148,14 +195,17 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 			defer release()
 
-			var user store.User
-			var templates []store.SubTemplate
-			nodes, err := loadUserNodesByID(ctx, st, claims.SubjectID, &user, &templates)
+			profile, err := loadPortalProfile(ctx, st, claims)
 			if err != nil {
 				release()
-				writeSubscriptionReadError(w, err)
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
+				} else {
+					writeSubscriptionReadError(w, err)
+				}
 				return
 			}
+			user, templates := profile.user, profile.templates
 
 			// Aggregate live speed, active conns, and online IPs for this user across all online nodes.
 			live := h.LiveUserTotal(user.ID)
@@ -171,8 +221,11 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				})
 			}
 
-			subURL := ResolveSubscriptionOrigin(ctx, st, httpsRT, subIPMgr, r) + "/s/" + user.SubToken
 			now := time.Now().UTC()
+			subURL := subscriptionURL(r, &user, now)
+			if subURL == "" {
+				profile.nodeCount = 0
+			}
 			resetDay, resetEnabled := user.TrafficResetDay()
 			daysUntilReset := 0
 			if resetEnabled {
@@ -187,6 +240,15 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 			limitBytes := user.EffectiveTrafficLimit()
 			alerts := buildUserPortalAlerts(&user, limitBytes, now)
+			if subURL == "" && canPullSubscription(&user, now) {
+				message := "管理员已暂停全站订阅下发，请稍后再试。"
+				if subscriptionServiceEnabled(ctx, st) {
+					message = "当前仅允许通过 HTTPS 拉取订阅，请从加密入口访问用户中心或联系管理员。"
+				}
+				alerts = append(alerts, map[string]any{
+					"level": "warning", "code": "sub_unavailable", "title": "订阅暂不可用", "message": message,
+				})
+			}
 			respBody := map[string]any{
 				"username":              user.Username,
 				"nickname":              user.Nickname,
@@ -203,7 +265,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				"enabled":               user.Enabled,
 				"sub_enabled":           user.SubEnabled,
 				"sub_url":               subURL,
-				"node_count":            len(nodes),
+				"node_count":            profile.nodeCount,
 				"live_up_bps":           upBps,
 				"live_down_bps":         downBps,
 				"active_conns":          activeConns,
@@ -351,7 +413,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 
 			var user store.User
 			if err := store.UserSessionScope(st.ReadDB().WithContext(ctx), claims.SubjectID, claims.Epoch).
-				Select("id, username").First(&user).Error; err != nil {
+				Select("id", "username", "enabled", "sub_enabled", "expire_at").First(&user).Error; err != nil {
 				release()
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
@@ -372,7 +434,8 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				return
 			}
 			st.RecordAudit(ctx, user.Username, "user", "user.reset_sub_token", user.Username, "用户自助重置订阅链接", ClientIP(r), "ok")
-			subURL := ResolveSubscriptionOrigin(ctx, st, httpsRT, subIPMgr, r) + "/s/" + nextTok
+			user.SubToken = nextTok
+			subURL := subscriptionURL(r, &user, time.Now())
 			release()
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":      true,
@@ -422,7 +485,7 @@ func buildUserPortalAlerts(u *store.User, limitBytes int64, now time.Time) []map
 	}
 	if limitBytes > 0 {
 		pct := float64(u.TrafficUsedBytes) / float64(limitBytes) * 100.0
-		if pct >= 100 {
+		if u.TrafficUsedBytes >= limitBytes {
 			out = append(out, map[string]any{
 				"level":   "critical",
 				"code":    "quota_exceeded",
@@ -431,6 +494,8 @@ func buildUserPortalAlerts(u *store.User, limitBytes int64, now time.Time) []map
 				"message": "当前周期流量已达上限，请等待下次重置或联系管理员扩容。",
 			})
 		} else if pct >= 80 {
+			// --- 大整数转浮点时可能舍入到 100%，耗尽状态只按字节判断 ---
+			pct = min(pct, 99)
 			lvl := "warning"
 			if pct >= 95 {
 				lvl = "critical"
