@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -57,8 +56,8 @@ func StartTransparentProxy(parentCtx context.Context, ctrl *Controller, spec Pro
 	if spec.ListenPort <= 0 || spec.ListenPort > 65535 {
 		return nil, fmt.Errorf("invalid listen port %d", spec.ListenPort)
 	}
-	if strings.TrimSpace(spec.TargetAddr) == "" {
-		return nil, errors.New("missing target address")
+	if !protocol.ValidTCPForwardTarget(spec.TargetAddr) {
+		return nil, errors.New("invalid TCP forwarding target")
 	}
 
 	network := spec.ListenNetwork
@@ -271,28 +270,7 @@ func (p *TransparentProxy) handleConn(clientConn net.Conn) {
 		}
 	}
 
-	// Bidirectional splice: when both legs are raw *net.TCPConn on Linux, io.Copy invokes
-	// *net.TCPConn.ReadFrom -> kernel splice(2) zero-copy!
-	// Apply a graceful 10s half-close drain deadline once either direction finishes so
-	// broken NAT peers cannot leak goroutines, FDs, or Controller tracked slots indefinitely.
-	const halfCloseDrain = 10 * time.Second
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(backendConn, clientConn)
-		if cw, ok := backendConn.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-		_ = backendConn.SetReadDeadline(time.Now().Add(halfCloseDrain))
-	}()
-
-	_, _ = io.Copy(clientConn, backendConn)
-	if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	}
-	_ = clientConn.SetReadDeadline(time.Now().Add(halfCloseDrain))
-	wg.Wait()
+	relayTCP(clientConn, backendConn, 10*time.Second)
 }
 
 // CustomPortManager manages standalone transparent Brutal/Skyline wrappers for external TCP ports.
@@ -315,13 +293,17 @@ func NewCustomPortManager(ctrl *Controller) *CustomPortManager {
 // Unchanged ports keep running with zero disconnects; rate/strategy changes take effect immediately
 // on both existing and newly accepted connections via UpdatePolicy + Controller.UpdatePortPolicy.
 func (m *CustomPortManager) Sync(ctx context.Context, cfg *protocol.NodeBrutalConfig) error {
+	// --- 整批校验通过后才能撤掉旧监听，避免错误规则中断现有转发 ---
+	if err := cfg.ValidateCustomTCPPorts(nil); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	desired := make(map[string]protocol.CustomBrutalPort)
 	if cfg != nil {
 		for i, cp := range cfg.CustomPorts {
-			if !cp.Enabled || cp.ListenPort <= 0 || cp.ListenPort > 65535 || strings.TrimSpace(cp.TargetAddr) == "" {
+			if !cp.Enabled {
 				continue
 			}
 			cp.ID = cp.EffectiveID(i)

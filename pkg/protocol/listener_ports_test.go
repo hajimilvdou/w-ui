@@ -17,6 +17,28 @@ func TestCustomTCPEmptyTarget(t *testing.T) {
 	}
 }
 
+func TestCustomTCPTarget(t *testing.T) {
+	cfg := NodeBrutalConfig{CustomPorts: []CustomBrutalPort{{Enabled: true, ListenPort: 15001}}}
+	for _, target := range []string{"localhost:1", "api_v2.internal.:65535", "[2001:db8::1]:443", "[fe80::1%eth0]:80"} {
+		cfg.CustomPorts[0].TargetAddr = target
+		if err := cfg.ValidateCustomTCPPorts(nil); err != nil {
+			t.Errorf("误拒绝 %q: %v", target, err)
+		}
+	}
+	for _, target := range []string{
+		":443", "entry:0", "entry:65536", "entry:+80", "entry:abc", "entry: 80",
+		"bad host:80", "host/path:80", "user@entry:80", "entry..invalid:80",
+		"[entry]:443", "[bad::host]:443", "2001:db8::1:443", "[fe80::1%eth 0]:80",
+		"entry\x00:443", "-service:443", strings.Repeat("x", 64) + ":443",
+	} {
+		cfg.CustomPorts[0].TargetAddr = target
+		err := cfg.ValidateCustomTCPPorts(nil)
+		if !errors.Is(err, ErrCustomTCPConflict) || strings.Contains(err.Error(), target) {
+			t.Errorf("无效目标 %q 未被拒绝或被回显: %v", target, err)
+		}
+	}
+}
+
 func TestCustomTCPPorts(t *testing.T) {
 	custom := CustomBrutalPort{Enabled: true, ListenPort: 15001, TargetAddr: "service.invalid:443"}
 	for _, tc := range []struct {

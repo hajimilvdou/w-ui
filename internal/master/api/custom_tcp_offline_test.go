@@ -70,6 +70,14 @@ func TestOfflineCustomTCPBatch(t *testing.T) {
 		}
 	}
 	post(`{"config":`+customTCPFixture+`}`, http.StatusOK)
+	var before store.Node
+	if err := db.First(&before, node.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"service.invalid:0", "service.invalid:65536", "user@entry:80"} {
+		post(fmt.Sprintf(`{"config":{"custom_ports":[{"enabled":true,"listen_port":15002,"target_addr":%q}]}}`, target), http.StatusBadRequest)
+	}
+	post(`{"config":{"custom_ports":[{"enabled":false,"listen_port":15001,"target_addr":"entry:0"}]}}`, http.StatusBadRequest)
 	post(`{"toggle_all_tcp":true}`, http.StatusBadRequest)
 	var saved store.Inbound
 	if err := db.First(&saved, row.ID).Error; err != nil || saved.SettingsJSON != row.SettingsJSON {
@@ -77,8 +85,8 @@ func TestOfflineCustomTCPBatch(t *testing.T) {
 	}
 	post(`{"config":{"custom_ports":[{"id":"dup","enabled":true,"listen_port":15002,"target_addr":"a.invalid:443"},{"id":" dup ","enabled":true,"listen_port":15003,"target_addr":"b.invalid:443"}]}}`, http.StatusBadRequest)
 	var got store.Node
-	if err := db.First(&got, node.ID).Error; err != nil || got.ConfigVersion != 4 {
-		t.Errorf("节点配置版本不符: %d %v", got.ConfigVersion, err)
+	if err := db.First(&got, node.ID).Error; err != nil || got.ConfigVersion != 4 || got.BrutalConfigJSON != before.BrutalConfigJSON {
+		t.Errorf("错误配置未回滚，节点版本 %d: %v", got.ConfigVersion, err)
 	}
 	// --- 同一笔操作可以释放接管的 TCP 端口并交给自定义转发 ---
 	post(`{"config":{},"toggle_all_tcp":true}`, http.StatusOK)

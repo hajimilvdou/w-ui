@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // ErrCustomTCPConflict 表示启用的自定义转发规则无法同时生效。
@@ -21,6 +25,59 @@ func (cp CustomBrutalPort) EffectiveID(index int) string {
 // SameListener 判断同一编号的规则能否沿用原监听，仅策略变化时支持热更新。
 func (cp CustomBrutalPort) SameListener(other CustomBrutalPort) bool {
 	return cp.ListenPort == other.ListenPort && cp.TargetAddr == other.TargetAddr && cp.ProxyProtocol == other.ProxyProtocol
+}
+
+// ValidTCPForwardTarget 仅检查转发目标格式，不在面板或节点上解析域名。
+func ValidTCPForwardTarget(target string) bool {
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || host == "" {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return false
+	}
+
+	// --- IPv6 需要方括号，保留链路本地地址的接口名 ---
+	if target[0] == '[' {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Is6() && !strings.ContainsAny(ip.Zone(), " /\\@%\x00\t\r\n")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Is4()
+	}
+
+	// --- 支持单标签主机名、内部服务名和带根点的完整域名 ---
+	host = strings.TrimSuffix(host, ".")
+	if len(host) > 253 {
+		return false
+	}
+	named := false
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			switch {
+			case unicode.IsLetter(r) || r == '_' || r == '-':
+				named = true
+			case r < '0' || r > '9':
+				return false
+			}
+		}
+	}
+	return named
+}
+
+// ValidateEndpoint 检查单条规则的监听和目标地址，index 从零开始。
+func (cp CustomBrutalPort) ValidateEndpoint(index int) error {
+	if cp.ListenPort < 1 || cp.ListenPort > 65535 {
+		return fmt.Errorf("%w：第 %d 条规则的监听端口必须在 1 到 65535 之间", ErrCustomTCPConflict, index+1)
+	}
+	if !ValidTCPForwardTarget(cp.TargetAddr) {
+		return fmt.Errorf("%w：第 %d 条规则需要有效主机和 1 到 65535 的数字端口", ErrCustomTCPConflict, index+1)
+	}
+	return nil
 }
 
 // ValidateListenerPorts 在下发、应用、保存和恢复前检查节点将要使用的端口。
@@ -45,11 +102,8 @@ func (cfg *NodeBrutalConfig) ValidateCustomTCPPorts(inbounds []InboundRuntimeSpe
 		if !cp.Enabled {
 			continue
 		}
-		if cp.ListenPort < 1 || cp.ListenPort > 65535 {
-			return fmt.Errorf("%w：第 %d 条规则的监听端口无效", ErrCustomTCPConflict, i+1)
-		}
-		if strings.TrimSpace(cp.TargetAddr) == "" {
-			return fmt.Errorf("%w：第 %d 条规则缺少转发目标", ErrCustomTCPConflict, i+1)
+		if err := cp.ValidateEndpoint(i); err != nil {
+			return err
 		}
 		if _, used := ports[cp.ListenPort]; used {
 			return fmt.Errorf("%w：端口 %d 重复", ErrCustomTCPConflict, cp.ListenPort)

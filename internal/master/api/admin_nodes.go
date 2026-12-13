@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"math"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -841,19 +840,18 @@ func validateNodeBrutalCustomPorts(db *gorm.DB, nodeID uint, cfg *protocol.NodeB
 	if cfg == nil || len(cfg.CustomPorts) == 0 {
 		return nil
 	}
+	if err := cfg.ValidateCustomTCPPorts(nil); err != nil {
+		return nodeEditError{err}
+	}
 	var active []int
 	for i := range cfg.CustomPorts {
 		cp := &cfg.CustomPorts[i]
 		cp.ID = cp.EffectiveID(i)
-		if cp.ListenPort < 1 || cp.ListenPort > 65535 {
-			return nodeEditError{fmt.Errorf("第 %d 条自定义规则的监听端口必须在 1 到 65535 之间", i+1)}
-		}
-		host, port, err := net.SplitHostPort(cp.TargetAddr)
-		if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
-			return nodeEditError{fmt.Errorf("第 %d 条自定义规则的目标地址必须包含主机和端口", i+1)}
-		}
 		if cp.Enabled {
 			active = append(active, cp.ListenPort)
+		} else if err := cp.ValidateEndpoint(i); err != nil {
+			// --- 未启用的规则也要格式正确，但不占用监听端口 ---
+			return nodeEditError{err}
 		}
 	}
 	if len(active) == 0 {
@@ -867,12 +865,11 @@ func validateNodeBrutalCustomPorts(db *gorm.DB, nodeID uint, cfg *protocol.NodeB
 		Order("id").Find(&rows).Error; err != nil {
 		return err
 	}
-	inbounds := make([]protocol.InboundRuntimeSpec, len(rows))
 	for i := range rows {
-		inbounds[i] = inboundPortSpec(&rows[i])
-	}
-	if err := cfg.ValidateCustomTCPPorts(inbounds); err != nil {
-		return nodeEditError{err}
+		inb := inboundPortSpec(&rows[i])
+		if err := inb.CheckTCPPortAvailable(); err != nil {
+			return nodeEditError{err}
+		}
 	}
 	return nil
 }
