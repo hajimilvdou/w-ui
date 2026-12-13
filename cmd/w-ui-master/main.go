@@ -234,7 +234,11 @@ func main() {
 		subIPMgr.CheckAndProvision(rctx, false)
 	})
 	go sched.Run(ctx)
-	go alertEng.Run(ctx)
+	alertDone := make(chan struct{})
+	go func() {
+		defer close(alertDone)
+		alertEng.Run(ctx)
+	}()
 
 	httpSrv := &http.Server{
 		Handler: gateway.WithTrustedHTTPSProxies(
@@ -359,6 +363,12 @@ func main() {
 	_ = httpSrv.Shutdown(shCtx)
 	subIPDemux.Shutdown(shCtx)
 	httpsRT.Stop()
+	// --- 等告警发送任务退出后再关闭事件库，复用主程序的停机时限 ---
+	select {
+	case <-alertDone:
+	case <-shCtx.Done():
+		log.Print("[alert] 等待告警任务退出超时")
+	}
 	if agentDone != nil {
 		select {
 		case <-agentDone:

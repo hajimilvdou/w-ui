@@ -231,10 +231,9 @@ type nodeWatchState struct {
 
 // Engine evaluates probe node & subscriber states on a 15-second tick and dispatches multi-channel notifications.
 type Engine struct {
-	store       *store.Store
-	hub         *hub.Hub
-	httpClient  *http.Client
-	dispatchSem chan struct{}
+	store      *store.Store
+	hub        *hub.Hub
+	httpClient *http.Client
 
 	mu       sync.Mutex
 	states   map[uint]*nodeWatchState
@@ -248,22 +247,54 @@ func NewEngine(st *store.Store, h *hub.Hub) *Engine {
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
-		dispatchSem: make(chan struct{}, 8),
-		states:      make(map[uint]*nodeWatchState),
-		subDedup:    make(map[string]bool),
+		states:   make(map[uint]*nodeWatchState),
+		subDedup: make(map[string]bool),
 	}
 }
 
-// Run evaluates alert rules every 15s until ctx is canceled.
+// Run 每 15 秒检查一次告警，退出前等待所有发送任务停止。
 func (e *Engine) Run(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
+	e.run(ctx, ticker.C)
+}
+
+const (
+	dispatchWorkers   = 8
+	dispatchQueueSize = 64
+)
+
+type dispatchJob struct {
+	channels     *AlertChannels
+	notification Notification
+}
+
+func (e *Engine) run(ctx context.Context, ticks <-chan time.Time) {
+	jobs := make(chan dispatchJob, dispatchQueueSize)
+	var workers sync.WaitGroup
+	for range dispatchWorkers {
+		workers.Go(func() {
+			for job := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				e.dispatchAll(ctx, *job.channels, job.notification)
+			}
+		})
+	}
+	defer func() {
+		close(jobs)
+		workers.Wait()
+	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			e.evaluate(ctx, time.Now().UTC(), true)
+		case _, ok := <-ticks:
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			e.evaluate(ctx, time.Now().UTC(), jobs)
 		}
 	}
 }
@@ -283,10 +314,10 @@ func (e *Engine) stateFor(nodeID uint) *nodeWatchState {
 
 // EvaluateOnce executes one deterministic evaluation cycle synchronously (exported for unit tests).
 func (e *Engine) EvaluateOnce(ctx context.Context, now time.Time) {
-	e.evaluate(ctx, now, false)
+	e.evaluate(ctx, now, nil)
 }
 
-func (e *Engine) evaluate(ctx context.Context, now time.Time, asyncDispatch bool) {
+func (e *Engine) evaluate(ctx context.Context, now time.Time, jobs chan<- dispatchJob) {
 	if e.store == nil || e.hub == nil {
 		return
 	}
@@ -601,23 +632,16 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, asyncDispatch bool
 		}
 	}
 
+	// --- 去重已生效，不能丢弃排队中的通知。释放状态锁后再等待队列空位 ---
 	for _, notif := range toDispatch {
-		if asyncDispatch && e.dispatchSem != nil {
-			nCopy := notif
-			chsCopy := cfg.Channels
-			select {
-			case e.dispatchSem <- struct{}{}:
-				go func() {
-					defer func() { <-e.dispatchSem }()
-					dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-					defer cancel()
-					e.dispatchAll(dctx, chsCopy, nCopy)
-				}()
-			default:
-				log.Printf("[alert] dispatch queue saturated, dropping notification node=%s rule=%s", nCopy.NodeName, nCopy.RuleType)
-			}
-		} else {
+		if jobs == nil {
 			e.dispatchAll(ctx, cfg.Channels, notif)
+			continue
+		}
+		select {
+		case jobs <- dispatchJob{channels: &cfg.Channels, notification: notif}:
+		case <-ctx.Done():
+			return
 		}
 	}
 }
@@ -695,7 +719,13 @@ func (e *Engine) dispatchAll(ctx context.Context, chs AlertChannels, notif Notif
 		return
 	}
 	for _, name := range names {
-		err := e.sendChannel(ctx, name, chs, notif)
+		if ctx.Err() != nil {
+			return
+		}
+		// --- 单个通道超时不影响其他通道和本地事件写入 ---
+		sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := e.sendChannel(sendCtx, name, chs, notif)
+		cancel()
 		if err != nil {
 			log.Printf("[alert] channel=%s node=%s rule=%s failed: %v", name, notif.NodeName, notif.RuleType, err)
 		}
@@ -721,7 +751,9 @@ func (e *Engine) recordEvent(ctx context.Context, n Notification, channel string
 		ev.Status = "failed"
 		ev.Error = err.Error()
 	}
-	_ = e.store.DB().WithContext(ctx).Create(&ev).Error
+	if err := e.store.DB().WithContext(ctx).Create(&ev).Error; err != nil && ctx.Err() == nil {
+		log.Printf("[alert] 保存告警事件失败 node_id=%d rule=%s channel=%s: %v", n.NodeID, n.RuleType, channel, err)
+	}
 }
 
 func (e *Engine) sendChannel(ctx context.Context, name string, chs AlertChannels, n Notification) error {
@@ -731,7 +763,7 @@ func (e *Engine) sendChannel(ctx context.Context, name string, chs AlertChannels
 	case "webhook":
 		return e.sendWebhook(ctx, chs.Webhook, n)
 	case "smtp":
-		return e.sendSMTP(chs.SMTP, n)
+		return e.sendSMTP(ctx, chs.SMTP, n)
 	case "bark":
 		return e.sendBark(ctx, chs.Bark, n)
 	case "wecom":
@@ -971,7 +1003,7 @@ func sanitizeSMTPHeader(s string) string {
 	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", " ").Replace(s))
 }
 
-func (e *Engine) sendSMTP(cfg SMTPChannel, n Notification) error {
+func (e *Engine) sendSMTP(ctx context.Context, cfg SMTPChannel, n Notification) error {
 	host := strings.TrimSpace(cfg.Host)
 	if host == "" || strings.TrimSpace(cfg.To) == "" {
 		return errors.New("smtp host and recipient required")
@@ -1008,18 +1040,23 @@ func (e *Engine) sendSMTP(cfg SMTPChannel, n Notification) error {
 	}
 
 	tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	var conn net.Conn
 	var err error
 	if cfg.UseTLS && port == 465 {
-		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", addr, tlsCfg)
+		conn, err = (&tls.Dialer{NetDialer: dialer, Config: tlsCfg}).DialContext(ctx, "tcp", addr)
 	} else {
-		conn, err = net.DialTimeout("tcp", addr, 10*time.Second)
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	if err := conn.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		return err
+	}
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
 		return err
