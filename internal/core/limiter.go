@@ -107,16 +107,12 @@ func (h *SessionHandle) WaitDown(n int) error {
 
 // RecordUp atomically adds n uplink bytes to user counter (which also feeds node-level proxy/chain totals).
 func (h *SessionHandle) RecordUp(n int64) {
-	if n > 0 {
-		h.counter.AddUp(n)
-	}
+	h.counter.AddUp(n)
 }
 
 // RecordDown atomically adds n downlink bytes to user counter (which also feeds node-level proxy/chain totals).
 func (h *SessionHandle) RecordDown(n int64) {
-	if n > 0 {
-		h.counter.AddDown(n)
-	}
+	h.counter.AddDown(n)
 }
 
 // SetCleanup registers a resource teardown callback (such as stopping a context.AfterFunc)
@@ -170,11 +166,6 @@ func (h *SessionHandle) Release() {
 	h.finish(false)
 }
 
-type cachedCounterKey struct {
-	inboundID uint
-	isChain   bool
-}
-
 type userState struct {
 	mu          sync.Mutex // Lock ordering: ALWAYS acquire PolicyEnforcer.mu before userState.mu.
 	policy      protocol.UserPolicy
@@ -184,7 +175,6 @@ type userState struct {
 	sessions    map[*SessionHandle]struct{}
 	ipActive    map[string]int       // clientIP -> count of currently open connections
 	ipLastSeen  map[string]time.Time // clientIP -> last activity timestamp (60s window)
-	counters    map[cachedCounterKey]*InboundUserCounter
 	lastPrune   time.Time
 }
 
@@ -559,16 +549,6 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 		return nil, ErrUserBlocked
 	}
 
-	ck := cachedCounterKey{inboundID: inboundID, isChain: isChain}
-	counter := st.counters[ck]
-	if counter == nil {
-		counter = e.tracker.CounterFor(uid, inboundID, isChain)
-		if st.counters == nil {
-			st.counters = make(map[cachedCounterKey]*InboundUserCounter, 2)
-		}
-		st.counters[ck] = counter
-	}
-
 	// 1. Lazily prune expired IPs only when needed for IP quota check or periodic map hygiene.
 	action := st.policy.OverLimitAction
 	if action == "" {
@@ -647,6 +627,8 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 		pruneExpiredIPs(st, now)
 	}
 
+	// --- 通过全部准入检查后才占用计数器，避免用户缓存长期持有历史入站 ---
+	counter := e.tracker.counterFor(counterKey{uid, inboundID, isChain}, true)
 	sh := &SessionHandle{
 		enforcer:  e,
 		state:     st,
@@ -714,6 +696,7 @@ func (e *PolicyEnforcer) ActiveSummary() (totalConns int, onlineUsers int, perUs
 }
 
 func (e *PolicyEnforcer) releaseSession(sh *SessionHandle) {
+	sh.counter.sessions.Add(-1)
 	now := e.nowFn()
 	st := sh.state
 	if st == nil {
