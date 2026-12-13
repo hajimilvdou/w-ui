@@ -12,10 +12,15 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
 )
 
-// --- 仅用占位字符串验证数据库和接口，不签发证书或启动 TLS 服务 ---
+// --- 使用内存中的临时证书验证部署和指纹，不启动 TLS 服务 ---
 func TestOfflineCertWriteDeploy(t *testing.T) {
+	certPEM, keyPEM, pin, err := protocol.GenerateSelfSignedCertPEM("*.example.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
 	const settings = `{"serial":9007199254740993,"certFile":"old","keyFile":"old"}`
 	for _, tc := range []struct {
 		name, last, trigger string
@@ -26,6 +31,7 @@ func TestOfflineCertWriteDeploy(t *testing.T) {
 		{"version error", settings, "BEFORE UPDATE OF config_version ON nodes WHEN OLD.name='second' BEGIN SELECT RAISE(ABORT,'rollback'); END", 500},
 		{"invalid settings", "{", "", 400},
 		{"null settings", "null", "", 400},
+		{"nested certificate", `{"streamSettings":{"tlsSettings":{"certificates":[{"certificateFile":"old","keyFile":"old"}]}}}`, "", 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, err := store.Open(":memory:")
@@ -34,7 +40,7 @@ func TestOfflineCertWriteDeploy(t *testing.T) {
 			}
 			defer st.Close()
 			db := st.DB()
-			cert := store.ManagedCertificate{Domain: "main.invalid", SANsJSON: `["*.example.invalid"]`, ChallengeType: "upload", CertPEM: "sample-certificate", KeyPEM: "sample-content"}
+			cert := store.ManagedCertificate{Domain: "main.example.invalid", SANsJSON: `["*.example.invalid"]`, ChallengeType: "upload", CertPEM: certPEM, KeyPEM: keyPEM, SHA256: "stale"}
 			nodes := []store.Node{{Name: "first", ConfigVersion: 5}, {Name: "second", ConfigVersion: 5}}
 			for _, v := range []any{&cert, &nodes} {
 				if err := db.Create(v).Error; err != nil {
@@ -64,7 +70,7 @@ func TestOfflineCertWriteDeploy(t *testing.T) {
 				if rec.Code != want {
 					t.Fatalf("%s status = %d, want %d", path, rec.Code, want)
 				}
-				if strings.Contains(rec.Body.String(), cert.KeyPEM) {
+				if strings.Contains(rec.Body.String(), strings.Split(cert.KeyPEM, "\n")[1]) {
 					t.Fatal("unexpected certificate material in response")
 				}
 				var res map[string]json.RawMessage
@@ -95,6 +101,9 @@ func TestOfflineCertWriteDeploy(t *testing.T) {
 				if string(fields["serial"]) != "9007199254740993" || fields["certFile"] != nil || fields["keyFile"] != nil || string(fields["tlsCertSource"]) != `"custom"` || string(fields["tlsKeyPem"]) != fmt.Sprintf("%q", cert.KeyPEM) {
 					t.Fatalf("incorrect fields on %s", row.Tag)
 				}
+				if string(fields["certSha256"]) != fmt.Sprintf("%q", pin) {
+					t.Error("部署时沿用了旧指纹")
+				}
 			}
 			for _, node := range nodes {
 				var got store.Node
@@ -122,6 +131,64 @@ func TestOfflineCertWriteDeploy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// --- 不匹配和不完整的证书必须在提交版本号前失败 ---
+func TestOfflineInboundCertRotation(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	node := store.Node{Name: "offline", ConfigVersion: 11}
+	db := st.DB()
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	cert, key, pin, err := protocol.GenerateSelfSignedCertPEM("entry.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, otherKey, otherPin, err := protocol.GenerateSelfSignedCertPEM("entry.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pem := func(c, k string) string {
+		return fmt.Sprintf(`{"tlsCertSource":"custom","tlsCertPem":%q,"tlsKeyPem":%q,"certSha256":%q}`, c, k, pin)
+	}
+	create := func(raw string, status int) {
+		t.Helper()
+		send(http.MethodPost, "", fmt.Sprintf(`{"NodeID":%d,"Protocol":"anytls","Tag":"local","ListenPort":8443,"SettingsJSON":%q}`, node.ID, raw), status)
+	}
+	create(`{"tlsCertSource":"custom"}`, http.StatusBadRequest)
+	create(pem(cert, otherKey), http.StatusBadRequest)
+	create(pem(cert, key), http.StatusCreated)
+	var item store.Inbound
+	if err := db.First(&item).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/%d", item.ID)
+	edit := func(raw string, status int) {
+		t.Helper()
+		send(http.MethodPut, path, fmt.Sprintf(`{"settings_json":%q}`, raw), status)
+	}
+	edit(pem(other, key), http.StatusBadRequest)
+	edit(`{"tlsCertSource":"custom","certFile":"incomplete"}`, http.StatusBadRequest)
+	edit(pem(other, otherKey), http.StatusOK)
+	if err := db.First(&item, item.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if json.Unmarshal([]byte(item.SettingsJSON), &got) != nil || got["certSha256"] != otherPin || got["tlsCertPem"] != other || got["tlsKeyPem"] != otherKey || got["autoTlsCert"] != false {
+		t.Error("轮换后证书、私钥、指纹未同步")
+	}
+	if err := db.First(&node, node.ID).Error; err != nil || node.ConfigVersion != 13 {
+		t.Fatal("失败的证书操作不应递增节点版本")
+	}
+	// --- 历史错误配置允许停用，重新启用前必须通过检查 ---
+	if err := db.Model(&item).Updates(map[string]any{"enabled": false, "settings_json": pem(cert, otherKey)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, path, `{"enabled":true}`, http.StatusBadRequest)
+	if err := db.First(&item, item.ID).Error; err != nil || item.Enabled {
+		t.Fatal("无效证书不应启用")
 	}
 }
 

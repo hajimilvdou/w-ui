@@ -797,36 +797,28 @@ func EnsureInboundAutoTLS(inb *store.Inbound, forceRegen bool) (bool, error) {
 		return saveInboundSettings(inb, extra)
 	}
 
-	// Never overwrite user-supplied custom certificate files or valid ACME/custom PEM certs.
 	certSource := strings.ToLower(strings.TrimSpace(stringVal(extra["tlsCertSource"])))
-	if ss, ok := extra["streamSettings"].(map[string]any); ok {
-		if ts, ok := ss["tlsSettings"].(map[string]any); ok {
-			if certs, ok := ts["certificates"].([]any); ok && len(certs) > 0 {
-				if c0, ok := certs[0].(map[string]any); ok {
-					if cf, _ := c0["certificateFile"].(string); strings.TrimSpace(cf) != "" {
-						return false, nil
-					}
-				}
-			}
-		}
+	cert, err := protocol.ResolveInboundCertificate(protoLower, extra)
+	if err != nil {
+		return false, err
 	}
-	if certSource == "acme" || certSource == "custom" {
-		hasCustomPEM := strings.TrimSpace(stringVal(extra["tlsCertPem"])) != "" && strings.TrimSpace(stringVal(extra["tlsKeyPem"])) != ""
-		hasCustomFiles := strings.TrimSpace(stringVal(extra["certFile"])) != "" && strings.TrimSpace(stringVal(extra["keyFile"])) != ""
-		if hasCustomPEM || hasCustomFiles {
-			if prev, exists := extra["autoTlsCert"].(bool); exists && !prev {
-				return false, nil
-			}
+	// --- 仅在更换域名时轮换自动生成的证书。手动证书和旧版未标来源的 PEM 保留原密钥 ---
+	auto, hasAuto := extra["autoTlsCert"].(bool)
+	managed := certSource == "self_signed" || (certSource == "" && auto)
+	if cert.Nested || cert.CertFile != "" || (cert.SHA256 != "" && (!managed || !forceRegen)) {
+		changed := false
+		if cert.SHA256 != "" && stringVal(extra["certSha256"]) != cert.SHA256 {
+			extra["certSha256"] = cert.SHA256
+			changed = true
+		}
+		if (certSource == "acme" || certSource == "custom") && (!hasAuto || auto) {
 			extra["autoTlsCert"] = false
-			return saveInboundSettings(inb, extra)
+			changed = true
 		}
-	}
-
-	hasCert := strings.TrimSpace(stringVal(extra["tlsCertPem"])) != "" &&
-		strings.TrimSpace(stringVal(extra["tlsKeyPem"])) != "" &&
-		strings.TrimSpace(stringVal(extra["certSha256"])) != ""
-	if hasCert && !forceRegen {
-		return false, nil
+		if !changed {
+			return false, nil
+		}
+		return saveInboundSettings(inb, extra)
 	}
 
 	sni := strings.TrimSpace(inb.SNIOrDomain)

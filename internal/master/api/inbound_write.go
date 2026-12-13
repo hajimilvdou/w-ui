@@ -207,7 +207,7 @@ func bumpInboundVersions(tx *gorm.DB, before, after uint) ([]uint, error) {
 func writeInboundError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errInboundPort), errors.Is(err, errInboundNode), errors.Is(err, protocol.ErrEntryListen), errors.Is(err, protocol.ErrInboundSettings),
-		errors.Is(err, protocol.ErrPortHopRange), errors.Is(err, protocol.ErrPortHopTarget):
+		errors.Is(err, protocol.ErrInboundCertificate), errors.Is(err, protocol.ErrPortHopRange), errors.Is(err, protocol.ErrPortHopTarget):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, errInboundChanged), errors.Is(err, errInboundLinked),
 		errors.Is(err, protocol.ErrPortHopConflict), errors.Is(err, protocol.ErrCustomTCPConflict):

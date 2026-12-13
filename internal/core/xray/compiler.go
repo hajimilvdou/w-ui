@@ -197,7 +197,14 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 
 		// AnyTLS listeners are served natively by anytlsManager (github.com/anytls/sing-anytls).
 		if strings.EqualFold(strings.TrimSpace(spec.Protocol), "anytls") {
-			if err := spec.ValidateEntryListen(); err != nil {
+			extra, err := entrySettings(spec.SettingsJSON)
+			if err == nil {
+				_, err = spec.EntryIPMode.EntryListenHost(extra["listen"])
+			}
+			if err == nil {
+				_, err = protocol.ResolveInboundCertificate(spec.Protocol, extra)
+			}
+			if err != nil {
 				return nil, fmt.Errorf("compile inbound %q: %w", spec.Tag, err)
 			}
 			anyTLSInbounds = append(anyTLSInbounds, spec)
@@ -512,7 +519,10 @@ func buildInboundJSON(spec protocol.InboundRuntimeSpec, users []protocol.UserPol
 		},
 	}
 
-	ss := normalizeStreamSettings(spec, xrayProto, extra)
+	ss, err := normalizeStreamSettings(spec, xrayProto, extra)
+	if err != nil {
+		return nil, err
+	}
 	wantProxyProto, _ := extra["__wui_accept_proxy_protocol"].(bool)
 	so, _ := ss["sockopt"].(map[string]any)
 	if wantProxyProto || spec.EntryIPMode == protocol.IPModeV6Only || spec.EntryIPMode == protocol.IPModeV4Only && so != nil {
@@ -540,9 +550,9 @@ func randomPlaceholderSecret() string {
 	return hex.EncodeToString(b)
 }
 
-func normalizeStreamSettings(spec protocol.InboundRuntimeSpec, xrayProto string, extra map[string]any) map[string]any {
+func normalizeStreamSettings(spec protocol.InboundRuntimeSpec, xrayProto string, extra map[string]any) (map[string]any, error) {
 	if xrayProto == "socks" || xrayProto == "http" {
-		return nil
+		return nil, nil
 	}
 
 	ss := map[string]any{}
@@ -740,39 +750,29 @@ func normalizeStreamSettings(spec protocol.InboundRuntimeSpec, xrayProto string,
 		if ts == nil {
 			ts = map[string]any{}
 		}
-		if !hasNonEmptySlice(ts, "certificates") {
-			certFile, _ := extra["certFile"].(string)
-			keyFile, _ := extra["keyFile"].(string)
-			certPEM, _ := extra["tlsCertPem"].(string)
-			keyPEM, _ := extra["tlsKeyPem"].(string)
-			if strings.TrimSpace(certFile) != "" && strings.TrimSpace(keyFile) != "" {
-				ts["certificates"] = []map[string]any{
-					{
-						"certificateFile": strings.TrimSpace(certFile),
-						"keyFile":         strings.TrimSpace(keyFile),
-					},
-				}
-			} else if strings.TrimSpace(certPEM) != "" && strings.TrimSpace(keyPEM) != "" {
-				ts["certificates"] = []map[string]any{
-					{
-						"certificate": strings.Split(strings.TrimSpace(certPEM), "\n"),
-						"key":         strings.Split(strings.TrimSpace(keyPEM), "\n"),
-					},
-				}
-			} else {
+		cert, err := protocol.ResolveInboundCertificate(spec.Protocol, extra)
+		if err != nil {
+			return nil, err
+		}
+		if !cert.Nested {
+			var entry map[string]any
+			switch {
+			case cert.CertFile != "":
+				entry = map[string]any{"certificateFile": cert.CertFile, "keyFile": cert.KeyFile}
+			case cert.SHA256 != "":
+				entry = map[string]any{"certificate": strings.Split(cert.CertPEM, "\n"), "key": strings.Split(cert.KeyPEM, "\n")}
+			default:
 				dom := strings.TrimSpace(spec.SNIOrDomain)
 				if dom == "" {
 					dom = "www.bing.com"
 				}
-				if certLines, keyLines, err := getOrCreateSelfSignedPEM(dom); err == nil {
-					ts["certificates"] = []map[string]any{
-						{
-							"certificate": certLines,
-							"key":         keyLines,
-						},
-					}
+				certLines, keyLines, err := getOrCreateSelfSignedPEM(dom)
+				if err != nil {
+					return nil, err
 				}
+				entry = map[string]any{"certificate": certLines, "key": keyLines}
 			}
+			ts["certificates"] = []map[string]any{entry}
 		}
 		if _, has := ts["minVersion"]; !has {
 			ts["minVersion"] = "1.2"
@@ -785,7 +785,7 @@ func normalizeStreamSettings(spec protocol.InboundRuntimeSpec, xrayProto string,
 		ss["tlsSettings"] = ts
 	}
 
-	return ss
+	return ss, nil
 }
 
 func hasNonEmptyString(m map[string]any, key string) bool {

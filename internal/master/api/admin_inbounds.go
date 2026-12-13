@@ -247,7 +247,9 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			_, settingsUpdated := patch["settings_json"]
 			_, tlsUpdated := patch["tls_mode"]
 			_, protoUpdated := patch["protocol"]
-			if sniChanged || settingsUpdated || tlsUpdated || protoUpdated {
+			_, enabledUpdated := patch["enabled"]
+			_, enabledCamel := patch["Enabled"]
+			if sniChanged || settingsUpdated || tlsUpdated || protoUpdated || ((enabledUpdated || enabledCamel) && reloaded.Enabled) {
 				changed, err := hub.EnsureInboundAutoTLS(&reloaded, sniChanged)
 				if err != nil {
 					return err

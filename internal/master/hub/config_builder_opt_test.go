@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
 )
 
 func TestOfflineEntryTLSSettings(t *testing.T) {
@@ -44,11 +45,23 @@ func TestEnsureInboundAutoTLSPreservesRealityKeypairAndSkipsRedundantACMEWrite(t
 		t.Fatalf("REALITY keypair was unexpectedly modified: %+v", parsed)
 	}
 
-	// 2. ACME cert with autoTlsCert already false MUST return false (no redundant DB write).
+	// --- 指纹和自动签发标识正确时，不应重复写库 ---
+	cert, key, pin, err := protocol.GenerateSelfSignedCertPEM("node.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := func(auto bool, fingerprint string) string {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{"tlsCertSource": "acme", "tlsCertPem": cert, "tlsKeyPem": key, "autoTlsCert": auto, "certSha256": fingerprint})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
 	acmeInb := &store.Inbound{
 		Protocol:     "trojan",
 		TLSMode:      "tls",
-		SettingsJSON: `{"tlsCertSource":"acme","tlsCertPem":"CERT","tlsKeyPem":"KEY","autoTlsCert":false,"sni":"node.example.com"}`,
+		SettingsJSON: settings(false, pin),
 	}
 	if changed, err := EnsureInboundAutoTLS(acmeInb, false); err != nil || changed {
 		t.Fatalf("不应重复写入已有 ACME 证书，错误 %v", err)
@@ -58,9 +71,9 @@ func TestEnsureInboundAutoTLSPreservesRealityKeypairAndSkipsRedundantACMEWrite(t
 	acmeStale := &store.Inbound{
 		Protocol:     "trojan",
 		TLSMode:      "tls",
-		SettingsJSON: `{"tlsCertSource":"acme","tlsCertPem":"CERT","tlsKeyPem":"KEY","autoTlsCert":true,"sni":"node.example.com"}`,
+		SettingsJSON: settings(true, "stale"),
 	}
-	if changed, err := EnsureInboundAutoTLS(acmeStale, false); err != nil || !changed {
+	if changed, err := EnsureInboundAutoTLS(acmeStale, true); err != nil || !changed || acmeStale.SettingsJSON != acmeInb.SettingsJSON {
 		t.Fatal("expected ACME cert with stale autoTlsCert=true to be normalized once")
 	}
 	if changed, err := EnsureInboundAutoTLS(acmeStale, false); err != nil || changed {

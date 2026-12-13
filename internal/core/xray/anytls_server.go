@@ -524,32 +524,16 @@ func relayBidirectional(ctx context.Context, a, b net.Conn, pool *sync.Pool) {
 }
 
 func loadAnyTLSCert(spec protocol.InboundRuntimeSpec, extra map[string]any) (tls.Certificate, error) {
-	// 1. Custom certificate files inside streamSettings.tlsSettings.certificates
-	if ss, ok := extra["streamSettings"].(map[string]any); ok {
-		if ts, ok := ss["tlsSettings"].(map[string]any); ok {
-			if certs, ok := ts["certificates"].([]any); ok && len(certs) > 0 {
-				if c0, ok := certs[0].(map[string]any); ok {
-					cf, _ := c0["certificateFile"].(string)
-					kf, _ := c0["keyFile"].(string)
-					if cf != "" && kf != "" {
-						return tls.LoadX509KeyPair(cf, kf)
-					}
-				}
-			}
-		}
+	cert, err := protocol.ResolveInboundCertificate("anytls", extra)
+	if err != nil {
+		return tls.Certificate{}, err
 	}
-	if cf, _ := extra["certFile"].(string); strings.TrimSpace(cf) != "" {
-		if kf, _ := extra["keyFile"].(string); strings.TrimSpace(kf) != "" {
-			return tls.LoadX509KeyPair(strings.TrimSpace(cf), strings.TrimSpace(kf))
-		}
+	if cert.CertFile != "" {
+		return tls.LoadX509KeyPair(cert.CertFile, cert.KeyFile)
 	}
-	// 2. Persistent ACME or auto-generated PEM stored in SettingsJSON by Master
-	certPEM, _ := extra["tlsCertPem"].(string)
-	keyPEM, _ := extra["tlsKeyPem"].(string)
-	if strings.TrimSpace(certPEM) != "" && strings.TrimSpace(keyPEM) != "" {
-		return tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if cert.SHA256 != "" {
+		return cert.Pair, nil
 	}
-	// 3. Fallback in-memory self-signed ECDSA certificate
 	dom := strings.TrimSpace(spec.SNIOrDomain)
 	if dom == "" {
 		dom = "www.bing.com"

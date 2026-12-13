@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
 )
 
 // --- 续期期间证书可能已被替换或删除，旧结果不能覆盖新记录 ---
@@ -35,8 +37,9 @@ func matchesCertInbound(row store.Inbound, domain string, sans []string) bool {
 
 // --- 证书只编码一次，避免为每条入站反复处理相同的 PEM 字符串 ---
 func certSettingsPatch(cert *store.ManagedCertificate) (map[string]json.RawMessage, error) {
-	if strings.TrimSpace(cert.CertPEM) == "" || strings.TrimSpace(cert.KeyPEM) == "" {
-		return nil, nodeEditError{errors.New("证书内容不完整，请重新上传")}
+	parsed, err := protocol.ParseInboundPEM(cert.CertPEM, cert.KeyPEM)
+	if err != nil {
+		return nil, nodeEditError{err}
 	}
 	src := "acme"
 	if cert.ChallengeType == "upload" {
@@ -44,7 +47,7 @@ func certSettingsPatch(cert *store.ManagedCertificate) (map[string]json.RawMessa
 	}
 	patch := map[string]json.RawMessage{"autoTlsCert": json.RawMessage("false")}
 	for key, value := range map[string]string{
-		"tlsCertSource": src, "tlsCertPem": cert.CertPEM, "tlsKeyPem": cert.KeyPEM, "certSha256": cert.SHA256,
+		"tlsCertSource": src, "tlsCertPem": cert.CertPEM, "tlsKeyPem": cert.KeyPEM, "certSha256": parsed.SHA256,
 	} {
 		raw, err := json.Marshal(value)
 		if err != nil {
@@ -83,6 +86,20 @@ func deployCertToMatchingInbounds(ctx context.Context, st *store.Store, h *hub.H
 			fields, err := readInboundSettings(row)
 			if err != nil {
 				return err
+			}
+			// --- 原生证书列表优先于面板字段，保留手动配置并撤销整批无效部署 ---
+			if raw := fields["streamSettings"]; raw != nil {
+				var stream map[string]any
+				if json.Unmarshal(raw, &stream) != nil {
+					return invalidInboundSettings(row.ID)
+				}
+				certs, err := protocol.NestedTLSCertificates(stream)
+				if err != nil {
+					return invalidInboundSettings(row.ID)
+				}
+				if len(certs) != 0 {
+					return nodeEditError{fmt.Errorf("入站 %d 使用原生证书列表，请先核对证书来源", row.ID)}
+				}
 			}
 			for key, value := range patch {
 				fields[key] = value
