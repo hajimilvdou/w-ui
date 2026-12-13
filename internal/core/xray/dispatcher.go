@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -109,6 +110,63 @@ func (d *WuiDispatcher) lookupMeta(inb *session.Inbound) (inboundMeta, error) {
 	return m, nil
 }
 
+// --- 普通分发可能在取消后才返回链路。取消和策略断开只允许一方中断这条链路 ---
+type dispatchSession struct {
+	handle *core.SessionHandle
+	link   atomic.Pointer[transport.Link]
+}
+
+func (s *dispatchSession) interrupt() {
+	if link := s.link.Swap(nil); link != nil {
+		common.Interrupt(link.Reader)
+		common.Interrupt(link.Writer)
+	}
+}
+
+func (s *dispatchSession) bind(ctx context.Context, link *transport.Link) error {
+	s.link.Store(link)
+	if err := ctx.Err(); err != nil {
+		s.handle.Release()
+		s.interrupt()
+		return err
+	}
+	if s.handle.Err() != nil {
+		s.interrupt()
+		return core.ErrUserBlocked
+	}
+	return nil
+}
+
+func (d *WuiDispatcher) acquireSession(ctx context.Context, inb *session.Inbound, meta inboundMeta) (*dispatchSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// --- 禁用内核直传，确保会话共享限速和字节统计 ---
+	inb.CanSpliceCopy = 3
+	clientAddr := ""
+	if inb.Source.IsValid() && inb.Source.Address != nil {
+		clientAddr = inb.Source.Address.String()
+	}
+	s := new(dispatchSession)
+	sh, err := d.enforcer.AcquireSession(inb.User.Email, meta.InboundID, clientAddr, meta.IsChain, func() {
+		s.interrupt()
+		if inb.Conn != nil {
+			_ = inb.Conn.Close()
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.handle = sh
+	// --- 上下文取消只中断当前流。只有策略强制断开才额外关闭入站连接 ---
+	stop := context.AfterFunc(ctx, func() {
+		sh.Release()
+		s.interrupt()
+	})
+	sh.SetCleanup(func() { stop() })
+	return s, nil
+}
+
 // Dispatch intercepts standard Xray proxy sessions.
 func (d *WuiDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
 	inb := session.InboundFromContext(ctx)
@@ -120,43 +178,19 @@ func (d *WuiDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*t
 		return d.base.Dispatch(ctx, dest)
 	}
 
-	// Prevent kernel splice from bypassing per-user rate limit & atomic byte counting.
-	inb.CanSpliceCopy = 3
-
-	clientAddr := ""
-	if inb.Source.IsValid() && inb.Source.Address != nil {
-		clientAddr = inb.Source.Address.String()
-	}
-
-	var linkRef atomic.Pointer[transport.Link]
-	sh, err := d.enforcer.AcquireSession(inb.User.Email, meta.InboundID, clientAddr, meta.IsChain, func() {
-		if l := linkRef.Load(); l != nil {
-			common.Interrupt(l.Reader)
-			common.Interrupt(l.Writer)
-		}
-		if inb.Conn != nil {
-			_ = inb.Conn.Close()
-		}
-	})
+	s, err := d.acquireSession(ctx, inb, meta)
 	if err != nil {
 		return nil, err
 	}
-
+	sh := s.handle
 	link, err := d.base.Dispatch(ctx, dest)
 	if err != nil {
 		sh.Release()
 		return nil, err
 	}
-	linkRef.Store(link)
-	if sh.Context().Err() != nil {
-		common.Interrupt(link.Reader)
-		common.Interrupt(link.Writer)
-		sh.Release()
-		return nil, core.ErrUserBlocked
+	if err := s.bind(ctx, link); err != nil {
+		return nil, err
 	}
-
-	stopAfter := context.AfterFunc(ctx, sh.Release)
-	sh.SetCleanup(func() { _ = stopAfter() })
 
 	var doneMask atomic.Uint32
 	markDone := func(bit uint32) {
@@ -183,23 +217,14 @@ func (d *WuiDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination,
 		return d.base.DispatchLink(ctx, dest, link)
 	}
 
-	inb.CanSpliceCopy = 3
-
-	clientAddr := ""
-	if inb.Source.IsValid() && inb.Source.Address != nil {
-		clientAddr = inb.Source.Address.String()
-	}
-
-	sh, err := d.enforcer.AcquireSession(inb.User.Email, meta.InboundID, clientAddr, meta.IsChain, func() {
-		common.Interrupt(link.Reader)
-		common.Interrupt(link.Writer)
-		if inb.Conn != nil {
-			_ = inb.Conn.Close()
-		}
-	})
+	s, err := d.acquireSession(ctx, inb, meta)
 	if err != nil {
 		return err
 	}
+	if err := s.bind(ctx, link); err != nil {
+		return err
+	}
+	sh := s.handle
 	defer sh.Release()
 
 	// Note: In DispatchLink, link is oriented from outbound perspective:
@@ -219,28 +244,23 @@ type meteredBufReader struct {
 	onDone func()
 }
 
+// --- 底层没有超时接口时沿用 Xray 的能力错误，不启动无法取消的普通读取 ---
+func readTimed(reader buf.Reader, d time.Duration) (buf.MultiBuffer, error) {
+	if tr, ok := reader.(buf.TimeoutReader); ok {
+		return tr.ReadMultiBufferTimeout(d)
+	}
+	return nil, buf.ErrNotTimeoutReader
+}
+
 func (r *meteredBufReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	mb, err := r.reader.ReadMultiBuffer()
-	if n := int(mb.Len()); n > 0 {
-		r.handle.RecordDown(int64(n))
-		if waitErr := r.handle.WaitDown(n); waitErr != nil {
-			buf.ReleaseMulti(mb)
-			r.handle.Close()
-			return nil, waitErr
-		}
-	}
-	if err != nil {
-		r.onDone()
-	}
-	return mb, err
+	return r.meter(r.reader.ReadMultiBuffer())
 }
 
 func (r *meteredBufReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
-	tr, ok := r.reader.(buf.TimeoutReader)
-	if !ok {
-		return r.ReadMultiBuffer()
-	}
-	mb, err := tr.ReadMultiBufferTimeout(d)
+	return r.meter(readTimed(r.reader, d))
+}
+
+func (r *meteredBufReader) meter(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
 	if n := int(mb.Len()); n > 0 {
 		r.handle.RecordDown(int64(n))
 		if waitErr := r.handle.WaitDown(n); waitErr != nil {
@@ -249,7 +269,7 @@ func (r *meteredBufReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuf
 			return nil, waitErr
 		}
 	}
-	if err != nil && err != buf.ErrReadTimeout {
+	if err != nil && !errors.Is(err, buf.ErrReadTimeout) && !errors.Is(err, buf.ErrNotTimeoutReader) {
 		r.onDone()
 	}
 	return mb, err
@@ -302,23 +322,14 @@ type meteredUplinkReader struct {
 }
 
 func (r *meteredUplinkReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	mb, err := r.reader.ReadMultiBuffer()
-	if n := int(mb.Len()); n > 0 {
-		r.handle.RecordUp(int64(n))
-		if waitErr := r.handle.WaitUp(n); waitErr != nil {
-			buf.ReleaseMulti(mb)
-			return nil, waitErr
-		}
-	}
-	return mb, err
+	return r.meter(r.reader.ReadMultiBuffer())
 }
 
 func (r *meteredUplinkReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
-	tr, ok := r.reader.(buf.TimeoutReader)
-	if !ok {
-		return r.ReadMultiBuffer()
-	}
-	mb, err := tr.ReadMultiBufferTimeout(d)
+	return r.meter(readTimed(r.reader, d))
+}
+
+func (r *meteredUplinkReader) meter(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
 	if n := int(mb.Len()); n > 0 {
 		r.handle.RecordUp(int64(n))
 		if waitErr := r.handle.WaitUp(n); waitErr != nil {
