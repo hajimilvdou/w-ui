@@ -88,7 +88,7 @@ func TestControlSessionLiveParts(t *testing.T) {
 }
 
 func TestControlSessionTrafficReplay(t *testing.T) {
-	store, err := NewSnapshotStore(t.TempDir())
+	store, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestControlSessionStopsWorkersOnWriteFailure(t *testing.T) {
 }
 
 func TestReplayBillingReconnectCoalescesPendingSignal(t *testing.T) {
-	store, err := NewSnapshotStore(t.TempDir())
+	store, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestReplayBillingReconnectCoalescesPendingSignal(t *testing.T) {
 }
 
 func TestReplayBillingIndexMovesDuringSend(t *testing.T) {
-	store, err := NewSnapshotStore(t.TempDir())
+	store, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +284,7 @@ func TestReplayBillingIndexMovesDuringSend(t *testing.T) {
 }
 
 func TestReplayBillingIndexLegacyQueue(t *testing.T) {
-	store, err := NewSnapshotStore(t.TempDir())
+	store, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,9 +312,9 @@ func TestReplayBillingIndexLegacyQueue(t *testing.T) {
 	}
 }
 
-// --- 模拟积压 32 批，每批 1000 条明细。初始化和首次读取不计入稳态耗时 ---
+// --- 每批 1000 条明细。初始化和首次读取不计入稳态耗时 ---
 func BenchmarkTrafficQueue(b *testing.B) {
-	for _, op := range []string{"duplicate", "rotate", "first", "replay", "drain"} {
+	for _, op := range []string{"duplicate", "rotate", "first", "replay", "drain", "append"} {
 		b.Run(op, func(b *testing.B) {
 			s, err := NewSnapshotStore(b.TempDir())
 			if err != nil {
@@ -327,7 +327,11 @@ func BenchmarkTrafficQueue(b *testing.B) {
 			batch := func(i int) protocol.TrafficReportPayload {
 				return protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: strconv.Itoa(i), Seq: int64(i), UserDeltas: rows}
 			}
-			queue := make([]protocol.TrafficReportPayload, 32)
+			size := 32
+			if op == "append" {
+				size = 128
+			}
+			queue := make([]protocol.TrafficReportPayload, size)
 			for i := range queue {
 				queue[i] = batch(i + 1)
 			}
@@ -347,6 +351,16 @@ func BenchmarkTrafficQueue(b *testing.B) {
 			for b.Loop() {
 				n++
 				switch op {
+				case "append":
+					if len(s.queue.records) == maxPendingBatches {
+						b.StopTimer()
+						prepare()
+						b.StartTimer()
+					}
+					if err := s.EnqueueTrafficBatch(batch(n + len(queue))); err != nil {
+						b.Fatal(err)
+					}
+					written += s.queue.info.Size()
 				case "drain":
 					if n > 1 {
 						b.StopTimer()
@@ -398,13 +412,15 @@ func BenchmarkTrafficQueue(b *testing.B) {
 			}
 			if op == "drain" {
 				b.ReportMetric(float64(written)/float64(n), "file-B/op")
+			} else if op == "append" {
+				b.ReportMetric(float64(written)/float64(n), "queue-B/op")
 			}
 		})
 	}
 }
 
 func TestReplayBillingStopsBetweenBatches(t *testing.T) {
-	store, err := NewSnapshotStore(t.TempDir())
+	store, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

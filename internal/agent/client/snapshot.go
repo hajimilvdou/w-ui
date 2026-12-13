@@ -113,7 +113,7 @@ func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	queue, err := s.trafficIndexLocked()
+	queue, err := s.pendingIndexLocked()
 	if err != nil {
 		return err
 	}
@@ -127,15 +127,13 @@ func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload,
 		}
 		return nil
 	}
-	busy, err := s.deferredPendingLocked()
-	if err != nil {
-		return err
-	}
-	if busy {
-		return errTrafficQueueFull
-	}
 	if len(queue) >= maxPendingBatches {
 		if !allowDefer {
+			return errTrafficQueueFull
+		}
+		if busy, err := s.deferredPendingLocked(); err != nil {
+			return err
+		} else if busy {
 			return errTrafficQueueFull
 		}
 		if !hasReplayIdentity(&batch) {
@@ -147,7 +145,14 @@ func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload,
 		}
 		return atomicWriteFile(filepath.Join(s.dataDir, deferredTrafficFileName), data)
 	}
-	_, err = s.rewriteTrafficLocked(queue, -1, &batch)
+	add, err := encodeTraffic(&batch)
+	if err != nil {
+		return err
+	}
+	if s.queue.canAppend(queue, add) {
+		return s.appendTrafficLocked(queue, add)
+	}
+	_, err = s.rewriteTrafficLocked(queue, -1, add)
 	return err
 }
 
@@ -155,10 +160,16 @@ func trafficBatchIndex(queue []trafficRecord, id string) int {
 	return slices.IndexFunc(queue, func(r trafficRecord) bool { return r.id == id })
 }
 
-// --- 重试位占用时只查文件状态，不反复解析整条满队列 ---
+// --- 追加中断时先补入上次已落盘的批次，离线期间也能继续采集 ---
 func (s *SnapshotStore) deferredPending() (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if busy, err := s.deferredPendingLocked(); err != nil || !busy {
+		return busy, err
+	}
+	if _, err := s.pendingIndexLocked(); err != nil {
+		return true, err
+	}
 	return s.deferredPendingLocked()
 }
 
@@ -259,7 +270,11 @@ func (s *SnapshotStore) commitTrafficLocked(queue []trafficRecord, ackIndex int)
 	if ackIndex == 0 && retry == nil && len(queue) > 1 && s.queue.useCheckpoint() {
 		return s.checkpointHeadLocked(queue)
 	}
-	next, err := s.rewriteTrafficLocked(queue, ackIndex, retry)
+	add, err := encodeTraffic(retry)
+	if err != nil {
+		return nil, err
+	}
+	next, err := s.rewriteTrafficLocked(queue, ackIndex, add)
 	if err == nil && retry != nil {
 		err = os.Remove(path)
 	}

@@ -7,13 +7,29 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"w-ui/internal/core"
 	"w-ui/pkg/protocol"
 )
+
+// --- Windows 删除重命名后的文件可能短暂返回目录非空，最终清理仍由 testing 负责 ---
+func queueTestDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Cleanup(func() {
+			if err := os.RemoveAll(dir); errors.Is(err, os.ErrExist) {
+				time.Sleep(30 * time.Millisecond)
+			}
+		})
+	}
+	return dir
+}
 
 // --- 一次写入满队列，避免用逐批重写的方式准备测试数据 ---
 func fullTrafficQueue(t *testing.T, dir string) *SnapshotStore {
@@ -35,7 +51,7 @@ func fullTrafficQueue(t *testing.T, dir string) *SnapshotStore {
 }
 
 func TestSnapshotDeferredTrafficCommit(t *testing.T) {
-	dir := t.TempDir()
+	dir := queueTestDir(t)
 	s := fullTrafficQueue(t, dir)
 	batch := protocol.TrafficReportPayload{
 		NodeID: 7, XrayBootID: "older", Seq: maxPendingBatches + 1, BatchID: "last",
@@ -102,7 +118,7 @@ func TestSnapshotDeferredTrafficCommit(t *testing.T) {
 }
 
 func TestSnapshotDeferredTrafficConflict(t *testing.T) {
-	dir := t.TempDir()
+	dir := queueTestDir(t)
 	s, err := NewSnapshotStore(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +161,7 @@ func TestSnapshotDeferredTrafficConflict(t *testing.T) {
 }
 
 func TestSnapshotQuotaAckOfflineRecovery(t *testing.T) {
-	dir := t.TempDir()
+	dir := queueTestDir(t)
 	store, err := NewSnapshotStore(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -217,7 +233,7 @@ func TestSnapshotQuotaAckOfflineRecovery(t *testing.T) {
 }
 
 func TestSnapshotStoreRecoversCompleteBatchesBeforeTruncation(t *testing.T) {
-	dir := t.TempDir()
+	dir := queueTestDir(t)
 	st, err := NewSnapshotStore(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -264,7 +280,7 @@ func TestSnapshotStoreRecoversCompleteBatchesBeforeTruncation(t *testing.T) {
 }
 
 func TestSnapshotStorePreservesIncompatibleQueue(t *testing.T) {
-	dir := t.TempDir()
+	dir := queueTestDir(t)
 	st, err := NewSnapshotStore(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -287,7 +303,7 @@ func TestSnapshotStorePreservesIncompatibleQueue(t *testing.T) {
 }
 
 func TestSnapshotTrafficIndexFileChanges(t *testing.T) {
-	store, err := NewSnapshotStore(t.TempDir())
+	store, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +349,7 @@ func TestSnapshotTrafficIndexFileChanges(t *testing.T) {
 // --- 用同一份大队列验证确认进度与主文件的提交顺序 ---
 func checkpointQueue(t *testing.T) (*SnapshotStore, []protocol.TrafficReportPayload) {
 	t.Helper()
-	store, err := NewSnapshotStore(t.TempDir())
+	store, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,8 +514,129 @@ func TestSnapshotCheckpointResumeWithRetry(t *testing.T) {
 	checkRestartedQueue(t, store.dataDir, queue[:0])
 }
 
+// --- 用真实队列格式模拟重试文件落盘后各个可能的中断位置 ---
+func TestSnapshotAppendRestart(t *testing.T) {
+	first := protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: "first", Seq: 1}
+	next := protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: "next", Seq: 2, ProxyBytes: 23}
+	raw, err := json.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := json.Marshal([]protocol.TrafficReportPayload{first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, suffix string }{
+		{"staged", "]"}, {"comma", ","}, {"partial", "," + string(raw[:len(raw)/2])},
+		{"missingEnd", "," + string(raw)}, {"complete", "," + string(raw) + "]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := queueTestDir(t)
+			if err := os.WriteFile(filepath.Join(dir, pendingTrafficFileName), append(bytes.Clone(base[:len(base)-1]), tc.suffix...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, deferredTrafficFileName), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store, err := NewSnapshotStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if busy, err := store.deferredPending(); err != nil || busy {
+				t.Fatalf("离线恢复后重试位仍被占用: %v", err)
+			}
+			checkRestartedQueue(t, dir, []protocol.TrafficReportPayload{first, next})
+		})
+	}
+}
+
+func TestSnapshotAppendLargeQueue(t *testing.T) {
+	store, err := NewSnapshotStore(queueTestDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: "first", Seq: 1, UserDeltas: make([]protocol.UserTrafficDelta, 80000)}
+	next := protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: "next", Seq: 2, ProxyBytes: 33}
+	if err := store.EnqueueTrafficBatch(first); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(store.dataDir, pendingTrafficFileName)
+	before, err := os.ReadFile(path)
+	if err != nil || len(before) < trafficAppendMinSize {
+		t.Fatalf("主队列未达到追加阈值: %d, %v", len(before), err)
+	}
+	// --- 重试文件写入失败，必须保留未修改的主队列 ---
+	blocker := filepath.Join(store.dataDir, deferredTrafficFileName+".tmp")
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnqueueTrafficBatch(next); err == nil {
+		t.Fatal("重试文件不可写时不应追加")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(before, got) {
+		t.Fatalf("主文件意外变化: %v", err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	// --- 禁止整文件重写，确认新批次可以独立追加并立即读取 ---
+	if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.EnqueueTrafficBatch(next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(store.dataDir, deferredTrafficFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("追加成功后重试文件仍存在")
+	}
+	checkRestartedQueue(t, store.dataDir, []protocol.TrafficReportPayload{first, next})
+	// --- 新批次过大时不双写，队首已确认时也必须先合并进度 ---
+	large, err := encodeTraffic(&first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.queue.canAppend(store.queue.records, large) {
+		t.Fatal("新批次大于原队列一半时不应双写")
+	}
+	if err := store.AckTrafficBatch(first.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	last := next
+	last.Seq, last.BatchID = 3, "last"
+	if err := store.EnqueueTrafficBatch(last); err == nil {
+		t.Fatal("主文件合并被阻止时不能直接追加")
+	}
+	if err := os.Remove(path + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnqueueTrafficBatch(last); err != nil {
+		t.Fatal(err)
+	}
+	checkRestartedQueue(t, store.dataDir, []protocol.TrafficReportPayload{next, last})
+}
+
+func TestSnapshotAppendRestoreTail(t *testing.T) {
+	path := filepath.Join(queueTestDir(t), pendingTrafficFileName)
+	base := []byte(`[{"batch_id":"old","seq":1}]`)
+	if err := os.WriteFile(path, append(bytes.Clone(base[:len(base)-1]), `,{"batch_id":"partial"`...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(restoreTrafficTail(f, int64(len(base))), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, base) {
+		t.Fatalf("还原后队列与原件不一致: %v", err)
+	}
+}
+
 func TestSnapshotSharedQuotaRules(t *testing.T) {
-	st, err := NewSnapshotStore(t.TempDir())
+	st, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -534,7 +671,7 @@ func TestSnapshotSharedQuotaRules(t *testing.T) {
 }
 
 func TestSnapshotStoreConfigAndTrafficReplay(t *testing.T) {
-	st, err := NewSnapshotStore(t.TempDir())
+	st, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

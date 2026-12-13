@@ -15,7 +15,7 @@ import (
 )
 
 func TestOfflineBillingRestartAfterQueueFull(t *testing.T) {
-	dir := t.TempDir()
+	dir := queueTestDir(t)
 	r := &Runner{engine: xray.NewEngine(), snapStore: fullTrafficQueue(t, dir), processBootID: "before"}
 	r.nicRxAccum, r.nicTxAccum = 70, 30
 	r.snapshotBillingToQueue(7)
@@ -66,7 +66,7 @@ func TestOfflineBillingRestartAfterQueueFull(t *testing.T) {
 }
 
 func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
-	dir := t.TempDir()
+	dir := queueTestDir(t)
 	r, err := NewRunner(RunnerConfig{
 		DataDir:      dir,
 		MasterWSURL:  "ws://127.0.0.1:1/ws/agent",
@@ -194,7 +194,7 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 }
 
 func TestOfflineBillingQueueFullConcurrentNICAndDuplicateAckNoRewrite(t *testing.T) {
-	dir := t.TempDir()
+	dir := queueTestDir(t)
 	r, err := NewRunner(RunnerConfig{
 		DataDir:      dir,
 		MasterWSURL:  "ws://127.0.0.1:1/ws/agent",
@@ -267,7 +267,7 @@ func TestOfflineBillingQueueFullConcurrentNICAndDuplicateAckNoRewrite(t *testing
 	}
 
 	// 3. R02: Queue full must return errTrafficQueueFull and preserve the oldest un-ACKed batch.
-	snap2, err := NewSnapshotStore(t.TempDir())
+	snap2, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
 		t.Fatalf("NewSnapshotStore: %v", err)
 	}

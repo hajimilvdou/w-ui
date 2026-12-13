@@ -83,15 +83,36 @@ func (s *SnapshotStore) checkpointHeadLocked(queue []trafficRecord) ([]trafficRe
 }
 
 type trafficRecord struct {
-	id        string
-	offset    int64
-	size      int
-	digest    [sha256.Size]byte
-	canonical bool
+	id         string
+	offset     int64
+	size       int
+	digest     [sha256.Size]byte
+	canonical  bool
+	replayable bool
 }
 
-func newTrafficRecord(id string, offset int64, data []byte) trafficRecord {
-	return trafficRecord{id: id, offset: offset, size: len(data), digest: sha256.Sum256(data), canonical: true}
+func newTrafficRecord(batch *protocol.TrafficReportPayload, offset int64, data []byte) trafficRecord {
+	return trafficRecord{
+		id: batch.BatchID, offset: offset, size: len(data), digest: sha256.Sum256(data),
+		canonical: true, replayable: hasReplayIdentity(batch),
+	}
+}
+
+// --- 入队前只编码一次，按实际字节数选择写入方式 ---
+type encodedTraffic struct {
+	record trafficRecord
+	data   []byte
+}
+
+func encodeTraffic(batch *protocol.TrafficReportPayload) (encodedTraffic, error) {
+	if batch == nil {
+		return encodedTraffic{}, nil
+	}
+	data, err := json.Marshal(batch)
+	if err != nil {
+		return encodedTraffic{}, err
+	}
+	return encodedTraffic{record: newTrafficRecord(batch, 0, data), data: data}, nil
 }
 
 func (s *SnapshotStore) trafficIndexLocked() ([]trafficRecord, error) {
@@ -159,7 +180,7 @@ func scanTrafficQueue(path string) ([]trafficRecord, error) {
 		if err != nil {
 			return nil, err
 		}
-		r := newTrafficRecord(batch.BatchID, dec.InputOffset()-int64(len(raw)), raw)
+		r := newTrafficRecord(&batch, dec.InputOffset()-int64(len(raw)), raw)
 		r.canonical = bytes.Equal(raw, canonical)
 		records = append(records, r)
 	}
@@ -241,7 +262,7 @@ func (s *SnapshotStore) replayPayload(original trafficRecord) ([]byte, error) {
 }
 
 // --- 未变更的批次复用同一块缓冲区逐条复制。只有原子替换成功后才发布新索引 ---
-func (s *SnapshotStore) rewriteTrafficLocked(queue []trafficRecord, drop int, add *protocol.TrafficReportPayload) ([]trafficRecord, error) {
+func (s *SnapshotStore) rewriteTrafficLocked(queue []trafficRecord, drop int, add encodedTraffic) ([]trafficRecord, error) {
 	path := filepath.Join(s.dataDir, pendingTrafficFileName)
 	next := make([]trafficRecord, 0, len(queue)+1)
 	err := atomicWrite(path, func(dst *os.File) error {
@@ -285,12 +306,8 @@ func (s *SnapshotStore) rewriteTrafficLocked(queue []trafficRecord, drop int, ad
 				}
 			}
 		}
-		if add != nil {
-			data, err := json.Marshal(add)
-			if err != nil {
-				return err
-			}
-			if err := appendRecord(newTrafficRecord(add.BatchID, 0, data), data); err != nil {
+		if add.data != nil {
+			if err := appendRecord(add.record, add.data); err != nil {
 				return err
 			}
 		}
