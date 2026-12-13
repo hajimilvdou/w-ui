@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,11 +13,7 @@ import (
 
 func TestB10SameDayManualResetIgnoresPreResetBatchWhileKeepingHistory(t *testing.T) {
 	ctx := context.Background()
-	st, err := Open(filepath.Join(t.TempDir(), "b10.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
+	st := openTestStore(t)
 
 	node := Node{Name: "n-b10", Secret: "sec-b10", TrafficMultiplier: 1.0}
 	if err := st.DB().Create(&node).Error; err != nil {
@@ -153,11 +148,7 @@ func TestB10SameDayManualResetIgnoresPreResetBatchWhileKeepingHistory(t *testing
 
 func TestB07PurgeProbeHistoryClearsActiveSkinRowFlag(t *testing.T) {
 	ctx := context.Background()
-	st, err := Open(filepath.Join(t.TempDir(), "b07_store.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
+	st := openTestStore(t)
 
 	if err := st.SetSettings(ctx, map[string]string{
 		SettingProbeEnabled:    "true",
@@ -185,11 +176,7 @@ func TestB07PurgeProbeHistoryClearsActiveSkinRowFlag(t *testing.T) {
 
 func TestB03ResetUserSubscriptionTokenForSession(t *testing.T) {
 	ctx := context.Background()
-	st, err := Open(filepath.Join(t.TempDir(), "b03_store.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
+	st := openTestStore(t)
 
 	plan := Plan{Name: "p-b03"}
 	st.DB().Create(&plan)
