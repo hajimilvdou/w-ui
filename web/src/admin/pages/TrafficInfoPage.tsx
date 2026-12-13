@@ -459,9 +459,9 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                           />
                           <RegionFlag code={s.region_code} />
                           <span className="font-medium">{s.name}</span>
-                          {s.pace_status === 'exhaust_early' && (
+                          {(s.pace_status === 'exhausted' || s.pace_status === 'exhaust_early') && (
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-red-500/15 text-red-500">
-                              预计提前耗尽
+                              {s.pace_status === 'exhausted' ? '配额已耗尽' : '预计提前耗尽'}
                             </span>
                           )}
                           {s.pace_status === 'fast' && (
@@ -479,7 +479,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                       <SkinMeterBar
                         pct={Math.min(100, s.quota_pct || 0)}
                         color={
-                          s.pace_status === 'exhaust_early'
+                          s.pace_status === 'exhausted' || s.pace_status === 'exhaust_early'
                             ? 'var(--m-danger)'
                             : s.pace_status === 'fast'
                               ? 'var(--m-amber)'

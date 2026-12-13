@@ -78,23 +78,19 @@ func CurrencySymbol(code string) string {
 	}
 }
 
-// TrafficCycleStartDate computes the YYYY-MM-DD inclusive start date of a node's active monthly
-// traffic cycle given its QuotaResetDay (1..28).
+// TrafficCycleStart 返回当前配额周期起点，按 UTC 零点和每月 1 到 28 日结算。
+func TrafficCycleStart(now time.Time, resetDay int) time.Time {
+	year, month, day := now.UTC().Date()
+	resetDay = min(28, max(1, resetDay))
+	if day < resetDay {
+		month--
+	}
+	return time.Date(year, month, resetDay, 0, 0, 0, 0, time.UTC)
+}
+
+// TrafficCycleStartDate 返回日账查询所用的周期首日，包含当天。
 func TrafficCycleStartDate(now time.Time, resetDay int) string {
-	utc := now.UTC()
-	if resetDay < 1 {
-		resetDay = 1
-	}
-	if resetDay > 28 {
-		resetDay = 28
-	}
-	year, month, day := utc.Date()
-	if day >= resetDay {
-		return fmt.Sprintf("%04d-%02d-%02d", year, int(month), resetDay)
-	}
-	prev := time.Date(year, month, 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
-	py, pm, _ := prev.Date()
-	return fmt.Sprintf("%04d-%02d-%02d", py, int(pm), resetDay)
+	return TrafficCycleStart(now, resetDay).Format(time.DateOnly)
 }
 
 // NodeCycleTraffic holds raw and calibrated traffic totals for one node's active billing traffic cycle.

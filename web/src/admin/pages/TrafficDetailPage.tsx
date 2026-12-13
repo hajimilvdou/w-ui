@@ -164,7 +164,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
         <div className="lg:col-span-4 m-card p-5 space-y-3">
           <div>
             <div className="text-sm font-semibold">近 7 日速率配额耗尽预测</div>
-            <div className="text-[11px] m-muted">斜纹红条表示按当前速率将在重置前超额</div>
+            <div className="text-[11px] m-muted">按各服务器的计费方式预测，红色斜纹表示可能提前耗尽</div>
           </div>
           {forecasts.length === 0 ? (
             <div className="text-xs m-muted py-10 text-center">当前没有设置月配额上限的服务器</div>
@@ -172,23 +172,27 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
             <div className="space-y-3 max-h-56 overflow-y-auto pr-1">
               {forecasts.map((f: any) => {
                 const usedPct = f.quota_bytes > 0 ? Math.min(100, (f.used_bytes / f.quota_bytes) * 100) : 0
-                const projAdd =
-                  f.quota_bytes > 0 ? Math.min(100 - usedPct, ((f.avg7_daily * f.days_to_reset) / f.quota_bytes) * 100) : 0
+                const projected = f.projected_add_bytes ?? f.avg7_daily * f.days_to_reset
+                const projAdd = f.quota_bytes > 0 ? Math.min(100 - usedPct, (projected / f.quota_bytes) * 100) : 0
+                const exhausted = f.exhausted ?? f.remaining_bytes === 0
                 const willExhaust = f.early_days > 0
+                const resetLabel = `距重置 ${f.days_to_reset} 天`
                 return (
                   <div key={f.node_id} className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium">{f.name}</span>
-                      <span className={`font-mono text-[11px] ${willExhaust ? 'text-red-500 font-semibold' : 'm-muted'}`}>
-                        {willExhaust
-                          ? `预计提前 ${f.early_days} 天耗尽`
-                          : `日均 ${formatBytes(f.avg7_daily)} · 距重置 ${f.days_to_reset} 天`}
+                      <span className={`font-mono text-[11px] ${exhausted || willExhaust ? 'text-red-500 font-semibold' : 'm-muted'}`}>
+                        {exhausted
+                          ? `已耗尽 · ${resetLabel}`
+                          : willExhaust
+                            ? `预计提前约 ${f.early_days} 天耗尽`
+                            : `日均 ${formatBytes(f.avg7_daily)} · ${resetLabel}`}
                       </span>
                     </div>
                     <div className="h-3 rounded-full m-subtle overflow-hidden flex">
                       <div
                         className="h-full"
-                        style={{ width: `${usedPct}%`, background: 'var(--m-teal)' }}
+                        style={{ width: `${usedPct}%`, background: exhausted ? 'var(--m-danger)' : 'var(--m-teal)' }}
                         title={`已用 ${formatBytes(f.used_bytes)}`}
                       />
                       <div
@@ -197,7 +201,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
                           width: `${projAdd}%`,
                           backgroundColor: willExhaust ? undefined : 'rgba(217,130,43,0.35)',
                         }}
-                        title={`按7日均速预计新增 ${formatBytes(f.avg7_daily * f.days_to_reset)}`}
+                        title={`按近 7 日速率预计新增 ${formatBytes(projected)}`}
                       />
                     </div>
                   </div>

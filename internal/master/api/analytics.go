@@ -283,15 +283,16 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 			limitedQuotaSum += n.MonthlyQuotaBytes
 			limitedUsedSum += cycleUsed
 			quotaPct = math.Min(100, float64(cycleUsed)/float64(n.MonthlyQuotaBytes)*100.0)
-			if quotaPct > elapsedPct*1.2 && quotaPct > 15 {
-				status = "fast"
-			}
-			if elapsedPct > 5 && (quotaPct/elapsedPct)*100.0 >= 100.0 {
-				status = "exhaust_early"
+			status = quotaPace(quotaPct, elapsedPct, cycleUsed >= n.MonthlyQuotaBytes)
+			if status == "exhaust_early" || status == "exhausted" {
+				title := "服务器配额预计提前用完"
+				if status == "exhausted" {
+					title = "服务器配额已耗尽"
+				}
 				alerts = append(alerts, map[string]any{
 					"severity": "high",
 					"kind":     "server_quota_early",
-					"title":    "服务器配额预计提前用完",
+					"title":    title,
 					"detail":   n.Name,
 				})
 			}
@@ -652,7 +653,7 @@ func (a *AnalyticsHandler) HandleServersAnalytics(w http.ResponseWriter, r *http
 		var usedPct float64
 		if n.MonthlyQuotaBytes > 0 {
 			usedPct = math.Min(100, float64(used)/float64(n.MonthlyQuotaBytes)*100.0)
-			if usedPct > elapsedPct && usedPct > 20 {
+			if used >= n.MonthlyQuotaBytes || (usedPct > elapsedPct && usedPct > 20) {
 				tightCount++
 			}
 			slopePoints = append(slopePoints, map[string]any{
@@ -782,11 +783,15 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 		OtherBytes int64  `json:"other_bytes"`
 	}
 	dayMap := map[string]*dayAgg{}
-	node7dSum := map[uint]int64{}
+	node7dSum := make(map[uint]weeklyNIC, len(nodes))
 	for _, nd := range nds {
 		nic := effectiveNICBytes(nd)
-		if nd.StatDate >= d7Start && nd.StatDate <= todayStr {
-			node7dSum[nd.NodeID] += nic
+		if _, current := servers.current[nd.NodeID]; current && nd.StatDate >= d7Start && nd.StatDate <= todayStr {
+			v := node7dSum[nd.NodeID]
+			v.total += nd.NICTotalBytes
+			v.rx += nd.NICRxBytes
+			v.tx += nd.NICTxBytes
+			node7dSum[nd.NodeID] = v
 		}
 		if nd.StatDate < from || nd.StatDate > to {
 			continue
@@ -811,36 +816,25 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 	var totalQuotaRemain, totalQuotaCap int64
 	forecasts := make([]map[string]any, 0, len(nodes))
 	for _, n := range nodes {
-		avg7 := node7dSum[n.ID] / 7
-		daysToReset := daysUntilResetDay(now, n.QuotaResetDay)
-
 		if n.MonthlyQuotaBytes > 0 {
-			cycleUsed := cycleTraffic[n.ID].Used
-			rem := n.MonthlyQuotaBytes - cycleUsed
-			if rem < 0 {
-				rem = 0
-			}
+			cycle := cycleTraffic[n.ID]
+			rem := max(int64(0), n.MonthlyQuotaBytes-cycle.Used)
 			totalQuotaRemain += rem
 			totalQuotaCap += n.MonthlyQuotaBytes
-
-			var daysToExhaust int
-			var earlyDays int
-			if avg7 > 0 && rem > 0 {
-				daysToExhaust = int(rem / avg7)
-				if daysToExhaust < daysToReset {
-					earlyDays = daysToReset - daysToExhaust
-				}
-			}
+			daysLeft := daysUntilResetDay(now, n.QuotaResetDay)
+			forecast := forecastQuota(n, cycle, node7dSum[n.ID], daysLeft)
 			forecasts = append(forecasts, map[string]any{
-				"node_id":         n.ID,
-				"name":            n.Name,
-				"used_bytes":      cycleUsed,
-				"remaining_bytes": rem,
-				"quota_bytes":     n.MonthlyQuotaBytes,
-				"avg7_daily":      avg7,
-				"days_to_reset":   daysToReset,
-				"days_to_exhaust": daysToExhaust,
-				"early_days":      earlyDays,
+				"node_id":             n.ID,
+				"name":                n.Name,
+				"used_bytes":          cycle.Used,
+				"remaining_bytes":     rem,
+				"quota_bytes":         n.MonthlyQuotaBytes,
+				"avg7_daily":          forecast.average,
+				"days_to_reset":       math.Ceil(daysLeft),
+				"days_to_exhaust":     forecast.daysToExhaust,
+				"early_days":          forecast.earlyDays,
+				"projected_add_bytes": forecast.projected,
+				"exhausted":           rem == 0,
 			})
 		}
 	}
@@ -861,36 +855,6 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 		"forecasts":     forecasts,
 		"servers":       servers.rows(nodes, true),
 	})
-}
-
-func computeCycleElapsedPct(now time.Time, resetDay int) float64 {
-	if resetDay < 1 || resetDay > 28 {
-		resetDay = 1
-	}
-	day := now.Day()
-	elapsed := day - resetDay
-	if elapsed < 0 {
-		elapsed += 30
-	}
-	pct := float64(elapsed) / 30.0 * 100.0
-	if pct < 0 {
-		return 0
-	}
-	if pct > 100 {
-		return 100
-	}
-	return pct
-}
-
-func daysUntilResetDay(now time.Time, resetDay int) int {
-	if resetDay < 1 || resetDay > 28 {
-		resetDay = 1
-	}
-	next := time.Date(now.Year(), now.Month(), resetDay, 0, 0, 0, 0, time.UTC)
-	if !next.After(now) {
-		next = next.AddDate(0, 1, 0)
-	}
-	return int(math.Ceil(next.Sub(now).Hours() / 24.0))
 }
 
 func maxInt(a, b int) int {
