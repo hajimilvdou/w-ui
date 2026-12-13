@@ -170,7 +170,7 @@ type CarrierSample struct {
 	LossRate float64 `json:"loss_rate"`
 }
 
-// UserLiveSpeed is only populated when Master sets watch.live = true.
+// UserLiveSpeed 提供仪表盘跨节点去重和用户页实时统计所需的明细。
 type UserLiveSpeed struct {
 	UserID      uint  `json:"user_id"`
 	UpBps       int64 `json:"up_bps"`
@@ -220,6 +220,7 @@ type TelemetryPushPayload struct {
 	OnlineUsers    int             `json:"online_users"`
 	Carriers       []CarrierSample `json:"carriers,omitempty"`
 	UserSpeeds     []UserLiveSpeed `json:"user_speeds,omitempty"`
+	PackedSpeeds   []byte          `json:"user_speeds_v1,omitempty"`
 	PublicIPv4     string          `json:"public_ipv4,omitempty"`
 	PublicIPv6     string          `json:"public_ipv6,omitempty"`
 	HasIPv4        bool            `json:"has_ipv4,omitempty"`

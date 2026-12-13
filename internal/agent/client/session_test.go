@@ -57,6 +57,32 @@ func TestControlSessionConfigFailureAck(t *testing.T) {
 	}
 }
 
+func TestControlSessionLiveParts(t *testing.T) {
+	var assembled protocol.MessageAssembler
+	parts, delivered := 0, 0
+	s := newControlSession(t.Context(), func(_ context.Context, frame *protocol.Envelope) error {
+		if frame.Type != protocol.MsgTelemetryPart {
+			t.Fatal("发送了超限的普通遥测消息")
+		}
+		parts++
+		full, err := assembled.Accept(frame)
+		if full != nil {
+			if full.Type != protocol.MsgTelemetryPush {
+				t.Fatal("遥测误入其他消息通道")
+			}
+			delivered++
+		}
+		return err
+	})
+	defer s.stop()
+	// --- 遥测能力与计费分段能力独立协商 ---
+	s.liveSpeeds = true
+	env := &protocol.Envelope{Type: protocol.MsgTelemetryPush, ID: "offline", Payload: make([]byte, protocol.ControlMessageLimit+1)}
+	if err := s.send(env); err != nil || parts < 2 || delivered != 1 || assembled.Pending() {
+		t.Fatalf("遥测分段发送异常 %v", err)
+	}
+}
+
 func TestControlSessionTrafficReplay(t *testing.T) {
 	store, err := NewSnapshotStore(t.TempDir())
 	if err != nil {

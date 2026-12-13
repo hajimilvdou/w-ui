@@ -388,6 +388,7 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	headers.Set(protocol.HeaderInboundGroups, "1")
 	headers.Set(protocol.HeaderConfigParts, "1")
 	headers.Set(protocol.HeaderTrafficParts, "1")
+	headers.Set(protocol.HeaderLiveSpeeds, "1")
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, response, err := websocket.Dial(dialCtx, creds.MasterWS, &websocket.DialOptions{
@@ -404,6 +405,7 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 		return wsjson.Write(wc, conn, env)
 	})
 	session.trafficParts = response.Header.Get(protocol.HeaderTrafficParts) == "1"
+	session.liveSpeeds = response.Header.Get(protocol.HeaderLiveSpeeds) == "1"
 	defer session.stop()
 
 	session.workers.Go(func() { r.telemetryLoop(session, creds.NodeID) })
@@ -1084,6 +1086,7 @@ func (r *Runner) telemetryLoop(session *controlSession, nodeID uint) {
 	r.refreshCarriers(ctx)
 	var detectedIPs atomic.Pointer[checker.PublicIPInfo]
 	var ipOnce sync.Once
+	summaryOnly := false
 	session.workers.Go(func() {
 		info := checker.DetectPublicIPs(ctx)
 		info.CountryCode = checker.DetectCountryCode(ctx)
@@ -1139,13 +1142,21 @@ func (r *Runner) telemetryLoop(session *controlSession, nodeID uint) {
 			r.mu.RLock()
 			tp.Carriers = slices.Clone(r.lastCarriers)
 			r.mu.RUnlock()
-			env, err := protocol.NewEnvelope(protocol.MsgTelemetryPush, "", tp)
+			env, omitted, err := tp.LiveEnvelope(session.liveSpeeds)
 			if err != nil {
 				log.Printf("[agent] 编码遥测数据失败: %v", err)
 				continue
 			}
 			if err := session.send(env); err != nil {
 				return
+			}
+			if omitted != summaryOnly {
+				summaryOnly = omitted
+				if omitted {
+					log.Printf("[agent] 实时明细超过传输上限，仅上报节点统计和测点，请检查主控版本")
+				} else {
+					log.Printf("[agent] 已恢复用户实时明细上报")
+				}
 			}
 			if len(tp.Carriers) > 0 {
 				r.mu.Lock()

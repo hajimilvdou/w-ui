@@ -50,6 +50,7 @@ type NodeLiveState struct {
 	activeCarriers   carrierIDs         // 最近一次完整读取的测点集合，受 h.mu 保护
 	SpeedHistory     []LiveSpeedPoint
 	UserSpeeds       map[uint]protocol.UserLiveSpeed
+	userOrder        []uint // 详细快照按原上报顺序重建，避免常驻两份速率数据。
 }
 
 var errAgentRetired = errors.New("Agent 连接已结束")
@@ -60,6 +61,7 @@ type agentConn struct {
 	inboundGroups    bool
 	configParts      bool
 	trafficParts     bool
+	liveSpeeds       bool
 	incoming         protocol.MessageAssembler // 仅当前连接的读循环使用
 	latestConfigID   string                    // 受 h.mu 保护，只允许最新配置的回执更新面板。
 	conn             *websocket.Conn
@@ -353,6 +355,10 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 	if trafficParts {
 		w.Header().Set(protocol.HeaderTrafficParts, "1")
 	}
+	liveSpeeds := r.Header.Get(protocol.HeaderLiveSpeeds) == "1"
+	if liveSpeeds {
+		w.Header().Set(protocol.HeaderLiveSpeeds, "1")
+	}
 	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Authenticated strictly via HMAC headers
 	})
@@ -367,6 +373,7 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 		inboundGroups: r.Header.Get(protocol.HeaderInboundGroups) == "1",
 		configParts:   r.Header.Get(protocol.HeaderConfigParts) == "1",
 		trafficParts:  trafficParts,
+		liveSpeeds:    liveSpeeds,
 		conn:          wsConn,
 		done:          make(chan struct{}),
 		writeGate:     make(chan struct{}, 1),
@@ -522,7 +529,7 @@ func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
 	// --- 保留历史曲线，避免把上条连接的流量和用户数当作新数据 ---
 	wasOnline := st.Online
 	st.LastTelemetry = protocol.TelemetryPushPayload{NodeID: ac.nodeID}
-	st.UserSpeeds = nil
+	st.UserSpeeds, st.userOrder = nil, nil
 	st.Online = true
 	st.OfflineSince = nil
 	st.LastUpdated = time.Now().UTC()
@@ -551,7 +558,7 @@ func (h *Hub) detachAgentLocked(ac *agentConn, now time.Time) bool {
 	if state := h.liveStates[ac.nodeID]; state != nil {
 		state.Online = false
 		state.OfflineSince = &now
-		state.UserSpeeds = nil
+		state.UserSpeeds, state.userOrder = nil, nil
 		last := &state.LastTelemetry
 		last.UserSpeeds, last.Carriers = nil, nil
 		last.NetUpBps, last.NetDownBps = 0, 0
@@ -632,10 +639,11 @@ func buildForCurrentAgent[T any](h *Hub, ac *agentConn, build func() (T, error))
 
 func (h *Hub) handleCurrentAgentFrame(ctx context.Context, ac *agentConn, env *protocol.Envelope) error {
 	if (env.Type == protocol.MsgTrafficReportPart && !ac.trafficParts) ||
+		(env.Type == protocol.MsgTelemetryPart && !ac.liveSpeeds) ||
 		env.Type == protocol.MsgConfigPart || env.Type == protocol.MsgTrafficAckPart {
 		return errors.New("节点发送了未协商或方向错误的分段消息")
 	}
-	if env.Type == protocol.MsgTrafficReportPart || ac.incoming.Pending() {
+	if env.Type == protocol.MsgTrafficReportPart || env.Type == protocol.MsgTelemetryPart || ac.incoming.Pending() {
 		if !h.isCurrentAgent(ac) {
 			return errAgentRetired
 		}
@@ -744,7 +752,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 
 	case protocol.MsgTelemetryPush:
 		var tp protocol.TelemetryPushPayload
-		if err := json.Unmarshal(env.Payload, &tp); err != nil {
+		if err := json.Unmarshal(env.Payload, &tp); err != nil || (tp.PackedSpeeds != nil && !ac.liveSpeeds) {
 			return nil
 		}
 		tp.NodeID = ac.nodeID
@@ -821,12 +829,10 @@ func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.Te
 	probeEnabled := h.IsProbeEnabled(ctx)
 
 	// --- 在锁外建立用户索引，发布后只读，下一帧整表替换 ---
-	var next map[uint]protocol.UserLiveSpeed
-	if len(tp.UserSpeeds) != 0 {
-		next = make(map[uint]protocol.UserLiveSpeed, len(tp.UserSpeeds))
-		for _, us := range tp.UserSpeeds {
-			next[us.UserID] = us
-		}
+	next, order, err := tp.TakeLiveSpeeds()
+	if err != nil {
+		log.Printf("[hub] 节点 %d 遥测未更新: %v", tp.NodeID, err)
+		return
 	}
 
 	h.mu.Lock()
@@ -877,7 +883,7 @@ func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.Te
 	pt := LiveSpeedPoint{Timestamp: nowUnix, UpBps: tp.NetUpBps, DownBps: tp.NetDownBps}
 	st.SpeedHistory = appendBounded(st.SpeedHistory, maxSpeedHistoryPoints, pt)
 
-	st.UserSpeeds = next
+	st.UserSpeeds, st.userOrder = next, order
 
 	if probeEnabled {
 		for _, c := range tp.Carriers {
@@ -1521,17 +1527,21 @@ func (h *Hub) LiveUserTotal(userID uint) protocol.UserLiveSpeed {
 	return total
 }
 
-// LiveUserTotals aggregates per-user live speeds, active connections, and reported online IPs
-// across all currently online nodes in a single read-locked pass without copying node maps.
+// LiveUserTotals 先取得各在线节点的只读索引，再在锁外汇总，避免大用户表阻塞新上报。
 func (h *Hub) LiveUserTotals() map[uint]protocol.UserLiveSpeed {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-	totals := make(map[uint]protocol.UserLiveSpeed)
+	tables := make([]map[uint]protocol.UserLiveSpeed, 0, len(h.liveStates))
+	capacity := 0
 	for _, node := range h.liveStates {
-		if !node.Online {
-			continue
+		if node.Online && len(node.UserSpeeds) > 0 {
+			tables = append(tables, node.UserSpeeds)
+			capacity = max(capacity, len(node.UserSpeeds))
 		}
-		for userID, speed := range node.UserSpeeds {
+	}
+	h.mu.RUnlock()
+	totals := make(map[uint]protocol.UserLiveSpeed, capacity)
+	for _, table := range tables {
+		for userID, speed := range table {
 			total := totals[userID]
 			total.UserID = userID
 			addLiveSpeed(&total, speed)

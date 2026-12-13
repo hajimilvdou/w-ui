@@ -20,6 +20,7 @@ type controlSession struct {
 	write        func(context.Context, *protocol.Envelope) error
 	incoming     protocol.MessageAssembler
 	trafficParts bool
+	liveSpeeds   bool
 }
 
 // --- 仅半包设置等待期限，避免连接静默时长期保留未完成的消息 ---
@@ -32,8 +33,8 @@ func (s *controlSession) readContext() (context.Context, context.CancelFunc) {
 
 // --- 仅完整回执可以更新余额和清除队列，传输失败后由下次会话重放 ---
 func (s *controlSession) receive(env *protocol.Envelope) *protocol.Envelope {
-	if env.Type == protocol.MsgTrafficReportPart {
-		s.cancel(errors.New("节点收到方向错误的计费分段"))
+	if env.Type == protocol.MsgTrafficReportPart || env.Type == protocol.MsgTelemetryPart {
+		s.cancel(errors.New("节点收到方向错误的消息分段"))
 		return nil
 	}
 	frame, err := s.incoming.Accept(env)
@@ -74,8 +75,12 @@ func (s *controlSession) send(env *protocol.Envelope) error {
 	if err := context.Cause(s.ctx); err != nil {
 		return err
 	}
-	// --- 整批共用写锁，避免实时数据或命令回执插入两个计费段之间 ---
-	err := env.WriteFrames(s.trafficParts, func(frame *protocol.Envelope) error {
+	// --- 整批共用写锁，避免计费、遥测与命令回执交错 ---
+	parts := s.trafficParts
+	if env.Type == protocol.MsgTelemetryPush {
+		parts = s.liveSpeeds
+	}
+	err := env.WriteFrames(parts, func(frame *protocol.Envelope) error {
 		if err := context.Cause(s.ctx); err != nil {
 			return err
 		}

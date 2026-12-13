@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"encoding/json"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,6 +28,62 @@ func liveTestHub(t testing.TB, nodes, users int) (*Hub, []store.Node) {
 		h.recordTelemetry(t.Context(), ac, tp)
 	}
 	return h, list
+}
+
+func TestLiveTelemetryParts(t *testing.T) {
+	h, _ := liveTestHub(t, 1, 1)
+	ac := h.agents[1]
+	const count = 180000
+	tp := protocol.TelemetryPushPayload{NodeID: 1, OnlineUsers: count, ActiveConns: count, UserSpeeds: make([]protocol.UserLiveSpeed, count)}
+	for i := range tp.UserSpeeds {
+		tp.UserSpeeds[i] = protocol.UserLiveSpeed{UserID: uint(count - i), UpBps: 1 << 50, DownBps: 1 << 49, ActiveConns: 1, OnlineIPs: 1}
+	}
+	env, omitted, err := tp.LiveEnvelope(true)
+	if err != nil || omitted || len(env.Payload) <= protocol.ControlMessageLimit {
+		t.Fatalf("未构造超限遥测 %v", err)
+	}
+	parts, maxSize := 0, 0
+	err = env.WriteFrames(true, func(part *protocol.Envelope) error {
+		if parts == 0 {
+			if h.handleCurrentAgentFrame(t.Context(), ac, part) == nil {
+				t.Fatal("未协商时接收了分段")
+			}
+			ac.liveSpeeds = true
+		}
+		parts++
+		raw, err := json.Marshal(part)
+		if err != nil {
+			return err
+		}
+		maxSize = max(maxSize, len(raw)+1)
+		if err := h.handleCurrentAgentFrame(t.Context(), ac, part); err != nil {
+			return err
+		}
+		if ac.incoming.Pending() && len(h.liveStates[1].UserSpeeds) != 1 {
+			t.Fatal("半包提前替换上一次完整统计")
+		}
+		return nil
+	})
+	t.Logf("180000 用户分为 %d 段，最大消息 %d 字节", parts, maxSize)
+	if err != nil || parts < 2 || maxSize > protocol.ControlMessageLimit || ac.incoming.Pending() {
+		t.Fatalf("遥测分段异常 %v", err)
+	}
+	st := h.liveStates[1]
+	if len(st.UserSpeeds) != count || st.LastTelemetry.UserSpeeds != nil || st.LastTelemetry.PackedSpeeds != nil {
+		t.Fatal("完整统计未发布或仍持有重复的传输明细")
+	}
+	full, _ := h.LiveSummarySnapshot(false)
+	if !slices.Equal(full[1].LastTelemetry.UserSpeeds, tp.UserSpeeds) {
+		t.Fatal("按需恢复的详细快照与上报不符")
+	}
+	h.recordTelemetry(t.Context(), ac, protocol.TelemetryPushPayload{NodeID: 1, PackedSpeeds: []byte{1}})
+	if len(st.UserSpeeds) != count {
+		t.Fatal("异常遥测覆盖了完整统计")
+	}
+	h.recordTelemetry(t.Context(), ac, protocol.TelemetryPushPayload{NodeID: 1})
+	if st.UserSpeeds != nil || st.userOrder != nil {
+		t.Fatal("空帧未清理旧用户索引")
+	}
 }
 
 func TestLiveStaggeredReports(t *testing.T) {
@@ -145,6 +203,15 @@ func TestLiveConcurrentDashboardFrames(t *testing.T) {
 		}
 	}()
 	for range 2000 {
+		totals := h.LiveUserTotals()
+		if len(totals) != 1 {
+			t.Fatal("并发刷新混入多次上报的速率")
+		}
+		for id, row := range totals {
+			if id != row.UserID || row.ActiveConns != row.OnlineIPs {
+				t.Fatal("用户汇总未读取同一次上报的连接和 IP 数")
+			}
+		}
 		got := h.LiveDashboardSnapshot(nodes)
 		if got.OnlineUsers != 1 || got.ActiveConns != got.OnlineIPs || int64(got.OnlineIPs) != got.UpBps ||
 			got.SpeedHistory[len(got.SpeedHistory)-1].UpBps != got.UpBps {

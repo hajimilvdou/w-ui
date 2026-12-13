@@ -39,7 +39,14 @@ func (st *NodeLiveState) summary(withDetails bool) *NodeLiveState {
 		cp.OfflineSince = &t
 	}
 	if withDetails {
-		cp.LastTelemetry.UserSpeeds = slices.Clone(st.LastTelemetry.UserSpeeds)
+		if len(st.userOrder) > 0 {
+			cp.LastTelemetry.UserSpeeds = make([]protocol.UserLiveSpeed, len(st.userOrder))
+			for i, id := range st.userOrder {
+				cp.LastTelemetry.UserSpeeds[i] = st.UserSpeeds[id]
+			}
+		} else {
+			cp.LastTelemetry.UserSpeeds = slices.Clone(st.LastTelemetry.UserSpeeds)
+		}
 		cp.LastTelemetry.Carriers = slices.Clone(st.LastTelemetry.Carriers)
 		cp.UserSpeeds = maps.Clone(st.UserSpeeds)
 	} else {

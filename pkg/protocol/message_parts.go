@@ -21,6 +21,8 @@ const (
 	MsgTrafficReportPart MessageType = "traffic.report.part"
 	// MsgTrafficAckPart 承载完整计费回执的一部分。
 	MsgTrafficAckPart MessageType = "traffic.ack.part"
+	// MsgTelemetryPart 承载单次遥测的连续片段。
+	MsgTelemetryPart MessageType = "telemetry.part"
 
 	// --- 分段经 JSON 自动转为 Base64，给信封和元数据留出空间 ---
 	messagePartBytes = 2 << 20
@@ -32,6 +34,9 @@ var ErrConfigTooLarge = errors.New("配置过大，未下发")
 
 // ErrTrafficTooLarge 表示本次无法完整传递计费数据，必须保留原批次。
 var ErrTrafficTooLarge = errors.New("计费消息过大，保留待确认批次")
+
+// ErrTelemetryTooLarge 表示当前连接无法完整传递一次遥测。
+var ErrTelemetryTooLarge = errors.New("遥测消息过大")
 
 type messagePart struct {
 	Offset int    `json:"offset"`
@@ -49,6 +54,8 @@ func (kind MessageType) partType() MessageType {
 		return MsgTrafficReportPart
 	case MsgTrafficAck:
 		return MsgTrafficAckPart
+	case MsgTelemetryPush:
+		return MsgTelemetryPart
 	}
 	return ""
 }
@@ -82,7 +89,9 @@ func (env *Envelope) CheckFrameSize(parts bool) error {
 
 func (env *Envelope) validateParts(parts bool) error {
 	cause := ErrConfigTooLarge
-	if env.Type != MsgConfigSync {
+	if env.Type == MsgTelemetryPush {
+		cause = ErrTelemetryTooLarge
+	} else if env.Type != MsgConfigSync {
 		cause = ErrTrafficTooLarge
 	}
 	if !parts {
@@ -144,6 +153,8 @@ func (a *MessageAssembler) Accept(env *Envelope) (*Envelope, error) {
 		kind = MsgTrafficReport
 	case MsgTrafficAckPart:
 		kind = MsgTrafficAck
+	case MsgTelemetryPart:
+		kind = MsgTelemetryPush
 	}
 	if a.Pending() && kind != a.kind {
 		previous := a.kind
