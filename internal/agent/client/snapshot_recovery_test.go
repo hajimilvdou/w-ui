@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"w-ui/pkg/protocol"
@@ -127,6 +128,72 @@ func TestOfflineSnapshotMonitorOnly(t *testing.T) {
 	err = commitAppliedConfig(cfg, func(*protocol.ConfigSyncPayload) error { return saveErr }, syncPorts)
 	if !errors.Is(err, saveErr) || !errors.Is(err, portErr) {
 		t.Fatalf("遗漏部分错误: %v", err)
+	}
+}
+
+func TestOfflineSnapshotCustomTCP(t *testing.T) {
+	store := openOfflineStore(t, queueTestDir(t))
+	cfg := protocol.ConfigSyncPayload{
+		Version:  1,
+		Inbounds: []protocol.InboundRuntimeSpec{{Tag: "public", Protocol: "hysteria2", ListenPort: 15001}},
+		BrutalConfig: &protocol.NodeBrutalConfig{CustomPorts: []protocol.CustomBrutalPort{
+			{Enabled: true, ListenPort: 15001, TargetAddr: "service.invalid:443"},
+		}},
+	}
+	if err := store.SaveConfig(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Version++
+	cfg.Inbounds[0].Protocol = "http"
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var live protocol.ConfigSyncPayload
+	if err := store.decodeNodeConfig(data, &live); !errors.Is(err, protocol.ErrCustomTCPConflict) {
+		t.Fatalf("在线未拒绝 TCP 冲突: %v", err)
+	}
+	if err := store.SaveConfig(&cfg); !errors.Is(err, protocol.ErrCustomTCPConflict) {
+		t.Fatalf("冲突配置未被拦截: %v", err)
+	}
+	if saved, err := store.loadOfflineConfig(); err != nil || saved.Version != 1 {
+		t.Fatalf("冲突导致原快照失效: %v", err)
+	}
+}
+
+func TestOfflineSnapshotPortHandoff(t *testing.T) {
+	failed := errors.New("模拟重载失败")
+	for _, tc := range []struct {
+		name        string
+		core, retry error
+		calls       int
+	}{
+		{"成功移交", nil, nil, 2},
+		{"持续占用", nil, syscall.EADDRINUSE, 2},
+		{"重载失败", failed, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			core := func(context.Context, *protocol.ConfigSyncPayload) error {
+				if calls != 1 {
+					t.Fatal("内核切换前不应重试")
+				}
+				return tc.core
+			}
+			ports := func(context.Context, *protocol.NodeBrutalConfig) error {
+				calls++
+				if calls == 1 {
+					return &os.SyscallError{Syscall: "bind", Err: syscall.EADDRINUSE}
+				}
+				return tc.retry
+			}
+			cfg := &protocol.ConfigSyncPayload{BrutalConfig: &protocol.NodeBrutalConfig{}}
+			ok, err := switchProxyServices(t.Context(), cfg, false, core, ports)
+			if calls != tc.calls || ok != (tc.core == nil) || errors.Is(err, failed) != (tc.core != nil) ||
+				errors.Is(err, syscall.EADDRINUSE) != (tc.calls == 1 || tc.retry != nil) {
+				t.Fatalf("端口移交结果不符: calls=%d ok=%v err=%v", calls, ok, err)
+			}
+		})
 	}
 }
 

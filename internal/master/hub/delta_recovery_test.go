@@ -35,6 +35,26 @@ func TestOfflinePortHopConfig(t *testing.T) {
 	}
 }
 
+func TestOfflineCustomTCPConfig(t *testing.T) {
+	h := NewHub(nil)
+	ac := &agentConn{nodeID: 1}
+	st := &NodeLiveState{Online: true}
+	h.agents[1], h.liveStates[1] = ac, st
+	cfg := &protocol.ConfigSyncPayload{NodeID: 1, Inbounds: []protocol.InboundRuntimeSpec{{Tag: "public", Protocol: "http", ListenPort: 15001}},
+		BrutalConfig: &protocol.NodeBrutalConfig{CustomPorts: []protocol.CustomBrutalPort{
+			{Enabled: true, ListenPort: 15001, TargetAddr: "service.invalid:443"},
+		}},
+	}
+	frame, err := h.configFrame(ac, "conflict", cfg)
+	if frame != nil || !errors.Is(err, protocol.ErrCustomTCPConflict) || st.LastConfigError != err.Error() {
+		t.Fatalf("主控未拦截 TCP 冲突: %v", err)
+	}
+	cfg.Inbounds[0].Protocol = "hysteria2"
+	if frame, err := h.configFrame(ac, "fixed", cfg); err != nil || frame == nil {
+		t.Fatalf("修复后仍无法下发: %v", err)
+	}
+}
+
 func TestOfflineLargeConfigRecovery(t *testing.T) {
 	// --- 300 个各自不同的授权列表，不能用共享分组缩小 ---
 	cfg := &protocol.ConfigSyncPayload{NodeID: 1, Version: 42}

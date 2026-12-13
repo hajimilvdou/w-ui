@@ -2,7 +2,6 @@ package protocol
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -130,21 +129,14 @@ func (cfg *ConfigSyncPayload) checkHopSpans(spans []hopSpan, ipv6 bool) error {
 	return nil
 }
 
-// --- 仅在监听端口落入别人的范围时解析设置。与内核编译器的协议默认值保持一致 ---
+// --- 仅对落入跳跃范围的 UDP 监听核对实际地址族，回环地址不接收外部流量 ---
 func (inb *InboundRuntimeSpec) listensOnUDP(ipv6 bool) bool {
-	var opt struct {
-		Listen  string `json:"listen"`
-		Network string `json:"network"`
-		UDP     bool   `json:"udp"`
-		Stream  struct {
-			Network string `json:"network"`
-		} `json:"streamSettings"`
-	}
-	if len(inb.SettingsJSON) > 0 {
-		_ = json.Unmarshal(inb.SettingsJSON, &opt)
+	_, udp, listen := inb.listenerNetworks()
+	if !udp {
+		return false
 	}
 	v4, v6 := inb.EntryIPMode.PortHopFamilies()
-	if addr, err := netip.ParseAddr(strings.TrimSpace(opt.Listen)); err == nil {
+	if addr, err := netip.ParseAddr(listen); err == nil {
 		addr = addr.Unmap()
 		if addr.IsLoopback() {
 			return false
@@ -153,21 +145,5 @@ func (inb *InboundRuntimeSpec) listensOnUDP(ipv6 bool) bool {
 			v4, v6 = addr.Is4(), addr.Is6()
 		}
 	}
-	if ipv6 && !v6 || !ipv6 && !v4 {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(inb.Protocol)) {
-	case "hysteria2", "hysteria":
-		return true
-	case "ss", "ss2022", "shadowsocks", "shadowsocks2022":
-		return strings.TrimSpace(opt.Network) == "" || strings.Contains(strings.ToLower(opt.Network), "udp")
-	case "socks", "socks5":
-		return opt.UDP
-	case "vless", "vmess", "trojan":
-		switch strings.ToLower(strings.TrimSpace(opt.Stream.Network)) {
-		case "kcp", "mkcp", "quic", "hysteria":
-			return true
-		}
-	}
-	return false
+	return ipv6 && v6 || !ipv6 && v4
 }

@@ -325,12 +325,8 @@ func (m *CustomPortManager) Sync(ctx context.Context, cfg *protocol.NodeBrutalCo
 			if !cp.Enabled || cp.ListenPort <= 0 || cp.ListenPort > 65535 || strings.TrimSpace(cp.TargetAddr) == "" {
 				continue
 			}
-			key := cp.ID
-			if key == "" {
-				key = fmt.Sprintf("custom-%d-%d", cp.ListenPort, i+1)
-				cp.ID = key
-			}
-			desired[key] = cp
+			cp.ID = cp.EffectiveID(i)
+			desired[cp.ID] = cp
 		}
 	}
 

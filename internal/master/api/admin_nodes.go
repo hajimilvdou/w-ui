@@ -841,46 +841,38 @@ func validateNodeBrutalCustomPorts(db *gorm.DB, nodeID uint, cfg *protocol.NodeB
 	if cfg == nil || len(cfg.CustomPorts) == 0 {
 		return nil
 	}
-	var inbounds []store.Inbound
-	if err := db.Select("name", "listen_port").Where("node_id = ? AND enabled = ?", nodeID, true).Find(&inbounds).Error; err != nil {
-		return err
-	}
-	if err := checkNodePortConflicts(inbounds, cfg); err != nil {
-		return nodeEditError{err}
-	}
-	return nil
-}
-
-func checkNodePortConflicts(inbounds []store.Inbound, cfg *protocol.NodeBrutalConfig) error {
-	usedByInbound := make(map[int]string, len(inbounds))
-	for _, inb := range inbounds {
-		if inb.ListenPort > 0 {
-			usedByInbound[inb.ListenPort] = inb.Name
-		}
-	}
-	seenCustom := make(map[int]bool, len(cfg.CustomPorts))
+	var active []int
 	for i := range cfg.CustomPorts {
 		cp := &cfg.CustomPorts[i]
-		if cp.ID == "" {
-			cp.ID = fmt.Sprintf("custom-%d-%d", cp.ListenPort, i+1)
-		}
+		cp.ID = cp.EffectiveID(i)
 		if cp.ListenPort < 1 || cp.ListenPort > 65535 {
-			return fmt.Errorf("自定义透明端口「%s」监听端口 %d 无效（必须为 1~65535）", cp.Name, cp.ListenPort)
+			return nodeEditError{fmt.Errorf("第 %d 条自定义规则的监听端口必须在 1 到 65535 之间", i+1)}
 		}
-		host, portStr, err := net.SplitHostPort(cp.TargetAddr)
-		if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(portStr) == "" {
-			return fmt.Errorf("自定义透明端口「%s」目标地址 %q 格式无效，请填写如 127.0.0.1:443", cp.Name, cp.TargetAddr)
+		host, port, err := net.SplitHostPort(cp.TargetAddr)
+		if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
+			return nodeEditError{fmt.Errorf("第 %d 条自定义规则的目标地址必须包含主机和端口", i+1)}
 		}
-		if !cp.Enabled {
-			continue
+		if cp.Enabled {
+			active = append(active, cp.ListenPort)
 		}
-		if seenCustom[cp.ListenPort] {
-			return fmt.Errorf("自定义透明端口 :%d 重复冲突", cp.ListenPort)
-		}
-		seenCustom[cp.ListenPort] = true
-		if inbName, conflict := usedByInbound[cp.ListenPort]; conflict {
-			return fmt.Errorf("自定义透明端口 :%d 与本机订阅节点「%s」冲突（订阅节点请直接在节点列表开启接管，无需添加自定义转发）", cp.ListenPort, inbName)
-		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+
+	// --- 只读取同端口的入站设置，按本次事务内最终生效的协议判断 ---
+	var rows []store.Inbound
+	if err := db.Select("tag", "protocol", "listen_port", "settings_json").
+		Where("node_id = ? AND enabled = ? AND listen_port IN ?", nodeID, true, active).
+		Order("id").Find(&rows).Error; err != nil {
+		return err
+	}
+	inbounds := make([]protocol.InboundRuntimeSpec, len(rows))
+	for i := range rows {
+		inbounds[i] = inboundPortSpec(&rows[i])
+	}
+	if err := cfg.ValidateCustomTCPPorts(inbounds); err != nil {
+		return nodeEditError{err}
 	}
 	return nil
 }

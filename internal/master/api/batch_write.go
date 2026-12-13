@@ -50,17 +50,19 @@ func saveBrutalBatch(db *gorm.DB, id uint, req brutalBatchRequest) (brutalBatchR
 		if err := tx.Select("id", "name", "brutal_config_json").First(&node, id).Error; err != nil {
 			return err
 		}
+		// --- 接管开关可能改变实际监听协议。先写入同一事务，端口冲突时一起回滚 ---
+		if req.ToggleAllTCP != nil || len(req.InboundOverrides) > 0 {
+			updated, err := updateBatchInbounds(tx, id, req)
+			if err != nil {
+				return err
+			}
+			result.updated = updated
+		}
 		cfg, encoded, err := prepareNodeBrutalConfig(tx, id, req.Config, node.BrutalConfigJSON)
 		if err != nil {
 			return err
 		}
 		result.name, result.config = node.Name, cfg
-		if req.ToggleAllTCP != nil || len(req.InboundOverrides) > 0 {
-			result.updated, err = updateBatchInbounds(tx, id, req)
-			if err != nil {
-				return err
-			}
-		}
 		// --- 仅更改入站时保留原始服务器配置，包括新版本扩展字段 ---
 		patch := map[string]any{}
 		if req.Config != nil && encoded != node.BrutalConfigJSON {

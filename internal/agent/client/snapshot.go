@@ -91,6 +91,10 @@ func switchProxyServices(ctx context.Context, cfg *protocol.ConfigSyncPayload, w
 	// --- 先释放旧端口供内核复用。纯监控传入空配置，停用后即使清理报错也要落盘 ---
 	portErr := applyPorts(ctx, cfg.BrutalConfig)
 	coreErr := applyCore(ctx, cfg)
+	// --- 同一次同步可能把旧入站端口移交给转发。仅在内核成功释放旧监听后补试一次 ---
+	if coreErr == nil && !cfg.MonitorOnly && ctx.Err() == nil && errors.Is(portErr, syscall.EADDRINUSE) {
+		portErr = applyPorts(ctx, cfg.BrutalConfig)
+	}
 	return cfg.MonitorOnly || coreErr == nil, errors.Join(portErr, coreErr)
 }
 
@@ -115,7 +119,7 @@ func (s *SnapshotStore) SaveConfig(cfg *protocol.ConfigSyncPayload) error {
 	// --- 输入错误不能写入待同步标记，否则会连带废弃上次正常快照 ---
 	snapshot := *cfg
 	applyNodeMode(&snapshot, s.forceMonitorOnly)
-	if err := snapshot.ValidatePortHopping(); err != nil {
+	if err := snapshot.ValidateListenerPorts(); err != nil {
 		return err
 	}
 	s.configMu.Lock()

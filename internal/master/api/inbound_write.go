@@ -107,6 +107,24 @@ func validateInboundPorts(tx *gorm.DB, row *store.Inbound) error {
 	if err != nil {
 		return err
 	}
+	// --- 反向检查先创建的自定义转发，只核对本次编辑占用的端口 ---
+	if protocol.SupportsTCPBrutalProtocol(row.Protocol) {
+		var node store.Node
+		if err := tx.Select("brutal_config_json").First(&node, row.NodeID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errInboundNode
+			}
+			return err
+		}
+		for _, cp := range protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON).CustomPorts {
+			if cp.Enabled && cp.ListenPort == spec.ListenPort {
+				if err := spec.CheckTCPPortAvailable(); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
 	q := tx.Where("node_id = ? AND id <> ? AND enabled = ?", row.NodeID, row.ID, true)
 	const fields = "tag, protocol, listen_port, entry_ip_mode, port_hop_range"
 	if start == 0 {
@@ -153,7 +171,8 @@ func writeInboundError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errInboundPort), errors.Is(err, errInboundNode),
 		errors.Is(err, protocol.ErrPortHopRange), errors.Is(err, protocol.ErrPortHopTarget):
 		writeErr(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, errInboundChanged), errors.Is(err, errInboundLinked), errors.Is(err, protocol.ErrPortHopConflict):
+	case errors.Is(err, errInboundChanged), errors.Is(err, errInboundLinked),
+		errors.Is(err, protocol.ErrPortHopConflict), errors.Is(err, protocol.ErrCustomTCPConflict):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		writeErr(w, http.StatusNotFound, "入站不存在")

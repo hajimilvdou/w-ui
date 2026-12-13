@@ -994,7 +994,7 @@ func (h *Hub) pushConfigToAgent(ctx context.Context, ac *agentConn) error {
 func (h *Hub) configFrame(ac *agentConn, id string, cfg *protocol.ConfigSyncPayload) (*protocol.Envelope, error) {
 	// --- 下发前检查历史数据，防止旧节点把无效范围写入离线快照 ---
 	var frame *protocol.Envelope
-	err := cfg.ValidatePortHopping()
+	err := cfg.ValidateListenerPorts()
 	if err == nil {
 		frame, err = protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg.ForAgent(ac.quotaGroups, ac.inboundGroups))
 		if err != nil {
