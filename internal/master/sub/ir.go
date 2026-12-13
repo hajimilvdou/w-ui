@@ -119,205 +119,50 @@ func (n ProxyNodeIR) ExpandDualStackEntry() (endpoints []ProxyNodeIR, needsFallb
 	}
 }
 
-// ParseURILines parses newline-separated (or Base64-encoded) external share URIs — or Clash YAML proxies —
-// into unified ProxyNodeIR items, automatically skipping noise/info nodes matching excludeNameRegex.
+// ParseURILines 解析普通或 Base64 包装的分享链接与 Clash 订阅。
 func ParseURILines(raw string, tags []string, excludeNameRegex string) []ProxyNodeIR {
-	raw = strings.TrimSpace(raw)
+	raw = strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
 	if raw == "" {
 		return nil
 	}
-	// Auto-decode Base64 subscription payloads if not starting with a known scheme or Clash YAML.
-	if !strings.Contains(raw, "://") && !strings.Contains(raw, "proxies:") {
-		if decoded, err := decodeFlexibleBase64(raw); err == nil && (strings.Contains(decoded, "://") || strings.Contains(decoded, "proxies:")) {
-			raw = decoded
+	// --- URI 和 YAML 键都含冒号，Base64 字母表不含冒号 ---
+	if !strings.Contains(raw, ":") {
+		if decoded, err := decodeFlexibleBase64(raw); err == nil {
+			raw = strings.TrimSpace(strings.TrimPrefix(decoded, "\ufeff"))
 		}
 	}
-
 	var excludeRe *regexp.Regexp
 	if strings.TrimSpace(excludeNameRegex) != "" {
 		excludeRe = compileCachedRegexp(excludeNameRegex)
 	}
-
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-	out := make([]ProxyNodeIR, 0, len(lines))
-	for i, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		node, err := parseSingleURI(line, i+1)
-		if err != nil {
-			continue
-		}
+	out := make([]ProxyNodeIR, 0)
+	add := func(node ProxyNodeIR) {
 		if excludeRe != nil && excludeRe.MatchString(node.Name) {
-			continue
+			return
 		}
 		node.IsExternal = true
 		node.Tags = append([]string(nil), tags...)
 		out = append(out, node)
 	}
-	if len(out) == 0 && strings.Contains(raw, "proxies:") {
-		for _, node := range parseClashYAMLProxies(raw) {
-			if excludeRe != nil && excludeRe.MatchString(node.Name) {
-				continue
-			}
-			node.IsExternal = true
-			node.Tags = append([]string(nil), tags...)
-			out = append(out, node)
+	// --- 先确定文档类型，说明文字和规则地址不能被误收为代理节点 ---
+	if looksLikeClash(raw) {
+		if !readClashProxies(raw, add) {
+			return []ProxyNodeIR{}
 		}
-		// --- 来源本身就缺少入口时，不把不可用的链路写入外部节点目录 ---
 		return ResolveDialers(out)
 	}
-	return out
-}
 
-// parseClashYAMLProxies handles lightweight Clash YAML proxy blocks (inline JSON-like or simple indented YAML)
-// returned by external airports when they ignore non-Clash User-Agents.
-func parseClashYAMLProxies(raw string) []ProxyNodeIR {
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-	inProxies := false
-	var items []map[string]string
-	var cur map[string]string
-
-	flushCur := func() {
-		if len(cur) > 0 {
-			items = append(items, cur)
-			cur = nil
-		}
-	}
-	for _, rawLine := range lines {
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	// --- 流式遍历分享链接，保留原始行号，空行不预分配节点 ---
+	index := 0
+	for line := range strings.SplitSeq(raw, "\n") {
+		index++
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") && !strings.HasPrefix(rawLine, "-") {
-			if strings.HasPrefix(trimmed, "proxies:") {
-				inProxies = true
-				continue
-			}
-			if inProxies {
-				flushCur()
-				break
-			}
-			continue
+		if node, err := parseSingleURI(line, index); err == nil {
+			add(node)
 		}
-		if !inProxies {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "- {") && strings.HasSuffix(trimmed, "}") {
-			flushCur()
-			inner := strings.TrimSuffix(strings.TrimPrefix(trimmed, "- {"), "}")
-			m := map[string]string{}
-			for _, pair := range splitTopLevelCommas(inner) {
-				kv := strings.SplitN(pair, ":", 2)
-				if len(kv) == 2 {
-					k := strings.ToLower(strings.Trim(strings.TrimSpace(kv[0]), `"'`))
-					v := strings.Trim(strings.TrimSpace(kv[1]), `"'`)
-					m[k] = v
-				}
-			}
-			if len(m) > 0 {
-				items = append(items, m)
-			}
-			continue
-		}
-		if strings.HasPrefix(trimmed, "- ") {
-			flushCur()
-			cur = map[string]string{}
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-			if kv := strings.SplitN(rest, ":", 2); len(kv) == 2 {
-				cur[strings.ToLower(strings.Trim(strings.TrimSpace(kv[0]), `"'`))] = strings.Trim(strings.TrimSpace(kv[1]), `"'`)
-			}
-			continue
-		}
-		if cur != nil {
-			if kv := strings.SplitN(trimmed, ":", 2); len(kv) == 2 {
-				k := strings.ToLower(strings.Trim(strings.TrimSpace(kv[0]), `"'`))
-				v := strings.Trim(strings.TrimSpace(kv[1]), `"'`)
-				if v != "" {
-					cur[k] = v
-				}
-			}
-		}
-	}
-	flushCur()
-
-	out := make([]ProxyNodeIR, 0, len(items))
-	for i, m := range items {
-		pType := strings.ToLower(m["type"])
-		server := m["server"]
-		port, _ := strconv.Atoi(m["port"])
-		if pType == "" || server == "" || port <= 0 {
-			continue
-		}
-		name := firstNonEmpty(m["name"], fmt.Sprintf("ext-%s-%d", pType, i+1))
-		node := ProxyNodeIR{
-			ID:             fmt.Sprintf("ext-%d", i+1),
-			Name:           name,
-			Protocol:       pType,
-			Server:         server,
-			DialerProxy:    strings.TrimSpace(m["dialer-proxy"]),
-			Port:           port,
-			UUID:           m["uuid"],
-			Password:       m["password"],
-			Username:       m["username"],
-			Method:         firstNonEmpty(m["cipher"], m["method"]),
-			Security:       firstNonEmpty(m["cipher"], "auto"),
-			Flow:           m["flow"],
-			Network:        strings.ToLower(firstNonEmpty(m["network"], "tcp")),
-			SNI:            firstNonEmpty(m["sni"], m["servername"]),
-			Fingerprint:    firstNonEmpty(m["client-fingerprint"], "chrome"),
-			RealityPubKey:  m["public-key"],
-			RealityShortID: m["short-id"],
-			Path:           m["path"],
-			Host:           m["host"],
-			ServiceName:    m["grpc-service-name"],
-			PortHopRange:   m["ports"],
-			Obfs:           m["obfs"],
-			ObfsPassword:   m["obfs-password"],
-			TLS:            strings.EqualFold(m["tls"], "true") || pType == "trojan" || pType == "hysteria2" || pType == "anytls",
-			SkipCertVerify: strings.EqualFold(m["skip-cert-verify"], "true"),
-		}
-		if pType == "ss" && strings.HasPrefix(strings.ToLower(node.Method), "2022-") {
-			node.Protocol = "ss2022"
-		}
-		out = append(out, node)
-	}
-	return out
-}
-
-func splitTopLevelCommas(s string) []string {
-	var out []string
-	var cur strings.Builder
-	depth := 0
-	var quote rune
-	for _, r := range s {
-		switch {
-		case quote != 0:
-			cur.WriteRune(r)
-			if r == quote {
-				quote = 0
-			}
-		case r == '"' || r == '\'':
-			quote = r
-			cur.WriteRune(r)
-		case r == '{' || r == '[':
-			depth++
-			cur.WriteRune(r)
-		case r == '}' || r == ']':
-			if depth > 0 {
-				depth--
-			}
-			cur.WriteRune(r)
-		case r == ',' && depth == 0:
-			out = append(out, cur.String())
-			cur.Reset()
-		default:
-			cur.WriteRune(r)
-		}
-	}
-	if cur.Len() > 0 {
-		out = append(out, cur.String())
 	}
 	return out
 }

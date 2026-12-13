@@ -72,6 +72,14 @@ func TestOfflineExternalRefresh(t *testing.T) {
 		send(http.MethodPost, syncPath, "", 502)
 		checkUnchanged()
 	}
+	// --- 第一条节点可用，第二条配置损坏时也必须保留完整旧快照 ---
+	raw = `proxies:
+  - {name: first, type: http, server: first.invalid, port: 80}
+  - {name: private-source-detail, type: http, server: next.invalid, port: 80, port: 81}`
+	if rec := send(http.MethodPost, syncPath, "", 502); strings.Contains(rec.Body.String(), "private-source-detail") {
+		t.Fatal("解析失败泄露了节点配置")
+	}
+	checkUnchanged()
 	failure = errors.New("private-fetch-detail")
 	if rec := send(http.MethodPost, syncPath, "", 502); strings.Contains(rec.Body.String(), failure.Error()) {
 		t.Fatal("泄露了上游请求详情")
