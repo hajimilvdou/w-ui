@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -15,20 +15,11 @@ import { apiFetch, formatBytes } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
-import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
-import { ChainRouteModel, PlanModel, SubTemplateModel, ToastFn } from '../types'
+import { fetchSwr, readSwrCache } from '@shared/swrCache'
+import { PlanModel, SubTemplateModel, ToastFn } from '../types'
 import { changedFields, planLimitDraft, planLimitFields } from './planLimits'
-
-interface CatalogNodeItem {
-  key: string
-  source: 'self' | 'ext'
-  group: string
-  name: string
-  protocol: string
-  server_name: string
-  multiplier: number
-  tags: string[]
-}
+import { planNodeDraft, planNodeFields, planNodeSummary, validPlanCatalog } from './planNodes'
+import type { CatalogNodeItem, NodeOverrideItem, NodeOverridesDoc, PlanCatalog } from './planNodes'
 
 interface AutoThrottleRule {
   threshold_mbps: number
@@ -44,20 +35,6 @@ interface ForwardQuotaSpec {
   speed_limit_mbps: number
   max_conns: number
   allowed_chain_ids: number[]
-}
-
-interface NodeOverrideItem {
-  alias?: string
-  multiplier?: number
-  speed_mbps?: number
-  max_conns?: number
-  quota_gb?: number
-}
-
-interface NodeOverridesDoc {
-  explicit_selection?: boolean
-  selected_keys?: string[]
-  items?: Record<string, NodeOverrideItem>
 }
 
 type SectionID = 'basic' | 'template' | 'cycle' | 'limits' | 'forward' | 'nodes'
@@ -122,7 +99,7 @@ const CLIENT_TEMPLATE_ROWS = [
 function safeParseJSON<T>(raw: string | undefined, fallback: T): T {
   if (!raw) return fallback
   try {
-    return JSON.parse(raw) as T
+    return JSON.parse(raw) ?? fallback
   } catch {
     return fallback
   }
@@ -137,36 +114,46 @@ function calcModeShort(mode?: string) {
 
 export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
-  const cachedCat = readSwrCache<{ nodes: CatalogNodeItem[]; chains: ChainRouteModel[] }>('./api/plans/catalog')
+  const cachedCat = readSwrCache<PlanCatalog>('./api/plans/catalog')
   const [plans, setPlans] = useState<PlanModel[]>(() => readSwrCache<PlanModel[]>('./api/plans') || [])
   const [templates, setTemplates] = useState<SubTemplateModel[]>(() => readSwrCache<SubTemplateModel[]>('./api/templates') || [])
-  const [catalogNodes, setCatalogNodes] = useState<CatalogNodeItem[]>(() => cachedCat?.nodes || [])
-  const [chains, setChains] = useState<ChainRouteModel[]>(() => cachedCat?.chains || [])
-  const [loaded, setLoaded] = useState<boolean>(() => hasSwrCache('./api/plans'))
+  const [catalog, setCatalog] = useState<PlanCatalog>(() => validPlanCatalog(cachedCat) ? cachedCat : { nodes: [], chains: [] })
+  const { nodes: catalogNodes, chains } = catalog
+  const catalogKeys = useMemo(() => new Set(catalogNodes.map((node) => node.key)), [catalogNodes])
+  const [phase, setPhase] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [editing, setEditing] = useState<PlanModel | null>(null)
   const [creating, setCreating] = useState(false)
+  const activeLoad = useRef<AbortController | null>(null)
 
+  // --- 缓存仅供展示，套餐、模板、目录全部刷新成功后再允许编辑 ---
   const load = async () => {
+    activeLoad.current?.abort()
+    const controller = new AbortController()
+    activeLoad.current = controller
+    const { signal } = controller
+    setPhase('loading')
     try {
       const [ps, ts, cat] = await Promise.all([
-        fetchSwr<PlanModel[]>('./api/plans'),
-        fetchSwr<SubTemplateModel[]>('./api/templates'),
-        fetchSwr<{ nodes: CatalogNodeItem[]; chains: ChainRouteModel[] }>('./api/plans/catalog'),
+        fetchSwr<PlanModel[]>('./api/plans', { signal }),
+        fetchSwr<SubTemplateModel[]>('./api/templates', { signal }),
+        fetchSwr<PlanCatalog>('./api/plans/catalog', { signal }),
       ])
-      setPlans(ps || [])
-      setTemplates(ts || [])
-      setCatalogNodes(cat?.nodes || [])
-      setChains(cat?.chains || [])
+      if (signal.aborted) return
+      if (!Array.isArray(ps) || !Array.isArray(ts) || !validPlanCatalog(cat)) throw new Error('套餐数据不完整')
+      setPlans(ps)
+      setTemplates(ts)
+      setCatalog(cat)
+      setPhase('ready')
     } catch (err: any) {
-      if (err?.name === 'AbortError') return
+      if (signal.aborted) return
+      setPhase('failed')
       notify(err.message, 'err')
-    } finally {
-      setLoaded(true)
     }
   }
 
   useEffect(() => {
-    load()
+    void load()
+    return () => activeLoad.current?.abort()
   }, [])
 
   const deletePlan = async (p: PlanModel) => {
@@ -192,20 +179,27 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         <button
           type="button"
           data-plan-create="true"
+          disabled={phase !== 'ready'}
           onClick={() => setCreating(true)}
-          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-wait"
         >
           <Plus className="w-3.5 h-3.5" />
           新建套餐模板
         </button>
       </div>
 
-      {!loaded && plans.length === 0 ? (
+      {phase === 'failed' && (
+        <div role="alert" className="m-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span>套餐或节点目录未能完整加载。请重新加载后再编辑。</span>
+          <button type="button" className="m-cocoa px-3 py-1.5 rounded-full" onClick={load}>重新加载</button>
+        </div>
+      )}
+      {phase === 'loading' && plans.length === 0 ? (
         <CardGridSkeleton count={3} cols={3} />
       ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {plans.length === 0 ? (
-          <div className="col-span-full m-card p-12 text-center text-xs m-muted">
+          phase === 'ready' && <div className="col-span-full m-card p-12 text-center text-xs m-muted">
             尚未创建任何套餐，点击「新建套餐模板」开始配置
           </div>
         ) : (
@@ -221,8 +215,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               allowed_chain_ids: [],
             })
             const rules = safeParseJSON<AutoThrottleRule[]>(p.AutoThrottleRulesJSON, [])
-            const explicitNodes = ov.explicit_selection || (ov.selected_keys && ov.selected_keys.length > 0)
-            const selectedCount = explicitNodes ? (ov.selected_keys || []).length : catalogNodes.length
+            const { explicitNodes, selectedCount } = planNodeSummary(ov, tags, catalogNodes, catalogKeys)
 
             return (
               <div key={p.ID} className="m-card p-5 space-y-3 flex flex-col justify-between">
@@ -239,8 +232,9 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       <button
                         type="button"
                         data-plan-edit={p.ID}
+                        disabled={phase !== 'ready'}
                         onClick={() => setEditing(p)}
-                        className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer"
+                        className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer disabled:opacity-50"
                         title="编辑套餐模板"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
@@ -248,6 +242,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       <button
                         type="button"
                         onClick={() => deletePlan(p)}
+                        disabled={phase !== 'ready'}
                         className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer"
                         title="删除套餐"
                       >
@@ -397,12 +392,6 @@ function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem
   })
   const ov = safeParseJSON<NodeOverridesDoc>(plan?.NodeOverridesJSON, {})
   const tags = safeParseJSON<string[]>(plan?.NodeTagsJSON, [])
-  const validKeySet = new Set(catalogNodes.map((n) => n.key))
-  const hasExplicit = Boolean(ov.explicit_selection || (ov.selected_keys && ov.selected_keys.length > 0))
-  const selectedKeys = hasExplicit
-    ? [...(ov.selected_keys || [])].filter((k) => validKeySet.has(k))
-    : catalogNodes.map((n) => n.key)
-
   return {
     name: plan?.Name || '',
     desc: plan?.Description || '',
@@ -428,9 +417,7 @@ function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem
       allowed_chain_ids: Array.isArray(forwardQuota.allowed_chain_ids) ? forwardQuota.allowed_chain_ids : [],
     },
     usePlanNodeNames: Boolean(plan?.UsePlanNodeNames),
-    explicitNodeSelection: hasExplicit,
-    selectedKeys,
-    nodeItems: ov.items ? { ...ov.items } : {},
+    ...planNodeDraft(ov, tags, catalogNodes),
     tagsStr: tags.join(', '),
   }
 }
@@ -439,13 +426,13 @@ const PlanEditorModal: React.FC<{
   plan: PlanModel | null
   templates: SubTemplateModel[]
   catalogNodes: CatalogNodeItem[]
-  chains: ChainRouteModel[]
+  chains: PlanCatalog['chains']
   notify: ToastFn
   onClose: () => void
   onSaved: () => void
 }> = ({ plan, templates, catalogNodes, chains, notify, onClose, onSaved }) => {
   const confirm = useConfirm()
-  const initialDraft = useMemo(() => buildInitialDraft(plan, catalogNodes), [plan, catalogNodes])
+  const [initialDraft] = useState(() => buildInitialDraft(plan, catalogNodes))
   const [draft, setDraft] = useState<PlanDraft>(initialDraft)
   const [section, setSection] = useState<SectionID>('basic')
   const [saving, setSaving] = useState(false)
@@ -518,6 +505,10 @@ const PlanEditorModal: React.FC<{
   }
 
   const assignedTplCount = Object.values(draft.clientTemplates).filter((v) => Number(v) > 0).length
+  const selection = useMemo(() => new Set(draft.selectedKeys), [draft.selectedKeys])
+  const availableCount = useMemo(() => catalogNodes.filter((n) => selection.has(n.key)).length, [catalogNodes, selection])
+  const missingCount = selection.size - availableCount
+  const allSelected = availableCount === catalogNodes.length
   const expireLabel =
     draft.expireAction === 'throttle' ? '到期限速' : draft.expireAction === 'auto_renew' ? '到期自动续期' : '到期停用'
   const resetLabel = !draft.monthlyResetEnabled
@@ -558,7 +549,7 @@ const PlanEditorModal: React.FC<{
     {
       id: 'nodes',
       label: '节点',
-      sub: `${draft.selectedKeys.length} / ${catalogNodes.length} 个节点`,
+      sub: `${availableCount} / ${catalogNodes.length} 个节点`,
     },
   ]
 
@@ -591,13 +582,13 @@ const PlanEditorModal: React.FC<{
   }, [orderedCatalog, nodeSearch, nodeGroupFilter])
 
   const toggleNodeKey = (key: string) => {
-    const exists = draft.selectedKeys.includes(key)
+    const exists = selection.has(key)
     const next = exists ? draft.selectedKeys.filter((k) => k !== key) : [...draft.selectedKeys, key]
     patch({ explicitNodeSelection: true, selectedKeys: next })
   }
 
   const moveSelectedKey = (key: string, dir: -1 | 1) => {
-    const visibleSelected = filteredCatalog.map((n) => n.key).filter((k) => draft.selectedKeys.includes(k))
+    const visibleSelected = filteredCatalog.map((n) => n.key).filter((k) => selection.has(k))
     const visIdx = visibleSelected.indexOf(key)
     if (visIdx < 0) return
     const visTarget = visIdx + dir
@@ -624,20 +615,12 @@ const PlanEditorModal: React.FC<{
     })
   }
 
-  // --- 新建和编辑共用序列化，比较前后快照时使用同一份节点目录 ---
+  // --- 只对比草稿与打开时的快照，目录变化不能改写套餐权限 ---
   const planFields = (draft: PlanDraft) => {
     const tags = draft.tagsStr
       .split(/[,，]/)
       .map((s) => s.trim())
       .filter(Boolean)
-    const validKeySet = new Set(catalogNodes.map((n) => n.key))
-    const prunedSelected = draft.selectedKeys.filter((k) => validKeySet.has(k))
-    const isExplicit = draft.explicitNodeSelection || prunedSelected.length !== catalogNodes.length
-    const nodeOverridesPayload: NodeOverridesDoc = {
-      explicit_selection: isExplicit,
-      selected_keys: isExplicit ? prunedSelected : [],
-      items: draft.nodeItems,
-    }
     const cleanClientTpls: Record<string, number> = {}
     Object.entries(draft.clientTemplates).forEach(([k, v]) => {
       if (Number(v) > 0) cleanClientTpls[k] = Number(v)
@@ -661,7 +644,7 @@ const PlanEditorModal: React.FC<{
       DefaultTemplateID: Number(draft.defaultTplID) || 0,
       ClientTemplatesJSON: JSON.stringify(cleanClientTpls),
       NodeTagsJSON: JSON.stringify(tags),
-      NodeOverridesJSON: JSON.stringify(nodeOverridesPayload),
+      NodeOverridesJSON: JSON.stringify(planNodeFields(draft)),
     }
   }
 
@@ -1383,23 +1366,33 @@ const PlanEditorModal: React.FC<{
                       <span className="font-medium">套餐内节点名称</span>
                     </label>
                     <span className="font-mono m-muted">
-                      {draft.selectedKeys.length}/{catalogNodes.length}
+                      {availableCount}/{catalogNodes.length}
                     </span>
                     <button
                       type="button"
                       onClick={() => {
-                        if (draft.selectedKeys.length === catalogNodes.length) {
+                        if (allSelected) {
                           patch({ explicitNodeSelection: true, selectedKeys: [] })
                         } else {
-                          patch({ explicitNodeSelection: true, selectedKeys: catalogNodes.map((n) => n.key) })
+                          patch({ explicitNodeSelection: true, selectedKeys: [...new Set([...selection, ...catalogNodes.map((n) => n.key)])] })
                         }
                       }}
                       className="px-2.5 py-1 rounded-lg m-subtle border m-border font-medium cursor-pointer hover:opacity-85"
                     >
-                      {draft.selectedKeys.length === catalogNodes.length ? '全不选' : '全选'}
+                      {allSelected ? '全不选' : '全选'}
                     </button>
                   </div>
                 </div>
+
+                {missingCount > 0 && (
+                  <div className="m-subtle p-3 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2">
+                    <span>另有 {missingCount} 个已选节点暂不在目录中，保存时会保留。全不选会一并移除。</span>
+                    <button type="button" className="underline" onClick={() => {
+                      const current = new Set(catalogNodes.map((n) => n.key))
+                      patch({ selectedKeys: draft.selectedKeys.filter((key) => current.has(key)) })
+                    }}>移除不可用节点</button>
+                  </div>
+                )}
 
                 {/* Search + Selected Count + Sort Mode */}
                 <div className="flex flex-wrap items-center gap-2">
@@ -1413,7 +1406,7 @@ const PlanEditorModal: React.FC<{
                     />
                   </div>
                   <span className="px-3 py-1.5 rounded-xl m-subtle border m-border font-medium">
-                    已选 {draft.selectedKeys.length}
+                    已选 {availableCount}
                   </span>
                   <button
                     type="button"
@@ -1469,7 +1462,7 @@ const PlanEditorModal: React.FC<{
                         </tr>
                       ) : (
                         filteredCatalog.map((item) => {
-                          const selected = draft.selectedKeys.includes(item.key)
+                          const selected = selection.has(item.key)
                           const ov = draft.nodeItems[item.key] || {}
                           const effMult = ov.multiplier !== undefined ? ov.multiplier : item.multiplier
                           return (
