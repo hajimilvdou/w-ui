@@ -25,6 +25,7 @@ import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { NodeSummary, ToastFn } from '../types'
+import { useListOrder } from '../useListOrder'
 import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
 import { ServerFormModal } from './servers/ServerFormModal'
 
@@ -181,24 +182,9 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     setTuneNode(n)
   }
 
-  const moveNode = async (idx: number, delta: -1 | 1) => {
-    const swap = idx + delta
-    if (swap < 0 || swap >= nodes.length) return
-    const next = [...nodes]
-    const [item] = next.splice(idx, 1)
-    next.splice(swap, 0, item)
-    setNodes(next)
-    try {
-      await apiFetch('./api/nodes/reorder', {
-        method: 'POST',
-        body: JSON.stringify({ ids: next.map((n) => n.id) }),
-      })
-      notify('探针节点展示顺序已更新')
-    } catch (err: any) {
-      notify(err.message, 'err')
-      load()
-    }
-  }
+  const { move: moveNode, saving: savingOrder } = useListOrder(
+    './api/nodes', nodes, setNodes, (node) => node.id, load, notify, '探针节点展示顺序已更新',
+  )
 
   const togglePublicVisible = async (n: NodeSummary) => {
     try {
@@ -303,7 +289,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   <button
                     type="button"
                     onClick={() => moveNode(idx, -1)}
-                    disabled={idx === 0}
+                    disabled={savingOrder || idx === 0}
                     className="p-1 rounded m-subtle disabled:opacity-30 cursor-pointer"
                     title="探针排序前移"
                   >
@@ -312,7 +298,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   <button
                     type="button"
                     onClick={() => moveNode(idx, 1)}
-                    disabled={idx === nodes.length - 1}
+                    disabled={savingOrder || idx === nodes.length - 1}
                     className="p-1 rounded m-subtle disabled:opacity-30 cursor-pointer"
                     title="探针排序后移"
                   >
@@ -448,7 +434,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       <button
                         type="button"
                         onClick={() => moveNode(idx, -1)}
-                        disabled={idx === 0}
+                        disabled={savingOrder || idx === 0}
                         className="p-1 rounded m-subtle disabled:opacity-30 cursor-pointer"
                       >
                         <ArrowUp className="w-3 h-3" />
@@ -456,7 +442,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       <button
                         type="button"
                         onClick={() => moveNode(idx, 1)}
-                        disabled={idx === nodes.length - 1}
+                        disabled={savingOrder || idx === nodes.length - 1}
                         className="p-1 rounded m-subtle disabled:opacity-30 cursor-pointer"
                       >
                         <ArrowDown className="w-3 h-3" />

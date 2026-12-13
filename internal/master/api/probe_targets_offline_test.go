@@ -15,7 +15,7 @@ import (
 )
 
 // --- 只调用内存中的管理路由，不创建监听器或连接节点 ---
-func offlineTargetRouter(t *testing.T) (*store.Store, func(method, path, body string) int) {
+func offlineNodeRouter(t *testing.T, base string) (*store.Store, func(method, path, body string) int) {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -26,7 +26,7 @@ func offlineTargetRouter(t *testing.T) (*store.Store, func(method, path, body st
 	registerAdminNodeRoutes(router, AdminDeps{Store: st, Hub: hub.NewHub(st)})
 	send := func(method, path, body string) int {
 		rec := httptest.NewRecorder()
-		url := strings.TrimSuffix("/api/probe-targets/"+path, "/")
+		url := strings.TrimSuffix("/api/"+base+"/"+path, "/")
 		router.ServeHTTP(rec, httptest.NewRequest(method, url, strings.NewReader(body)))
 		return rec.Code
 	}
@@ -34,7 +34,7 @@ func offlineTargetRouter(t *testing.T) (*store.Store, func(method, path, body st
 }
 
 func TestOfflineTargetEditsRollback(t *testing.T) {
-	st, send := offlineTargetRouter(t)
+	st, send := offlineNodeRouter(t, "probe-targets")
 	var targets []store.ProbeTarget
 	if err := st.DB().Order("sort_order").Find(&targets).Error; err != nil || len(targets) < 2 {
 		t.Fatalf("读取测点失败: %v", err)
@@ -103,7 +103,7 @@ func TestOfflineTargetEditsRollback(t *testing.T) {
 }
 
 func TestOfflineTargetCreateEditAndImport(t *testing.T) {
-	st, send := offlineTargetRouter(t)
+	st, send := offlineNodeRouter(t, "probe-targets")
 	const body = `{"Name":"offline","HostPort":"example.invalid:443"}`
 	if code := send(http.MethodPost, "", body); code != http.StatusCreated {
 		t.Fatalf("新增测点返回 %d", code)

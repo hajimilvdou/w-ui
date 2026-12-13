@@ -33,6 +33,7 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, prefetchSwr, readSwrCache, writeSwrCache } from '@shared/swrCache'
 import { SkinID } from '@shared/themes'
 import { ProbeSkinModel, ProbeTargetModel, ToastFn } from '../types'
+import { useListOrder } from '../useListOrder'
 import { ProbeIntegrationsCard } from './ProbeIntegrationsCard'
 import { ProbeTrafficValuePanel } from './ProbeTrafficValuePanel'
 import { AlertSettingsPanel } from './AlertSettingsPanel'
@@ -381,23 +382,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   }
 
-  const moveTarget = async (idx: number, delta: -1 | 1) => {
-    const swap = idx + delta
-    if (swap < 0 || swap >= targets.length) return
-    const next = [...targets]
-    const [item] = next.splice(idx, 1)
-    next.splice(swap, 0, item)
-    setTargets(next)
-    try {
-      await apiFetch('./api/probe-targets/reorder', {
-        method: 'POST',
-        body: JSON.stringify({ ids: next.map((t) => t.ID) }),
-      })
-    } catch (err: any) {
-      notify(err.message, 'err')
-      loadTargets()
-    }
-  }
+  const { move: moveTarget, saving: savingOrder } = useListOrder(
+    './api/probe-targets', targets, setTargets, (target) => target.ID, loadTargets, notify,
+  )
 
   const importPresetTargets = async (preset: 'cf_zstatic_cn' | 'cn_tcping' | 'cn_icmp' | 'global_tcping' | 'global_icmp') => {
     try {
@@ -1039,7 +1026,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <button
                       type="button"
                       onClick={() => moveTarget(idx, -1)}
-                      disabled={idx === 0}
+                      disabled={savingOrder || idx === 0}
                       className="p-1 rounded hover:opacity-80 disabled:opacity-30 cursor-pointer"
                       title="上移"
                     >
@@ -1048,7 +1035,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <button
                       type="button"
                       onClick={() => moveTarget(idx, 1)}
-                      disabled={idx === targets.length - 1}
+                      disabled={savingOrder || idx === targets.length - 1}
                       className="p-1 rounded hover:opacity-80 disabled:opacity-30 cursor-pointer"
                       title="下移"
                     >

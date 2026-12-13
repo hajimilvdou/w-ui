@@ -152,25 +152,12 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Post("/api/nodes/reorder", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			IDs []uint `json:"ids"`
-		}
-		if err := readJSON(r, &req); err != nil || len(req.IDs) == 0 {
-			writeErr(w, http.StatusBadRequest, "ids required")
-			return
-		}
-		_ = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
-			for idx, nid := range req.IDs {
-				if err := tx.Model(&store.Node{}).Where("id = ?", nid).Update("sort_order", idx+1).Error; err != nil {
-					return err
-				}
-			}
-			return nil
+		changed := saveListOrder(w, r, &store.Node{}, func(change func(*gorm.DB) error) error {
+			return st.DB().WithContext(r.Context()).Transaction(change)
 		})
-		if h != nil {
+		if changed && h != nil {
 			go h.BroadcastProbeRefresh(context.Background())
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
 	pr.Post("/api/nodes", func(w http.ResponseWriter, r *http.Request) {
@@ -888,36 +875,9 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, pt)
 	})
 	pr.Post("/api/probe-targets/reorder", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			IDs []uint `json:"ids"`
-		}
-		if err := readJSON(r, &req); err != nil || len(req.IDs) == 0 {
-			writeErr(w, http.StatusBadRequest, "ids required")
-			return
-		}
-		seen := make(map[uint]bool, len(req.IDs))
-		for _, id := range req.IDs {
-			if id == 0 || seen[id] {
-				writeErr(w, http.StatusBadRequest, "invalid or duplicate target id")
-				return
-			}
-			seen[id] = true
-		}
-		if !updateTargets(w, r, func(tx *gorm.DB) error {
-			for idx, tid := range req.IDs {
-				result := tx.Model(&store.ProbeTarget{}).Where("id = ?", tid).Update("sort_order", idx+1)
-				if result.Error != nil {
-					return result.Error
-				}
-				if result.RowsAffected == 0 {
-					return gorm.ErrRecordNotFound
-				}
-			}
-			return nil
-		}) {
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		saveListOrder(w, r, &store.ProbeTarget{}, func(change func(*gorm.DB) error) error {
+			return h.UpdateProbeTargets(r.Context(), change)
+		})
 	})
 	pr.Post("/api/probe-targets/presets", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
