@@ -75,6 +75,14 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 	if p.TrafficLimitBytes < 0 || p.SpeedLimitKbps < 0 || p.MaxConnections < 0 || p.MaxOnlineIPs < 0 {
 		return p, nil, errors.New("套餐额度、速率和连接限制不能为负数")
 	}
+	// --- 未提交的权限字段保持原样，显式清空必须传合法的空对象或空数组 ---
+	if (slices.Contains(fields, "NodeOverridesJSON") && p.NodeOverridesJSON == "") ||
+		(slices.Contains(fields, "NodeTagsJSON") && p.NodeTagsJSON == "") {
+		return p, nil, errors.New("套餐节点权限不能为空字符串")
+	}
+	if _, err := p.NodePolicy(); err != nil {
+		return p, nil, err
+	}
 	if _, err := store.ExpiryAfterDays(time.Now(), p.DefaultExpireDays); err != nil {
 		return p, nil, err
 	}

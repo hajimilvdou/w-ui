@@ -168,20 +168,27 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	// immediately and later TrafficAck unblocks without requiring a full ConfigSync or Xray reload.
 	userPolicies := make([]protocol.UserPolicy, 0, len(users)+1)
 	userProxyEnabled := make([]bool, len(users))
-	planACLs := make(map[uint]*compiledPlanACL, 8)
+	planACLs := make(map[uint]*store.PlanNodePolicy, 8)
 	blocked := make([]string, 0)
 	for i := range users {
 		u := &users[i]
 		proxyEnabled := u.ProxyEnabledAt(now)
-		isBlocked := u.IsBlockedAt(now)
-		userProxyEnabled[i] = proxyEnabled
-		if isBlocked {
-			blocked = append(blocked, u.UUID)
-		}
 		if proxyEnabled {
-			if _, ok := planACLs[u.PlanID]; !ok {
-				planACLs[u.PlanID] = compilePlanACL(u.Plan)
+			// --- 每个套餐只编译一次，损坏的权限仅封停该套餐，不影响其他用户 ---
+			acl, cached := planACLs[u.PlanID]
+			if !cached {
+				var err error
+				acl, err = u.NodePolicy()
+				if err != nil {
+					acl = nil
+				}
+				planACLs[u.PlanID] = acl
 			}
+			proxyEnabled = acl != nil
+		}
+		userProxyEnabled[i] = proxyEnabled
+		if !proxyEnabled || u.IsBlockedAt(now) {
+			blocked = append(blocked, u.UUID)
 		}
 		userPolicies = append(userPolicies, protocol.UserPolicy{
 			UserID:              u.ID,
@@ -218,7 +225,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		}
 		inb := inbounds[i]
 		inbByID[inb.ID] = inb
-		inbTagsLower := parseLowerTags(inb.TagsJSON)
+		inbTagsLower := store.LowerNodeTags(inb.TagsJSON)
 
 		// Non-nil empty slice guarantees JSON `"user_ids":[]` so Agent enforces zero authorized users when empty.
 		clear(allowedPlans)
@@ -231,7 +238,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			allowed, cached := allowedPlans[planID]
 			if !cached {
 				acl := planACLs[planID]
-				allowed = acl != nil && acl.allows(inb.ID, inbTagsLower, nodeNameLower)
+				allowed = acl.AllowsInbound(inb.ID, inbTagsLower, nodeNameLower)
 				allowedPlans[planID] = allowed
 			}
 			if allowed {
@@ -625,95 +632,12 @@ func ResolveNodeProbeTargets(node store.Node, globalEnabled []store.ProbeTarget)
 	return probeSpecs
 }
 
-type planOverridesACL struct {
-	ExplicitSelection *bool    `json:"explicit_selection"`
-	SelectedKeys      []string `json:"selected_keys"`
-}
-
-type compiledPlanACL struct {
-	explicit    bool
-	selectedIDs map[uint]struct{}
-	allowAllTag bool
-	allowedTags map[string]struct{}
-}
-
-func compilePlanACL(plan store.Plan) *compiledPlanACL {
-	var ov planOverridesACL
-	if strings.TrimSpace(plan.NodeOverridesJSON) != "" {
-		_ = json.Unmarshal([]byte(plan.NodeOverridesJSON), &ov)
-	}
-	explicit := false
-	if ov.ExplicitSelection != nil {
-		explicit = *ov.ExplicitSelection
-	} else if len(ov.SelectedKeys) > 0 {
-		explicit = true
-	}
-	if explicit {
-		ids := make(map[uint]struct{}, len(ov.SelectedKeys))
-		for _, k := range ov.SelectedKeys {
-			k = strings.TrimSpace(k)
-			if strings.HasPrefix(k, "inb:") {
-				var id uint
-				if _, err := fmt.Sscanf(k[4:], "%d", &id); err == nil && id > 0 {
-					ids[id] = struct{}{}
-				}
-			}
-		}
-		return &compiledPlanACL{explicit: true, selectedIDs: ids}
-	}
-	var allowed []string
-	if strings.TrimSpace(plan.NodeTagsJSON) != "" && plan.NodeTagsJSON != "[]" {
-		_ = json.Unmarshal([]byte(plan.NodeTagsJSON), &allowed)
-	}
-	if len(allowed) == 0 {
-		return &compiledPlanACL{allowAllTag: true}
-	}
-	set := make(map[string]struct{}, len(allowed))
-	for _, t := range allowed {
-		set[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
-	}
-	return &compiledPlanACL{allowedTags: set}
-}
-
-func (a *compiledPlanACL) allows(inboundID uint, inboundTagsLower []string, nodeNameLower string) bool {
-	if a.explicit {
-		_, ok := a.selectedIDs[inboundID]
-		return ok
-	}
-	if a.allowAllTag {
-		return true
-	}
-	if _, ok := a.allowedTags[nodeNameLower]; ok {
-		return true
-	}
-	for _, t := range inboundTagsLower {
-		if _, ok := a.allowedTags[t]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func parseLowerTags(tagsJSON string) []string {
-	if strings.TrimSpace(tagsJSON) == "" || tagsJSON == "[]" {
-		return nil
-	}
-	var raw []string
-	if err := json.Unmarshal([]byte(tagsJSON), &raw); err != nil || len(raw) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(raw))
-	for _, t := range raw {
-		out = append(out, strings.ToLower(strings.TrimSpace(t)))
-	}
-	return out
-}
-
 // PlanAllowsInbound is the single authoritative check for whether a Plan grants access
 // to a specific self-hosted Inbound, honoring explicit_selection/selected_keys first and
 // falling back to legacy NodeTagsJSON when explicit selection is not active.
 func PlanAllowsInbound(plan store.Plan, inb store.Inbound, nodeName string) bool {
-	return compilePlanACL(plan).allows(inb.ID, parseLowerTags(inb.TagsJSON), strings.ToLower(nodeName))
+	acl, err := plan.NodePolicy()
+	return err == nil && acl.AllowsInbound(inb.ID, store.LowerNodeTags(inb.TagsJSON), strings.ToLower(nodeName))
 }
 
 func deriveSS2022UserKey(userUUID string) string {

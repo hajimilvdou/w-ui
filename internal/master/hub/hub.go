@@ -1095,7 +1095,8 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, nodeID, userID uint, ke
 	}
 
 	now := time.Now().UTC()
-	blocked := user.IsBlockedAt(now)
+	acl, policyErr := user.NodePolicy()
+	blocked := policyErr != nil || user.IsBlockedAt(now)
 	policy := protocol.UserPolicy{
 		UserID:          user.ID,
 		Username:        user.Username,
@@ -1119,7 +1120,7 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, nodeID, userID uint, ke
 		return err
 	}
 	if blocked {
-		if !user.ProxyEnabledAt(now) {
+		if policyErr != nil || !user.ProxyEnabledAt(now) {
 			err := add(protocol.UserDeltaBlock, nil)
 			return frames, err
 		}
@@ -1164,11 +1165,10 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, nodeID, userID uint, ke
 		Order("id asc").Find(&inbounds).Error; err != nil {
 		return nil, err
 	}
-	acl := compilePlanACL(user.Plan)
 	nodeName := strings.ToLower(node.Name)
 	var allow, deny []string
 	for _, inb := range inbounds {
-		if acl.allows(inb.ID, parseLowerTags(inb.TagsJSON), nodeName) {
+		if acl.AllowsInbound(inb.ID, store.LowerNodeTags(inb.TagsJSON), nodeName) {
 			allow = append(allow, inb.Tag)
 		} else {
 			deny = append(deny, inb.Tag)

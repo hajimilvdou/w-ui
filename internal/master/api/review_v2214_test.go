@@ -545,6 +545,13 @@ func TestB10AdminResetTrafficAndProtectedQuotaResetUTCAt(t *testing.T) {
 	}
 }
 
+// --- 旧版套餐序列化样例，验证新解析器仍支持原有字段 ---
+type planNodeOverridesDoc struct {
+	ExplicitSelection *bool                             `json:"explicit_selection"`
+	SelectedKeys      []string                          `json:"selected_keys"`
+	Items             map[string]store.PlanNodeOverride `json:"items"`
+}
+
 func TestBO2BuildUserNodesIRPreFilterEquivalenceAndSavings(t *testing.T) {
 	ctx := context.Background()
 	st, _, _, _, _, _, _, _ := setupFreshV2213API(t)
@@ -599,7 +606,7 @@ func TestBO2BuildUserNodesIRPreFilterEquivalenceAndSavings(t *testing.T) {
 			fmt.Sprintf("inb:%d", inbHK.ID),
 			fmt.Sprintf("inb:%d", inbJP.ID),
 		},
-		Items: map[string]planNodeOverrideItem{
+		Items: map[string]store.PlanNodeOverride{
 			fmt.Sprintf("inb:%d", inbHK.ID): {Alias: "Custom-HK", Multiplier: &mult},
 		},
 	})

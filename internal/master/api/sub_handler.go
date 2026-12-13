@@ -126,20 +126,6 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-type planNodeOverrideItem struct {
-	Alias      string   `json:"alias"`
-	Multiplier *float64 `json:"multiplier"`
-	SpeedMbps  int      `json:"speed_mbps"`
-	MaxConns   int      `json:"max_conns"`
-	QuotaGB    float64  `json:"quota_gb"`
-}
-
-type planNodeOverridesDoc struct {
-	ExplicitSelection *bool                           `json:"explicit_selection"`
-	SelectedKeys      []string                        `json:"selected_keys"`
-	Items             map[string]planNodeOverrideItem `json:"items"`
-}
-
 // BuildUserNodesIR compiles all authorized self-hosted Xray inbounds, synthesized ChainRoutes
 // (both server-side Xray single-node chains and client-side dialer-proxy/detour chains),
 // and mixed external nodes for a user, honoring per-plan explicit node selection, ordering, aliases, and multipliers.
@@ -201,32 +187,17 @@ func selectedRows(db *gorm.DB, ids []uint) *gorm.DB {
 }
 
 func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error) {
-	var overrides planNodeOverridesDoc
-	if strings.TrimSpace(user.Plan.NodeOverridesJSON) != "" {
-		_ = json.Unmarshal([]byte(user.Plan.NodeOverridesJSON), &overrides)
+	overrides, err := user.NodePolicy()
+	if err != nil {
+		return nil, err
 	}
-	explicit := len(overrides.SelectedKeys) > 0
-	if overrides.ExplicitSelection != nil {
-		explicit = *overrides.ExplicitSelection
-	}
+	explicit := overrides.Explicit
+	selectedSources := overrides.SourceIDs
 	var inboundIDs []uint
-	selectedSources := make(map[uint]bool)
-	selectedSet := make(map[string]bool, len(overrides.SelectedKeys))
 	if explicit {
-		for _, key := range overrides.SelectedKeys {
-			if selectedSet[key] {
-				continue
-			}
-			selectedSet[key] = true
-			var id uint
-			var ref string
-			if strings.HasPrefix(key, "inb:") {
-				if _, err := fmt.Sscanf(key, "inb:%d", &id); err == nil {
-					inboundIDs = append(inboundIDs, id)
-				}
-			} else if _, err := fmt.Sscanf(key, "ext:%d:%s", &id, &ref); err == nil {
-				selectedSources[id] = true
-			}
+		inboundIDs = make([]uint, 0, len(overrides.InboundIDs))
+		for id := range overrides.InboundIDs {
+			inboundIDs = append(inboundIDs, id)
 		}
 	}
 
@@ -268,12 +239,6 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 		}
 	}
 
-	var planTags []string
-	if strings.TrimSpace(user.Plan.NodeTagsJSON) != "" && user.Plan.NodeTagsJSON != "[]" {
-		_ = json.Unmarshal([]byte(user.Plan.NodeTagsJSON), &planTags)
-	}
-	planTagSet := buildLowerTagSet(planTags)
-
 	applyOverride := func(key string, ir sub.ProxyNodeIR) sub.ProxyNodeIR {
 		if item, ok := overrides.Items[key]; ok {
 			if user.Plan.UsePlanNodeNames && strings.TrimSpace(item.Alias) != "" {
@@ -291,23 +256,15 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 	inboundKey := func(id uint) string { return fmt.Sprintf("inb:%d", id) }
 	defaultOrderKeys := make([]string, 0, len(inbounds))
 
-	matchesTaggedItem := func(tagsJSON, name string) bool {
-		var tags []string
-		if len(planTagSet) > 0 && strings.TrimSpace(tagsJSON) != "" && tagsJSON != "[]" {
-			_ = json.Unmarshal([]byte(tagsJSON), &tags)
-		}
-		return matchesPlanTagSet(planTagSet, tags, name)
-	}
-
 	for _, inb := range inbounds {
 		srv, ok := nodeByID[inb.NodeID]
 		if !ok {
 			continue
 		}
 		key := inboundKey(inb.ID)
-		allowed := selectedSet[key]
+		allowed := overrides.InboundIDs[inb.ID]
 		if !explicit {
-			allowed = matchesTaggedItem(inb.TagsJSON, srv.Name)
+			allowed = overrides.MatchesTags(inb.TagsJSON, srv.Name)
 		}
 		if !allowed {
 			continue
@@ -342,7 +299,7 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 				if !selectedSources[es.ID] {
 					continue
 				}
-			} else if !matchesTaggedItem(es.TagsJSON, es.Name) {
+			} else if !overrides.MatchesTags(es.TagsJSON, es.Name) {
 				continue
 			}
 
@@ -352,7 +309,7 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 			}
 			for _, item := range parsed {
 				key := externalNodeKey(es.ID, item.CatalogRef)
-				if explicit && !selectedSet[key] {
+				if explicit && !overrides.ExternalKeys[key] {
 					continue
 				}
 				item.CatalogRef = ""
@@ -699,34 +656,4 @@ func findSubscriptionTemplate(tx *gorm.DB, user *store.User, family string) (*st
 		return nil, nil
 	}
 	return &tpl, err
-}
-
-func buildLowerTagSet(tags []string) map[string]struct{} {
-	if len(tags) == 0 {
-		return nil
-	}
-	set := make(map[string]struct{}, len(tags))
-	for _, t := range tags {
-		set[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
-	}
-	return set
-}
-
-func matchesPlanTagSet(allowed map[string]struct{}, itemTags []string, fallbackName string) bool {
-	if len(allowed) == 0 {
-		return true
-	}
-	if _, ok := allowed[strings.ToLower(fallbackName)]; ok {
-		return true
-	}
-	for _, t := range itemTags {
-		if _, ok := allowed[strings.ToLower(strings.TrimSpace(t))]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func matchesPlanTags(planTags, itemTags []string, fallbackName string) bool {
-	return matchesPlanTagSet(buildLowerTagSet(planTags), itemTags, fallbackName)
 }
