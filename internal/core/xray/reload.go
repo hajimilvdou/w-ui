@@ -1,0 +1,109 @@
+package xray
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"w-ui/pkg/protocol"
+)
+
+// Reload 先验证新配置，启动失败时恢复切换前的配置和出口能力。
+func (e *Engine) Reload(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
+	var changes policyChanges
+	e.mu.Lock()
+	defer e.finishSwitch(&changes)
+	return e.reloadLocked(ctx, cfg, e.egress, &changes)
+}
+
+// ApplyEgressCapabilities 按当前生效的配置调整出口。未运行时只记录能力，不启动实例。
+func (e *Engine) ApplyEgressCapabilities(ctx context.Context, next EgressCapabilities) error {
+	if !next.HasIPv4 && !next.HasIPv6 {
+		return nil
+	}
+	e.mu.Lock()
+	if e.instance == nil {
+		e.egress = next
+		e.mu.Unlock()
+		return nil
+	}
+	var changes policyChanges
+	defer e.finishSwitch(&changes)
+	if next == e.egress {
+		return nil
+	}
+	if e.lastCfg == nil || e.aclNeedsReload {
+		return errors.New("代理配置待完整同步，暂不能切换出口")
+	}
+	if !egressRoutesChanged(e.lastCfg, e.egress, next) {
+		e.egress = next
+		return nil
+	}
+	// --- 磁盘快照可能尚未写入最近的额度和授权，必须在锁内取当前配置 ---
+	return e.reloadLocked(ctx, e.lastCfg, next, &changes)
+}
+
+func egressRoutesChanged(cfg *protocol.ConfigSyncPayload, prev, next EgressCapabilities) bool {
+	chained := make(map[string]struct{}, len(cfg.ChainOutbounds))
+	for _, ch := range cfg.ChainOutbounds {
+		chained[ch.TransitInboundTag] = struct{}{}
+	}
+	for _, spec := range cfg.Inbounds {
+		if _, ok := chained[spec.Tag]; ok {
+			continue
+		}
+		if ExitOutboundTagWithEgress(spec.ExitIPMode, prev) != ExitOutboundTagWithEgress(spec.ExitIPMode, next) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) reloadLocked(ctx context.Context, cfg *protocol.ConfigSyncPayload, next EgressCapabilities, changes *policyChanges) error {
+	if cfg == nil {
+		return errors.New("nil ConfigSyncPayload")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// --- 本地桥接地址在启动时才生成，预检时先排除这两类链路 ---
+	preCfg := *cfg
+	preCfg.ChainOutbounds = make([]protocol.ChainOutboundSpec, 0, len(cfg.ChainOutbounds))
+	for _, ch := range cfg.ChainOutbounds {
+		p := strings.ToLower(strings.TrimSpace(ch.Protocol))
+		if p != "anytls" && p != "trojan" {
+			preCfg.ChainOutbounds = append(preCfg.ChainOutbounds, ch)
+		}
+	}
+	if _, err := CompileConfigWithEgress(&preCfg, next); err != nil {
+		return fmt.Errorf("pre-validate config before reload: %w", err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return e.restartLocked(cfg, next, func(candidate *protocol.ConfigSyncPayload) error {
+		return e.startLocked(ctx, candidate, changes)
+	})
+}
+
+// --- 先恢复出口能力再回滚，失败的探测结果不能阻止下次重试 ---
+func (e *Engine) restartLocked(cfg *protocol.ConfigSyncPayload, next EgressCapabilities, start func(*protocol.ConfigSyncPayload) error) error {
+	prev, old := e.lastCfg, e.egress
+	err := e.stopLocked()
+	if err == nil {
+		e.egress = next
+		if err = start(cfg); err == nil {
+			return nil
+		}
+		e.egress = old
+	} else {
+		err = fmt.Errorf("停止旧代理实例: %w", err)
+	}
+	if prev != nil {
+		if rbErr := start(prev); rbErr != nil {
+			return errors.Join(err, fmt.Errorf("rollback previous config: %w", rbErr))
+		}
+	}
+	return err
+}

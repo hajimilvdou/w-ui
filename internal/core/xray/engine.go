@@ -78,17 +78,6 @@ func (e *Engine) SetBrutalController(ctrl *brutal.Controller) {
 	e.brutalMgr.SetController(ctrl)
 }
 
-// SetEgressCapabilities records real probed VPS IPv4/IPv6 reachability for dual_prefer_* failover.
-// Returns true if the probed capabilities changed compared to the previous value.
-func (e *Engine) SetEgressCapabilities(hasIPv4, hasIPv6 bool) bool {
-	e.mu.Lock()
-	next := EgressCapabilities{HasIPv4: hasIPv4, HasIPv6: hasIPv6}
-	changed := e.egress != next
-	e.egress = next
-	e.mu.Unlock()
-	return changed
-}
-
 // --- 策略立即生效，断开回调可能重入引擎，需等本次更新和可能的回滚都结束 ---
 type policyChanges []func()
 
@@ -103,61 +92,37 @@ func (e *Engine) finishPolicyChanges(p *policyChanges) {
 	}
 }
 
+// --- 显式停用或启动与回滚均失败时，清理残留策略；已累计流量仍由 tracker 保存 ---
+func (e *Engine) finishSwitch(changes *policyChanges) {
+	if e.instance == nil {
+		changes.add(e.enforcer.ApplyInboundConfig(&protocol.ConfigSyncPayload{}))
+	}
+	e.finishPolicyChanges(changes)
+}
+
 // Start compiles cfg, injects WuiDispatcher via native Xray DI, and starts embedded Xray-core & AnyTLS listeners.
 func (e *Engine) Start(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
 	var changes policyChanges
 	e.mu.Lock()
-	defer e.finishPolicyChanges(&changes)
+	defer e.finishSwitch(&changes)
 	return e.startLocked(ctx, cfg, &changes)
-}
-
-// Reload gracefully swaps the embedded Xray-core & AnyTLS instances with an updated configuration.
-// It validates the new configuration before tearing down the running instance and attempts rollback on bind error.
-func (e *Engine) Reload(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
-	var changes policyChanges
-	e.mu.Lock()
-	defer e.finishPolicyChanges(&changes)
-	if cfg == nil {
-		return fmt.Errorf("nil ConfigSyncPayload")
-	}
-
-	// Pre-validate Xray JSON/protobuf compilation before stopping the active proxy instance.
-	// Skip AnyTLS/Trojan chains during pre-validation (they are rewritten to loopback SOCKS5 during startLocked).
-	preCfg := *cfg
-	preChains := make([]protocol.ChainOutboundSpec, 0, len(cfg.ChainOutbounds))
-	for _, ch := range cfg.ChainOutbounds {
-		p := strings.ToLower(strings.TrimSpace(ch.Protocol))
-		if p != "anytls" && p != "trojan" {
-			preChains = append(preChains, ch)
-		}
-	}
-	preCfg.ChainOutbounds = preChains
-	if _, err := CompileConfigWithEgress(&preCfg, e.egress); err != nil {
-		return fmt.Errorf("pre-validate config before reload: %w", err)
-	}
-
-	prevCfg := e.lastCfg
-	e.stopLocked()
-
-	if err := e.startLocked(ctx, cfg, &changes); err != nil {
-		if prevCfg != nil {
-			if rbErr := e.startLocked(ctx, prevCfg, &changes); rbErr != nil {
-				return errors.Join(err, fmt.Errorf("rollback previous config: %w", rbErr))
-			}
-		}
-		return err
-	}
-	return nil
 }
 
 // Stop shuts down embedded AnyTLS listeners and the Xray-core instance.
 func (e *Engine) Stop() error {
+	var changes policyChanges
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.finishSwitch(&changes)
 	return e.stopLocked()
 }
 
 func (e *Engine) stopLocked() error {
+	// --- 只有正在运行的实例才有回滚资格，切到纯监控后不能恢复旧授权 ---
+	e.lastCfg = nil
+	clear(e.inbMeta)
+	clear(e.companionTags)
+	clear(e.appliedInboundUsers)
+	e.aclNeedsReload = false
 	if e.runCancel != nil {
 		e.runCancel()
 		e.runCancel = nil
@@ -321,9 +286,26 @@ func (e *Engine) AddUser(inboundTags []string, u protocol.UserPolicy) error {
 
 // ApplyUserDelta 在同一把引擎锁内核对归属和应用增量，冲突时交给主控补发完整配置。
 func (e *Engine) ApplyUserDelta(delta protocol.UserDeltaPayload) error {
+	_, err := e.ApplyUserDeltaWithSnapshot(delta, nil)
+	return err
+}
+
+// ApplyUserDeltaWithSnapshot 在同一临界区提交授权及回滚配置，防止出口切换读到旧权限。
+// update 只修改传入的配置副本，磁盘写入留到返回后执行。
+func (e *Engine) ApplyUserDeltaWithSnapshot(delta protocol.UserDeltaPayload, update func(*protocol.ConfigSyncPayload)) (*protocol.ConfigSyncPayload, error) {
 	var changes policyChanges
 	e.mu.Lock()
 	defer e.finishPolicyChanges(&changes)
+	if update != nil && (e.instance == nil || e.lastCfg == nil) {
+		return nil, errors.New("代理运行配置尚未初始化")
+	}
+	if err := e.applyUserDeltaLocked(delta, &changes); err != nil || update == nil {
+		return nil, err
+	}
+	return e.updateRollbackUsersLocked(update), nil
+}
+
+func (e *Engine) applyUserDeltaLocked(delta protocol.UserDeltaPayload, changes *policyChanges) error {
 	u := delta.User
 	// --- 按 ID 移除的旧接口可以省略 UUID，其余操作必须指向同一用户 ---
 	if u.UserID == 0 || (u.UUID == "" && delta.Action != protocol.UserDeltaRemove) {
@@ -336,7 +318,7 @@ func (e *Engine) ApplyUserDelta(delta protocol.UserDeltaPayload) error {
 	}
 	switch delta.Action {
 	case protocol.UserDeltaUpsert:
-		return e.addUserLocked(delta.InboundTags, u, &changes)
+		return e.addUserLocked(delta.InboundTags, u, changes)
 	case protocol.UserDeltaBlock:
 		if delta.QuotaOnly {
 			changes.add(e.enforcer.ApplyQuotaBlock(u.UUID))
@@ -344,7 +326,7 @@ func (e *Engine) ApplyUserDelta(delta protocol.UserDeltaPayload) error {
 		}
 		fallthrough
 	case protocol.UserDeltaRemove:
-		return e.removeUserLocked(delta.InboundTags, u.UserID, u.UUID, &changes)
+		return e.removeUserLocked(delta.InboundTags, u.UserID, u.UUID, changes)
 	default:
 		return errors.New("不支持的用户增量操作")
 	}
@@ -550,17 +532,15 @@ func (e *Engine) ApplyQuotaAck(ack *protocol.TrafficAckPayload, force bool) *pro
 	return snap
 }
 
-// RememberAppliedConfig updates the stored rollback/snapshot config when a ConfigSync skipped
-// proxy reload because only non-proxy fields (e.g. Version, ProbeTargets, BrutalConfig) changed.
-func (e *Engine) RememberAppliedConfig(cfg *protocol.ConfigSyncPayload) {
-	if cfg == nil {
-		return
-	}
+// RememberAppliedConfig 仅在实例仍正常运行时更新非代理字段，否则调用方需重新加载。
+func (e *Engine) RememberAppliedConfig(cfg *protocol.ConfigSyncPayload) bool {
 	e.mu.Lock()
-	if e.instance != nil {
-		e.lastCfg = cloneProxyConfig(cfg)
+	defer e.mu.Unlock()
+	if cfg == nil || e.instance == nil || e.aclNeedsReload {
+		return false
 	}
-	e.mu.Unlock()
+	e.lastCfg = cloneProxyConfig(cfg)
+	return true
 }
 
 // IsUserBlocked reports whether key is currently in the authoritative blocked_clients set.
@@ -690,6 +670,10 @@ func sameAppliedUUIDSet(applied map[string]struct{}, next []protocol.UserPolicy)
 func (e *Engine) UpdateRollbackUsers(update func(*protocol.ConfigSyncPayload)) *protocol.ConfigSyncPayload {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.updateRollbackUsersLocked(update)
+}
+
+func (e *Engine) updateRollbackUsersLocked(update func(*protocol.ConfigSyncPayload)) *protocol.ConfigSyncPayload {
 	if e.instance == nil || e.lastCfg == nil {
 		return nil
 	}

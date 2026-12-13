@@ -196,8 +196,9 @@ func (r *Runner) run(ctx context.Context) error {
 	// 0. Probe live VPS IPv4/IPv6 egress so dual_prefer_* modes transparently fail over
 	// when the VPS only has one reachable stack (e.g. IPv4-only VPS with dual_prefer_v6).
 	if !r.cfg.MonitorOnly {
-		if ds := checker.ProbeDualStackEgress(ctx, 2*time.Second); ds.HasIPv4 || ds.HasIPv6 {
-			r.engine.SetEgressCapabilities(ds.HasIPv4, ds.HasIPv6)
+		ds := checker.ProbeDualStackEgress(ctx, 2*time.Second)
+		if err := r.applyEgress(ctx, ds.HasIPv4, ds.HasIPv6); err != nil {
+			return err
 		}
 	}
 
@@ -482,7 +483,6 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		}
 
 		isMonOnly := r.cfg.MonitorOnly || cfg.MonitorOnly
-		r.monitorOnly.Store(isMonOnly)
 
 		var err error
 		if brutalErr := r.brutalMgr.ApplyConfig(r.daemonCtx(), cfg.BrutalConfig); brutalErr != nil {
@@ -496,9 +496,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			// Pure lightweight monitoring node: stop embedded proxy core and clear stale port-hop rules.
 			hopInbounds = nil
 			proxyErr = r.engine.Stop()
-			r.mu.Lock()
-			r.lastProxyHash = ""
-			r.mu.Unlock()
+			r.invalidateProxyConfigHash()
 		} else {
 			nextHash := computeProxyConfigHash(&cfg)
 			r.mu.RLock()
@@ -522,15 +520,20 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 				r.mu.Unlock()
 			}
 		}
+		// --- 停用后即使资源回收报错也没有活动实例，重新启用失败则保留原模式 ---
+		if isMonOnly || proxyErr == nil {
+			r.monitorOnly.Store(isMonOnly)
+		}
 		if proxyErr == nil {
 			err = errors.Join(err, r.syncPortHopping(hopInbounds))
 		} else {
 			err = errors.Join(err, proxyErr)
 		}
+		if err == nil && sameProxyCfg && !r.engine.RememberAppliedConfig(&cfg) {
+			r.invalidateProxyConfigHash()
+			err = errors.New("代理运行状态已改变，需要重新同步配置")
+		}
 		if err == nil {
-			if sameProxyCfg {
-				r.engine.RememberAppliedConfig(&cfg)
-			}
 			if saveErr := r.saveAppliedSnapshot(&cfg); saveErr != nil {
 				err = fmt.Errorf("保存完整代理快照: %w", saveErr)
 			}
@@ -547,10 +550,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			return
 		}
 		r.invalidateProxyConfigHash()
-		opErr := r.engine.ApplyUserDelta(delta)
-		if opErr == nil {
-			opErr = r.persistUserDeltaToSnapshot(delta)
-		}
+		opErr := r.applyUserDelta(delta)
 		ack := protocol.UserDeltaAckPayload{UserID: delta.User.UserID, OK: opErr == nil}
 		if opErr != nil {
 			ack.Error = opErr.Error()
@@ -722,18 +722,27 @@ func (r *Runner) saveAppliedSnapshot(cfg *protocol.ConfigSyncPayload) error {
 	return err
 }
 
-func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) error {
+func (r *Runner) applyUserDelta(delta protocol.UserDeltaPayload) error {
 	if r.monitorOnly.Load() {
-		return nil
+		return r.engine.ApplyUserDelta(delta)
 	}
-	snap := r.engine.UpdateRollbackUsers(func(next *protocol.ConfigSyncPayload) {
+	snap, err := r.engine.ApplyUserDeltaWithSnapshot(delta, func(next *protocol.ConfigSyncPayload) {
 		applyUserDeltaToConfig(next, delta)
 	})
-	if snap == nil {
-		return errors.New("代理运行配置尚未初始化")
+	if err != nil {
+		return err
 	}
 	if err := r.saveAppliedSnapshot(snap); err != nil {
 		return fmt.Errorf("保存用户授权快照: %w", err)
+	}
+	return nil
+}
+
+func (r *Runner) applyEgress(ctx context.Context, hasIPv4, hasIPv6 bool) error {
+	err := r.engine.ApplyEgressCapabilities(ctx, xray.EgressCapabilities{HasIPv4: hasIPv4, HasIPv6: hasIPv6})
+	if err != nil {
+		r.invalidateProxyConfigHash()
+		return fmt.Errorf("应用节点出口能力: %w", err)
 	}
 	return nil
 }
@@ -986,12 +995,9 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		res.Output = b
 	case "probe_dualstack":
 		ds := checker.ProbeDualStackEgress(ctx, 3*time.Second)
-		if ds.HasIPv4 || ds.HasIPv6 {
-			if r.engine.SetEgressCapabilities(ds.HasIPv4, ds.HasIPv6) && !r.monitorOnly.Load() {
-				if snap, err := r.snapStore.LoadConfig(); err == nil {
-					_ = r.engine.Reload(r.daemonCtx(), snap)
-				}
-			}
+		if err := r.applyEgress(r.daemonCtx(), ds.HasIPv4, ds.HasIPv6); err != nil {
+			res.Error = err.Error()
+			return res
 		}
 		b, _ := json.Marshal(ds)
 		res.OK = true

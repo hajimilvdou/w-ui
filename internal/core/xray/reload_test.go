@@ -1,0 +1,160 @@
+package xray
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"w-ui/internal/core"
+	"w-ui/pkg/protocol"
+)
+
+// --- 只放入旧的回滚数据，无内核实例、无网络或监听器 ---
+func TestOfflineConfigSwitchStopDiscardsRollback(t *testing.T) {
+	e := NewEngine()
+	e.lastCfg = &protocol.ConfigSyncPayload{Version: 7}
+	e.inbMeta["old"] = protocol.InboundRuntimeSpec{Tag: "old", InboundID: 1}
+	e.companionTags["old"] = []string{"extra"}
+	e.appliedInboundUsers["old"] = map[string]struct{}{"old": {}}
+	e.aclNeedsReload = true
+	e.enforcer.UpsertUser(protocol.UserPolicy{UserID: 1, UUID: "old", Enabled: true})
+	h, err := e.enforcer.AcquireSession("old", 1, "", false, func() { assertInboundCallbackUnlocked(t, e) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	h.RecordUp(11)
+	h.RecordDown(23)
+	if err := e.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	_, billed, total, _ := e.SnapshotFullBilling()
+	if len(billed) != 1 || total != 34 || billed[0].UpBytes != 11 || billed[0].DownBytes != 23 {
+		t.Fatal("清理策略时丢失了尚未结算的流量")
+	}
+	delta := protocol.UserDeltaPayload{Action: protocol.UserDeltaBlock, QuotaOnly: true, User: protocol.UserPolicy{UserID: 1, UUID: "old"}}
+	if _, err := e.ApplyUserDeltaWithSnapshot(delta, func(*protocol.ConfigSyncPayload) { t.Error("停止后不应写入快照") }); err == nil || e.IsUserBlocked("old") {
+		t.Fatal("实例已停止，增量仍改写了运行策略")
+	}
+	if e.lastCfg != nil || len(e.inbMeta) != 0 || len(e.companionTags) != 0 || len(e.appliedInboundUsers) != 0 || e.aclNeedsReload {
+		t.Fatal("切到纯监控后仍持有旧代理的回滚配置或认证名单")
+	}
+	if h.Err() == nil || e.RememberAppliedConfig(&protocol.ConfigSyncPayload{}) {
+		t.Fatal("停止后仍有旧会话或允许复用配置摘要")
+	}
+	if _, err := e.enforcer.AcquireSession("old", 1, "", false, nil); err != core.ErrUserBlocked {
+		t.Fatal("停止后仍允许旧用户接入")
+	}
+	if err := e.ApplyEgressCapabilities(t.Context(), EgressCapabilities{HasIPv4: true}); err != nil || e.instance != nil || e.egress.HasIPv6 {
+		t.Fatal("未运行时只应更新出口能力")
+	}
+	attempts := 0
+	err = e.restartLocked(&protocol.ConfigSyncPayload{Version: 8}, e.egress, func(*protocol.ConfigSyncPayload) error {
+		attempts++
+		return errors.New("模拟启动失败")
+	})
+	if err == nil || attempts != 1 {
+		t.Fatal("新配置启动失败后尝试恢复已停用的代理")
+	}
+}
+
+func TestOfflineConfigSwitchRollback(t *testing.T) {
+	bindErr, rollbackErr := errors.New("模拟启动失败"), errors.New("模拟回滚失败")
+	for _, second := range []error{nil, rollbackErr} {
+		e := NewEngine()
+		prev := &protocol.ConfigSyncPayload{Version: 1}
+		next := &protocol.ConfigSyncPayload{Version: 2}
+		e.lastCfg = prev
+		old, v4 := e.egress, EgressCapabilities{HasIPv4: true}
+		attempts := 0
+		err := e.restartLocked(next, v4, func(candidate *protocol.ConfigSyncPayload) error {
+			attempts++
+			if attempts == 1 {
+				if candidate != next || e.egress != v4 {
+					t.Fatal("未使用新配置和新出口")
+				}
+				return bindErr
+			}
+			if candidate != prev || e.egress != old {
+				t.Fatal("回滚使用了错误的配置或出口")
+			}
+			return second
+		})
+		if attempts != 2 || !errors.Is(err, bindErr) || errors.Is(err, rollbackErr) != (second != nil) || e.egress != old {
+			t.Fatalf("回滚结果不符: %v", err)
+		}
+		if err := e.restartLocked(next, v4, func(*protocol.ConfigSyncPayload) error { return nil }); err != nil || e.egress != v4 {
+			t.Fatal("重试成功后未保存新出口")
+		}
+	}
+}
+
+func TestOfflineConfigSwitchRoutes(t *testing.T) {
+	cfg := &protocol.ConfigSyncPayload{
+		Inbounds: []protocol.InboundRuntimeSpec{
+			{Tag: "direct", ExitIPMode: protocol.IPModeV4Only},
+			{Tag: "chain", ExitIPMode: protocol.IPModeDualPreferV6},
+		},
+		ChainOutbounds: []protocol.ChainOutboundSpec{{TransitInboundTag: "chain"}},
+	}
+	e := offlineQuotaEngine(cfg)
+	instance := e.instance
+	old, v4 := e.egress, EgressCapabilities{HasIPv4: true}
+	if egressRoutesChanged(cfg, old, v4) {
+		t.Fatal("固定出口和链式入站无需切换")
+	}
+	if err := e.ApplyEgressCapabilities(t.Context(), v4); err != nil || e.instance != instance || e.egress != v4 {
+		t.Fatal("没有路由变化时不应重启")
+	}
+	e.lastCfg.ChainOutbounds = nil
+	if !egressRoutesChanged(e.lastCfg, v4, old) {
+		t.Fatal("直连出口变化未识别")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := e.ApplyEgressCapabilities(ctx, old); !errors.Is(err, context.Canceled) || e.instance != instance || e.egress != v4 {
+		t.Fatal("已取消的切换影响现有实例")
+	}
+	e.aclNeedsReload = true
+	if err := e.ApplyEgressCapabilities(t.Context(), old); err == nil || e.egress != v4 || e.instance != instance {
+		t.Fatal("授权同步未完成时不应重用旧配置")
+	}
+}
+
+func TestOfflineConfigSwitchAtomicDelta(t *testing.T) {
+	u := protocol.UserPolicy{UserID: 1, UUID: "member", Enabled: true, QuotaRemainingBytes: 100}
+	spec := protocol.InboundRuntimeSpec{Tag: "a", InboundID: 1, Protocol: "http", UserIDs: []uint{1}}
+	cfg := &protocol.ConfigSyncPayload{Inbounds: []protocol.InboundRuntimeSpec{spec}, Users: []protocol.UserPolicy{u}}
+	e := offlineQuotaEngine(cfg)
+	e.inbMeta[spec.Tag] = spec
+	e.enforcer.ApplyInboundConfig(cfg)()
+	e.ApplyQuotaAck(&protocol.TrafficAckPayload{OK: true, QuotaRemaining: map[uint]int64{1: 20}}, false)
+	callback := false
+	h, err := e.enforcer.AcquireSession(u.UUID, 1, "", false, func() {
+		callback = true
+		assertInboundCallbackUnlocked(t, e)
+		if len(e.lastCfg.Inbounds[0].UserIDs) != 0 || e.lastCfg.Users[0].QuotaRemainingBytes != 20 {
+			t.Error("回调重入时仍能取得旧名单或旧余额")
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	delta := protocol.UserDeltaPayload{Action: protocol.UserDeltaRemove, InboundTags: []string{"a"}, User: u}
+	snap, err := e.ApplyUserDeltaWithSnapshot(delta, func(next *protocol.ConfigSyncPayload) {
+		if e.mu.TryLock() {
+			e.mu.Unlock()
+			t.Error("运行策略和回滚快照之间释放了引擎锁")
+		}
+		next.Inbounds[0].UserIDs = []uint{}
+	})
+	if err != nil || !callback || snap == nil || snap.Inbounds[0].UserIDs == nil || len(snap.Inbounds[0].UserIDs) != 0 {
+		t.Fatalf("增量撤权未同步: %v", err)
+	}
+	snap.Users[0].QuotaRemainingBytes = 90
+	delta.User.UUID = "conflict"
+	if _, err := e.ApplyUserDeltaWithSnapshot(delta, func(*protocol.ConfigSyncPayload) { t.Error("失败增量写入回滚配置") }); err == nil || e.lastCfg.Users[0].QuotaRemainingBytes != 20 {
+		t.Fatal("失败增量或返回副本改写生效配置")
+	}
+}
