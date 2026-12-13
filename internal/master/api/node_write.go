@@ -1,0 +1,183 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"gorm.io/gorm"
+
+	"w-ui/internal/master/hub"
+	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
+)
+
+// --- 创建和编辑接受相同的日期格式，空日期清除到期时间 ---
+func parseNodeExpiry(raw string) (*time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	for _, layout := range []string{time.RFC3339, time.DateOnly} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return &t, nil
+		}
+	}
+	return nil, errors.New("无效的到期日期格式")
+}
+
+// --- 兼容管理页的下划线和历史字段名，不接受客户端写入版本或测点序号 ---
+var nodeColumns = func() map[string]string {
+	columns := make(map[string]string)
+	for _, column := range strings.Fields(`
+		name group_name region_code sort_order public_host public_ipv4 public_ipv6 has_ipv4 has_ipv6
+		nic_interface traffic_multiplier monthly_quota_bytes traffic_calc_mode traffic_offset_rx traffic_offset_tx
+		quota_reset_day billing_currency billing_amount billing_cycle billing_expire_at billing_auto_renew
+		tags_json remark monitor_only telemetry_sec report_sec ping_mode custom_targets_json brutal_config_json public_visible
+	`) {
+		columns[strings.ReplaceAll(column, "_", "")] = column
+	}
+	return columns
+}()
+
+func parseNodePatch(fields map[string]json.RawMessage) (map[string]any, error) {
+	patch := make(map[string]any, len(fields))
+	for key, raw := range fields {
+		field := nodeColumns[strings.ToLower(strings.ReplaceAll(key, "_", ""))]
+		if field == "" {
+			continue
+		}
+		if _, duplicate := patch[field]; duplicate {
+			return nil, fmt.Errorf("重复提交字段 %s", field)
+		}
+		invalid := fmt.Errorf("服务器字段 %s 的值无效", field)
+		if string(raw) == "null" && field != "billing_expire_at" {
+			return nil, invalid
+		}
+		switch field {
+		case "billing_expire_at":
+			var s string
+			if json.Unmarshal(raw, &s) != nil {
+				return nil, invalid
+			}
+			expiry, err := parseNodeExpiry(s)
+			if err != nil {
+				return nil, err
+			}
+			patch[field] = expiry
+		case "quota_reset_day", "sort_order", "telemetry_sec", "report_sec":
+			var v int
+			if json.Unmarshal(raw, &v) != nil {
+				return nil, invalid
+			}
+			if field == "quota_reset_day" {
+				v = min(28, max(1, v))
+			} else if field != "sort_order" && v < 0 {
+				return nil, invalid
+			}
+			patch[field] = v
+		case "monthly_quota_bytes", "traffic_offset_rx", "traffic_offset_tx":
+			var v int64
+			if json.Unmarshal(raw, &v) != nil || (field == "monthly_quota_bytes" && v < 0) {
+				return nil, invalid
+			}
+			patch[field] = v
+		case "traffic_multiplier", "billing_amount":
+			var v float64
+			if json.Unmarshal(raw, &v) != nil || v < 0 {
+				return nil, invalid
+			}
+			patch[field] = v
+		case "has_ipv4", "has_ipv6", "billing_auto_renew", "monitor_only", "public_visible":
+			var v bool
+			if json.Unmarshal(raw, &v) != nil {
+				return nil, invalid
+			}
+			patch[field] = v
+		default:
+			var v string
+			if json.Unmarshal(raw, &v) != nil || (field == "name" && strings.TrimSpace(v) == "") {
+				return nil, invalid
+			}
+			patch[field] = v
+		}
+	}
+	return patch, nil
+}
+
+type nodeEditError struct{ error }
+type nodeChange struct{ sync, targets bool }
+
+func writeNodeEditError(w http.ResponseWriter, err error) {
+	var invalid nodeEditError
+	switch {
+	case errors.As(err, &invalid):
+		writeErr(w, http.StatusBadRequest, invalid.Error())
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		writeErr(w, http.StatusNotFound, "服务器不存在")
+	case errors.Is(err, gorm.ErrDuplicatedKey), strings.Contains(err.Error(), "UNIQUE constraint"):
+		writeErr(w, http.StatusBadRequest, "服务器名称已存在")
+	default:
+		writeErr(w, http.StatusInternalServerError, "保存服务器资料失败，请稍后重试")
+	}
+}
+
+// --- 只比较影响下发的字段，资料与版本通过同一条更新语句提交 ---
+func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, error) {
+	var change nodeChange
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var node store.Node
+		// --- 旧库的非整数间隔不能扫描到 int。仅在比较时标记为无效，待提交新值时修复 ---
+		if err := tx.Select(`id, nic_interface, monitor_only, ping_mode,
+			CASE WHEN typeof(telemetry_sec) = 'integer' THEN telemetry_sec ELSE -1 END AS telemetry_sec,
+			CASE WHEN typeof(report_sec) = 'integer' THEN report_sec ELSE -1 END AS report_sec,
+			custom_targets_json, custom_target_next_id, brutal_config_json`).First(&node, id).Error; err != nil {
+			return err
+		}
+		if raw, ok := patch["custom_targets_json"].(string); ok {
+			encoded, next, err := hub.NormalizeNodeCustomTargets(node, raw)
+			if err != nil {
+				return nodeEditError{err}
+			}
+			change.targets = encoded != node.CustomTargetsJSON
+			patch["custom_targets_json"], patch["custom_target_next_id"] = encoded, next
+		}
+		if raw, ok := patch["brutal_config_json"].(string); ok {
+			cfg := protocol.DefaultNodeBrutalConfig()
+			if raw != "" && json.Unmarshal([]byte(raw), &cfg) != nil {
+				return nodeEditError{errors.New("配置格式无效")}
+			}
+			cfg.Normalize()
+			if err := validateNodeBrutalCustomPorts(tx, id, &cfg); err != nil {
+				return err
+			}
+			encoded, err := json.Marshal(cfg)
+			if err != nil {
+				return err
+			}
+			patch["brutal_config_json"] = string(encoded)
+		}
+		change.sync = change.targets
+		for field, current := range map[string]any{
+			"nic_interface": node.NICInterface, "monitor_only": node.MonitorOnly,
+			"telemetry_sec": node.TelemetrySec, "report_sec": node.ReportSec,
+			"ping_mode": node.PingMode, "brutal_config_json": node.BrutalConfigJSON,
+		} {
+			if v, ok := patch[field]; ok && v != current {
+				change.sync = true
+				break
+			}
+		}
+		if change.sync {
+			patch["config_version"] = gorm.Expr("config_version + 1")
+		}
+		if len(patch) == 0 {
+			return nil
+		}
+		return requireSingleWrite(tx.Model(&node).Updates(patch))
+	})
+	return change, err
+}

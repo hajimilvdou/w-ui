@@ -194,16 +194,10 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "节点名称不能为空")
 			return
 		}
-		var billingExpireAt *time.Time
-		if expStr := strings.TrimSpace(req.BillingExpireAt); expStr != "" {
-			if t, err := time.Parse(time.RFC3339, expStr); err == nil {
-				billingExpireAt = &t
-			} else if t, err := time.Parse("2006-01-02", expStr); err == nil {
-				billingExpireAt = &t
-			} else {
-				writeErr(w, http.StatusBadRequest, "无效的到期日期格式")
-				return
-			}
+		billingExpireAt, err := parseNodeExpiry(req.BillingExpireAt)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
 		}
 		if req.GroupName == "" {
 			req.GroupName = "Default"
@@ -316,119 +310,30 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Put("/api/nodes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var node store.Node
-		if err := st.DB().WithContext(r.Context()).First(&node, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "node not found")
+		if id == 0 {
+			writeErr(w, http.StatusNotFound, "服务器不存在")
 			return
 		}
-		var patch map[string]any
-		if err := readJSON(r, &patch); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid json")
+		var fields map[string]json.RawMessage
+		if err := readJSON(r, &fields); err != nil || fields == nil {
+			writeErr(w, http.StatusBadRequest, "无效的服务器资料")
 			return
 		}
-		stripProtectedKeys(patch, "id", "secret", "secret_hash", "install_token_hash", "is_standalone", "custom_target_next_id", "created_at", "updated_at")
-		// Normalize billing_expire_at so empty strings cleanly NULL the column instead of storing invalid text.
-		if rawExp, exists := patch["billing_expire_at"]; exists {
-			switch v := rawExp.(type) {
-			case nil:
-				patch["billing_expire_at"] = nil
-			case string:
-				s := strings.TrimSpace(v)
-				if s == "" {
-					patch["billing_expire_at"] = nil
-				} else if t, err := time.Parse(time.RFC3339, s); err == nil {
-					patch["billing_expire_at"] = t
-				} else if t, err := time.Parse("2006-01-02", s); err == nil {
-					patch["billing_expire_at"] = t
-				} else {
-					writeErr(w, http.StatusBadRequest, "无效的到期日期格式")
-					return
-				}
-			}
-		}
-		if rawRD, exists := patch["quota_reset_day"]; exists {
-			if f, ok := rawRD.(float64); ok {
-				rd := int(f)
-				if rd < 1 {
-					rd = 1
-				} else if rd > 28 {
-					rd = 28
-				}
-				patch["quota_reset_day"] = rd
-			}
-		}
-		if rawBrutal, exists := patch["brutal_config_json"]; exists {
-			rawStr, _ := rawBrutal.(string)
-			parsedCfg := protocol.ParseNodeBrutalConfig(rawStr)
-			if err := validateNodeBrutalCustomPorts(r.Context(), st, node.ID, parsedCfg); err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			normBytes, _ := json.Marshal(parsedCfg)
-			patch["brutal_config_json"] = string(normBytes)
-		}
-		var targetValue any
-		targetKeySeen := false
-		for key, value := range patch {
-			if strings.ToLower(strings.ReplaceAll(key, "_", "")) != "customtargetsjson" {
-				continue
-			}
-			if targetKeySeen {
-				writeErr(w, http.StatusBadRequest, "自定义测点列表重复提交")
-				return
-			}
-			targetValue, targetKeySeen = value, true
-			delete(patch, key)
-		}
-		if targetKeySeen {
-			patch["custom_targets_json"] = targetValue
-		}
-		syncKeys := []string{"nic_interface", "monitor_only", "telemetry_sec", "report_sec", "ping_mode", "custom_targets_json", "brutal_config_json"}
-		needsConfigSync := false
-		for _, k := range syncKeys {
-			if _, ok := patch[k]; ok {
-				needsConfigSync = true
-				break
-			}
-		}
-		_, targetsChanged := patch["custom_targets_json"]
-		db := st.DB().WithContext(r.Context())
-		var updateErr error
-		if raw, changed := patch["custom_targets_json"]; changed {
-			requested, ok := raw.(string)
-			if !ok {
-				writeErr(w, http.StatusBadRequest, "自定义测点必须是 JSON 字符串")
-				return
-			}
-			updateErr = db.Transaction(func(tx *gorm.DB) error {
-				var current store.Node
-				if err := tx.Select("id", "custom_targets_json", "custom_target_next_id").
-					First(&current, node.ID).Error; err != nil {
-					return err
-				}
-				encoded, next, err := hub.NormalizeNodeCustomTargets(current, requested)
-				if err != nil {
-					return err
-				}
-				patch["custom_targets_json"], patch["custom_target_next_id"] = encoded, next
-				return tx.Model(&current).Updates(patch).Error
-			})
-		} else {
-			updateErr = db.Model(&node).Updates(patch).Error
-		}
-		if errors.Is(updateErr, gorm.ErrRecordNotFound) {
-			writeErr(w, http.StatusNotFound, "node not found")
+		patch, err := parseNodePatch(fields)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if updateErr != nil {
-			writeErr(w, http.StatusBadRequest, updateErr.Error())
+		change, err := saveNodePatch(st.DB().WithContext(r.Context()), id, patch)
+		if err != nil {
+			writeNodeEditError(w, err)
 			return
 		}
-		if h != nil {
-			if needsConfigSync {
-				bumpNodeVersionAndSync(r.Context(), st, h, node.ID)
-			}
-			if targetsChanged {
+		if change.sync {
+			pushAffectedNodeConfigs(h, []uint{id})
+		}
+		if h != nil && len(patch) > 0 {
+			if change.targets {
 				go h.PruneStaleCarriers(context.Background())
 			} else {
 				go h.BroadcastProbeRefresh(context.Background())
@@ -457,8 +362,12 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 					Where(chainFilter, id, id).Find(&relatedChains).Error; err != nil {
 					return err
 				}
-				if err := tx.Where(chainFilter, id, id).Delete(&store.ChainRoute{}).Error; err != nil {
-					return err
+				deleted := tx.Where(chainFilter, id, id).Delete(&store.ChainRoute{})
+				if deleted.Error != nil {
+					return deleted.Error
+				}
+				if deleted.RowsAffected != int64(len(relatedChains)) {
+					return errors.New("关联路由删除不完整")
 				}
 				for _, model := range []any{
 					&store.Inbound{}, &store.AgentReportState{}, &store.AgentReportBootState{},
@@ -467,8 +376,16 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 					if err := tx.Where("node_id = ?", id).Delete(model).Error; err != nil {
 						return err
 					}
+					// --- 删除后只检查是否残留一条，避免先统计整张历史表 ---
+					var left []uint
+					if err := tx.Model(model).Where("node_id = ?", id).Limit(1).Pluck("node_id", &left).Error; err != nil {
+						return err
+					}
+					if len(left) > 0 {
+						return fmt.Errorf("服务器关联记录删除不完整: %T", model)
+					}
 				}
-				if err := tx.Delete(&store.Node{}, id).Error; err != nil {
+				if err := requireSingleWrite(tx.Delete(&store.Node{}, id)); err != nil {
 					return err
 				}
 				affected := make(map[uint]struct{}, len(relatedChains)*2)
@@ -576,8 +493,8 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			cfg = req.Config
 			cfg.Normalize()
 		}
-		if err := validateNodeBrutalCustomPorts(r.Context(), st, node.ID, cfg); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		if err := validateNodeBrutalCustomPorts(st.ReadDB().WithContext(r.Context()), node.ID, cfg); err != nil {
+			writeNodeEditError(w, err)
 			return
 		}
 		cfgBytes, _ := json.Marshal(cfg)
@@ -969,12 +886,21 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 
 }
 
-func validateNodeBrutalCustomPorts(ctx context.Context, st *store.Store, nodeID uint, cfg *protocol.NodeBrutalConfig) error {
+func validateNodeBrutalCustomPorts(db *gorm.DB, nodeID uint, cfg *protocol.NodeBrutalConfig) error {
 	if cfg == nil || len(cfg.CustomPorts) == 0 {
 		return nil
 	}
 	var inbounds []store.Inbound
-	_ = st.DB().WithContext(ctx).Where("node_id = ? AND enabled = ?", nodeID, true).Find(&inbounds).Error
+	if err := db.Select("name", "listen_port").Where("node_id = ? AND enabled = ?", nodeID, true).Find(&inbounds).Error; err != nil {
+		return err
+	}
+	if err := checkNodePortConflicts(inbounds, cfg); err != nil {
+		return nodeEditError{err}
+	}
+	return nil
+}
+
+func checkNodePortConflicts(inbounds []store.Inbound, cfg *protocol.NodeBrutalConfig) error {
 	usedByInbound := make(map[int]string, len(inbounds))
 	for _, inb := range inbounds {
 		if inb.ListenPort > 0 {
