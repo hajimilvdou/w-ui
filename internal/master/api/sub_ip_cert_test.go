@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
@@ -55,6 +57,135 @@ func genFakeIPCert(t *testing.T, ipStr string, validFor time.Duration) (string, 
 	return cPEM, kPEM, nb, na
 }
 
+// --- 不创建监听，公网地址、端口检查和签发结果均在内存中提供 ---
+func offlineIPManager(t *testing.T, addr *string) *SubIPCertManager {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	m := NewSubIPCertManager(st, nil, nil, &gateway.SubIPHTTPSDemux{})
+	m.detectPublicIP = func(context.Context) string { return *addr }
+	m.detectFirewall = nil
+	m.probePort80 = nil
+	m.issueIPCert = func(_ context.Context, ip string, _ int) (string, string, string, time.Time, time.Time, error) {
+		cert, key, start, end := genFakeIPCert(t, ip, 48*time.Hour)
+		return cert, key, "test", start, end, nil
+	}
+	return m
+}
+
+func TestOfflineIPCertSaveRollback(t *testing.T) {
+	ctx := t.Context()
+	ip := "2001:db8::21"
+	m := offlineIPManager(t, &ip)
+	first := m.CheckAndProvision(ctx, true)
+	if !first.CertValid || !m.demux.IsActive() {
+		t.Fatal("初次签发失败")
+	}
+	saved := m.store.AllSettings()
+	db := m.store.DB()
+	if err := db.Exec("CREATE TRIGGER fail_key BEFORE UPDATE ON system_settings WHEN NEW.key = 'sub_ip_key_pem' BEGIN SELECT RAISE(ABORT, 'test'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	renew := m.CheckAndProvision(ctx, true)
+	if renew.Status != "failed" || renew.ErrorCode != "save_failed" || !renew.CertValid || renew.SubBaseURL != first.SubBaseURL || !m.demux.IsActive() {
+		t.Fatal("保存失败后未保留同一地址的旧证书或未提示错误")
+	}
+	for _, key := range []string{store.SettingSubIPCertPEM, store.SettingSubIPKeyPEM, store.SettingSubIPCertIP, store.SettingSubIPCertNotAfter, store.SettingSubIPCertIssuer} {
+		var row store.SystemSetting
+		if err := db.First(&row, "key = ?", key).Error; err != nil || row.Value != saved[key] || m.store.GetSetting(ctx, key, "") != saved[key] {
+			t.Fatal("证书保存失败后数据库或缓存出现部分写入")
+		}
+	}
+	// --- 在签发退避期内更换地址，旧证书不能在端口检查期间或重启时重新启用 ---
+	ip = "2001:db8::22"
+	m.probePort80 = func(int) (string, bool, error) {
+		if m.demux.IsActive() {
+			t.Fatal("地址变更后加载了旧证书")
+		}
+		return "", false, errors.New("busy")
+	}
+	if got := m.CheckAndProvision(ctx, false); got.ErrorCode != "port_80_busy" || got.CertValid || got.SubBaseURL != "" {
+		t.Fatal("退避期间忽略了地址变更")
+	}
+	m.Bootstrap(ctx)
+	if m.Status().CertValid || m.demux.IsActive() {
+		t.Fatal("重启后恢复了失效的地址")
+	}
+	if err := m.store.SetSetting(ctx, store.SettingSubIPCertIP, ip); err != nil {
+		t.Fatal(err)
+	}
+	m.Bootstrap(ctx)
+	if m.Status().CertValid || m.demux.IsActive() {
+		t.Fatal("只核对了保存的 IP，未核对证书中的地址")
+	}
+}
+
+func TestOfflineIPCertReenable(t *testing.T) {
+	ctx := t.Context()
+	ip := "2001:db8::41"
+	m := offlineIPManager(t, &ip)
+	first := m.CheckAndProvision(ctx, true)
+	if err := m.store.SetSetting(ctx, store.SettingSubIPCertEnabled, "false"); err != nil {
+		t.Fatal(err)
+	}
+	m.Reevaluate(ctx)
+	router := chi.NewRouter()
+	registerSubIPCertRoutes(router, AdminDeps{Store: m.store, SubIPCert: m})
+	check := func(body string, want int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/sub-ip-cert/check", strings.NewReader(body)))
+		if rec.Code != want {
+			t.Fatalf("启用证书返回 %d，预期 %d", rec.Code, want)
+		}
+	}
+	check(`{"enable":"bad"}`, http.StatusBadRequest)
+	db := m.store.DB()
+	if err := db.Exec("CREATE TRIGGER fail_enable BEFORE UPDATE ON system_settings BEGIN SELECT RAISE(ABORT, 'test'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	check(`{"enable":true}`, http.StatusInternalServerError)
+	if m.Status().Enabled || m.demux.IsActive() {
+		t.Fatal("保存失败后仍启用了证书")
+	}
+	if err := db.Exec("DROP TRIGGER fail_enable").Error; err != nil {
+		t.Fatal(err)
+	}
+	m.probePort80 = func(int) (string, bool, error) { return "", false, errors.New("busy") }
+	check(`{"enable":true}`, http.StatusOK)
+	if got := m.Status(); !got.CertValid || got.SubBaseURL != first.SubBaseURL || got.ErrorCode != "port_80_busy" || !m.demux.IsActive() {
+		t.Fatal("重新启用时没有保留续签窗口内的有效证书")
+	}
+}
+
+func TestOfflineIPCertPolicyChangeDuringIssue(t *testing.T) {
+	for _, tc := range []struct{ key, value, status string }{
+		{store.SettingSubIPCertEnabled, "false", "disabled"},
+		{store.SettingExternalHTTPS, "true", "superseded"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			ctx := t.Context()
+			ip := "2001:db8::31"
+			m := offlineIPManager(t, &ip)
+			issue := m.issueIPCert
+			m.issueIPCert = func(ctx context.Context, addr string, port int) (string, string, string, time.Time, time.Time, error) {
+				if err := m.store.SetSetting(ctx, tc.key, tc.value); err != nil {
+					t.Fatal(err)
+				}
+				m.Reevaluate(ctx)
+				return issue(ctx, addr, port)
+			}
+			got := m.CheckAndProvision(ctx, true)
+			if got.Status != tc.status || got.CertValid || m.demux.IsActive() || m.store.GetSetting(ctx, store.SettingSubIPCertPEM, "") != "" {
+				t.Fatal("过时的签发任务覆盖了管理员操作")
+			}
+		})
+	}
+}
+
 func TestSubIPCertManagerLifecycleAndOverride(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
@@ -63,17 +194,8 @@ func TestSubIPCertManagerLifecycleAndOverride(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	rawLn, err := net.Listen("tcp", "0.0.0.0:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer func() { _ = rawLn.Close() }()
-
-	demux := gateway.NewSubIPHTTPSDemux(rawLn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	demux.Start()
-	defer demux.Shutdown(ctx)
+	// --- 直接检查证书状态和管理路由，无需创建本地监听 ---
+	demux := &gateway.SubIPHTTPSDemux{}
 
 	mgr := NewSubIPCertManager(st, nil, nil, demux)
 	mgr.detectPublicIP = func(context.Context) string { return "203.0.113.88" }
@@ -210,17 +332,7 @@ func TestSubIPCertRenewalPreservesHTTPSAndDynamicIPDrift(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	rawLn, err := net.Listen("tcp", "0.0.0.0:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer func() { _ = rawLn.Close() }()
-
-	demux := gateway.NewSubIPHTTPSDemux(rawLn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	demux.Start()
-	defer demux.Shutdown(ctx)
+	demux := &gateway.SubIPHTTPSDemux{}
 
 	curIP := "203.0.113.88"
 	port80Busy := false

@@ -40,9 +40,7 @@ type SubIPHTTPSDemux struct {
 	tlsHandler http.Handler
 	peekSem    chan struct{}
 
-	activeCert     atomic.Pointer[tls.Certificate]
-	activeIPs      atomic.Pointer[[]net.IP]
-	activeNotAfter atomic.Int64 // Unix seconds of leaf cert NotAfter; 0 means unbounded
+	activeCert atomic.Pointer[IPCertificate]
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -92,59 +90,77 @@ func (d *SubIPHTTPSDemux) IsLoopbackOnly() bool {
 	return false
 }
 
-// SetCertificate hot-swaps the active Let's Encrypt IP certificate used by the IP-HTTPS server
-// and indexes its X.509 IP SANs + expiry for safe same-port HTTP -> HTTPS 307 upgrades.
-func (d *SubIPHTTPSDemux) SetCertificate(certPEM, keyPEM string) error {
+// IPCertificate 把密钥、IP 列表和有效期放在同一份只读证书中，避免热切换时读到不同版本。
+type IPCertificate struct {
+	pair tls.Certificate
+}
+
+// ParseIPCertificate 校验证书与私钥，指定目标地址时还要求证书覆盖该 IP。
+func ParseIPCertificate(certPEM, keyPEM string, expectedIP net.IP) (*IPCertificate, error) {
 	pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 	if err != nil {
-		return fmt.Errorf("load IP TLS certificate: %w", err)
+		return nil, fmt.Errorf("加载 IP 证书失败: %w", err)
 	}
-	var ips []net.IP
-	var notAfterUnix int64
-	if len(pair.Certificate) > 0 {
-		if leaf, perr := x509.ParseCertificate(pair.Certificate[0]); perr == nil {
-			if !leaf.NotAfter.After(time.Now()) {
-				return fmt.Errorf("IP TLS certificate is already expired (%s)", leaf.NotAfter.UTC().Format(time.RFC3339))
-			}
-			ips = append(ips, leaf.IPAddresses...)
-			notAfterUnix = leaf.NotAfter.UTC().Unix()
+	// --- 兼容运行时关闭 X509KeyPair 自动填充 Leaf 的情况 ---
+	if pair.Leaf == nil {
+		pair.Leaf, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("解析 IP 证书失败: %w", err)
 		}
 	}
-	certCopy := pair
-	d.activeIPs.Store(&ips)
-	d.activeNotAfter.Store(notAfterUnix)
-	d.activeCert.Store(&certCopy)
+	cert := &IPCertificate{pair: pair}
+	if !cert.validAt(time.Now()) {
+		return nil, errors.New("IP 证书尚未生效或已过期")
+	}
+	if len(pair.Leaf.IPAddresses) == 0 || (expectedIP != nil && pair.Leaf.VerifyHostname(expectedIP.String()) != nil) {
+		return nil, errors.New("证书缺少匹配的 IP 地址")
+	}
+	return cert, nil
+}
+
+// NotAfter 返回证书实际到期时间。
+func (c *IPCertificate) NotAfter() time.Time { return c.pair.Leaf.NotAfter }
+
+func (c *IPCertificate) validAt(now time.Time) bool {
+	return c != nil && c.pair.Leaf != nil && !now.Before(c.pair.Leaf.NotBefore) && now.Before(c.NotAfter())
+}
+
+// SetCertificate 仅在新证书校验成功后替换当前证书。
+func (d *SubIPHTTPSDemux) SetCertificate(certPEM, keyPEM string) error {
+	cert, err := ParseIPCertificate(certPEM, keyPEM, nil)
+	if err != nil {
+		return err
+	}
+	d.ActivateCertificate(cert)
 	return nil
 }
 
-// ClearCertificate disables IP-TLS immediately (used when superseded by a formal domain cert
-// or disabled by the operator). Plain HTTP traffic on HTTPListener() is completely unaffected.
-func (d *SubIPHTTPSDemux) ClearCertificate() {
-	d.activeCert.Store(nil)
-	d.activeIPs.Store(nil)
-	d.activeNotAfter.Store(0)
+// ActivateCertificate 一次性发布已校验的 IP 证书。
+func (d *SubIPHTTPSDemux) ActivateCertificate(cert *IPCertificate) {
+	d.activeCert.Store(cert)
 }
 
-func (d *SubIPHTTPSDemux) hasValidCert() bool {
-	if d == nil || d.activeCert.Load() == nil {
-		return false
+// ClearCertificate 停止 IP 证书服务，保留明文 HTTP 入口。
+func (d *SubIPHTTPSDemux) ClearCertificate() { d.activeCert.Store(nil) }
+
+func (d *SubIPHTTPSDemux) currentCertificate() *tls.Certificate {
+	if d != nil {
+		if cert := d.activeCert.Load(); cert.validAt(time.Now()) {
+			return &cert.pair
+		}
 	}
-	if exp := d.activeNotAfter.Load(); exp > 0 && time.Now().Unix() >= exp {
-		return false
-	}
-	return true
+	return nil
 }
 
-// IsActive reports whether a non-expired IP certificate is currently loaded and serving TLS traffic.
-func (d *SubIPHTTPSDemux) IsActive() bool {
-	return d.hasValidCert()
-}
+// IsActive 检查当前证书是否在有效期内。
+func (d *SubIPHTTPSDemux) IsActive() bool { return d.currentCertificate() != nil }
 
 // matchTrustedRedirectIP strictly validates r.Host (blocking Host-header injection such as
 // "1.2.3.4:39889@evil.com") and returns the matched canonical cert IP when an HTTP -> HTTPS
 // 307 upgrade is safe and appropriate.
 func (d *SubIPHTTPSDemux) matchTrustedRedirectIP(r *http.Request) (net.IP, int, bool) {
-	if d == nil || r == nil || !d.hasValidCert() {
+	cert := d.currentCertificate()
+	if cert == nil || r == nil {
 		return nil, 0, false
 	}
 	if RequestIsHTTPS(r) {
@@ -182,11 +198,7 @@ func (d *SubIPHTTPSDemux) matchTrustedRedirectIP(r *http.Request) (net.IP, int, 
 	if reqIP == nil || reqIP.IsLoopback() {
 		return nil, 0, false
 	}
-	ipsPtr := d.activeIPs.Load()
-	if ipsPtr == nil {
-		return nil, 0, false
-	}
-	for _, certIP := range *ipsPtr {
+	for _, certIP := range cert.Leaf.IPAddresses {
 		if certIP != nil && certIP.Equal(reqIP) {
 			return certIP, portNum, true
 		}
@@ -270,10 +282,7 @@ func (d *SubIPHTTPSDemux) tlsConfig() *tls.Config {
 		// RFC 6066 prohibits literal IP addresses in TLS SNI, so clients send empty ServerName.
 		// Always return the active non-expired IP certificate regardless of SNI.
 		GetCertificate: func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if !d.hasValidCert() {
-				return nil, errors.New("IP TLS certificate not active or expired")
-			}
-			cert := d.activeCert.Load()
+			cert := d.currentCertificate()
 			if cert == nil {
 				return nil, errors.New("IP TLS certificate not active")
 			}
@@ -338,7 +347,7 @@ func (d *SubIPHTTPSDemux) dispatchConn(raw net.Conn) {
 	}
 
 	if first[0] == tlsHandshakeRecordByte {
-		if !d.hasValidCert() {
+		if !d.IsActive() {
 			// No active/valid IP cert (disabled, failed, expired, or superseded): drop silently.
 			_ = raw.Close()
 			return

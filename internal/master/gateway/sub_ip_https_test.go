@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -199,16 +200,38 @@ func TestSubIPHTTPSDemuxSamePortGatewayAndNoHSTSOnIP(t *testing.T) {
 	}
 }
 
-func TestSubIPHTTPSDemuxAutoRedirect307(t *testing.T) {
-	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
+func TestOfflineIPCertValidation(t *testing.T) {
+	addr := net.ParseIP("2001:db8::11")
+	certPEM, keyPEM, _ := generateTestIPCertPEM(t, addr, time.Hour)
+	if _, err := ParseIPCertificate(certPEM, keyPEM, net.ParseIP("2001:db8::12")); err == nil {
+		t.Fatal("接受了其他 IP 的证书")
 	}
-	defer func() { _ = rawLn.Close() }()
+	cert, err := ParseIPCertificate(certPEM, keyPEM, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := cert.pair.Leaf.NotBefore
+	if cert.validAt(start.Add(-time.Second)) || !cert.validAt(start) || cert.validAt(cert.NotAfter()) {
+		t.Fatal("证书生效或过期边界错误")
+	}
+	demux := &SubIPHTTPSDemux{}
+	demux.ActivateCertificate(cert)
+	_, otherKey, _ := generateTestIPCertPEM(t, addr, time.Hour)
+	if err := demux.SetCertificate(certPEM, otherKey); err == nil {
+		t.Fatal("接受了不匹配的私钥")
+	}
+	get := demux.tlsConfig().GetCertificate
+	if current, err := get(nil); err != nil || current != &cert.pair {
+		t.Fatal("更新失败后原有证书被替换")
+	}
+	demux.ClearCertificate()
+	if current, err := get(nil); err == nil || current != nil {
+		t.Fatal("停用后 TLS 仍返回证书")
+	}
+}
 
-	demux := NewSubIPHTTPSDemux(rawLn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+func TestSubIPHTTPSDemuxAutoRedirect307(t *testing.T) {
+	demux := &SubIPHTTPSDemux{}
 	pubIP := "203.0.113.99"
 	certPEM, keyPEM, _ := generateTestIPCertPEM(t, net.ParseIP(pubIP), 160*time.Hour)
 	if err := demux.SetCertificate(certPEM, keyPEM); err != nil {
@@ -278,15 +301,11 @@ func TestSubIPHTTPSDemuxAutoRedirect307(t *testing.T) {
 }
 
 func TestSubIPHTTPSDemuxExpiredCertNeverLocksOut(t *testing.T) {
-	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer func() { _ = rawLn.Close() }()
+	synctest.Test(t, checkIPCertExpiry)
+}
 
-	demux := NewSubIPHTTPSDemux(rawLn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+func checkIPCertExpiry(t *testing.T) {
+	demux := &SubIPHTTPSDemux{}
 	pubIP := "203.0.113.55"
 
 	// Already-expired cert must be rejected by SetCertificate.
@@ -308,13 +327,13 @@ func TestSubIPHTTPSDemuxExpiredCertNeverLocksOut(t *testing.T) {
 		t.Fatalf("expected redirect while cert valid")
 	}
 
-	// Fast-forward stored expiry timestamp to simulate cert expiration without waiting in wall time.
-	demux.activeNotAfter.Store(time.Now().Add(-5 * time.Second).Unix())
-	if demux.IsActive() {
-		t.Fatalf("expected IsActive() == false immediately upon expiry")
+	// --- 使用虚拟时间跨过证书有效期，运行时没有独立的到期时间副本 ---
+	time.Sleep(time.Second)
+	if demux.IsActive() || demux.ShouldRedirectHTTPToHTTPS(req) {
+		t.Fatal("到期后仍在启用 IP HTTPS 或重定向")
 	}
-	if demux.ShouldRedirectHTTPToHTTPS(req) {
-		t.Fatalf("SECURITY/AVAILABILITY BUG: expired cert must NOT 307-redirect HTTP to broken HTTPS")
+	if cert, err := demux.tlsConfig().GetCertificate(nil); err == nil || cert != nil {
+		t.Fatal("TLS 仍返回已过期的证书")
 	}
 }
 

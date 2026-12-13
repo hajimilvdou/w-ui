@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -22,10 +24,11 @@ import (
 )
 
 const (
-	subIPCertRenewBefore  = 72 * time.Hour // Renew ~160h Let's Encrypt shortlived IP certs when <= 72h remain
-	subIPCertFailBackoff  = 6 * time.Hour  // Cooldown for automatic background retries after failure
-	subIPCertIssueTimeout = 90 * time.Second
-	defaultACMEHTTP01Port = 80
+	subIPCertRestoreBefore = 2 * time.Hour  // 缓存恢复时至少保留两小时有效期
+	subIPCertRenewBefore   = 72 * time.Hour // Renew ~160h Let's Encrypt shortlived IP certs when <= 72h remain
+	subIPCertFailBackoff   = 6 * time.Hour  // Cooldown for automatic background retries after failure
+	subIPCertIssueTimeout  = 90 * time.Second
+	defaultACMEHTTP01Port  = 80
 )
 
 // SubIPCertStatus describes the live state and diagnostic metadata of W-UI's automatic
@@ -66,11 +69,14 @@ type SubIPCertManager struct {
 	issueIPCert    func(ctx context.Context, ip string, httpPort int) (certPEM, keyPEM, issuer string, notBefore, notAfter time.Time, err error)
 	detectFirewall func() string
 
-	runMu      sync.Mutex
-	stateMu    sync.RWMutex
-	status     SubIPCertStatus
-	certExpiry time.Time
-	lastFailAt time.Time
+	runMu sync.Mutex
+	// --- 诊断和签发期间允许停用，配置切换后丢弃旧任务的结果 ---
+	policyMu      sync.Mutex
+	policyVersion uint64
+	stateMu       sync.RWMutex
+	status        SubIPCertStatus
+	certExpiry    time.Time
+	lastFailAt    time.Time
 }
 
 // NewSubIPCertManager constructs a manager tied to Master's store, TLSManager, formal HTTPSRuntime, and SubIPHTTPSDemux.
@@ -109,52 +115,44 @@ func (m *SubIPCertManager) Bootstrap(ctx context.Context) {
 	if m == nil || m.store == nil {
 		return
 	}
-	port := m.listenPort()
-	if !m.isEnabled(ctx) {
-		if m.demux != nil {
-			m.demux.ClearCertificate()
-		}
-		m.setState(SubIPCertStatus{
-			Status:    "disabled",
-			Enabled:   false,
-			CertValid: false,
-			HTTPSPort: port,
-		}, time.Time{})
-		return
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	if !m.stopIfInactive(ctx) {
+		m.restoreCertificate()
 	}
-	if superseded, reason := m.IsSupersededByDomainCert(ctx); superseded {
-		if m.demux != nil {
-			m.demux.ClearCertificate()
-		}
-		m.setState(SubIPCertStatus{
-			Status:           "superseded",
-			Enabled:          true,
-			CertValid:        false,
-			HTTPSPort:        port,
-			SupersededReason: reason,
-			LastCheckedAt:    time.Now().UTC().Format(time.RFC3339),
-		}, time.Time{})
-		return
-	}
+}
 
-	// Hot-load previously persisted valid IP certificate from SQLite if present.
-	if ip, issuer, notAfter, ok := m.tryLoadPersistedCert(ctx); ok {
-		hoursLeft := maxInt(0, int(time.Until(notAfter).Hours()))
-		m.setState(SubIPCertStatus{
-			Status:        "active",
-			Enabled:       true,
-			CertValid:     true,
-			PublicIP:      ip,
-			HTTPSPort:     port,
-			SubBaseURL:    formatIPHTTPSOrigin(ip, port),
-			Issuer:        issuer,
-			NotAfter:      notAfter.UTC().Format(time.RFC3339),
-			HoursLeft:     hoursLeft,
-			LastCheckedAt: time.Now().UTC().Format(time.RFC3339),
-			ShowWarning:   false,
-		}, notAfter)
-		log.Printf("[sub-ip-cert] restored active Let's Encrypt IP cert for %s (expires %s, %dh left)", formatIPHTTPSOrigin(ip, port), notAfter.UTC().Format(time.RFC3339), hoursLeft)
+// --- 启动、手动切换和定时检查共用停用逻辑，调用方持有 policyMu ---
+func (m *SubIPCertManager) stopIfInactive(ctx context.Context) bool {
+	enabled := m.isEnabled(ctx)
+	status, reason := "disabled", ""
+	if enabled {
+		superseded, why := m.IsSupersededByDomainCert(ctx)
+		if !superseded {
+			return false
+		}
+		status, reason = "superseded", why
+	}
+	m.policyVersion++
+	if m.demux != nil {
+		m.demux.ClearCertificate()
+	}
+	m.setState(SubIPCertStatus{
+		Status: status, Enabled: enabled, HTTPSPort: m.listenPort(),
+		SupersededReason: reason, LastCheckedAt: time.Now().UTC().Format(time.RFC3339),
+	}, time.Time{})
+	return true
+}
+
+func (m *SubIPCertManager) restoreCertificate() {
+	m.policyVersion++
+	port := m.listenPort()
+
+	if !m.loadPersistedCertificate("", "", subIPCertRestoreBefore).IsZero() {
 		return
+	}
+	if m.demux != nil {
+		m.demux.ClearCertificate()
 	}
 
 	m.setState(SubIPCertStatus{
@@ -207,6 +205,7 @@ func (m *SubIPCertManager) Status() SubIPCertStatus {
 			st.HoursLeft = maxInt(0, int(rem.Hours()))
 			if m.demux != nil && !m.demux.IsActive() {
 				st.CertValid = false
+				st.SubBaseURL = ""
 			}
 		}
 	}
@@ -219,42 +218,27 @@ func (m *SubIPCertManager) Reevaluate(ctx context.Context) {
 	if m == nil || m.store == nil {
 		return
 	}
-	port := m.listenPort()
-	if !m.isEnabled(ctx) {
-		if m.demux != nil {
-			m.demux.ClearCertificate()
-		}
-		m.setState(SubIPCertStatus{
-			Status:        "disabled",
-			Enabled:       false,
-			CertValid:     false,
-			HTTPSPort:     port,
-			LastCheckedAt: time.Now().UTC().Format(time.RFC3339),
-		}, time.Time{})
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	if m.stopIfInactive(ctx) {
 		return
 	}
-	if superseded, reason := m.IsSupersededByDomainCert(ctx); superseded {
-		if m.demux != nil {
-			m.demux.ClearCertificate()
-		}
-		m.setState(SubIPCertStatus{
-			Status:           "superseded",
-			Enabled:          true,
-			CertValid:        false,
-			HTTPSPort:        port,
-			SupersededReason: reason,
-			LastCheckedAt:    time.Now().UTC().Format(time.RFC3339),
-			ShowWarning:      false,
-		}, time.Time{})
-		log.Printf("[sub-ip-cert] automatically superseded by formal domain HTTPS: %s", reason)
-		return
-	}
-
 	cur := m.Status()
 	if cur.Status == "superseded" || cur.Status == "disabled" {
-		m.Bootstrap(ctx)
+		m.restoreCertificate()
 		go m.CheckAndProvision(context.Background(), false)
 	}
+}
+
+// --- 慢操作不占用配置锁。重新获取锁后，旧任务只能读回最新状态 ---
+func (m *SubIPCertManager) runDiagnostic(fn func()) bool {
+	version := m.policyVersion
+	m.policyMu.Unlock()
+	func() {
+		defer m.policyMu.Lock()
+		fn()
+	}()
+	return version == m.policyVersion
 }
 
 // IsSupersededByDomainCert returns true once the operator has configured formal domain HTTPS
@@ -314,40 +298,13 @@ func (m *SubIPCertManager) CheckAndProvision(ctx context.Context, force bool) Su
 	m.runMu.Lock()
 	defer m.runMu.Unlock()
 
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	if m.stopIfInactive(ctx) {
+		return m.Status()
+	}
 	port := m.listenPort()
 	now := time.Now().UTC()
-
-	if !m.isEnabled(ctx) {
-		if m.demux != nil {
-			m.demux.ClearCertificate()
-		}
-		st := SubIPCertStatus{
-			Status:        "disabled",
-			Enabled:       false,
-			CertValid:     false,
-			HTTPSPort:     port,
-			LastCheckedAt: now.Format(time.RFC3339),
-		}
-		m.setState(st, time.Time{})
-		return st
-	}
-
-	if superseded, reason := m.IsSupersededByDomainCert(ctx); superseded {
-		if m.demux != nil {
-			m.demux.ClearCertificate()
-		}
-		st := SubIPCertStatus{
-			Status:           "superseded",
-			Enabled:          true,
-			CertValid:        false,
-			HTTPSPort:        port,
-			SupersededReason: reason,
-			LastCheckedAt:    now.Format(time.RFC3339),
-			ShowWarning:      false,
-		}
-		m.setState(st, time.Time{})
-		return st
-	}
 
 	m.stateMu.RLock()
 	curStatus := m.status
@@ -370,15 +327,16 @@ func (m *SubIPCertManager) CheckAndProvision(ctx context.Context, force bool) Su
 		curStatus.CertValid = false
 	}
 
-	// Respect 6-hour backoff on automatic retries after failure (manual "点击检测" always bypasses backoff).
-	if !force && curStatus.Status == "failed" && !lastFail.IsZero() && time.Since(lastFail) < subIPCertFailBackoff {
+	// --- 续签退避只限制重复签发，仍需识别正在使用的地址是否发生变化 ---
+	backoff := !force && curStatus.Status == "failed" && !lastFail.IsZero() && time.Since(lastFail) < subIPCertFailBackoff
+	if backoff && !curStatus.CertValid {
 		return m.Status()
 	}
 
 	// Step 1: Ensure Master is not bound exclusively to loopback.
 	fwHint := ""
-	if m.detectFirewall != nil {
-		fwHint = m.detectFirewall()
+	if m.detectFirewall != nil && !m.runDiagnostic(func() { fwHint = m.detectFirewall() }) {
+		return m.Status()
 	}
 	if m.demux != nil && m.demux.IsLoopbackOnly() {
 		return m.recordFailure(SubIPCertStatus{
@@ -396,18 +354,20 @@ func (m *SubIPCertManager) CheckAndProvision(ctx context.Context, force bool) Su
 
 	// Step 2: Detect current public IP first so dynamic-IP VPSes or cloned snapshots immediately notice IP drift!
 	pubIP := ""
-	if m.detectPublicIP != nil {
-		pubIP = strings.TrimSpace(m.detectPublicIP(ctx))
+	if m.detectPublicIP != nil && !m.runDiagnostic(func() { pubIP = strings.TrimSpace(m.detectPublicIP(ctx)) }) {
+		return m.Status()
 	}
 	// If temporary network hiccup prevented IP detection while an active cert is still fresh (>72h), keep serving safely.
 	if pubIP == "" && !force && curStatus.Status == "active" && !curExp.IsZero() && time.Until(curExp) > subIPCertRenewBefore && (m.demux == nil || m.demux.IsActive()) {
 		return m.Status()
 	}
-	if pubIP == "" || !isEligiblePublicIP(pubIP) {
+	if !isEligiblePublicIP(pubIP) {
+		if backoff {
+			return m.Status()
+		}
 		return m.recordFailure(SubIPCertStatus{
 			Status:        "failed",
 			Enabled:       true,
-			PublicIP:      pubIP,
 			HTTPSPort:     port,
 			ErrorCode:     "no_public_ip",
 			ErrorMessage:  "未检测到可用的独立公网 IP 地址，无法向 Let's Encrypt 申请公网 IP 证书",
@@ -418,7 +378,11 @@ func (m *SubIPCertManager) CheckAndProvision(ctx context.Context, force bool) Su
 		})
 	}
 
-	// Detect public IP change (e.g. dynamic IP or cloned VPS disk image): immediately invalidate stale IP cert.
+	pubIP = net.ParseIP(pubIP).String()
+	if backoff && curStatus.PublicIP == pubIP {
+		return m.Status()
+	}
+	// --- 公网地址变更后立即停止使用旧证书 ---
 	if curStatus.PublicIP != "" && curStatus.PublicIP != pubIP {
 		log.Printf("[sub-ip-cert] public IP changed (%s -> %s); clearing stale IP certificate", curStatus.PublicIP, pubIP)
 		if m.demux != nil {
@@ -429,6 +393,7 @@ func (m *SubIPCertManager) CheckAndProvision(ctx context.Context, force bool) Su
 		m.status.CertValid = false
 		m.status.SubBaseURL = ""
 		m.status.PublicIP = pubIP
+		m.status.Issuer, m.status.NotAfter, m.status.HoursLeft = "", "", 0
 		m.stateMu.Unlock()
 		curExp = time.Time{}
 		curStatus.CertValid = false
@@ -439,24 +404,23 @@ func (m *SubIPCertManager) CheckAndProvision(ctx context.Context, force bool) Su
 		return m.Status()
 	}
 
-	// Step 3: If persisted valid cert already matches current public IP with >72h remaining, reuse without calling ACME.
-	if savedIP, savedIssuer, savedExp, ok := m.tryLoadPersistedCert(ctx); ok && savedIP == pubIP && time.Until(savedExp) > subIPCertRenewBefore {
-		st := SubIPCertStatus{
-			Status:        "active",
-			Enabled:       true,
-			CertValid:     true,
-			PublicIP:      pubIP,
-			HTTPSPort:     port,
-			SubBaseURL:    formatIPHTTPSOrigin(pubIP, port),
-			Issuer:        savedIssuer,
-			NotAfter:      savedExp.UTC().Format(time.RFC3339),
-			HoursLeft:     maxInt(0, int(time.Until(savedExp).Hours())),
-			FirewallHint:  fwHint,
-			LastCheckedAt: now.Format(time.RFC3339),
-			ShowWarning:   false,
+	// --- 重启时不能再恢复已确认失效的地址。保留原密钥，待新证书整组写入 ---
+	if saved := m.store.GetSetting(ctx, store.SettingSubIPCertIP, ""); saved != "" && !net.ParseIP(saved).Equal(net.ParseIP(pubIP)) {
+		if err := m.store.SetSetting(ctx, store.SettingSubIPCertIP, ""); err != nil {
+			return m.recordFailure(SubIPCertStatus{
+				Status: "failed", Enabled: true, PublicIP: pubIP, HTTPSPort: port,
+				ErrorCode: "save_failed", ErrorMessage: "旧证书地址更新失败，请检查数据库后重试",
+				LastCheckedAt: now.Format(time.RFC3339), ShowWarning: true,
+			})
 		}
-		m.setState(st, savedExp)
-		return st
+	}
+	// --- 重新启用时先恢复仍有效的同址证书，进入续签窗口也能继续提供 HTTPS ---
+	minRemaining := subIPCertRenewBefore
+	if !curStatus.CertValid {
+		minRemaining = subIPCertRestoreBefore
+	}
+	if expiry := m.loadPersistedCertificate(pubIP, fwHint, minRemaining); time.Until(expiry) > subIPCertRenewBefore {
+		return m.Status()
 	}
 
 	// Mark checking while live diagnostics / ACME validation run (preserving existing CertValid if still active).
@@ -469,7 +433,12 @@ func (m *SubIPCertManager) CheckAndProvision(ctx context.Context, force bool) Su
 
 	// Step 4: Preflight local port 80 bind check BEFORE contacting Let's Encrypt (saves ACME rate limits).
 	if m.probePort80 != nil {
-		owner, permDenied, perr := m.probePort80(m.challengePort)
+		var owner string
+		var permDenied bool
+		var perr error
+		if !m.runDiagnostic(func() { owner, permDenied, perr = m.probePort80(m.challengePort) }) {
+			return m.Status()
+		}
 		if perr != nil {
 			if permDenied {
 				return m.recordFailure(SubIPCertStatus{
@@ -508,64 +477,58 @@ func (m *SubIPCertManager) CheckAndProvision(ctx context.Context, force bool) Su
 	// Step 5: Request real Let's Encrypt shortlived IP certificate via transient HTTP-01 on port 80.
 	issueCtx, cancel := context.WithTimeout(ctx, subIPCertIssueTimeout)
 	defer cancel()
-	certPEM, keyPEM, issuer, _, notAfter, err := m.issueIPCert(issueCtx, pubIP, m.challengePort)
-	if err != nil {
-		code, humanMsg := classifyACMEIPError(err)
+	var certPEM, keyPEM, issuer string
+	var err error
+	if !m.runDiagnostic(func() {
+		certPEM, keyPEM, issuer, _, _, err = m.issueIPCert(issueCtx, pubIP, m.challengePort)
+	}) || m.stopIfInactive(ctx) {
+		return m.Status()
+	}
+	fail := func(code, message, detail string) SubIPCertStatus {
 		return m.recordFailure(SubIPCertStatus{
-			Status:        "failed",
-			Enabled:       true,
-			PublicIP:      pubIP,
-			HTTPSPort:     port,
-			ErrorCode:     code,
-			ErrorMessage:  humanMsg,
-			ErrorDetail:   err.Error(),
-			FirewallHint:  fwHint,
-			LastCheckedAt: now.Format(time.RFC3339),
-			ShowWarning:   true,
+			Status: "failed", Enabled: true, PublicIP: pubIP, HTTPSPort: port,
+			ErrorCode: code, ErrorMessage: message, ErrorDetail: detail,
+			FirewallHint: fwHint, LastCheckedAt: now.Format(time.RFC3339), ShowWarning: true,
 		})
 	}
-
-	if m.demux != nil {
-		if lerr := m.demux.SetCertificate(certPEM, keyPEM); lerr != nil {
-			return m.recordFailure(SubIPCertStatus{
-				Status:        "failed",
-				Enabled:       true,
-				PublicIP:      pubIP,
-				HTTPSPort:     port,
-				ErrorCode:     "acme_failed",
-				ErrorMessage:  "证书签发成功但载入 TLS 运行时失败",
-				ErrorDetail:   lerr.Error(),
-				FirewallHint:  fwHint,
-				LastCheckedAt: now.Format(time.RFC3339),
-				ShowWarning:   true,
-			})
-		}
+	if err != nil {
+		code, humanMsg := classifyACMEIPError(err)
+		return fail(code, humanMsg, err.Error())
 	}
 
-	// Persist in SQLite for instant hot-restore across restarts.
-	_ = m.store.SetSetting(ctx, store.SettingSubIPCertIP, pubIP)
-	_ = m.store.SetSetting(ctx, store.SettingSubIPCertPEM, certPEM)
-	_ = m.store.SetSetting(ctx, store.SettingSubIPKeyPEM, keyPEM)
-	_ = m.store.SetSetting(ctx, store.SettingSubIPCertIssuer, issuer)
-	_ = m.store.SetSetting(ctx, store.SettingSubIPCertNotAfter, notAfter.UTC().Format(time.RFC3339))
+	cert, err := gateway.ParseIPCertificate(certPEM, keyPEM, net.ParseIP(pubIP))
+	if err != nil {
+		return fail("acme_failed", "签发的证书与当前公网 IP、私钥或有效期不匹配", "")
+	}
+	notAfter := cert.NotAfter()
+	// --- 先提交完整证书，再切换运行时。写入失败时继续使用同一地址的有效旧证书 ---
+	if err := m.store.SetSettings(ctx, map[string]string{
+		store.SettingSubIPCertIP:       pubIP,
+		store.SettingSubIPCertPEM:      certPEM,
+		store.SettingSubIPKeyPEM:       keyPEM,
+		store.SettingSubIPCertIssuer:   issuer,
+		store.SettingSubIPCertNotAfter: notAfter.UTC().Format(time.RFC3339),
+	}); err != nil {
+		return fail("save_failed", "公网 IP 证书保存失败，请检查数据库后重试", "")
+	}
+	return m.activateCertificate(cert, pubIP, issuer, fwHint)
+}
 
-	hoursLeft := maxInt(0, int(time.Until(notAfter).Hours()))
+// --- 签发成功和缓存恢复共用同一套证书状态与订阅地址 ---
+func (m *SubIPCertManager) activateCertificate(cert *gateway.IPCertificate, ip, issuer, fwHint string) SubIPCertStatus {
+	expires := cert.NotAfter()
+	port := m.listenPort()
 	st := SubIPCertStatus{
-		Status:        "active",
-		Enabled:       true,
-		CertValid:     true,
-		PublicIP:      pubIP,
-		HTTPSPort:     port,
-		SubBaseURL:    formatIPHTTPSOrigin(pubIP, port),
-		Issuer:        issuer,
-		NotAfter:      notAfter.UTC().Format(time.RFC3339),
-		HoursLeft:     hoursLeft,
-		FirewallHint:  fwHint,
-		LastCheckedAt: now.Format(time.RFC3339),
-		ShowWarning:   false,
+		Status: "active", Enabled: true, CertValid: true, PublicIP: ip,
+		HTTPSPort: port, SubBaseURL: formatIPHTTPSOrigin(ip, port), Issuer: issuer,
+		NotAfter:     expires.UTC().Format(time.RFC3339),
+		HoursLeft:    maxInt(0, int(time.Until(expires).Hours())),
+		FirewallHint: fwHint, LastCheckedAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	m.setState(st, notAfter)
-	log.Printf("[sub-ip-cert] issued Let's Encrypt shortlived IP certificate for %s (issuer=%s, expires=%s, %dh left)", st.SubBaseURL, issuer, st.NotAfter, hoursLeft)
+	if m.demux != nil {
+		m.demux.ActivateCertificate(cert)
+	}
+	m.setState(st, expires)
 	return st
 }
 
@@ -579,6 +542,9 @@ func (m *SubIPCertManager) recordFailure(failed SubIPCertStatus) SubIPCertStatus
 		(m.demux == nil || m.demux.IsActive()) &&
 		(failed.PublicIP == "" || m.status.PublicIP == "" || failed.PublicIP == m.status.PublicIP) {
 		failed.CertValid = true
+		if failed.PublicIP == "" {
+			failed.PublicIP = m.status.PublicIP
+		}
 		if m.status.SubBaseURL != "" {
 			failed.SubBaseURL = m.status.SubBaseURL
 		} else if failed.PublicIP != "" {
@@ -630,27 +596,30 @@ func (m *SubIPCertManager) listenPort() int {
 	return 12889
 }
 
-func (m *SubIPCertManager) tryLoadPersistedCert(ctx context.Context) (ip, issuer string, notAfter time.Time, ok bool) {
-	ip = strings.TrimSpace(m.store.GetSetting(ctx, store.SettingSubIPCertIP, ""))
-	certPEM := strings.TrimSpace(m.store.GetSetting(ctx, store.SettingSubIPCertPEM, ""))
-	keyPEM := strings.TrimSpace(m.store.GetSetting(ctx, store.SettingSubIPKeyPEM, ""))
-	if ip == "" || certPEM == "" || keyPEM == "" {
-		return "", "", time.Time{}, false
+// --- 启用前检查同一份缓存中的地址、密钥与实际有效期，避免短暂载入旧 IP 的证书 ---
+func (m *SubIPCertManager) loadPersistedCertificate(expectedIP, fwHint string, minRemaining time.Duration) time.Time {
+	saved := m.store.AllSettings()
+	ip := strings.TrimSpace(saved[store.SettingSubIPCertIP])
+	if !isEligiblePublicIP(ip) {
+		return time.Time{}
 	}
-	_, parsedIssuer, _, _, _, na, _, err := gateway.ParseCertFullMeta([]byte(certPEM))
-	if err != nil || time.Until(na) <= 2*time.Hour {
-		return "", "", time.Time{}, false
+	addr := net.ParseIP(ip)
+	ip = addr.String()
+	if expectedIP != "" && ip != expectedIP {
+		return time.Time{}
 	}
-	if m.demux != nil {
-		if err := m.demux.SetCertificate(certPEM, keyPEM); err != nil {
-			return "", "", time.Time{}, false
-		}
+	certPEM := strings.TrimSpace(saved[store.SettingSubIPCertPEM])
+	keyPEM := strings.TrimSpace(saved[store.SettingSubIPKeyPEM])
+	cert, err := gateway.ParseIPCertificate(certPEM, keyPEM, addr)
+	if err != nil || time.Until(cert.NotAfter()) <= minRemaining {
+		return time.Time{}
 	}
-	issuer = parsedIssuer
+	issuer := strings.TrimSpace(saved[store.SettingSubIPCertIssuer])
 	if issuer == "" {
-		issuer = strings.TrimSpace(m.store.GetSetting(ctx, store.SettingSubIPCertIssuer, "Let's Encrypt"))
+		issuer = "Let's Encrypt"
 	}
-	return ip, issuer, na, true
+	m.activateCertificate(cert, ip, issuer, fwHint)
+	return cert.NotAfter()
 }
 
 // ResolveSubscriptionOrigin picks the highest-security origin for /s/<token> subscription & portal URLs:
@@ -723,9 +692,15 @@ func registerSubIPCertRoutes(pr chi.Router, deps AdminDeps) {
 		var req struct {
 			Enable bool `json:"enable"`
 		}
-		_ = readJSON(r, &req)
-		if req.Enable && deps.Store != nil {
-			_ = deps.Store.SetSetting(r.Context(), store.SettingSubIPCertEnabled, "true")
+		if err := readJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "证书检查参数无效")
+			return
+		}
+		if req.Enable {
+			if deps.Store == nil || deps.Store.SetSetting(r.Context(), store.SettingSubIPCertEnabled, "true") != nil {
+				writeErr(w, http.StatusInternalServerError, "启用公网 IP 证书失败")
+				return
+			}
 		}
 		res := deps.SubIPCert.CheckAndProvision(r.Context(), true)
 		if res.Status == "active" {
