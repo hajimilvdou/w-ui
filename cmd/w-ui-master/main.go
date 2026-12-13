@@ -317,7 +317,7 @@ func main() {
 		agentDone = make(chan struct{})
 		go func() {
 			defer close(agentDone)
-			if err := runner.Run(ctx); err != nil && ctx.Err() == nil {
+			if err := runner.Run(ctx); err != nil && err != ctx.Err() {
 				log.Printf("[standalone-agent] stopped: %v", err)
 			}
 		}()

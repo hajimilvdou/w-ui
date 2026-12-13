@@ -49,6 +49,30 @@ func (s *controlSession) receive(env *protocol.Envelope) *protocol.Envelope {
 	return frame
 }
 
+// --- 只在更新回执发送结束后通知主循环退出，执行文件路径不进入回执 ---
+type agentRestart string
+
+func (agentRestart) Error() string { return "节点更新已就绪" }
+
+type commandResult struct {
+	protocol.CmdResultPayload
+	restartPath string
+}
+
+func (res commandResult) deliver(send func(*protocol.Envelope) error, cancel context.CancelCauseFunc) {
+	reply, err := protocol.NewEnvelope(protocol.MsgCmdResult, res.CmdID, res.CmdResultPayload)
+	if err == nil {
+		err = send(reply)
+	}
+	if err != nil {
+		log.Printf("[agent] 维护命令回执发送失败: %v", err)
+	}
+	// --- 二进制文件已经替换。即使发送中途断线，也要由主循环完成收尾 ---
+	if res.OK && res.restartPath != "" && cancel != nil {
+		cancel(agentRestart(res.restartPath))
+	}
+}
+
 func sendConfigAck(id string, ack protocol.ConfigAckPayload, send func(*protocol.Envelope) error) {
 	reply, err := protocol.NewEnvelope(protocol.MsgConfigAck, id, ack)
 	if err == nil {

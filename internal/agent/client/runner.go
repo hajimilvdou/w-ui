@@ -73,6 +73,7 @@ type Runner struct {
 
 	mu               sync.RWMutex
 	runCtx           context.Context
+	cancelRun        context.CancelCauseFunc
 	nodeID           uint
 	probeTargets     []protocol.ProbeTargetSpec
 	carrierSchedules map[protocol.ProbeTargetSpec]*carrierSchedule
@@ -88,9 +89,8 @@ type Runner struct {
 	selfUpdating     atomic.Bool
 	urgentBillingCh  chan struct{}
 	trafficReady     chan struct{}
-	billingMu        sync.Mutex
-	billingRetry     *protocol.TrafficReportPayload
-	snapshotDirty    bool
+	billingWriter
+	snapshotDirty bool
 }
 
 // NewRunner wires all Agent subsystems together.
@@ -162,17 +162,37 @@ func (r *Runner) Engine() *xray.Engine {
 
 // Run starts offline Xray (if snapshot exists and not monitor-only), ensures registration credentials,
 // and enters the resilient Master WSS control loop until ctx is cancelled.
-func (r *Runner) Run(ctx context.Context) error {
+func (r *Runner) Run(parent context.Context) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
 	r.mu.Lock()
-	r.runCtx = ctx
+	r.runCtx, r.cancelRun = ctx, cancel
 	r.mu.Unlock()
 
-	defer func() {
-		r.snapshotBillingToQueue(0)
-		_ = r.engine.Stop()
+	runErr := r.run(ctx)
+	cancel(nil)
+	shutdownErr := finishBilling(func() error {
+		err := r.engine.Stop()
 		r.brutalMgr.Stop()
-	}()
+		return err
+	}, func() error {
+		return r.flushBilling(0, queueShutdown)
+	})
+	if shutdownErr != nil {
+		return fmt.Errorf("节点停机收尾失败: %w", errors.Join(runErr, shutdownErr))
+	}
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	if restart, ok := context.Cause(ctx).(agentRestart); ok {
+		if err := syscall.Exec(string(restart), os.Args, os.Environ()); err != nil {
+			return fmt.Errorf("重启更新后的节点: %w", err)
+		}
+	}
+	return runErr
+}
 
+func (r *Runner) run(ctx context.Context) error {
 	// 0. Probe live VPS IPv4/IPv6 egress so dual_prefer_* modes transparently fail over
 	// when the VPS only has one reachable stack (e.g. IPv4-only VPS with dual_prefer_v6).
 	if !r.cfg.MonitorOnly {
@@ -568,11 +588,12 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		if err := json.Unmarshal(env.Payload, &cmd); err != nil {
 			return
 		}
+		r.mu.RLock()
+		cancel := r.cancelRun
+		r.mu.RUnlock()
 		go func() {
 			res := r.execCommand(ctx, cmd)
-			if reply, merr := protocol.NewEnvelope(protocol.MsgCmdResult, cmd.CmdID, res); merr == nil {
-				_ = send(reply)
-			}
+			res.deliver(send, cancel)
 		}()
 	}
 }
@@ -717,8 +738,8 @@ func (r *Runner) persistUserDeltaToSnapshot(delta protocol.UserDeltaPayload) err
 	return nil
 }
 
-func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) protocol.CmdResultPayload {
-	res := protocol.CmdResultPayload{CmdID: cmd.CmdID}
+func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) commandResult {
+	res := commandResult{CmdResultPayload: protocol.CmdResultPayload{CmdID: cmd.CmdID}}
 	switch cmd.Action {
 	case "detect_network":
 		st := r.tuner.Detect()
@@ -1036,16 +1057,7 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) p
 		b, _ := json.Marshal(map[string]any{"new_version": newVer, "restarting": true})
 		res.OK = true
 		res.Output = b
-		go func() {
-			time.Sleep(500 * time.Millisecond)
-			r.snapshotBillingToQueue(0)
-			_ = r.engine.Stop()
-			time.Sleep(150 * time.Millisecond)
-			if err := syscall.Exec(execPath, os.Args, os.Environ()); err != nil {
-				log.Printf("[agent] self_update syscall.Exec(%s) failed: %v; exiting non-zero for supervisor restart", execPath, err)
-				os.Exit(1)
-			}
-		}()
+		res.restartPath = execPath
 	default:
 		res.Error = "unsupported maintenance action: " + cmd.Action
 	}
@@ -1143,42 +1155,33 @@ func (r *Runner) telemetryLoop(session *controlSession, nodeID uint) {
 }
 
 func (r *Runner) snapshotBillingToQueue(nodeID uint) {
-	r.billingMu.Lock()
-	defer r.billingMu.Unlock()
+	if err := r.flushBilling(nodeID, queueDrained); err != nil {
+		log.Printf("[agent] 计费保存失败，保留待重试: %v", err)
+	}
+}
 
+func (r *Runner) flushBilling(nodeID uint, mode queueMode) error {
 	if nodeID == 0 {
 		r.mu.RLock()
 		nodeID = r.nodeID
 		r.mu.RUnlock()
 	}
 	if nodeID == 0 {
-		return
+		return nil
 	}
+	return r.billingWriter.flush(r.snapStore, mode, func() *protocol.TrafficReportPayload {
+		return r.captureBilling(nodeID)
+	})
+}
 
-	// Retry any previously unpersisted batch with the same BatchID/Seq before draining fresh counters.
-	if batch := r.billingRetry; batch != nil {
-		if err := r.snapStore.enqueueTrafficBatch(*batch, true); err != nil {
-			log.Printf("[agent] 重试保存计费批次 %s: %v", batch.BatchID, err)
-			return
-		}
-		r.billingRetry = nil
-	}
-
-	// --- 满队列的下一批已独立落盘。待确认释放位置前，新增流量继续留在计数器 ---
-	if busy, err := r.snapStore.deferredPending(); err != nil {
-		log.Printf("[agent] 检查计费重试位失败: %v", err)
-		return
-	} else if busy {
-		return
-	}
-
+func (r *Runner) captureBilling(nodeID uint) *protocol.TrafficReportPayload {
 	bootID, deltas, proxyBytes, chainBytes := r.engine.SnapshotFullBilling()
 	// --- 仅在队列可接收时结算，断线或重连不影响网卡计费窗口 ---
 	nicRxBytes, nicTxBytes, peak := r.collector.DrainNICBilling()
 	nicBytes := nicRxBytes + nicTxBytes
 
 	if nicBytes == 0 && proxyBytes == 0 && chainBytes == 0 && len(deltas) == 0 {
-		return
+		return nil
 	}
 	if bootID == "" {
 		// Unique per-process bootID ensures Master never drops post-restart traffic as duplicate seq.
@@ -1204,7 +1207,7 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) {
 	}
 
 	capturedAt := time.Now().UTC()
-	batch := protocol.TrafficReportPayload{
+	return &protocol.TrafficReportPayload{
 		NodeID:           nodeID,
 		XrayBootID:       bootID,
 		Seq:              seq,
@@ -1218,10 +1221,6 @@ func (r *Runner) snapshotBillingToQueue(nodeID uint) {
 		ChainBytes:       chainBytes,
 		PeakSpeedBps:     peak,
 		UserDeltas:       userDeltas,
-	}
-	if err := r.snapStore.enqueueTrafficBatch(batch, true); err != nil {
-		r.billingRetry = &batch
-		log.Printf("[agent] 保存计费批次 %s 失败，保留待重试: %v", batch.BatchID, err)
 	}
 }
 

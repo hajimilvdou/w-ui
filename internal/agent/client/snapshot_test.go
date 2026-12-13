@@ -58,13 +58,13 @@ func TestSnapshotDeferredTrafficCommit(t *testing.T) {
 		StatDate: "2026-01-01", CapturedAtUnixMS: 1234, ProxyBytes: 18, ChainBytes: 2,
 		UserDeltas: []protocol.UserTrafficDelta{{UserID: 2, InboundID: 3, UpBytes: 17, DownBytes: 3}},
 	}
-	if err := s.enqueueTrafficBatch(batch, true); err != nil {
+	if err := s.enqueueTrafficBatch(batch, queueDrained); err != nil {
 		t.Fatal(err)
 	}
 	other := batch
 	other.BatchID = "newer"
 	other.Seq++
-	if err := s.enqueueTrafficBatch(other, true); !errors.Is(err, errTrafficQueueFull) {
+	if err := s.enqueueTrafficBatch(other, queueDrained); !errors.Is(err, errTrafficQueueFull) {
 		t.Fatalf("不能覆盖已有的重试批次: %v", err)
 	}
 	retryPath := filepath.Join(dir, deferredTrafficFileName)

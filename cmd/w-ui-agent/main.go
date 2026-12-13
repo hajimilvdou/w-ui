@@ -50,7 +50,8 @@ func main() {
 	}
 
 	log.Printf("w-ui-agent %s starting (data_dir=%s, master=%q, monitor_only=%v)", version.Version, *dataDir, *masterURL, *monitorOnly)
-	if err := runner.Run(ctx); err != nil && ctx.Err() == nil {
+	// --- 正常取消可以退出，停机落盘错误仍须报告 ---
+	if err := runner.Run(ctx); err != nil && err != ctx.Err() {
 		log.Fatalf("w-ui-agent exited with error: %v", err)
 	}
 	log.Println("w-ui-agent shutting down cleanly")
