@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +9,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -24,8 +21,8 @@ import (
 
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/store"
+	"w-ui/internal/update"
 	"w-ui/pkg/protocol"
-	"w-ui/pkg/sysenv"
 	"w-ui/pkg/version"
 )
 
@@ -108,7 +105,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		if realPath, err := filepath.EvalSymlinks(execPath); err == nil {
 			execPath = realPath
 		}
-		_, bakErr := os.Stat(execPath + ".bak")
+		bak, bakErr := os.Lstat(execPath + ".bak")
 
 		const defaultUpdateRepo = "hajimilvdou/w-ui"
 		var nodes []updateNode
@@ -145,7 +142,7 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			"instance_id":         instanceID,
 			"master":              version.Info(),
 			"exec_path":           execPath,
-			"has_rollback_backup": bakErr == nil,
+			"has_rollback_backup": bakErr == nil && bak.Mode().IsRegular(),
 			"can_hot_restart":     deps.RequestHotRestart != nil,
 			"update_repo":         updateRepo,
 			"update_manifest_url": st.GetSetting(ctx, store.SettingUpdateManifestURL, ""),
@@ -199,28 +196,16 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "定位主程序路径失败: "+err.Error())
 			return
 		}
-		newPath := execPath + ".new"
-		_ = os.Remove(newPath)
-
-		var expectedSHA string
-		ct := r.Header.Get("Content-Type")
-		if strings.HasPrefix(ct, "multipart/form-data") {
+		var candidate update.Binary
+		dir := filepath.Dir(execPath)
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 			f, ok := readUpdateUpload(w, r)
 			if !ok {
 				return
 			}
-			defer func() {
-				_ = f.Close()
-				if r.MultipartForm != nil {
-					_ = r.MultipartForm.RemoveAll()
-				}
-			}()
-			expectedSHA = strings.TrimSpace(r.FormValue("sha256"))
-			if _, err := writeAndVerifyBinary(f, newPath, expectedSHA); err != nil {
-				_ = os.Remove(newPath)
-				writeErr(w, http.StatusBadRequest, err.Error())
-				return
-			}
+			defer r.MultipartForm.RemoveAll()
+			defer f.Close()
+			candidate, err = update.Stage(r.Context(), dir, f, strings.TrimSpace(r.FormValue("sha256")))
 		} else {
 			var req struct {
 				DownloadURL string `json:"download_url"`
@@ -230,41 +215,16 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				writeErr(w, http.StatusBadRequest, "请提供下载地址 download_url 或直接上传二进制文件")
 				return
 			}
-			dlCtx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
-			defer cancel()
-			if err := downloadAndVerifyBinary(dlCtx, strings.TrimSpace(req.DownloadURL), newPath, strings.TrimSpace(req.SHA256)); err != nil {
-				_ = os.Remove(newPath)
-				writeErr(w, http.StatusBadRequest, err.Error())
-				return
-			}
+			candidate, err = update.Download(r.Context(), dir, strings.TrimSpace(req.DownloadURL), req.SHA256, 110*time.Second)
 		}
-
-		// Self-test the staged binary with --version before swapping to prevent bricking!
-		newVerStr, err := probeMasterBinaryVersion(newPath)
 		if err != nil {
-			_ = os.Remove(newPath)
-			writeErr(w, http.StatusBadRequest, "新版本二进制自检失败，已自动放弃替换: "+err.Error())
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-
-		// Backup current binary to <execPath>.bak and atomically rename <newPath> -> <execPath>.
-		bakPath := execPath + ".bak"
-		if err := sysenv.CopyFileAtomic(execPath, bakPath, 0o755); err != nil {
-			_ = os.Remove(newPath)
-			writeErr(w, http.StatusInternalServerError, "备份当前二进制失败: "+err.Error())
+		newVerStr, ok := installMasterCandidate(w, r.Context(), execPath, candidate)
+		if !ok {
 			return
 		}
-		if err := os.Chmod(newPath, 0o755); err != nil {
-			_ = os.Remove(newPath)
-			writeErr(w, http.StatusInternalServerError, "设置可执行权限失败: "+err.Error())
-			return
-		}
-		if err := os.Rename(newPath, execPath); err != nil {
-			_ = os.Remove(newPath)
-			writeErr(w, http.StatusInternalServerError, "原子替换二进制失败: "+err.Error())
-			return
-		}
-		sysenv.RestoreSELinuxContext(execPath)
 		restarting := finishMasterSwap(execPath, finishUpdate)
 
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -291,27 +251,19 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "定位主程序路径失败: "+err.Error())
 			return
 		}
-		bakPath := execPath + ".bak"
-		if _, err := os.Stat(bakPath); err != nil {
+		candidate, err := update.StageRollback(r.Context(), execPath)
+		if errors.Is(err, os.ErrNotExist) {
 			writeErr(w, http.StatusNotFound, "未找到上一版本的备份文件 (.bak)")
 			return
 		}
-		bakVer, err := probeMasterBinaryVersion(bakPath)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "备份文件自检失败，无法回滚: "+err.Error())
+			writeErr(w, http.StatusBadRequest, "准备回滚文件失败: "+err.Error())
 			return
 		}
-		tmpRestore := execPath + ".restore"
-		if err := sysenv.CopyFileAtomic(bakPath, tmpRestore, 0o755); err != nil {
-			writeErr(w, http.StatusInternalServerError, "准备回滚文件失败: "+err.Error())
+		bakVer, ok := installMasterCandidate(w, r.Context(), execPath, candidate)
+		if !ok {
 			return
 		}
-		if err := os.Rename(tmpRestore, execPath); err != nil {
-			_ = os.Remove(tmpRestore)
-			writeErr(w, http.StatusInternalServerError, "原子回滚失败: "+err.Error())
-			return
-		}
-		sysenv.RestoreSELinuxContext(execPath)
 		restarting := finishMasterSwap(execPath, finishUpdate)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                   true,
@@ -399,13 +351,12 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				writeErr(w, http.StatusInternalServerError, "无法创建更新缓存目录")
 				return
 			}
-			dst := filepath.Join(cacheDir, "w-ui-agent-"+tok[:8]+".staged")
-			sum, err := writeAndVerifyBinary(upload, dst, req.SHA256)
+			staged, err := update.Stage(ctx, cacheDir, upload, req.SHA256)
 			if err != nil {
-				_ = os.Remove(dst)
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			dst, sum := staged.Path, staged.SHA256
 			hostedAgentBin.mu.Lock()
 			prevPath := hostedAgentBin.path
 			hostedAgentBin.token = tok
@@ -521,64 +472,19 @@ func readUpdateUpload(w http.ResponseWriter, r *http.Request) (multipart.File, b
 	return file, true
 }
 
-func downloadAndVerifyBinary(ctx context.Context, rawURL, dstPath, expectedSHA string) error {
-	expectedSHA, err := protocol.RequireSHA256(expectedSHA)
+// --- 更新和回滚都先检查待发布副本，只有替换成功后才允许调度重启 ---
+func installMasterCandidate(w http.ResponseWriter, ctx context.Context, execPath string, candidate update.Binary) (string, bool) {
+	defer func() { _ = os.Remove(candidate.Path) }()
+	version, err := candidate.Probe(ctx, "w-ui-master")
 	if err != nil {
-		return err
+		writeErr(w, http.StatusBadRequest, "主控版本自检失败: "+err.Error())
+		return "", false
 	}
-	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
-		return fmt.Errorf("下载地址必须以 http:// 或 https:// 开头")
+	if err := candidate.Install(ctx, execPath); err != nil {
+		writeErr(w, http.StatusInternalServerError, "替换主控程序失败: "+err.Error())
+		return "", false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", "w-ui-updater/"+version.Version)
-	client := &http.Client{Timeout: 110 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("下载更新包失败: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("远端返回 HTTP %d", resp.StatusCode)
-	}
-	_, err = writeAndVerifyBinary(resp.Body, dstPath, expectedSHA)
-	return err
-}
-
-func writeAndVerifyBinary(r io.Reader, dstPath, expectedSHA string) (string, error) {
-	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		return "", fmt.Errorf("创建临时二进制失败: %w", err)
-	}
-	digest := sha256.New()
-	if err := protocol.CopyUpdateBinary(io.MultiWriter(f, digest), r); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	actual := hex.EncodeToString(digest.Sum(nil))
-	if expectedSHA != "" && !strings.EqualFold(expectedSHA, actual) {
-		return "", fmt.Errorf("SHA-256 校验失败: 期望 %s，实际 %s", expectedSHA, actual)
-	}
-	return actual, nil
-}
-
-func probeMasterBinaryVersion(binPath string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, binPath, "--version").CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("执行 --version 失败: %v (%s)", err, strings.TrimSpace(string(out)))
-	}
-	text := strings.TrimSpace(string(out))
-	if !strings.Contains(strings.ToLower(text), "w-ui-master") {
-		return "", fmt.Errorf("输出不匹配 w-ui-master (%q)", text)
-	}
-	return text, nil
+	return version, true
 }
 
 func matchesReleaseBinaryAsset(name, prefix string) bool {
