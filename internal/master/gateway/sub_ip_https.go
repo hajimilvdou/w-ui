@@ -20,7 +20,6 @@ import (
 const (
 	tlsHandshakeRecordByte = 0x16
 	subIPPeekTimeout       = 5 * time.Second
-	maxConcurrentPeeks     = 512
 )
 
 // SubIPHTTPSDemux multiplexes Master's primary listen socket so that:
@@ -38,7 +37,7 @@ type SubIPHTTPSDemux struct {
 	tlsLn      *ChanListener
 	tlsSrv     *http.Server
 	tlsHandler http.Handler
-	peekSem    chan struct{}
+	done       chan struct{}
 
 	activeCert atomic.Pointer[IPCertificate]
 
@@ -54,7 +53,7 @@ func NewSubIPHTTPSDemux(rawLn net.Listener, tlsHandler http.Handler) *SubIPHTTPS
 		httpLn:     NewChanListener(rawLn.Addr()),
 		tlsLn:      NewChanListener(rawLn.Addr()),
 		tlsHandler: tlsHandler,
-		peekSem:    make(chan struct{}, maxConcurrentPeeks),
+		done:       make(chan struct{}),
 	}
 	d.tlsSrv = &http.Server{
 		Handler:           d.buildTLSHandler(),
@@ -249,20 +248,29 @@ func (d *SubIPHTTPSDemux) Start() {
 				log.Printf("[sub-ip-https] IP TLS server stopped: %v", err)
 			}
 		}()
-		go d.serveRaw()
+		go func() {
+			defer close(d.done)
+			if err := serveDemux(d.rawLn, d.dispatchConn, d.httpLn, d.tlsLn); err != nil {
+				log.Printf("[sub-ip-https] 分流监听异常退出: %v", err)
+			}
+		}()
 	})
 }
 
 // Shutdown gracefully drains the IP-HTTPS TLS server and closes listeners.
 func (d *SubIPHTTPSDemux) Shutdown(ctx context.Context) {
 	d.closeOnce.Do(func() {
-		if d.tlsSrv != nil {
-			_ = d.tlsSrv.Shutdown(ctx)
+		// --- 未启动时也允许直接关闭，后续 Start 不再创建任务 ---
+		d.startOnce.Do(func() { close(d.done) })
+		_ = d.rawLn.Close()
+		if err := d.tlsSrv.Shutdown(ctx); err != nil {
+			_ = d.tlsSrv.Close()
 		}
 		_ = d.tlsLn.Close()
 		_ = d.httpLn.Close()
-		if d.rawLn != nil {
-			_ = d.rawLn.Close()
+		select {
+		case <-d.done:
+		case <-ctx.Done():
 		}
 	})
 }
@@ -301,60 +309,28 @@ func (d *SubIPHTTPSDemux) buildTLSHandler() http.Handler {
 	})
 }
 
-func (d *SubIPHTTPSDemux) serveRaw() {
-	defer func() {
-		_ = d.httpLn.Close()
-		_ = d.tlsLn.Close()
-	}()
-	for {
-		conn, err := d.rawLn.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			if ne, ok := err.(net.Error); ok && ne.Temporary() {
-				time.Sleep(50 * time.Millisecond)
-				continue
-			}
-			return
-		}
-		select {
-		case d.peekSem <- struct{}{}:
-			go func(c net.Conn) {
-				defer func() { <-d.peekSem }()
-				d.dispatchConn(c)
-			}(conn)
-		default:
-			// Protect low-RAM VPSes against idle TCP connection floods during peek phase.
-			_ = conn.Close()
-		}
-	}
-}
-
-func (d *SubIPHTTPSDemux) dispatchConn(raw net.Conn) {
+func (d *SubIPHTTPSDemux) dispatchConn(ctx context.Context, raw net.Conn) func() {
+	release := interruptOnCancel(ctx, raw)
 	_ = raw.SetReadDeadline(time.Now().Add(subIPPeekTimeout))
 	var first [1]byte
-	n, err := io.ReadFull(raw, first[:])
+	_, err := io.ReadFull(raw, first[:])
 	_ = raw.SetReadDeadline(time.Time{})
-	if err != nil || n != 1 {
+	if !release() {
+		return nil
+	}
+	if err != nil {
 		_ = raw.Close()
-		return
+		return nil
 	}
 
-	replayed := &PrefixConn{
-		Conn:   raw,
-		prefix: first[:],
-	}
-
+	out := d.httpLn
 	if first[0] == tlsHandshakeRecordByte {
 		if !d.IsActive() {
-			// No active/valid IP cert (disabled, failed, expired, or superseded): drop silently.
 			_ = raw.Close()
-			return
+			return nil
 		}
-		d.tlsLn.Enqueue(replayed)
-		return
+		out = d.tlsLn
 	}
-
-	d.httpLn.Enqueue(replayed)
+	out.Enqueue(&PrefixConn{Conn: raw, prefix: first[:]})
+	return nil
 }

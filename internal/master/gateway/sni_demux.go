@@ -2,14 +2,16 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"w-ui/internal/relay"
 )
 
 const (
@@ -178,8 +180,6 @@ func (l *ChanListener) Close() error {
 
 func (l *ChanListener) Addr() net.Addr { return l.addr }
 
-const maxConcurrentSNIPeeks = 512
-
 // SNIDemuxer implements Mode C (Single-Machine 443 Port Sharing):
 //   - SNI matching panel/probe domains -> forwarded to internal CertMagic HTTPS ChanListener.
 //   - SNI matching local Xray REALITY serverNames -> spliced transparently to local Xray address.
@@ -188,7 +188,6 @@ type SNIDemuxer struct {
 	panelListener *ChanListener
 	isPanelSNI    func(sni string) bool
 	realityTarget func(sni string) string // returns "127.0.0.1:<port>" if SNI belongs to local Xray REALITY
-	peekSem       chan struct{}
 }
 
 func NewSNIDemuxer(
@@ -200,7 +199,6 @@ func NewSNIDemuxer(
 		panelListener: NewChanListener(listenAddr),
 		isPanelSNI:    isPanelSNI,
 		realityTarget: realityTarget,
-		peekSem:       make(chan struct{}, maxConcurrentSNIPeeks),
 	}
 }
 
@@ -209,47 +207,9 @@ func (d *SNIDemuxer) PanelListener() net.Listener {
 	return d.panelListener
 }
 
-func isTransientAcceptError(err error) bool {
-	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
-		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EAGAIN) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
-}
-
-// Serve accepts connections from rawListener (:443) and dispatches each connection concurrently.
+// Serve 在原始监听关闭后中止未完成的握手与转发，等待本代分流任务退出。
 func (d *SNIDemuxer) Serve(rawListener net.Listener) error {
-	defer func() { _ = d.panelListener.Close() }()
-	var tempDelay time.Duration
-	for {
-		conn, err := rawListener.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			if isTransientAcceptError(err) {
-				if tempDelay == 0 {
-					tempDelay = 5 * time.Millisecond
-				} else {
-					tempDelay *= 2
-					if tempDelay > time.Second {
-						tempDelay = time.Second
-					}
-				}
-				time.Sleep(tempDelay)
-				continue
-			}
-			return err
-		}
-		tempDelay = 0
-		select {
-		case d.peekSem <- struct{}{}:
-			go d.handleConn(conn)
-		default:
-			_ = conn.Close()
-		}
-	}
+	return serveDemux(rawListener, d.handleConn, d.panelListener)
 }
 
 func tuneTCPConn(c net.Conn) {
@@ -260,29 +220,26 @@ func tuneTCPConn(c net.Conn) {
 	}
 }
 
-func (d *SNIDemuxer) handleConn(raw net.Conn) {
+func (d *SNIDemuxer) handleConn(ctx context.Context, raw net.Conn) func() {
+	release := interruptOnCancel(ctx, raw)
 	sni, replayed, err := PeekClientHelloSNI(raw, defaultPeekTimeout)
-	<-d.peekSem
-	if err != nil || sni == "" {
-		_ = raw.Close()
-		return
+	if !release() {
+		return nil
 	}
-
-	if d.isPanelSNI != nil && d.isPanelSNI(sni) {
-		tuneTCPConn(raw)
-		d.panelListener.Enqueue(replayed)
-		return
-	}
-
-	if d.realityTarget != nil {
-		if targetAddr := d.realityTarget(sni); targetAddr != "" {
-			spliceTCP(replayed, targetAddr)
-			return
+	if err == nil && sni != "" {
+		if d.isPanelSNI != nil && d.isPanelSNI(sni) {
+			tuneTCPConn(raw)
+			d.panelListener.Enqueue(replayed)
+			return nil
+		}
+		if d.realityTarget != nil {
+			if target := d.realityTarget(sni); target != "" {
+				return func() { spliceTCP(ctx, replayed, target) }
+			}
 		}
 	}
-
-	// Unknown SNI: silently drop without sending TLS alert or HTTP error fingerprint.
 	_ = raw.Close()
+	return nil
 }
 
 func writeAllBytes(w io.Writer, data []byte) error {
@@ -299,50 +256,35 @@ func writeAllBytes(w io.Writer, data []byte) error {
 	return nil
 }
 
-func spliceTCP(client net.Conn, targetAddr string) {
+func spliceTCP(ctx context.Context, client net.Conn, targetAddr string) {
 	defer func() { _ = client.Close() }()
 	dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	upstream, err := dialer.Dial("tcp", targetAddr)
+	upstream, err := dialer.DialContext(ctx, "tcp", targetAddr)
 	if err != nil {
 		return
 	}
 	defer func() { _ = upstream.Close() }()
+	relayTCP(ctx, client, upstream)
+}
 
-	// Unwrap PrefixConn so we replay the peeked ClientHello once and then pass two raw
-	// *net.TCPConn endpoints into io.Copy, activating Linux splice(2) kernel zero-copy in both directions.
-	rawClient := client
+// --- 先回放已读字节，再把原始 TCP 连接交给共用转发逻辑，保留内核零拷贝 ---
+func relayTCP(ctx context.Context, client, upstream net.Conn) {
 	var prefix []byte
 	if pc, ok := client.(*PrefixConn); ok {
-		prefix = pc.prefix
-		pc.prefix = nil
-		rawClient = pc.Conn
+		prefix, pc.prefix = pc.prefix, nil
+		client = pc.Conn
 	}
-	tuneTCPConn(rawClient)
+	tuneTCPConn(client)
 	tuneTCPConn(upstream)
 
 	if len(prefix) > 0 {
+		release := interruptOnCancel(ctx, upstream)
 		_ = upstream.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		if err := writeAllBytes(upstream, prefix); err != nil {
+		err := writeAllBytes(upstream, prefix)
+		if !release() || err != nil {
 			return
 		}
 		_ = upstream.SetWriteDeadline(time.Time{})
 	}
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(upstream, rawClient)
-		if tc, ok := upstream.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-		_ = upstream.SetReadDeadline(time.Now().Add(5 * time.Second))
-	}()
-
-	_, _ = io.Copy(rawClient, upstream)
-	if tc, ok := rawClient.(*net.TCPConn); ok {
-		_ = tc.CloseWrite()
-	}
-	_ = rawClient.SetReadDeadline(time.Now().Add(5 * time.Second))
-	wg.Wait()
+	relay.RunWithDrain(ctx, client, upstream, io.Copy, 5*time.Second)
 }

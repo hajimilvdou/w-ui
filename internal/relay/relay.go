@@ -11,7 +11,12 @@ import (
 
 // Run 在两个方向并发复制。正常结束后由调用方释放连接，错误或取消时立即中断两端。
 func Run(ctx context.Context, client, backend net.Conn, copyData func(io.Writer, io.Reader) (int64, error)) {
-	run(ctx, client, backend, copyData, 10*time.Second, 2*time.Second)
+	RunWithDrain(ctx, client, backend, copyData, 10*time.Second)
+}
+
+// RunWithDrain 指定半关闭后等待对端传完剩余数据的时限。
+func RunWithDrain(ctx context.Context, client, backend net.Conn, copyData func(io.Writer, io.Reader) (int64, error), drain time.Duration) {
+	run(ctx, client, backend, copyData, drain, 2*time.Second)
 }
 
 func run(ctx context.Context, client, backend net.Conn, copyData func(io.Writer, io.Reader) (int64, error), drain, fallback time.Duration) {
