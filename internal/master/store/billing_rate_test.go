@@ -1,0 +1,130 @@
+package store
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"w-ui/pkg/protocol"
+)
+
+func TestBillingRateDecimal(t *testing.T) {
+	st, report := billingFixtureAt(t, 1, ":memory:")
+	db := st.DB()
+	const rules = `{"items":{"inb:1":{"multiplier":0.29},"inb:2":{"multiplier":0}}}`
+	if err := db.Model(&Plan{}).Where("id = ?", 1).Update("node_overrides_json", rules).Error; err != nil {
+		t.Fatal(err)
+	}
+	report.UserDeltas = []protocol.UserTrafficDelta{
+		{UserID: 1, InboundID: 1, UpBytes: 20, DownBytes: 30},
+		{UserID: 1, InboundID: 2, DownBytes: 100},
+		{UserID: 1, InboundID: 3, UpBytes: 1},
+	}
+	now := time.Now().UTC()
+	for _, dup := range []bool{false, true} {
+		result, err := st.IngestTrafficReport(t.Context(), report, now)
+		if err != nil || result.Duplicate != dup {
+			t.Fatalf("上报去重异常 %v", err)
+		}
+	}
+	var user User
+	if err := db.First(&user, 1).Error; err != nil || user.TrafficUsedBytes != 17 {
+		t.Fatalf("应扣 15 + 0 + 2 字节，实际 %d，错误 %v", user.TrafficUsedBytes, err)
+	}
+	var rows []TrafficDaily
+	if err := db.Order("inbound_id").Find(&rows).Error; err != nil || len(rows) != 3 || rows[0].BilledBytes != 15 || rows[1].BilledBytes != 0 || rows[2].BilledBytes != 2 {
+		t.Fatal("明细与套餐倍率不匹配")
+	}
+}
+
+func TestBillingRateOverflowRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		used, up, down int64
+		repeat         bool
+	}{
+		{"单条扣量", 0, math.MaxInt64, 1, false},
+		{"批内合计", 0, math.MaxInt64 / 2, 0, true},
+		{"用户累计", math.MaxInt64 - 1, 1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, report := billingFixtureAt(t, 1, ":memory:")
+			db := st.DB()
+			if err := db.Model(&User{}).Where("id = ?", 1).Update("traffic_used_bytes", tc.used).Error; err != nil {
+				t.Fatal(err)
+			}
+			d := protocol.UserTrafficDelta{UserID: 1, InboundID: 1, UpBytes: tc.up, DownBytes: tc.down}
+			report.UserDeltas = []protocol.UserTrafficDelta{d}
+			if tc.repeat {
+				d.InboundID++
+				report.UserDeltas = append(report.UserDeltas, d)
+			}
+			now := time.Now().UTC()
+			if _, err := st.IngestTrafficReport(t.Context(), report, now); err == nil {
+				t.Fatal("溢出仍被确认入账")
+			}
+			for _, table := range []any{&TrafficDaily{}, &NodeTrafficDaily{}, &AgentReportBootState{}} {
+				var count int64
+				if err := db.Model(table).Count(&count).Error; err != nil || count != 0 {
+					t.Fatalf("%T 未回滚", table)
+				}
+			}
+			var user User
+			if err := db.First(&user, 1).Error; err != nil || user.TrafficUsedBytes != tc.used {
+				t.Fatal("异常批次改写了已用流量")
+			}
+		})
+	}
+}
+
+func TestBillingRateDailyOverflowReplay(t *testing.T) {
+	st, report := billingFixtureAt(t, 1, ":memory:")
+	now := time.Now().UTC()
+	db := st.DB()
+	daily := TrafficDaily{StatDate: now.Format(time.DateOnly), NodeID: report.NodeID, UserID: 1, InboundID: 1, BilledBytes: math.MaxInt64 - 2}
+	if err := db.Create(&daily).Error; err != nil {
+		t.Fatal(err)
+	}
+	// --- 同一批内含一条新增和一条会溢出的旧明细，必须同时回滚 ---
+	report.UserDeltas = append(report.UserDeltas, protocol.UserTrafficDelta{UserID: 1, InboundID: 2, DownBytes: 2})
+	if _, err := st.IngestTrafficReport(t.Context(), report, now); err == nil {
+		t.Fatal("日明细累计溢出未回滚")
+	}
+	var rows []TrafficDaily
+	if err := db.Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].BilledBytes != daily.BilledBytes {
+		t.Fatal("累计溢出写入了部分明细")
+	}
+	if err := db.Model(&daily).Update("billed_bytes", 0).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, err := st.IngestTrafficReport(t.Context(), report, now)
+	if err != nil || result.Duplicate {
+		t.Fatalf("修正后未能重放，错误 %v", err)
+	}
+	var user User
+	if err := db.First(&user, 1).Error; err != nil || user.TrafficUsedBytes != 6 {
+		t.Fatal("重放未按一次完整批次计费")
+	}
+}
+
+func TestBillingRateModes(t *testing.T) {
+	rates := make(billingRates)
+	for _, tc := range []struct {
+		mode       string
+		up, down   int64
+		multiplier float64
+		want       int64
+	}{
+		{"up_only", 50, 100, 0.29, 15},
+		{"down_only", 50, 100, 0.29, 29},
+		{"double_2x", 10, 15, 0.29, 15},
+		{"both", math.MaxInt64, 0, 1, math.MaxInt64},
+		{"both", math.MaxInt64, math.MaxInt64, 0.5, math.MaxInt64},
+		{"double_2x", math.MaxInt64, math.MaxInt64, 0, 0},
+	} {
+		got, err := rates.charge(tc.mode, tc.up, tc.down, tc.multiplier)
+		if err != nil || got != tc.want {
+			t.Errorf("%s ×%g，实际 %d，期望 %d，错误 %v", tc.mode, tc.multiplier, got, tc.want, err)
+		}
+	}
+}

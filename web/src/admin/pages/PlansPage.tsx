@@ -18,7 +18,7 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, SubTemplateModel, ToastFn } from '../types'
 import { changedFields, planLimitDraft, planLimitFields } from './planLimits'
-import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, validPlanCatalog } from './planNodes'
+import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, setNodeMultiplier, validPlanCatalog } from './planNodes'
 import type { CatalogNodeItem, NodeOverrideItem, PlanCatalog } from './planNodes'
 
 interface AutoThrottleRule {
@@ -1463,7 +1463,10 @@ const PlanEditorModal: React.FC<{
                   })}
                 </div>
 
-                {/* Per-Node Table matching Screenshot 8 */}
+                <div className="text-[11px] m-muted space-y-1">
+                  <p>倍率留空沿用服务器设置，填 0 表示免费。外部节点的倍率仅用于订阅展示。</p>
+                  <p>节点级限速、连接数和流量额度目前仅保存设置，实际执行用户和套餐的整体限制。</p>
+                </div>
                 <div className="rounded-2xl border m-border overflow-x-auto">
                   <table className="w-full text-[11px] min-w-[620px]">
                     <thead>
@@ -1488,7 +1491,6 @@ const PlanEditorModal: React.FC<{
                         filteredCatalog.map((item) => {
                           const selected = selection.has(item.key)
                           const ov = draft.nodeItems[item.key] || {}
-                          const effMult = ov.multiplier !== undefined ? ov.multiplier : item.multiplier
                           return (
                             <tr
                               key={item.key}
@@ -1556,13 +1558,17 @@ const PlanEditorModal: React.FC<{
                                 <div className="flex items-center gap-1">
                                   <input
                                     type="number"
-                                    step="0.1"
+                                    step="any"
                                     min="0"
                                     className="m-input w-16 py-1 px-2 text-center font-mono text-[11px]"
-                                    value={effMult}
-                                    onChange={(e) =>
-                                      updateNodeItem(item.key, { multiplier: Math.max(0, Number(e.target.value)) })
-                                    }
+                                    value={ov.multiplier ?? ''}
+                                    placeholder={String(item.multiplier)}
+                                    aria-label={`${item.name} 倍率，默认 ${item.multiplier}`}
+                                    onChange={(e) => {
+                                      const { value, validity } = e.currentTarget
+                                      if (validity.badInput) return
+                                      patch({ nodeItems: setNodeMultiplier(draft.nodeItems, item.key, value) })
+                                    }}
                                   />
                                   <span className="m-muted font-mono">×</span>
                                 </div>
@@ -1611,7 +1617,7 @@ const PlanEditorModal: React.FC<{
                   </table>
                 </div>
                 <div className="text-[11px] m-muted">
-                  选择该套餐可以使用的节点（支持自建与外链混排，排序模式决定订阅下发顺序；独立倍率实时参与计费）。
+                  自建节点与外部节点可以混排，排序模式决定订阅下发顺序。
                 </div>
               </fieldset>
               </>

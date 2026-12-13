@@ -187,6 +187,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				planID          uint
 				mode, overrides string
 				quotaEligible   bool
+				used            int64
 			}
 			policies := make(map[uint]billingPolicy, len(userIDSet))
 			for uids := range slices.Chunk(slices.Collect(maps.Keys(userIDSet)), trafficReadBatchSize) {
@@ -204,7 +205,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 					timeOK := capturedAt.IsZero() || u.QuotaResetUTCAt == nil ||
 						capturedAt.UnixMilli() >= u.QuotaResetUTCAt.UnixMilli()
 					policies[u.ID] = billingPolicy{
-						planID: u.Plan.ID, mode: u.Plan.TrafficCalcMode,
+						planID: u.Plan.ID, mode: u.Plan.TrafficCalcMode, used: u.TrafficUsedBytes,
 						overrides: u.Plan.NodeOverridesJSON, quotaEligible: dateOK && timeOK,
 					}
 					wasBlocked[u.ID] = u.IsBlockedAt(now)
@@ -217,6 +218,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				Items map[string]nodeOverrideItem `json:"items"`
 			}
 			planOverrides := make(map[uint]nodeOverridesDoc)
+			rates := make(billingRates)
 
 			type trafficDailyKey struct {
 				userID    uint
@@ -246,27 +248,27 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 						}
 					}
 				}
-				var baseBytes int64
-				switch policy.mode {
-				case "down_only":
-					baseBytes = down
-				case "up_only":
-					baseBytes = up
-				case "double_2x":
-					baseBytes = (up + down) * 2
-				default:
-					baseBytes = up + down
+				billed, err := rates.charge(policy.mode, up, down, effMult)
+				if err != nil {
+					return err
 				}
-				billed := int64(math.Round(float64(baseBytes) * effMult))
 				if policy.quotaEligible {
-					userBilledTotals[d.UserID] += billed
+					total := userBilledTotals[d.UserID]
+					if billed > math.MaxInt64-total || policy.used > math.MaxInt64-(total+billed) {
+						return errTrafficOverflow
+					}
+					userBilledTotals[d.UserID] = total + billed
 				}
 
 				key := trafficDailyKey{userID: d.UserID, inboundID: d.InboundID}
 				if idx, exists := trafficRowIdx[key]; exists {
-					trafficRows[idx].RawUpBytes += up
-					trafficRows[idx].RawDownBytes += down
-					trafficRows[idx].BilledBytes += billed
+					row := &trafficRows[idx]
+					if up > math.MaxInt64-row.RawUpBytes || down > math.MaxInt64-row.RawDownBytes || billed > math.MaxInt64-row.BilledBytes {
+						return errTrafficOverflow
+					}
+					row.RawUpBytes += up
+					row.RawDownBytes += down
+					row.BilledBytes += billed
 				} else {
 					trafficRowIdx[key] = len(trafficRows)
 					trafficRows = append(trafficRows, TrafficDaily{
@@ -283,7 +285,8 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 
 			// Bounded 100-row batch upsert for TrafficDaily (unique per stat_date, user_id, node_id, inbound_id).
 			if len(trafficRows) > 0 {
-				if err := tx.Clauses(clause.OnConflict{
+				// --- SQLite 的整数相加溢出会转为浮点数，拒绝该行并回滚整个批次 ---
+				written := tx.Clauses(clause.OnConflict{
 					Columns: []clause.Column{
 						{Name: "stat_date"},
 						{Name: "user_id"},
@@ -295,8 +298,16 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 						"raw_down_bytes": gorm.Expr("raw_down_bytes + excluded.raw_down_bytes"),
 						"billed_bytes":   gorm.Expr("billed_bytes + excluded.billed_bytes"),
 					}),
-				}).CreateInBatches(&trafficRows, trafficWriteBatchSize).Error; err != nil {
-					return fmt.Errorf("批量写入流量日明细: %w", err)
+					Where: clause.Where{Exprs: []clause.Expression{gorm.Expr(
+						"raw_up_bytes <= ? - excluded.raw_up_bytes AND raw_down_bytes <= ? - excluded.raw_down_bytes AND billed_bytes <= ? - excluded.billed_bytes",
+						int64(math.MaxInt64), int64(math.MaxInt64), int64(math.MaxInt64),
+					)}},
+				}).CreateInBatches(&trafficRows, trafficWriteBatchSize)
+				if written.Error != nil {
+					return fmt.Errorf("批量写入流量日明细: %w", written.Error)
+				}
+				if written.RowsAffected != int64(len(trafficRows)) {
+					return fmt.Errorf("流量日明细写入不完整: %d/%d", written.RowsAffected, len(trafficRows))
 				}
 			}
 

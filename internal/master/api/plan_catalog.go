@@ -73,7 +73,8 @@ func planCatalogItems(nodes []store.Node, inbounds []store.Inbound, sources []st
 	items := make([]planCatalogItem, 0, len(inbounds)+16)
 	add := func(item planCatalogItem) {
 		item.Protocol = strings.ToUpper(item.Protocol)
-		if item.Multiplier <= 0 {
+		// --- 自建服务器的 0 表示免费，外部节点缺省倍率仍按 1 展示 ---
+		if item.Multiplier < 0 || (item.Source == "ext" && item.Multiplier == 0) {
 			item.Multiplier = 1
 		}
 		items = append(items, item)

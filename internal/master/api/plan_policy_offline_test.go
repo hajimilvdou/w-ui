@@ -27,6 +27,7 @@ func TestOfflinePlanPolicyValidation(t *testing.T) {
 		"", "null", "[", `{} {}`, `{"explicit_selection":null}`,
 		`{"selected_keys":null}`, `{"selected_keys":[null]}`, `{"selected_keys":"inb:1"}`,
 		`{"selected_keys":["inb:1bad"]}`, `{"selected_keys":["ext:2:"]}`,
+		`{"items":{"inb:1":{"multiplier":-1}}}`,
 		`{"selected_key":["inb:2"]}`, `{"explicit_selection":true,"explicit_selection":false}`,
 	} {
 		bad = append(bad, store.Plan{NodeTagsJSON: "[]", NodeOverridesJSON: raw})

@@ -61,6 +61,13 @@ func TestOfflinePlanCatalogProjection(t *testing.T) {
 	if len(result.Chains) != 1 || len(result.Chains[0]) != 4 || result.Chains[0]["ID"] != float64(chain.ID) || result.Chains[0]["Name"] != chain.Name || result.Chains[0]["ChainType"] != chain.ChainType || result.Chains[0]["DeliveryMode"] != chain.DeliveryMode {
 		t.Fatal("转发链目录应只返回编辑套餐所需的四个字段")
 	}
+	if err := st.DB().Model(&node).Update("traffic_multiplier", 0).Error; err != nil {
+		t.Fatal(err)
+	}
+	free := send(http.MethodGet, path, "", 200)
+	if !strings.Contains(free.Body.String(), `"multiplier":0`) {
+		t.Fatal("免费服务器在套餐目录中必须保持零倍率")
+	}
 	if err := st.DB().Model(&inb).Update("tags_json", "broken").Error; err != nil {
 		t.Fatal(err)
 	}

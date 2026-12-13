@@ -14,7 +14,13 @@ import (
 
 func billingFixture(t testing.TB, count int) (*Store, protocol.TrafficReportPayload) {
 	t.Helper()
-	st, err := Open(filepath.Join(t.TempDir(), "billing.db"))
+	return billingFixtureAt(t, count, filepath.Join(t.TempDir(), "billing.db"))
+}
+
+// --- 算术用例使用内存库，批量写入与性能测试保留原文件库 ---
+func billingFixtureAt(t testing.TB, count int, path string) (*Store, protocol.TrafficReportPayload) {
+	t.Helper()
+	st, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}

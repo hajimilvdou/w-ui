@@ -1,13 +1,25 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { changedFields } from '../src/admin/pages/planLimits.ts'
-import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, validPlanCatalog } from '../src/admin/pages/planNodes.ts'
+import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, setNodeMultiplier, validPlanCatalog } from '../src/admin/pages/planNodes.ts'
 
 const catalog = [
   { key: 'inb:1', server_name: 'First', tags: [' Blue '] },
   { key: 'ext:3:nA', server_name: 'Second', tags: null },
   { key: 'inb:4', server_name: 'Third', tags: ['other'] },
 ]
+
+test('空白倍率恢复继承，显式零倍率免费，清除时保持其他配置', () => {
+  const initial = { 'inb:1': { alias: 'entry' } }
+  const free = setNodeMultiplier(initial, 'inb:1', '0')
+  assert.equal(free['inb:1'].multiplier, 0)
+  assert.deepEqual(setNodeMultiplier(free, 'inb:1', ''), initial)
+  const decimal = setNodeMultiplier(initial, 'inb:2', '0.29')
+  assert.equal(decimal['inb:2'].multiplier, 0.29)
+  assert.deepEqual(setNodeMultiplier(decimal, 'inb:2', ''), initial)
+  for (const raw of ['-2', 'NaN', '1e999']) assert.equal(setNodeMultiplier(decimal, 'inb:2', raw), decimal)
+  assert.deepEqual(initial, { 'inb:1': { alias: 'entry' } })
+})
 
 test('目录缺失不等于空目录', () => {
   assert.equal(validPlanCatalog(undefined), false)

@@ -81,8 +81,14 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 		(slices.Contains(fields, "NodeTagsJSON") && p.NodeTagsJSON == "") {
 		return p, nil, errors.New("套餐节点权限不能为空字符串")
 	}
-	if _, err := p.NodePolicy(); err != nil {
+	policy, err := p.NodePolicy()
+	if err != nil {
 		return p, nil, err
+	}
+	for _, item := range policy.Items {
+		if item.Multiplier != nil && *item.Multiplier < 0 {
+			return p, nil, errors.New("节点倍率不能为负数")
+		}
 	}
 	if _, err := store.ExpiryAfterDays(time.Now(), p.DefaultExpireDays); err != nil {
 		return p, nil, err

@@ -30,6 +30,22 @@ export interface NodeOverridesDoc {
   items?: Record<string, NodeOverrideItem>
 }
 
+/** 留空恢复继承，只有明确填入 0 才免计流量。保留别名及其余独立设置。 */
+export function setNodeMultiplier(items: Record<string, NodeOverrideItem>, key: string, raw: string) {
+  const next = { ...items }
+  const item = { ...items[key] }
+  if (raw.trim() === '') {
+    delete item.multiplier
+  } else {
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value < 0) return items
+    item.multiplier = value
+  }
+  if (Object.keys(item).length) next[key] = item
+  else delete next[key]
+  return next
+}
+
 /** 区分成功返回的空目录与缺失、损坏的响应。 */
 export function validPlanCatalog(data: PlanCatalog | undefined): data is PlanCatalog {
   if (!Array.isArray(data?.nodes) || !Array.isArray(data?.chains)) return false
