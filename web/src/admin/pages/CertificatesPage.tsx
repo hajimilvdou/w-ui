@@ -161,7 +161,7 @@ export const CertificatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       if (opts.bind_panel && res.panel_bound_domain) {
         notify(`已将 ${res.panel_bound_domain} 绑定为面板主域名并热加载证书`)
       } else {
-        notify(`证书已热同步至 ${res.deployed_nodes} 个匹配节点（含主控 TLS 内存刷新）`)
+        notify(`已更新 ${res.deployed_nodes} 个匹配节点的证书配置`)
       }
       loadAll()
     } catch (err: any) {
@@ -181,7 +181,7 @@ export const CertificatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       notify(`证书 ${cert.domain} 续期成功！有效期至 ${res.not_after}（剩余 ${res.days_left} 天）`)
       loadAll()
     } catch (err: any) {
-      notify('续期失败: ' + err.message, 'err')
+      notify(err.message || '证书续期失败', 'err')
     } finally {
       setBusyCertId(0)
     }
@@ -641,7 +641,7 @@ export const CertificatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                             {c.bound_panel && <span className="px-2 py-0.5 rounded-full m-cocoa">面板 HTTPS</span>}
                             {c.bound_nodes > 0 && (
                               <span className="px-2 py-0.5 rounded-full m-subtle font-medium">
-                                已绑定 {c.bound_nodes} 个节点
+                                匹配 {c.bound_nodes} 个节点
                               </span>
                             )}
                           </div>

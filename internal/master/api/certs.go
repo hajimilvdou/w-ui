@@ -6,7 +6,9 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"gorm.io/gorm"
 
 	"w-ui/internal/agent/checker"
 	"w-ui/internal/master/gateway"
@@ -76,8 +79,7 @@ func AutoRenewExpiringCerts(ctx context.Context, st *store.Store, tlsMgr *gatewa
 		cancel()
 		if err != nil {
 			log.Printf("[certs] auto-renew failed for %s: %v", cert.Domain, err)
-			cert.LastError = err.Error()
-			_ = st.DB().WithContext(ctx).Save(&cert).Error
+			recordRenewalFailure(ctx, st, &cert, err)
 			continue
 		}
 		_, issuer, _, nextSans, nb, na, _, _ := gateway.ParseCertFullMeta([]byte(certPEM))
@@ -95,10 +97,16 @@ func AutoRenewExpiringCerts(ctx context.Context, st *store.Store, tlsMgr *gatewa
 		cert.NotAfter = &naCopy
 		cert.Status = "active"
 		cert.LastError = ""
-		_ = st.DB().WithContext(ctx).Save(&cert).Error
+		if err := saveCertRenewal(st.DB().WithContext(ctx), &cert); err != nil {
+			log.Printf("[certs] 证书 %d 续期结果未保存，已取消部署", cert.ID)
+			continue
+		}
 		SyncCustomCertsToTLS(ctx, st, tlsMgr)
 		if cert.AutoDeploy {
-			deployCertToMatchingInbounds(ctx, st, h, &cert)
+			if _, err := deployCertToMatchingInbounds(ctx, st, h, cert.ID); err != nil {
+				log.Printf("[certs] 证书 %d 已续期，入站更新失败，请重试部署", cert.ID)
+				continue
+			}
 		}
 		log.Printf("[certs] auto-renewed certificate for %s (valid until %s)", cert.Domain, na.Format("2006-01-02"))
 	}
@@ -179,78 +187,26 @@ func decodeMaybeBase64PEM(raw string) string {
 	return s
 }
 
-func deployCertToMatchingInbounds(ctx context.Context, st *store.Store, h *hub.Hub, cert *store.ManagedCertificate) int {
-	if cert == nil || strings.TrimSpace(cert.CertPEM) == "" || strings.TrimSpace(cert.KeyPEM) == "" {
-		return 0
-	}
-	var sans []string
-	_ = json.Unmarshal([]byte(cert.SANsJSON), &sans)
-
-	var inbounds []store.Inbound
-	if err := st.ReadDB().WithContext(ctx).Find(&inbounds).Error; err != nil {
-		return 0
-	}
-	updatedNodeIDs := make(map[uint]bool)
-	updatedCount := 0
-	for _, inb := range inbounds {
-		proto := strings.ToLower(strings.TrimSpace(inb.Protocol))
-		isTLS := proto == "hysteria2" || proto == "anytls" || strings.EqualFold(inb.TLSMode, "tls")
-		if !isTLS || !certCoversDomain(cert.Domain, sans, inb.SNIOrDomain) {
-			continue
-		}
-		settings := map[string]any{}
-		if strings.TrimSpace(inb.SettingsJSON) != "" {
-			_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
-		}
-		src := "acme"
-		if cert.ChallengeType == "upload" {
-			src = "custom"
-		}
-		settings["tlsCertSource"] = src
-		settings["autoTlsCert"] = false
-		settings["tlsCertPem"] = cert.CertPEM
-		settings["tlsKeyPem"] = cert.KeyPEM
-		settings["certSha256"] = cert.SHA256
-		delete(settings, "certFile")
-		delete(settings, "keyFile")
-		b, err := json.Marshal(settings)
-		if err != nil {
-			continue
-		}
-		if err := st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("id = ?", inb.ID).Update("settings_json", string(b)).Error; err == nil {
-			updatedNodeIDs[inb.NodeID] = true
-			updatedCount++
-		}
-	}
-	for nodeID := range updatedNodeIDs {
-		bumpNodeVersionAndSync(ctx, st, h, nodeID)
-	}
-	return updatedCount
-}
-
 func upsertManagedCert(ctx context.Context, st *store.Store, tlsMgr *gateway.TLSManager, cert *store.ManagedCertificate) error {
-	wantAutoRenew := cert.AutoRenew
-	wantAutoDeploy := cert.AutoDeploy
+	db := st.DB().WithContext(ctx)
 	var existing store.ManagedCertificate
-	err := st.DB().WithContext(ctx).Where("domain = ?", cert.Domain).First(&existing).Error
-	if err == nil {
-		cert.ID = existing.ID
-		cert.CreatedAt = existing.CreatedAt
-		if err := st.DB().WithContext(ctx).Save(cert).Error; err != nil {
-			return err
+	err := db.Select("id", "created_at").Where("domain = ?", cert.Domain).First(&existing).Error
+	switch {
+	case err == nil:
+		cert.ID, cert.CreatedAt = existing.ID, existing.CreatedAt
+		err = requireSingleWrite(db.Select("*").Updates(cert))
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		// --- 新建时显式保留关闭自动续期的选择，避免模型默认值覆盖 ---
+		renew := cert.AutoRenew
+		var overrides map[string]any
+		if !renew {
+			overrides = map[string]any{"auto_renew": false}
 		}
-	} else {
-		if err := st.DB().WithContext(ctx).Create(cert).Error; err != nil {
-			return err
-		}
-		// GORM populates default:true back onto zero-value bool struct fields during Create();
-		// restore and persist the caller's exact boolean flags.
-		cert.AutoRenew = wantAutoRenew
-		cert.AutoDeploy = wantAutoDeploy
-		_ = st.DB().WithContext(ctx).Model(cert).Updates(map[string]any{
-			"auto_renew":  wantAutoRenew,
-			"auto_deploy": wantAutoDeploy,
-		}).Error
+		err = createWithOverrides(db, cert, overrides)
+		cert.AutoRenew = renew
+	}
+	if err != nil {
+		return err
 	}
 	SyncCustomCertsToTLS(ctx, st, tlsMgr)
 	return nil
@@ -337,7 +293,6 @@ func buildHTTPSStatus(ctx context.Context, deps AdminDeps, rows []store.ManagedC
 
 func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 	st := deps.Store
-	h := deps.Hub
 
 	// Optional API-Token-authenticated certificate upload endpoint (supports external acme.sh / CI hooks matching reference).
 	r.Post("/api/certs/upload-api", func(w http.ResponseWriter, req *http.Request) {
@@ -369,7 +324,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 		ctx := r.Context()
 		rdb := st.ReadDB().WithContext(ctx)
 		var rows []store.ManagedCertificate
-		_ = rdb.Omit("CertPEM", "KeyPEM").Order("id desc").Find(&rows).Error
+		if err := rdb.Omit("CertPEM", "KeyPEM").Order("id desc").Find(&rows).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取证书列表失败")
+			return
+		}
 
 		// Merge any CertMagic disk-cached certs that haven't been indexed into SQLite yet.
 		byDomain := make(map[string]bool, len(rows))
@@ -400,7 +358,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 						NotAfter:      &naCopy,
 						Status:        "active",
 					}
-					_ = upsertManagedCert(ctx, st, deps.TLS, &rec)
+					if err := upsertManagedCert(ctx, st, deps.TLS, &rec); err != nil {
+						log.Printf("[certs] 缓存证书入库失败")
+						continue
+					}
 					rec.CertPEM = ""
 					rec.KeyPEM = ""
 					rows = append(rows, rec)
@@ -421,7 +382,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			}
 		}
 		var inbounds []store.Inbound
-		_ = rdb.Select("id, protocol, tls_mode, sni_or_domain").Find(&inbounds).Error
+		if err := rdb.Select("node_id, protocol, tls_mode, sni_or_domain").Find(&inbounds).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取证书关联入站失败")
+			return
+		}
 		probeDom := strings.ToLower(strings.TrimSpace(st.GetSetting(ctx, store.SettingProbeDomain, "")))
 		panelDom := strings.ToLower(strings.TrimSpace(st.GetSetting(ctx, store.SettingPanelDomain, "")))
 
@@ -445,12 +409,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 					status = "active"
 				}
 			}
-			boundNodes := 0
+			boundNodes := make(map[uint]struct{})
 			for _, inb := range inbounds {
-				p := strings.ToLower(inb.Protocol)
-				if (p == "hysteria2" || p == "anytls" || strings.EqualFold(inb.TLSMode, "tls")) &&
-					certCoversDomain(row.Domain, sans, inb.SNIOrDomain) {
-					boundNodes++
+				if matchesCertInbound(inb, row.Domain, sans) {
+					boundNodes[inb.NodeID] = struct{}{}
 				}
 			}
 			boundPanel := (probeDom != "" && certCoversDomain(row.Domain, sans, probeDom)) ||
@@ -474,7 +436,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 				"days_left":         daysLeft,
 				"status":            status,
 				"last_error":        row.LastError,
-				"bound_nodes":       boundNodes,
+				"bound_nodes":       len(boundNodes),
 				"bound_panel":       boundPanel,
 				"created_at":        row.CreatedAt,
 			})
@@ -716,16 +678,16 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			Status:          "active",
 		}
 		if err := upsertManagedCert(ctx, st, deps.TLS, &rec); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeErr(w, http.StatusInternalServerError, "保存证书失败")
 			return
 		}
 		if deps.SubIPCert != nil {
 			deps.SubIPCert.Reevaluate(ctx)
 		}
 
-		deployedNodes := 0
-		if req.AutoDeploy {
-			deployedNodes = deployCertToMatchingInbounds(ctx, st, h, &rec)
+		deployedNodes, ok := deployCertForRequest(w, r, deps, rec.ID, req.AutoDeploy)
+		if !ok {
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":             true,
@@ -847,7 +809,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			NotAfter:      &naCopy,
 			Status:        "active",
 		}
-		_ = upsertManagedCert(ctx, st, deps.TLS, &rec)
+		if err := upsertManagedCert(ctx, st, deps.TLS, &rec); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存证书失败")
+			return
+		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
@@ -927,34 +892,47 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 	pr.Post("/api/certs/{id}/deploy", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		id := parseID(chi.URLParam(r, "id"))
-		var cert store.ManagedCertificate
-		if err := st.ReadDB().WithContext(ctx).First(&cert, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "证书不存在")
-			return
-		}
 		var req struct {
 			DeployNodes bool `json:"deploy_nodes"`
 			BindPanel   bool `json:"bind_panel"`
 		}
-		_ = readJSON(r, &req)
+		if err := readJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "部署参数格式错误")
+			return
+		}
 		if !req.DeployNodes && !req.BindPanel {
 			req.DeployNodes = true
+		}
+		var cert store.ManagedCertificate
+		if req.BindPanel {
+			err := st.ReadDB().WithContext(ctx).Select("domain").First(&cert, id).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErr(w, http.StatusNotFound, "证书不存在")
+				return
+			}
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "读取证书失败")
+				return
+			}
 		}
 		if req.BindPanel && strings.HasPrefix(strings.TrimSpace(cert.Domain), "*.") {
 			writeErr(w, http.StatusBadRequest, "通配符证书（*.domain）无法直接作为面板访问域名，请先在设置中填写具体子域名")
 			return
 		}
 
-		SyncCustomCertsToTLS(ctx, st, deps.TLS)
-		nodesUpdated := 0
-		if req.DeployNodes {
-			nodesUpdated = deployCertToMatchingInbounds(ctx, st, h, &cert)
+		nodesUpdated, ok := deployCertForRequest(w, r, deps, id, req.DeployNodes)
+		if !ok {
+			return
 		}
+		SyncCustomCertsToTLS(ctx, st, deps.TLS)
 		panelBoundDomain := ""
 		if req.BindPanel {
 			targetDom := strings.TrimSpace(cert.Domain)
 			if targetDom != "" {
-				_ = st.SetSetting(ctx, store.SettingProbeDomain, targetDom)
+				if err := st.SetSetting(ctx, store.SettingProbeDomain, targetDom); err != nil {
+					writeErr(w, http.StatusInternalServerError, fmt.Sprintf("已更新 %d 个节点的配置，面板域名保存失败", nodesUpdated))
+					return
+				}
 				panelBoundDomain = targetDom
 				reloadGatewayAndTLS(ctx, deps)
 			}
@@ -1016,8 +994,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			DNSCredentials:  creds,
 		})
 		if err != nil {
-			cert.LastError = err.Error()
-			_ = st.DB().WithContext(ctx).Save(&cert).Error
+			recordRenewalFailure(ctx, st, &cert, err)
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1035,12 +1012,15 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 		cert.NotAfter = &naCopy
 		cert.Status = "active"
 		cert.LastError = ""
-		_ = st.DB().WithContext(ctx).Save(&cert).Error
+		if err := saveCertRenewal(st.DB().WithContext(ctx), &cert); err != nil {
+			writeErr(w, http.StatusInternalServerError, "未能保存续期结果，请刷新证书列表")
+			return
+		}
 		SyncCustomCertsToTLS(ctx, st, deps.TLS)
 
-		deployed := 0
-		if cert.AutoDeploy {
-			deployed = deployCertToMatchingInbounds(ctx, st, h, &cert)
+		deployed, ok := deployCertForRequest(w, r, deps, cert.ID, cert.AutoDeploy)
+		if !ok {
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":             true,
@@ -1370,15 +1350,15 @@ func handleCertUpload(w http.ResponseWriter, r *http.Request, deps AdminDeps) {
 		Status:          "active",
 	}
 	if err := upsertManagedCert(ctx, deps.Store, deps.TLS, &rec); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "保存证书失败")
 		return
 	}
 	if deps.SubIPCert != nil {
 		deps.SubIPCert.Reevaluate(ctx)
 	}
-	deployed := 0
-	if req.AutoDeploy {
-		deployed = deployCertToMatchingInbounds(ctx, deps.Store, deps.Hub, &rec)
+	deployed, ok := deployCertForRequest(w, r, deps, rec.ID, req.AutoDeploy)
+	if !ok {
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,

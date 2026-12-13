@@ -74,7 +74,7 @@ func saveBrutalBatch(db *gorm.DB, id uint, req brutalBatchRequest) (brutalBatchR
 
 func updateBatchInbounds(tx *gorm.DB, id uint, req brutalBatchRequest) (int, error) {
 	var rows []store.Inbound
-	query := tx.Select("id", "protocol", "settings_json").Where("node_id = ?", id)
+	query := tx.Select("id", "node_id", "protocol", "settings_json").Where("node_id = ?", id)
 	if err := query.Order("id").Find(&rows).Error; err != nil {
 		return 0, err
 	}
@@ -99,8 +99,7 @@ func updateBatchInbounds(tx *gorm.DB, id uint, req brutalBatchRequest) (int, err
 		if next == row.SettingsJSON {
 			continue
 		}
-		write := tx.Model(&store.Inbound{}).Where("id = ? AND node_id = ?", row.ID, id).Update("settings_json", next)
-		if err := requireSingleWrite(write); err != nil {
+		if err := writeInboundSettings(tx, row, next); err != nil {
 			return 0, err
 		}
 		updated++
@@ -111,22 +110,37 @@ func updateBatchInbounds(tx *gorm.DB, id uint, req brutalBatchRequest) (int, err
 	return updated, nil
 }
 
-// --- 保留其他配置的原始 JSON 数值精度，全选操作只改开关 ---
-func mergeBatchSettings(row store.Inbound, spec protocol.InboundBrutalSpec, toggle *bool) (string, error) {
+// --- 各批量操作只替换自己的字段，保留其他配置的原始数值精度 ---
+func readInboundSettings(row store.Inbound) (map[string]json.RawMessage, error) {
 	fields := map[string]json.RawMessage{}
-	invalid := nodeEditError{fmt.Errorf("入站 %d 配置格式无效，请先修复", row.ID)}
 	if strings.TrimSpace(row.SettingsJSON) != "" {
 		if err := json.Unmarshal([]byte(row.SettingsJSON), &fields); err != nil || fields == nil {
-			return "", invalid
+			return nil, invalidInboundSettings(row.ID)
 		}
 	}
+	return fields, nil
+}
+
+func invalidInboundSettings(id uint) error {
+	return nodeEditError{fmt.Errorf("入站 %d 配置格式无效，请先修复", id)}
+}
+
+func writeInboundSettings(tx *gorm.DB, row store.Inbound, next string) error {
+	return requireSingleWrite(tx.Model(&store.Inbound{}).
+		Where("id = ? AND node_id = ?", row.ID, row.NodeID).Update("settings_json", next))
+}
+
+func mergeBatchSettings(row store.Inbound, spec protocol.InboundBrutalSpec, toggle *bool) (string, error) {
+	fields, err := readInboundSettings(row)
+	if err != nil {
+		return "", err
+	}
 	var data []byte
-	var err error
 	if toggle != nil {
 		options := map[string]json.RawMessage{}
 		if raw, ok := fields["tcpBrutal"]; ok {
 			if json.Unmarshal(raw, &options) != nil || options == nil {
-				return "", invalid
+				return "", invalidInboundSettings(row.ID)
 			}
 		}
 		enabled := strconv.FormatBool(*toggle)

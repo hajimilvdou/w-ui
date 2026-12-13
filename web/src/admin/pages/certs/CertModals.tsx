@@ -65,7 +65,7 @@ export const ApplyCertModal: React.FC<{
       })
       notify(
         `证书 ${res.domain} 签发成功（有效期 ${res.days_left} 天）${
-          res.deployed_nodes > 0 ? `，已自动同步至 ${res.deployed_nodes} 个节点` : ''
+          res.deployed_nodes > 0 ? `，已更新 ${res.deployed_nodes} 个节点的配置` : ''
         }`
       )
       onIssued()
@@ -276,7 +276,7 @@ export const UploadCertModal: React.FC<{
       })
       notify(
         `证书 ${res.domain} 上传并校验通过（剩余 ${res.days_left} 天）${
-          res.deployed_nodes > 0 ? `，已热同步 ${res.deployed_nodes} 个节点` : ''
+          res.deployed_nodes > 0 ? `，已更新 ${res.deployed_nodes} 个节点的配置` : ''
         }`
       )
       onUploaded()
