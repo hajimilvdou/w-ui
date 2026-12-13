@@ -9,6 +9,9 @@ import (
 
 var errCommandFields = errors.New("命令参数格式错误，请检查字段名称、类型及重复项")
 
+// CancelTCPFitByID 使用独立动作名，避免旧节点忽略编号后取消当前任务。
+const CancelTCPFitByID = "tcpfit_task_cancel_by_id"
+
 // --- 只读取声明的字段。逐项消费字段名，避免重复键或 null 静默覆盖前面的值 ---
 func readCommandFields(raw []byte, fields map[string]any) error {
 	if !json.Valid(raw) {
@@ -52,6 +55,7 @@ func ParseCommandRequest(raw []byte) (CmdExecPayload, error) {
 
 // NetworkCommandArgs 是主控和节点共用的网络维护参数，每条命令只允许自己的字段。
 type NetworkCommandArgs struct {
+	TaskID         string
 	Role           string
 	BWMbps, RTTMs  int
 	EnableInitCWND *bool
@@ -80,6 +84,15 @@ func (a *NetworkCommandArgs) parse(cmd CmdExecPayload) error {
 		raw = json.RawMessage("{}")
 	}
 	switch cmd.Action {
+	case "tcpfit_task_cancel":
+		return errors.New("旧版取消请求缺少任务绑定，请刷新面板后重试")
+	case CancelTCPFitByID:
+		if err := readCommandFields(raw, map[string]any{"task_id": &a.TaskID}); err != nil {
+			return err
+		}
+		if strings.TrimSpace(a.TaskID) == "" {
+			return errors.New("取消任务需要任务编号")
+		}
 	case "rollback_network":
 		return readCommandFields(raw, map[string]any{"purge_swap": &a.PurgeSwap})
 	case "shape_network":

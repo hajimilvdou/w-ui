@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 )
 
@@ -648,7 +649,11 @@ func (t *Tuner) startTask(request context.Context, req TaskRequest, run func(con
 		req.DurationSec = 20
 	}
 
-	taskID := fmt.Sprintf("tf-%d", time.Now().UnixMilli())
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return nil, fmt.Errorf("生成任务编号失败: %w", err)
+	}
+	taskID := "tf-" + id.String()
 	ctx, cancel := context.WithCancel(context.Background())
 	engine := "iperf3"
 	if req.PeerKind == "wui_node" {
@@ -723,18 +728,31 @@ func (t *Tuner) GetTaskStatus() *TaskState {
 	return cloneTaskState(t.activeTask)
 }
 
-// CancelTask 只发出取消请求，最终结果在临时队列清理后发布。
+// CancelTaskByID 在同一把锁内核对任务编号并取消，过期页面无法误停后续任务。
+func (t *Tuner) CancelTaskByID(id string) (*TaskState, error) {
+	t.taskMu.Lock()
+	defer t.taskMu.Unlock()
+	if id == "" || t.activeTask == nil || t.activeTask.TaskID != id {
+		return nil, errors.New("任务已切换，请刷新状态后重试")
+	}
+	return t.cancelTaskLocked(), nil
+}
+
+// CancelTask 供节点本地停机使用，最终结果在临时队列清理后发布。
 func (t *Tuner) CancelTask() *TaskState {
 	t.taskMu.Lock()
+	defer t.taskMu.Unlock()
+	return t.cancelTaskLocked()
+}
+
+func (t *Tuner) cancelTaskLocked() *TaskState {
 	if t.activeCancel != nil {
 		t.activeCancel()
 	}
 	if t.activeTask != nil && t.activeTask.Status == "running" {
 		t.activeTask.Stage = "正在取消任务并清理临时配置..."
 	}
-	cp := cloneTaskState(t.activeTask)
-	t.taskMu.Unlock()
-	return cp
+	return cloneTaskState(t.activeTask)
 }
 
 func cloneTaskState(src *TaskState) *TaskState {

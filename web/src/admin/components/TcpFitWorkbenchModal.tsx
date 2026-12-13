@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -30,6 +30,8 @@ import { useConfirm } from '@shared/ConfirmDialog'
 import { SkinSelect, SkinSelectOption } from '@shared/SkinSelect'
 import { NodeSummary, ToastFn } from '../types'
 import { shapeFields, swapFields, tuneFields } from './tcpFitInputs'
+import { useTcpFitTask } from './useTcpFitTask'
+import type { TcpFitTask } from './tcpFitTask'
 
 interface TuningParam {
   key: string
@@ -123,11 +125,8 @@ interface SweepPoint {
   verdict: string
 }
 
-interface TaskState {
-  task_id?: string
+interface TaskState extends TcpFitTask {
   mode?: string
-  status: 'idle' | 'running' | 'done' | 'error' | 'canceled'
-  stage?: string
   progress_pct?: number
   peer_label?: string
   engine?: string
@@ -135,7 +134,6 @@ interface TaskState {
   finished_at?: string
   traffic_mb?: number
   logs?: string[]
-  error?: string
   unshaped_probe?: BenchResult
   verify_single?: BenchResult
   verify_multi?: BenchResult
@@ -146,7 +144,6 @@ interface TaskState {
   recommended_shape_mbit?: number
   applied_shape_mbit?: number
   derived?: DerivedPlan
-  summary?: string
   saved_archive_id?: string
 }
 
@@ -257,7 +254,11 @@ function verdictPillClass(lossPct?: number): string {
   return 'm-rose-pill'
 }
 
-export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
+export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = (props) => (
+  <Workbench key={props.node.id} {...props} />
+)
+
+const Workbench: React.FC<TcpFitWorkbenchProps> = ({
   node,
   allNodes,
   notify,
@@ -306,12 +307,10 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
   const [sweepCeiling, setSweepCeiling] = useState('')
   const [applySweepResult, setApplySweepResult] = useState(true)
   const [forceSweepInAuto, setForceSweepInAuto] = useState(false)
-  const [task, setTask] = useState<TaskState | null>(null)
-  const pollTimerRef = useRef<number | null>(null)
-
-  const sendNodeCmd = async (action: string, payload: any = {}) => {
+  const sendNodeCmd = async (action: string, payload: any = {}, signal?: AbortSignal) => {
     const res = await apiFetch(`./api/nodes/${node.id}/cmd`, {
       method: 'POST',
+      signal,
       body: JSON.stringify({ action, payload }),
     })
     if (res?.ok === false) {
@@ -320,14 +319,23 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
     return parseOutput(res?.output)
   }
 
+  const tracking = useTcpFitTask<TaskState>(sendNodeCmd, notify, (next) => {
+    if (next.status === 'done' && next.recommended_shape_mbit && next.recommended_shape_mbit > 0) {
+      setShapeRateInput(String(next.recommended_shape_mbit))
+    }
+    void refreshStatus(false)
+    onUpdated?.()
+  })
+  const { task } = tracking
+
   const refreshStatus = async (syncInputs = false) => {
+    const current = tracking.beginRefresh()
     try {
       setLoadError('')
       const data: TcpFitStatus = await sendNodeCmd('detect_network', {})
+      if (!current()) return
       setStatus(data)
-      if (data?.active_task && data.active_task.status !== 'idle') {
-        setTask(data.active_task)
-      }
+      tracking.update(data?.active_task)
       if (syncInputs && data?.derived) {
         setRole(data.derived.role || 'proxy')
         setBwInput(String(data.derived.bw_mbps || 1000))
@@ -338,7 +346,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
         }
       }
     } catch (err: any) {
-      setLoadError(err.message || '无法连接节点 Agent 获取内核参数')
+      if (current()) setLoadError(err.message || '无法连接节点 Agent 获取内核参数')
     } finally {
       setLoading(false)
     }
@@ -346,13 +354,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
 
   useEffect(() => {
     setLoading(true)
-    refreshStatus(true)
-    return () => {
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current)
-        pollTimerRef.current = null
-      }
-    }
+    void refreshStatus(true)
   }, [node.id])
 
   useEffect(() => {
@@ -369,51 +371,6 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
       setPeerNodeId(String(siblingNodes[0].id))
     }
   }, [siblingNodes, peerNodeId])
-
-  useEffect(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current)
-      pollTimerRef.current = null
-    }
-    if (!task || task.status !== 'running') return
-    let active = true
-    const poll = async () => {
-      if (!active) return
-      try {
-        const next: TaskState = await sendNodeCmd('tcpfit_task_status', {})
-        if (!active) return
-        setTask(next)
-        if (next && next.status !== 'running') {
-          if (next.status === 'done') {
-            notify(next.summary || 'TCPFit 任务已完成')
-            if (next.recommended_shape_mbit && next.recommended_shape_mbit > 0) {
-              setShapeRateInput(String(next.recommended_shape_mbit))
-            }
-          } else if (next.status === 'error') {
-            notify('任务执行失败: ' + (next.error || '未知错误'), 'err')
-          } else if (next.status === 'canceled') {
-            notify(next.stage || '任务已取消')
-          }
-          refreshStatus(false)
-          onUpdated?.()
-          return
-        }
-      } catch {
-        // retry next tick
-      }
-      if (active) {
-        pollTimerRef.current = window.setTimeout(poll, 1200)
-      }
-    }
-    pollTimerRef.current = window.setTimeout(poll, 1200)
-    return () => {
-      active = false
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current)
-        pollTimerRef.current = null
-      }
-    }
-  }, [task?.status, task?.task_id, node.id])
 
   const preview = useMemo(
     () => calcPreview(role, Number(bwInput) || 1000, Number(rttInput) || 150, status?.profile?.ram_mb || 1024),
@@ -448,7 +405,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
       confirmLabel: '确认回滚',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || !tracking.active.current) return
     setBusy('rollback')
     try {
       const out = await sendNodeCmd('rollback_network', { purge_swap: purgeSwapOnRollback })
@@ -572,7 +529,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
         body: JSON.stringify(body),
       })
       const st: TaskState = parseOutput(res?.output)
-      setTask(st)
+      if (!tracking.started(st)) return
       notify(`已启动 TCPFit ${mode.toUpperCase()} 任务，正在实时采集数据...`)
     } catch (err: any) {
       notify('启动任务失败: ' + err.message, 'err')
@@ -584,11 +541,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
   const handleCancelTask = async () => {
     setBusy('cancel')
     try {
-      const st: TaskState = await sendNodeCmd('tcpfit_task_cancel', {})
-      setTask(st)
-      notify(st.stage || '已发送取消请求')
-    } catch (err: any) {
-      notify('取消失败: ' + err.message, 'err')
+      await tracking.cancel()
     } finally {
       setBusy('')
     }
@@ -602,7 +555,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
         confirmLabel: '确认删除',
         danger: true,
       })
-      if (!ok) return
+      if (!ok || !tracking.active.current) return
     }
     if (op === 'restore') {
       const ok = await confirm({
@@ -610,7 +563,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
         message: `将「${node.name}」的内核参数、出向整形与路由配置切换至存档 #${id}，确定继续？`,
         confirmLabel: '确认恢复',
       })
-      if (!ok) return
+      if (!ok || !tracking.active.current) return
     }
     setBusy(`arch_${op}_${id}`)
     try {
@@ -1351,7 +1304,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
                     ) : (
                       <button
                         type="button"
-                        disabled={busy === 'cancel'}
+                        disabled={busy === 'cancel' || !task?.task_id}
                         onClick={handleCancelTask}
                         className="px-4 py-2.5 rounded-xl m-rose-pill text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
@@ -1532,6 +1485,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
                       ) : (
                         <button
                           type="button"
+                          disabled={busy === 'cancel' || !task?.task_id}
                           onClick={handleCancelTask}
                           className="px-4 py-2 rounded-xl m-rose-pill text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                         >
@@ -1638,6 +1592,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
                     ) : (
                       <button
                         type="button"
+                        disabled={busy === 'cancel' || !task?.task_id}
                         onClick={handleCancelTask}
                         className="px-4 py-2 rounded-xl m-rose-pill text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >

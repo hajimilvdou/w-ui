@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -19,6 +19,8 @@ import { apiFetch } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { NodeSummary, ToastFn } from '../../types'
 import { DroolBrutalSimple } from './DroolBrutalSimple'
+import { useTcpFitTask } from '../../components/useTcpFitTask'
+import type { TcpFitTask } from '../../components/tcpFitTask'
 
 interface SimpleStatus {
   applied: boolean
@@ -34,15 +36,10 @@ interface SimpleStatus {
   active_task?: SimpleTask
 }
 
-interface SimpleTask {
-  task_id?: string
+interface SimpleTask extends TcpFitTask {
   mode?: string
-  status: 'idle' | 'running' | 'done' | 'error' | 'canceled'
-  stage?: string
   progress_pct?: number
   peer_label?: string
-  error?: string
-  summary?: string
   verify_single?: { goodput_mbps: number; loss_pct: number; rtt_ms: number; verdict: string }
   verify_multi?: { goodput_mbps: number; loss_pct: number; rtt_ms: number; verdict: string }
 }
@@ -58,7 +55,7 @@ function parseOut(raw: any): any {
   }
 }
 
-export const DroolTcpFitSimple: React.FC<{
+interface SimpleProps {
   nodes: NodeSummary[]
   selectedNodeId: number
   onSelectNode: (id: number) => void
@@ -69,106 +66,71 @@ export const DroolTcpFitSimple: React.FC<{
   modal?: boolean
   fixedNode?: NodeSummary
   onClose?: () => void
-}> = ({
+}
+
+export const DroolTcpFitSimple: React.FC<SimpleProps> = (props) => {
+  const { nodes, selectedNodeId, fixedNode } = props
+  const selectedNode = fixedNode || nodes.find((n) => n.id === selectedNodeId) || nodes.find((n) => n.online) || nodes[0] || null
+  return <NodePanel key={`${selectedNode?.id}-${selectedNode?.online}`} {...props} selectedNode={selectedNode} />
+}
+
+const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = ({
   nodes,
-  selectedNodeId,
+  selectedNode,
   onSelectNode,
   onOpenAdvanced,
   onOpenBrutalAdvanced,
   onUpdated,
   notify,
   modal = false,
-  fixedNode,
   onClose,
 }) => {
   const confirm = useConfirm()
-  const selectedNode = fixedNode || nodes.find((n) => n.id === selectedNodeId) || nodes.find((n) => n.online) || nodes[0] || null
   const [modalMode, setModalMode] = useState<'server' | 'brutal'>('server')
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState('')
   const [status, setStatus] = useState<SimpleStatus | null>(null)
-  const [task, setTask] = useState<SimpleTask | null>(null)
-  const pollRef = useRef<number | null>(null)
-
-  const sendCmd = async (nodeId: number, action: string, payload: any = {}) => {
+  const sendCmd = async (nodeId: number, action: string, payload: any = {}, signal?: AbortSignal) => {
     const res = await apiFetch(`./api/nodes/${nodeId}/cmd`, {
       method: 'POST',
+      signal,
       body: JSON.stringify({ action, payload }),
     })
     if (res?.ok === false) throw new Error(res.error || '执行失败')
     return parseOut(res?.output)
   }
 
+  const tracking = useTcpFitTask<SimpleTask>(
+    async (action, payload, signal) => {
+      if (!selectedNode) throw new Error('请选择节点')
+      return sendCmd(selectedNode.id, action, payload, signal)
+    },
+    notify,
+    () => {
+      if (selectedNode) void refresh(selectedNode.id)
+      onUpdated()
+    },
+  )
+  const { task } = tracking
+
   const refresh = async (nid: number) => {
+    const current = tracking.beginRefresh()
     setLoading(true)
     try {
       const st = (await sendCmd(nid, 'detect_network', {})) as SimpleStatus
+      if (!current()) return
       setStatus(st)
-      if (st?.active_task && st.active_task.status !== 'idle') {
-        setTask(st.active_task)
-      } else {
-        setTask(null)
-      }
+      tracking.update(st?.active_task)
     } catch {
-      setStatus(null)
+      if (current()) setStatus(null)
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    setModalMode('server')
-  }, [fixedNode?.id])
-
-  useEffect(() => {
-    if (pollRef.current) {
-      window.clearInterval(pollRef.current)
-      pollRef.current = null
-    }
-    if (selectedNode && selectedNode.online) {
-      refresh(selectedNode.id)
-    } else {
-      setStatus(null)
-      setTask(null)
-    }
-    return () => {
-      if (pollRef.current) window.clearInterval(pollRef.current)
-    }
+    if (selectedNode?.online) void refresh(selectedNode.id)
   }, [selectedNode?.id, selectedNode?.online])
-
-  useEffect(() => {
-    if (pollRef.current) {
-      window.clearInterval(pollRef.current)
-      pollRef.current = null
-    }
-    if (!selectedNode || !task || task.status !== 'running') return
-    pollRef.current = window.setInterval(async () => {
-      try {
-        const next: SimpleTask = await sendCmd(selectedNode.id, 'tcpfit_task_status', {})
-        setTask(next)
-        if (next && next.status !== 'running') {
-          if (pollRef.current) {
-            window.clearInterval(pollRef.current)
-            pollRef.current = null
-          }
-          if (next.status === 'done') {
-            notify('全面深度调优已完成，服务器现已进入最佳加速状态！')
-          } else if (next.status === 'error') {
-            notify('全面调优未完成：' + (next.error || '请稍后重试'), 'err')
-          } else if (next.status === 'canceled') {
-            notify(next.stage || '任务已取消')
-          }
-          refresh(selectedNode.id)
-          onUpdated()
-        }
-      } catch {
-        // retry on next tick
-      }
-    }, 1200)
-    return () => {
-      if (pollRef.current) window.clearInterval(pollRef.current)
-    }
-  }, [selectedNode?.id, task?.status, task?.task_id])
 
   const runQuickBaseTune = async () => {
     if (!selectedNode) return
@@ -205,7 +167,7 @@ export const DroolTcpFitSimple: React.FC<{
         }),
       })
       const st: SimpleTask = parseOut(res?.output)
-      setTask(st)
+      if (!tracking.started(st)) return
       notify('已开始一键全面深度调优，正在自动优选公共测速节点并实测优化...')
     } catch (err: any) {
       notify('启动全面调优失败：' + err.message, 'err')
@@ -218,11 +180,7 @@ export const DroolTcpFitSimple: React.FC<{
     if (!selectedNode) return
     setBusy('cancel')
     try {
-      const st: SimpleTask = await sendCmd(selectedNode.id, 'tcpfit_task_cancel', {})
-      setTask(st)
-      notify(st.stage || '已发送取消请求')
-    } catch (err: any) {
-      notify('取消失败：' + err.message, 'err')
+      await tracking.cancel()
     } finally {
       setBusy('')
     }
@@ -236,7 +194,7 @@ export const DroolTcpFitSimple: React.FC<{
       confirmLabel: '确认还原',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || !tracking.active.current) return
     setBusy('rollback')
     try {
       const out = await sendCmd(selectedNode.id, 'rollback_network', { purge_swap: false })
@@ -350,7 +308,7 @@ export const DroolTcpFitSimple: React.FC<{
           ) : (
             <button
               type="button"
-              disabled={busy === 'cancel'}
+              disabled={busy === 'cancel' || !task?.task_id}
               onClick={cancelAutoTune}
               className="w-full py-2.5 rounded-xl m-rose-pill text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >

@@ -9,6 +9,61 @@ import (
 )
 
 // --- 只模拟任务登记和内存参数变化，不触发真实测速或网卡操作 ---
+func TestOfflineTaskDistinctIDs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tuner := &Tuner{dryRunSystem: true}
+		start := func() string {
+			t.Helper()
+			st, err := tuner.startTask(t.Context(), TaskRequest{Mode: "verify"}, func(context.Context, TaskRequest) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			return st.TaskID
+		}
+		if first, second := start(), start(); first == second {
+			t.Error("同一毫秒内的新旧任务共用编号")
+		}
+	})
+}
+
+func TestOfflineTaskStaleCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tuner := &Tuner{dryRunSystem: true}
+		defer tuner.StopTasks()
+		start := func() string {
+			t.Helper()
+			st, err := tuner.startTask(t.Context(), TaskRequest{Mode: "auto"}, func(ctx context.Context, _ TaskRequest) error {
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return st.TaskID
+		}
+		previous := start()
+		tuner.StopTasks()
+		current := start()
+		for _, id := range []string{"", previous} {
+			if _, err := tuner.CancelTaskByID(id); err == nil {
+				t.Fatal("过期取消请求被接受")
+			}
+		}
+		synctest.Wait()
+		if st := tuner.GetTaskStatus(); st.Status != "running" || st.TaskID != current {
+			t.Fatal("新任务被误停")
+		}
+		if _, err := tuner.CancelTaskByID(current); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if st, err := tuner.CancelTaskByID(current); err != nil || st.Status != "canceled" {
+			t.Fatal("重复取消没有返回当前终态", err)
+		}
+	})
+}
+
 func TestOfflineTaskBlocksTemporarySnapshot(t *testing.T) {
 	tuner, values := offlineArchiveTuner(t)
 	if _, err := tuner.SaveArchive("initial", "proxy", 0, 0); err != nil {

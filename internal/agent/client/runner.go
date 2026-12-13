@@ -887,8 +887,12 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		b, _ := json.Marshal(st)
 		res.OK = true
 		res.Output = b
-	case "tcpfit_task_cancel":
-		st := r.tuner.CancelTask()
+	case protocol.CancelTCPFitByID:
+		st, err := r.tuner.CancelTaskByID(network.TaskID)
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
 		b, _ := json.Marshal(st)
 		res.OK = true
 		res.Output = b
