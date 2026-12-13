@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,7 +13,6 @@ import (
 	"w-ui/internal/agent/checker"
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
-	"w-ui/internal/master/sub"
 	"w-ui/pkg/protocol"
 )
 
@@ -445,100 +443,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
-	// ---- External Subs & Manual URI Import ----
-	pr.Get("/api/external-subs", func(w http.ResponseWriter, r *http.Request) {
-		var list []store.ExternalSub
-		_ = st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error
-		writeJSON(w, http.StatusOK, list)
-	})
-	pr.Post("/api/external-subs/parse-preview", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Raw  string   `json:"raw"`
-			Tags []string `json:"tags"`
-		}
-		if err := readJSON(r, &req); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid json")
-			return
-		}
-		filterRe := st.GetSetting(r.Context(), store.SettingExternalNodeFilter, "剩余|流量|到期|订阅|时间|重置")
-		parsed := sub.ParseURILines(req.Raw, req.Tags, filterRe)
-		writeJSON(w, http.StatusOK, map[string]any{"count": len(parsed), "nodes": parsed})
-	})
-	pr.Post("/api/external-subs", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Name       string   `json:"name"`
-			SourceType string   `json:"source_type"`
-			URLOrURI   string   `json:"url_or_uri"`
-			UserAgent  string   `json:"user_agent"`
-			Tags       []string `json:"tags"`
-		}
-		if err := readJSON(r, &req); err != nil || req.Name == "" || req.URLOrURI == "" {
-			writeErr(w, http.StatusBadRequest, "invalid external sub payload")
-			return
-		}
-		if req.UserAgent == "" {
-			req.UserAgent = "v2rayN"
-		}
-		rawContent := req.URLOrURI
-		if req.SourceType == "sub_url" {
-			fetched, err := fetchRemoteSubscription(r.Context(), req.URLOrURI, req.UserAgent)
-			if err != nil {
-				writeErr(w, http.StatusBadGateway, "拉取外部订阅失败: "+err.Error())
-				return
-			}
-			rawContent = fetched
-		}
-		filterRe := st.GetSetting(r.Context(), store.SettingExternalNodeFilter, "剩余|流量|到期|订阅|时间|重置")
-		parsed := sub.ParseURILines(rawContent, req.Tags, filterRe)
-		tagsB, _ := json.Marshal(req.Tags)
-		now := time.Now().UTC()
-		es := store.ExternalSub{
-			Name:            req.Name,
-			SourceType:      req.SourceType,
-			URLOrURI:        req.URLOrURI,
-			UserAgent:       req.UserAgent,
-			TagsJSON:        string(tagsB),
-			ParsedNodesJSON: sub.MarshalParsedNodes(parsed),
-			LastSyncAt:      &now,
-			Enabled:         true,
-		}
-		if err := st.DB().WithContext(r.Context()).Create(&es).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusCreated, map[string]any{"external_sub": es, "parsed_count": len(parsed)})
-	})
-	pr.Post("/api/external-subs/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
-		id := parseID(chi.URLParam(r, "id"))
-		var es store.ExternalSub
-		if err := st.DB().WithContext(r.Context()).First(&es, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "external sub not found")
-			return
-		}
-		raw := es.URLOrURI
-		if es.SourceType == "sub_url" {
-			fetched, err := fetchRemoteSubscription(r.Context(), es.URLOrURI, es.UserAgent)
-			if err != nil {
-				writeErr(w, http.StatusBadGateway, err.Error())
-				return
-			}
-			raw = fetched
-		}
-		var tags []string
-		_ = json.Unmarshal([]byte(es.TagsJSON), &tags)
-		filterRe := st.GetSetting(r.Context(), store.SettingExternalNodeFilter, "剩余|流量|到期|订阅|时间|重置")
-		parsed := sub.ParseURILines(raw, tags, filterRe)
-		now := time.Now().UTC()
-		_ = st.DB().WithContext(r.Context()).Model(&es).Updates(map[string]any{
-			"parsed_nodes_json": sub.MarshalParsedNodes(parsed),
-			"last_sync_at":      &now,
-		}).Error
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "parsed_count": len(parsed)})
-	})
-	pr.Delete("/api/external-subs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		_ = st.DB().WithContext(r.Context()).Delete(&store.ExternalSub{}, parseID(chi.URLParam(r, "id"))).Error
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
+	registerExternalSubRoutes(pr, st, fetchRemoteSubscription)
 }
 
 var errInvalidChain = errors.New("链式路由配置无效")

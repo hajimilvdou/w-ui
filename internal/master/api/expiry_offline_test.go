@@ -17,16 +17,22 @@ import (
 // --- 直接驱动内存路由，覆盖套餐与用户接口，不启动服务 ---
 func offlinePlanRouter(t *testing.T) (*store.Store, func(method, path, body string, status int) *httptest.ResponseRecorder) {
 	t.Helper()
+	return offlineAdminRouter(t, func(router chi.Router, deps AdminDeps) {
+		registerAdminPlanRoutes(router, deps)
+		registerAdminUserRoutes(router, deps)
+		registerWizardRoutes(router, deps)
+	})
+}
+
+func offlineAdminRouter(t *testing.T, register func(chi.Router, AdminDeps)) (*store.Store, func(method, path, body string, status int) *httptest.ResponseRecorder) {
+	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	deps := AdminDeps{Store: st}
 	router := chi.NewRouter()
-	registerAdminPlanRoutes(router, deps)
-	registerAdminUserRoutes(router, deps)
-	registerWizardRoutes(router, deps)
+	register(router, AdminDeps{Store: st})
 	send := func(method, path, body string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		rec := httptest.NewRecorder()

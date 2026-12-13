@@ -307,6 +307,18 @@ func fetchRemoteSubscription(ctx context.Context, subURL, ua string) (string, er
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	return string(b), err
+	return readSubscriptionBody(resp.Body)
+}
+
+func readSubscriptionBody(body io.Reader) (string, error) {
+	// --- 多读一个字节识别截断，禁止用不完整的列表覆盖上次同步 ---
+	const limit = 4 << 20
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > limit {
+		return "", &http.MaxBytesError{Limit: limit}
+	}
+	return string(b), nil
 }

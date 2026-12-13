@@ -1,0 +1,128 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+
+	"w-ui/internal/master/store"
+)
+
+func TestOfflineExternalBodyLimit(t *testing.T) {
+	const limit = 4 << 20
+	body := strings.Repeat("x", limit)
+	if raw, err := readSubscriptionBody(strings.NewReader(body)); err != nil || raw != body {
+		t.Fatal("刚好达到上限的订阅应完整读取")
+	}
+	if raw, err := readSubscriptionBody(strings.NewReader(body + "x")); err == nil || raw != "" {
+		t.Fatal("超限不能返回截断内容")
+	}
+}
+
+func TestOfflineExternalRefresh(t *testing.T) {
+	const source = "external-subs"
+	const syncPath = source + "/1/sync"
+	const payload = `{"name":"demo","source_type":"sub_url","url_or_uri":"https://feed.invalid/list","tags":["group"]}`
+	const valid = "socks5://example.invalid:1080#item"
+	// --- 所有拉取都由内存函数代替，无监听、无出站请求 ---
+	raw := valid
+	var failure error
+	var onFetch func()
+	st, send := offlineAdminRouter(t, func(router chi.Router, deps AdminDeps) {
+		registerExternalSubRoutes(router, deps.Store, func(context.Context, string, string) (string, error) {
+			if onFetch != nil {
+				onFetch()
+			}
+			return raw, failure
+		})
+	})
+	db := st.DB()
+	exec := func(sql string) {
+		t.Helper()
+		if err := db.Exec(sql).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func() store.ExternalSub {
+		t.Helper()
+		var row store.ExternalSub
+		if err := db.First(&row, 1).Error; err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	send(http.MethodPost, source, payload, 201)
+	first := load()
+	if first.LastSyncAt == nil || !strings.Contains(first.ParsedNodesJSON, "group") {
+		t.Fatal("未保存同步时间或节点标签")
+	}
+	checkUnchanged := func() {
+		t.Helper()
+		got := load()
+		if got.ParsedNodesJSON != first.ParsedNodesJSON || got.LastSyncAt == nil || !got.LastSyncAt.Equal(*first.LastSyncAt) {
+			t.Fatal("失败时覆盖了上次成功同步的节点或时间")
+		}
+	}
+	for _, content := range []string{"", "<html>error</html>", valid + "到期", "socks5://", valid + "\nsocks5://example.invalid:65536"} {
+		raw = content
+		send(http.MethodPost, syncPath, "", 502)
+		checkUnchanged()
+	}
+	failure = errors.New("private-fetch-detail")
+	if rec := send(http.MethodPost, syncPath, "", 502); strings.Contains(rec.Body.String(), failure.Error()) {
+		t.Fatal("泄露了上游请求详情")
+	}
+	failure = nil
+	raw = valid + "-new"
+	exec("CREATE TRIGGER block_sync BEFORE UPDATE ON external_subs BEGIN SELECT RAISE(ABORT, 'test-db-error'); END")
+	if rec := send(http.MethodPost, syncPath, "", 500); strings.Contains(rec.Body.String(), "test-db-error") {
+		t.Fatal("泄露了数据库详情")
+	}
+	checkUnchanged()
+	exec("DROP TRIGGER block_sync")
+	// --- 在旧请求等待期间，另一次刷新已经提交 ---
+	onFetch = func() {
+		onFetch = nil
+		send(http.MethodPost, syncPath, "", 200)
+		raw = valid + "-stale"
+	}
+	send(http.MethodPost, syncPath, "", 409)
+	if current := load(); !strings.Contains(current.ParsedNodesJSON, "item-new") {
+		t.Fatal("迟到的响应覆盖了较新的刷新结果")
+	}
+	exec("UPDATE external_subs SET tags_json = 'broken'")
+	onFetch = func() { t.Fatal("标签损坏时不应拉取") }
+	send(http.MethodPost, syncPath, "", 500)
+	send(http.MethodDelete, source+"/1", "", 200)
+	send(http.MethodDelete, source+"/1", "", 404)
+	send(http.MethodPost, syncPath, "", 404)
+}
+
+func TestOfflineExternalImport(t *testing.T) {
+	const source = "external-subs"
+	st, send := offlineAdminRouter(t, func(router chi.Router, deps AdminDeps) {
+		registerExternalSubRoutes(router, deps.Store, func(context.Context, string, string) (string, error) {
+			return "", nil
+		})
+	})
+	send(http.MethodPost, source+"/parse-preview", `{"raw":"invalid"}`, 200)
+	send(http.MethodPost, source, `{"name":"unknown","source_type":"other","url_or_uri":"https://feed.invalid/"}`, 400)
+	send(http.MethodPost, source, `{"name":"bad","source_type":"manual_uri","url_or_uri":"invalid"}`, 400)
+	send(http.MethodPost, source, `{"name":"empty","source_type":"sub_url","url_or_uri":"https://feed.invalid/"}`, 502)
+	const item = `{"name":"manual","source_type":"manual_uri","url_or_uri":"socks5://example.invalid"}`
+	send(http.MethodPost, source, item, 201)
+	send(http.MethodPost, source, item, 400)
+	send(http.MethodPost, source+"/1/sync", "", 200)
+	send(http.MethodGet, source, "", 200)
+	if err := st.DB().Migrator().DropTable(&store.ExternalSub{}); err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodGet, source, "", 500)
+	send(http.MethodPost, source+"/1/sync", "", 500)
+	send(http.MethodDelete, source+"/1", "", 500)
+	send(http.MethodPost, source, item, 500)
+}
