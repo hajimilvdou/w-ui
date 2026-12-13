@@ -23,7 +23,6 @@ import (
 	singanytls "github.com/anytls/sing-anytls"
 	anytlsPadding "github.com/anytls/sing-anytls/padding"
 	singAuth "github.com/sagernet/sing/common/auth"
-	singBuf "github.com/sagernet/sing/common/buf"
 	singLogger "github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -491,100 +490,6 @@ func (a *anytlsInbound) NewConnectionEx(ctx context.Context, stream net.Conn, so
 	defer upConn.Close()
 
 	relayBidirectional(dialCtx, stream, upConn, &relayBufPool32K)
-}
-
-func (a *anytlsInbound) handleUoT(dialCtx context.Context, stream net.Conn, legacy bool) {
-	var req *uot.Request
-	if legacy {
-		req = &uot.Request{IsConnect: false}
-	} else {
-		var err error
-		req, err = uot.ReadRequest(stream)
-		if err != nil {
-			return
-		}
-	}
-
-	if req.IsConnect {
-		target := socksaddrToXrayDest(xnet.Network_UDP, req.Destination)
-		if !target.IsValid() {
-			return
-		}
-		upConn, err := xcore.Dial(dialCtx, a.inst, target)
-		if err != nil {
-			return
-		}
-		defer upConn.Close()
-		// Server-side UoT already consumed the request header via uot.ReadRequest;
-		// use uot.NewConn (NOT NewLazyConn, which prepends a client request header on Write).
-		uotConn := uot.NewConn(stream, *req)
-		relayBidirectional(dialCtx, uotConn, upConn, &relayBufPool64K)
-		return
-	}
-
-	pktConn, err := xcore.DialUDP(dialCtx, a.inst)
-	if err != nil {
-		return
-	}
-	defer pktConn.Close()
-
-	uotConn := uot.NewConn(stream, *req)
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// UoT client -> Xray UDP outbound (guard FQDN destinations against nil-IP Xray dispatcher panic).
-	go func() {
-		defer wg.Done()
-		pbuf := singBuf.NewSize(64 * 1024)
-		defer pbuf.Release()
-		for {
-			pbuf.Reset()
-			dest, err := uotConn.ReadPacket(pbuf)
-			if pbuf.Len() > 0 && dest.IsValid() && dest.Port > 0 {
-				var udpAddr *net.UDPAddr
-				if dest.IsIP() {
-					udpAddr = &net.UDPAddr{
-						IP:   dest.Addr.Unmap().AsSlice(),
-						Port: int(dest.Port),
-					}
-				} else if dest.IsFqdn() {
-					if ip := resolveUoTFQDN(dialCtx, dest.Fqdn, a.spec.ExitIPMode); len(ip) > 0 {
-						udpAddr = &net.UDPAddr{
-							IP:   ip,
-							Port: int(dest.Port),
-						}
-					}
-				}
-				if udpAddr != nil && len(udpAddr.IP) > 0 {
-					_, _ = pktConn.WriteTo(pbuf.Bytes(), udpAddr)
-				}
-			}
-			if err != nil {
-				_ = pktConn.Close()
-				return
-			}
-		}
-	}()
-
-	// Xray UDP outbound -> UoT client
-	go func() {
-		defer wg.Done()
-		bufPtr := relayBufPool64K.Get().(*[]byte)
-		defer relayBufPool64K.Put(bufPtr)
-		buf := *bufPtr
-		for {
-			n, addr, err := pktConn.ReadFrom(buf)
-			if n > 0 && addr != nil {
-				_, _ = uotConn.WriteTo(buf[:n], addr)
-			}
-			if err != nil {
-				_ = uotConn.Close()
-				return
-			}
-		}
-	}()
-
-	wg.Wait()
 }
 
 func socksaddrToXrayDest(netType xnet.Network, addr M.Socksaddr) xnet.Destination {
