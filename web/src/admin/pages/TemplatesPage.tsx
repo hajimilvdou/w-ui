@@ -6,7 +6,7 @@ import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { CustomRuleProvider, GroupSpec, RuleSourceInfo, SubTemplateModel, ToastFn } from '../types'
-import { groupReferences, nextGroupName, renameGroup, schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
+import { groupReferences, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
 
 const DEFAULT_GROUP: GroupSpec = {
   name: '自动测速',
@@ -488,17 +488,17 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             {/* Extra Custom Remote Rule Providers */}
             <div hidden={needsRepair} className="space-y-2 pt-2 border-t m-border">
               <div className="flex items-center justify-between">
-                <span className="font-semibold">附加自定义远程规则集 (可选，优先匹配)</span>
+                <span className="font-semibold">自定义远程规则集</span>
                 <button
                   type="button"
                   onClick={() =>
                     setCustomRules((prev) => [
                       ...prev,
                       {
-                        name: `custom_${prev.length + 1}`,
+                        name: nextTemplateName(prev, 'custom_'),
                         url: '',
                         behavior: 'classical',
-                        format: 'yaml',
+                        format: '',
                         target_group: groups[0]?.name || '节点选择',
                       },
                     ])
@@ -509,38 +509,46 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   添加远程规则 URL
                 </button>
               </div>
+              <p className="text-[11px] m-muted">
+                Mihomo 和 sing-box 在基础保护规则之后优先匹配兼容的自定义规则。Surge 仅使用内置规则。规则地址会随订阅发送，请勿填写私人凭据。
+              </p>
               {customRules.map((cr, idx) => (
                 <div key={idx} className="p-3 rounded-xl m-subtle grid grid-cols-12 gap-2 items-center">
                   <input
-                    className="col-span-3 m-input font-mono text-[11px]"
+                    className="col-span-4 m-input font-mono text-[11px]"
                     style={{ background: 'var(--m-card)' }}
                     placeholder="标识名"
                     value={cr.name ?? ''}
                     onChange={(e) => updateCustomRule(idx, { name: e.target.value })}
                   />
                   <input
-                    className="col-span-4 m-input font-mono text-[11px]"
+                    className="col-span-8 m-input font-mono text-[11px]"
                     style={{ background: 'var(--m-card)' }}
                     placeholder="https://... (.mrs / .srs / .yaml)"
-                    value={cr.url}
-                    onChange={(e) => {
-                      const nextUrl = e.target.value
-                      const lower = nextUrl.trim().toLowerCase()
-                      const detectedFmt = lower.endsWith('.mrs')
-                        ? 'mrs'
-                        : lower.endsWith('.srs')
-                          ? 'srs'
-                          : lower.endsWith('.json')
-                            ? 'json'
-                            : lower.endsWith('.txt') || lower.endsWith('.list')
-                              ? 'text'
-                              : 'yaml'
-                      updateCustomRule(idx, { url: nextUrl, format: detectedFmt })
-                    }}
+                    value={cr.url ?? ''}
+                    onChange={(e) => updateCustomRule(idx, { url: e.target.value })}
                   />
-                  <div className="col-span-2">
+                  <div className="col-span-4">
                     <SkinSelect
-                      value={cr.behavior}
+                      ariaLabel="规则文件格式"
+                      value={ruleFormatSelection(cr.format)}
+                      onChange={(format) => updateCustomRule(idx, { format })}
+                      options={[
+                        { value: '', label: '自动识别（默认 YAML）' },
+                        { value: 'yml', label: 'Mihomo · YAML' },
+                        { value: 'mrs', label: 'Mihomo · MRS' },
+                        { value: 'text', label: 'Mihomo · 文本' },
+                        { value: 'binary', label: 'sing-box · SRS' },
+                        { value: 'source', label: 'sing-box · JSON' },
+                      ]}
+                      size="sm"
+                      className="w-full"
+                    />
+                  </div>
+                  <div className="col-span-3">
+                    <SkinSelect
+                      ariaLabel="Mihomo 匹配类型"
+                      value={cr.behavior || 'classical'}
                       onChange={(v) => updateCustomRule(idx, { behavior: v })}
                       options={[
                         { value: 'classical', label: 'classical' },
@@ -552,7 +560,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     />
                   </div>
                   <input
-                    className="col-span-2 m-input text-[11px]"
+                    className="col-span-4 m-input text-[11px]"
                     style={{ background: 'var(--m-card)' }}
                     placeholder="目标策略组"
                     value={cr.target_group ?? ''}
@@ -574,7 +582,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               <div className="flex items-center justify-between">
                 <span className="font-semibold">代理策略组列表 ({groups.length})</span>
                 <button
-                  onClick={() => setGroups((prev) => [...prev, { ...DEFAULT_GROUP, name: nextGroupName(prev) }])}
+                  onClick={() => setGroups((prev) => [...prev, { ...DEFAULT_GROUP, name: nextTemplateName(prev, '策略组 ') }])}
                   className="inline-flex items-center gap-1 px-3 py-1 rounded-full m-rose-pill font-medium"
                 >
                   <Plus className="w-3 h-3" />

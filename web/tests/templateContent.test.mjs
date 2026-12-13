@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  groupReferences, nextGroupName, renameGroup, schedulePreview, templateDraft,
+  groupReferences, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft,
 } from '../src/admin/pages/templateContent.ts'
 
 test('损坏列表保留原文，未损坏的另一项仍能载入', () => {
@@ -57,7 +57,17 @@ test('Surge 按最终名称检查歧义，不把临时重名或内置策略写�
   assert.deepEqual(renameGroup(content, 0, 'final', 'surge').groups[1].proxies, ['final'])
   assert.deepEqual(content.groups[1].proxies, ['x-y'])
   assert.ok(renameGroup({ ...content, groups: [{ name: 'x=y' }, { name: 'x-y' }] }, 0, 'new', 'surge').error)
-  assert.equal(nextGroupName([{ name: '策略组 1' }, { name: '策略组 3' }]), '策略组 4')
+  assert.equal(nextTemplateName([{ name: '策略组 1' }, { name: '策略组 3' }], '策略组 '), '策略组 4')
+})
+
+test('规则格式兼容旧标记，编号跳过已有规则，异常字段转入原文修复', () => {
+  assert.equal(nextTemplateName([{ name: 'custom_1' }, { name: 'CUSTOM_3' }], 'custom_'), 'custom_4')
+  assert.equal(ruleFormatSelection(' SRS '), 'binary')
+  assert.equal(ruleFormatSelection('json'), 'source')
+  assert.equal(ruleFormatSelection('yaml'), '')
+  assert.equal(ruleFormatSelection('yml'), 'yml')
+  const raw = '[{"format":false}]'
+  assert.equal(templateDraft({ CustomRulesJSON: raw }).repairRules, raw)
 })
 
 test('取消已发出的预览后，晚到的成功或失败响应均不得覆盖新结果', async () => {

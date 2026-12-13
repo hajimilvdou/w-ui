@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -27,10 +26,8 @@ func decodeTemplateContent(groups, rules []byte) (sub.RenderOptions, error) {
 		if err := json.Unmarshal(rules, &opts.CustomRules); err != nil || opts.CustomRules == nil {
 			return sub.RenderOptions{}, errors.New("自定义规则必须是有效的 JSON 数组")
 		}
-		for i, rule := range opts.CustomRules {
-			if strings.TrimSpace(rule.URL) == "" {
-				return sub.RenderOptions{}, fmt.Errorf("第 %d 条自定义规则缺少地址", i+1)
-			}
+		if err := sub.ValidateCustomRules(opts.CustomRules); err != nil {
+			return sub.RenderOptions{}, err
 		}
 	}
 	return opts, nil

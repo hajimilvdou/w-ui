@@ -24,7 +24,7 @@ type CustomRuleProvider struct {
 	Name        string `json:"name"`
 	URL         string `json:"url"`
 	Behavior    string `json:"behavior"`     // domain | ipcidr | classical
-	Format      string `json:"format"`       // mrs | yaml | text
+	Format      string `json:"format"`       // mrs | yaml | text | srs | json | binary | source
 	TargetGroup string `json:"target_group"` // DIRECT | REJECT | primary group | custom group name
 	Interval    int    `json:"interval,omitempty"`
 }
@@ -211,30 +211,23 @@ func clashProvidersForSource(source string, custom []CustomRuleProvider) []clash
 		}
 	}
 
-	// Prepend any admin-attached custom remote GitHub rule providers so they take priority.
+	// --- 保留内置键，为同名自定义规则单独分配缓存路径和匹配标识 ---
 	if len(custom) > 0 {
+		used := make(map[string]int, len(list)+len(custom))
+		for _, rp := range list {
+			used[rp.Key] = 1
+		}
 		customList := make([]clashRuleProviderSpec, 0, len(custom))
-		for i, c := range custom {
-			u := strings.TrimSpace(c.URL)
-			if u == "" {
-				continue
-			}
-			key := sanitizeRuleKey(c.Name, fmt.Sprintf("custom_%d", i+1))
-			beh := firstNonEmpty(strings.ToLower(strings.TrimSpace(c.Behavior)), "classical")
-			fmtType := firstNonEmpty(strings.ToLower(strings.TrimSpace(c.Format)), "yaml")
-			interval := c.Interval
-			if interval <= 0 {
-				interval = 86400
-			}
+		for _, c := range custom {
 			customList = append(customList, clashRuleProviderSpec{
-				Key:        key,
-				Behavior:   beh,
-				Format:     fmtType,
-				DirectURL:  u,
+				Key:        claimUnique(used, c.Name, "%s_%d"),
+				Behavior:   c.Behavior,
+				Format:     c.Format,
+				DirectURL:  c.URL,
 				Role:       "custom",
 				CustomDest: c.TargetGroup,
-				NoResolve:  beh == "ipcidr",
-				Interval:   interval,
+				NoResolve:  c.Behavior == "ipcidr",
+				Interval:   c.Interval,
 			})
 		}
 		list = append(customList, list...)

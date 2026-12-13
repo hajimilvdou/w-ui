@@ -222,7 +222,11 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 			interval = 86400
 		}
 		b.WriteString("  ")
-		b.WriteString(safeClashRuleScalar(rp.Key))
+		if rp.Role == "custom" {
+			b.WriteString(yamlQuote(rp.Key))
+		} else {
+			b.WriteString(safeClashRuleScalar(rp.Key))
+		}
 		b.WriteString(":\n")
 		b.WriteString("    type: http\n")
 		writeRawLine(&b, "    behavior: ", safeClashRuleScalar(rp.Behavior))

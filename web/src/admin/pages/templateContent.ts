@@ -21,6 +21,9 @@ export function templateDraft(template: Pick<SubTemplateModel, 'GroupsSpecJSON' 
     (group.proxies == null || (Array.isArray(group.proxies) && group.proxies.every((item) => typeof item === 'string'))))
   const rules = parseList<CustomRuleProvider>(rulesRaw, (rule) =>
     (rule.name == null || typeof rule.name === 'string') &&
+    (rule.url == null || typeof rule.url === 'string') &&
+    (rule.format == null || typeof rule.format === 'string') &&
+    (rule.behavior == null || typeof rule.behavior === 'string') &&
     (rule.target_group == null || typeof rule.target_group === 'string'))
   return {
     groups: groups ?? [],
@@ -69,12 +72,23 @@ export function renameGroup(content: GroupContent, index: number, input: string,
   }
 }
 
-/** 删除中间组再添加时，跳过已有的自动编号。 */
-export function nextGroupName(groups: GroupSpec[]) {
-  const names = new Set(groups.map((group) => group.name.trim()))
-  let index = groups.length + 1
-  while (names.has(`策略组 ${index}`)) index++
-  return `策略组 ${index}`
+/** 删除中间条目再添加时，跳过已有的自动编号。 */
+export function nextTemplateName(rows: { name: string }[], prefix: string) {
+  const names = new Set(rows.map((row) => row.name?.trim().toLowerCase()))
+  let index = rows.length + 1
+  while (names.has(`${prefix}${index}`)) index++
+  return `${prefix}${index}`
+}
+
+/** 将旧版格式别名映射到下拉选项，实际文件类型由编译器根据地址路径判断。 */
+export function ruleFormatSelection(format?: string) {
+  const value = format?.trim().toLowerCase() ?? ''
+  switch (value) {
+    case 'yaml': return ''
+    case 'srs': return 'binary'
+    case 'json': return 'source'
+    default: return value
+  }
 }
 
 export type TemplatePreview = { preview: string; node_count: number }

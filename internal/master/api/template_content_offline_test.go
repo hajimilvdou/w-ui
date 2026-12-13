@@ -32,6 +32,9 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 		{"CustomRulesJSON", "custom_rules", `null`},
 		{"custom_rules_json", "custom_rules", `[{"url":false}]`},
 		{"CustomRulesJSON", "custom_rules", `[null]`},
+		{"CustomRulesJSON", "custom_rules", `[{"url":"rules.invalid/file.yaml"}]`},
+		{"CustomRulesJSON", "custom_rules", `[{"url":"https://rules.invalid/one","format":"unsupported"}]`},
+		{"CustomRulesJSON", "custom_rules", `[{"url":"https://rules.invalid/two","behavior":"invalid"}]`},
 	} {
 		body, err := json.Marshal(map[string]string{"Name": "changed", tc.column: tc.value})
 		if err != nil {

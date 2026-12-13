@@ -119,46 +119,35 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 			"outbound": target,
 		})
 	}
-	for _, rs := range sbSets {
+	// --- 保留嗅探、DNS 和网络保护规则的顺序，之后先匹配自定义规则 ---
+	addSet := func(tag, format, source, target string, seconds int) {
+		interval := "1d"
+		if seconds > 0 {
+			interval = fmt.Sprintf("%ds", seconds)
+		}
 		ruleSets = append(ruleSets, map[string]any{
-			"tag":             rs.Tag,
+			"tag":             tag,
 			"type":            "remote",
-			"format":          "binary",
-			"url":             buildMirrorURL(opts.CDNMirror, rs.Owner, rs.Repo, rs.Branch, rs.Path),
+			"format":          format,
+			"url":             source,
 			"download_detour": primaryGroup,
-			"update_interval": "1d",
+			"update_interval": interval,
 		})
-		dest := compiled.target(rs.Role, "")
-		appendSingBoxRoute(rs.Tag, dest)
+		appendSingBoxRoute(tag, target)
 	}
-	for i, cr := range opts.CustomRules {
-		name := sanitizeRuleKey(cr.Name, fmt.Sprintf("custom_%d", i+1))
-		u := strings.TrimSpace(cr.URL)
-		if name == "" || u == "" {
-			continue
+	if len(opts.CustomRules) > 0 {
+		used := make(map[string]int, len(sbSets)+len(opts.CustomRules))
+		for _, rs := range sbSets {
+			used[rs.Tag] = 1
 		}
-		lowURL := strings.ToLower(u)
-		lowFmt := strings.ToLower(strings.TrimSpace(cr.Format))
-		sbFmt := ""
-		switch {
-		case lowFmt == "binary" || lowFmt == "srs" || strings.HasSuffix(lowURL, ".srs"):
-			sbFmt = "binary"
-		case lowFmt == "source" || lowFmt == "json" || strings.HasSuffix(lowURL, ".json"):
-			sbFmt = "source"
-		default:
-			// Skip Clash-only yaml/mrs providers that sing-box cannot parse as rule_set.
-			continue
+		for _, cr := range opts.CustomRules {
+			name := claimUnique(used, cr.Name, "%s_%d")
+			addSet(name, cr.Format, cr.URL, compiled.target("custom", cr.TargetGroup), cr.Interval)
 		}
-		ruleSets = append(ruleSets, map[string]any{
-			"tag":             name,
-			"type":            "remote",
-			"format":          sbFmt,
-			"url":             u,
-			"download_detour": primaryGroup,
-			"update_interval": "1d",
-		})
-		dest := compiled.target("custom", cr.TargetGroup)
-		appendSingBoxRoute(name, dest)
+	}
+	for _, rs := range sbSets {
+		source := buildMirrorURL(opts.CDNMirror, rs.Owner, rs.Repo, rs.Branch, rs.Path)
+		addSet(rs.Tag, "binary", source, compiled.target(rs.Role, ""), 0)
 	}
 
 	doc := map[string]any{

@@ -132,6 +132,12 @@ func (opts RenderOptions) groupSpecs() []GroupSpec {
 
 // Render 将统一节点和策略组编译为对应客户端的订阅内容。
 func Render(nodes []ProxyNodeIR, opts RenderOptions) (contentType string, body []byte, err error) {
+	if opts.Format == FormatClash || opts.Format == FormatSingBox {
+		opts.CustomRules, err = opts.compatibleRules()
+		if err != nil {
+			return "", nil, err
+		}
+	}
 	switch opts.Format {
 	case FormatClash:
 		out, err := renderClashYAML(nodes, opts)
@@ -172,11 +178,15 @@ type displayNames struct {
 }
 
 func (names displayNames) claim(name string) string {
-	used := names.used
+	return claimUnique(names.used, name, "%s (%d)")
+}
+
+// --- 规则键和节点名共享序号分配逻辑，规则键还会用于本地缓存文件名 ---
+func claimUnique(used map[string]int, name, pattern string) string {
 	final := name
 	if count := used[name]; count > 0 {
 		for k := count + 1; ; k++ {
-			final = fmt.Sprintf("%s (%d)", name, k)
+			final = fmt.Sprintf(pattern, name, k)
 			if used[final] == 0 {
 				used[name] = k
 				break
