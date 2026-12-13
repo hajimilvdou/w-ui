@@ -104,7 +104,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 				"nic_interface":         n.NICInterface,
 				"traffic_multiplier":    n.TrafficMultiplier,
 				"monthly_quota_bytes":   n.MonthlyQuotaBytes,
-				"traffic_calc_mode":     n.TrafficCalcMode,
+				"traffic_calc_mode":     n.EffectiveTrafficMode(),
 				"traffic_offset_rx":     n.TrafficOffsetRx,
 				"traffic_offset_tx":     n.TrafficOffsetTx,
 				"quota_reset_day":       n.QuotaResetDay,
@@ -172,7 +172,8 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			NICInterface      string             `json:"nic_interface"`
 			TrafficMultiplier *nodeBillingNumber `json:"traffic_multiplier"`
 			MonthlyQuotaBytes int64              `json:"monthly_quota_bytes"`
-			TrafficCalcMode   string             `json:"traffic_calc_mode"`
+			TrafficCalcMode   json.RawMessage    `json:"traffic_calc_mode"`
+			LegacyCalcMode    json.RawMessage    `json:"TrafficCalcMode"`
 			TrafficOffsetRx   int64              `json:"traffic_offset_rx"`
 			TrafficOffsetTx   int64              `json:"traffic_offset_tx"`
 			QuotaResetDay     int                `json:"quota_reset_day"`
@@ -217,8 +218,17 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		if req.TrafficMultiplier != nil {
 			trafficMult = float64(*req.TrafficMultiplier)
 		}
-		if req.TrafficCalcMode == "" {
-			req.TrafficCalcMode = "both"
+		if req.LegacyCalcMode != nil {
+			if req.TrafficCalcMode != nil {
+				writeErr(w, http.StatusBadRequest, "服务器流量模式重复")
+				return
+			}
+			req.TrafficCalcMode = req.LegacyCalcMode
+		}
+		calcMode, err := readNodeTrafficMode(req.TrafficCalcMode)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
 		}
 		if req.QuotaResetDay < 1 {
 			req.QuotaResetDay = 1
@@ -263,7 +273,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			NICInterface:       strings.TrimSpace(req.NICInterface),
 			TrafficMultiplier:  trafficMult,
 			MonthlyQuotaBytes:  req.MonthlyQuotaBytes,
-			TrafficCalcMode:    req.TrafficCalcMode,
+			TrafficCalcMode:    calcMode,
 			TrafficOffsetRx:    req.TrafficOffsetRx,
 			TrafficOffsetTx:    req.TrafficOffsetTx,
 			QuotaResetDay:      req.QuotaResetDay,

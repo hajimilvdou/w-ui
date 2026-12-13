@@ -104,6 +104,23 @@ func ComputeQuotaRemainingBytes(u *User, nodeMult float64, now time.Time) int64 
 	return raw
 }
 
+// ParseNodeTrafficMode 统一网卡计费口径。无效值读取时兼容旧账本，写入时由调用方拒绝。
+func ParseNodeTrafficMode(raw string) (string, bool) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	switch mode {
+	case "both", "up_only", "down_only", "max":
+		return mode, true
+	default:
+		return "both", false
+	}
+}
+
+// EffectiveTrafficMode 返回月用量、预测和探针展示实际采用的网卡计费口径。
+func (n *Node) EffectiveTrafficMode() string {
+	mode, _ := ParseNodeTrafficMode(n.TrafficCalcMode)
+	return mode
+}
+
 // NICDirections 保留实测方向，仅将旧版未区分方向的剩余流量均分，奇数字节归发送侧。
 func (d NodeTrafficDaily) NICDirections() (rx, tx int64) {
 	rx, tx = max(0, d.NICRxBytes), max(0, d.NICTxBytes)

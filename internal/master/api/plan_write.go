@@ -77,6 +77,15 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 	if p.TrafficLimitBytes < 0 || p.SpeedLimitKbps < 0 || p.MaxConnections < 0 || p.MaxOnlineIPs < 0 {
 		return p, nil, errors.New("套餐额度、速率和连接限制不能为负数")
 	}
+	// --- 套餐按用户上下行扣量，独有双倍模式，不能套用服务器的单向最大值 ---
+	if slices.Contains(fields, "TrafficCalcMode") {
+		p.TrafficCalcMode = strings.ToLower(strings.TrimSpace(p.TrafficCalcMode))
+		switch p.TrafficCalcMode {
+		case "both", "up_only", "down_only", "double_2x":
+		default:
+			return p, nil, errors.New("套餐流量模式请选择双向、双向双倍、仅上行或仅下行")
+		}
+	}
 	// --- 省略重置日时沿用原值或建表默认值，显式填写必须与实际调度范围一致 ---
 	if slices.Contains(fields, "ResetDay") && (p.ResetDay < 1 || p.ResetDay > 31) {
 		return p, nil, errors.New("每月重置日必须为 1 到 31 的整数")

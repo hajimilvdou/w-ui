@@ -18,7 +18,8 @@ func TestOfflineUsageReadFailure(t *testing.T) {
 	h := hub.NewHub(st)
 	router := chi.NewRouter()
 	registerAdminNodeRoutes(router, AdminDeps{Store: st, Hub: h})
-	node := store.Node{Name: "public", PublicVisible: true, MonthlyQuotaBytes: 100, TrafficOffsetTx: 5}
+	// --- 旧配置的大小写和空格不能让管理页、公开探针和账本使用不同口径 ---
+	node := store.Node{Name: "public", PublicVisible: true, MonthlyQuotaBytes: 100, TrafficOffsetTx: 5, TrafficCalcMode: " UP_ONLY "}
 	if err := st.DB().Create(&node).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -31,9 +32,10 @@ func TestOfflineUsageReadFailure(t *testing.T) {
 		}
 		if code == http.StatusOK {
 			var data []struct {
-				Used int64 `json:"monthly_used_bytes"`
+				Used int64  `json:"monthly_used_bytes"`
+				Mode string `json:"traffic_calc_mode"`
 			}
-			if err := json.Unmarshal(rec.Body.Bytes(), &data); err != nil || len(data) != 1 || data[0].Used != 5 {
+			if err := json.Unmarshal(rec.Body.Bytes(), &data); err != nil || len(data) != 1 || data[0].Used != 5 || data[0].Mode != "up_only" {
 				t.Fatalf("空账本仍应保留校正值，错误 %v", err)
 			}
 		}
@@ -61,7 +63,9 @@ func TestOfflineUsageReadFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap = h.BuildPublicProbeSnapshot(t.Context())
-	if !snap.ShowTraffic || len(snap.Nodes) != 1 || snap.Nodes[0].ID != node.ID || snap.Nodes[0].MonthlyUsedBytes != 40 {
+	// 旧日账的 35 字节均分后发送 18 字节，再加 5 字节校正。
+	if !snap.ShowTraffic || len(snap.Nodes) != 1 || snap.Nodes[0].ID != node.ID ||
+		snap.Nodes[0].TrafficCalcMode != "up_only" || snap.Nodes[0].MonthlyUsedBytes != 23 {
 		t.Error("日账恢复后应自动恢复显示")
 	}
 	if err := st.DB().Migrator().DropTable(&store.Inbound{}); err != nil {

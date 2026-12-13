@@ -211,6 +211,44 @@ func TestOfflineNodeCustomTargetsAllOrNothing(t *testing.T) {
 	}
 }
 
+func TestOfflineNodeTrafficMode(t *testing.T) {
+	st, send := offlineNodeRouter(t, "nodes")
+	if code := send(http.MethodPost, "", `{"name":"monthly","TrafficCalcMode":" MAX "}`); code != http.StatusCreated {
+		t.Fatalf("创建服务器返回 %d", code)
+	}
+	var node store.Node
+	if err := st.DB().First(&node).Error; err != nil || node.TrafficCalcMode != "max" {
+		t.Fatalf("未保存单向最大值模式 %v", err)
+	}
+	id := fmt.Sprint(node.ID)
+	for _, field := range []string{
+		`"traffic_calc_mode":"double_2x"`, `"TrafficCalcMode":"unknown"`, `"traffic_calc_mode":" "`,
+		`"traffic_calc_mode":null`, `"traffic_calc_mode":1`, `"traffic_calc_mode":"both","TrafficCalcMode":"max"`,
+	} {
+		body := `{"name":"invalid",` + field + `}`
+		if send(http.MethodPost, "", body) != http.StatusBadRequest || send(http.MethodPut, id, body) != http.StatusBadRequest {
+			t.Fatalf("未拒绝无效网卡模式 %s", field)
+		}
+	}
+	var rows []store.Node
+	if err := st.DB().Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].Name != node.Name || rows[0].TrafficCalcMode != "max" {
+		t.Fatalf("无效输入改变了服务器或网卡模式 %v", err)
+	}
+	for mode, want := range map[string]int64{"both": 50, "up_only": 20, "down_only": 30, "max": 30} {
+		body := fmt.Sprintf(`{"traffic_calc_mode":" %s "}`, strings.ToUpper(mode))
+		if code := send(http.MethodPut, id, body); code != http.StatusOK {
+			t.Fatalf("保存 %s 返回 %d", mode, code)
+		}
+		var got store.Node
+		if err := st.DB().First(&got, node.ID).Error; err != nil || got.TrafficCalcMode != mode {
+			t.Fatalf("网卡模式未规范保存 %s，错误 %v", mode, err)
+		}
+		if used, _, _ := hub.ComputeMonthlyNodeTraffic(got, 50, 30, 20); used != want {
+			t.Fatalf("%s 应计 %d 字节，实际 %d", mode, want, used)
+		}
+	}
+}
+
 func TestOfflineNodeBillingPartialUpdate(t *testing.T) {
 	st, send := offlineNodeRouter(t, "nodes")
 	for _, body := range []string{

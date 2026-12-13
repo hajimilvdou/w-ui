@@ -3,7 +3,6 @@ package api
 import (
 	"math"
 	"math/bits"
-	"strings"
 	"time"
 
 	"w-ui/internal/master/hub"
@@ -91,7 +90,7 @@ func (w weeklyNIC) usage(mode string) byteSum {
 
 // --- 七日速率只取实际网卡增量，手动校准值已包含在当期用量中 ---
 func forecastQuota(n store.Node, cycle hub.NodeCycleTraffic, week weeklyNIC, daysLeft float64) quotaForecast {
-	mode := strings.ToLower(strings.TrimSpace(n.TrafficCalcMode))
+	mode := n.EffectiveTrafficMode()
 	weekly := week.usage(mode)
 	f := quotaForecast{average: weekly.average(7)}
 	if cycle.Used >= n.MonthlyQuotaBytes || weekly == (byteSum{}) {

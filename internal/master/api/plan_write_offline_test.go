@@ -96,6 +96,7 @@ func TestOfflinePlanWriteRejectInvalid(t *testing.T) {
 	}
 	path := fmt.Sprintf("plans/%d", p.ID)
 	for _, field := range []string{
+		`"TrafficCalcMode":"max"`, `"traffic_calc_mode":"invalid"`, `"traffic_calc_mode":" "`, `"TrafficCalcMode":null`,
 		`"ResetDay":0`, `"reset_day":-1`, `"reset_day":32`, `"ResetDay":1.5`, `"reset_mode":"unknown"`, `"ResetMode":""`,
 		`"traffic_limit_bytes":1.5`, `"TrafficLimitBytes":-1`, `"MaxOnlineIPs":-1`, `"max_connections":-1`, `"speed_limit_kbps":-1`, `"SpeedLimitKbps":null`, `"speed_limit_kbps":0,"SpeedLimitKbps":1`, `"max_connections":"2"`, `"traffic_limit_bytes":9223372036854775808`,
 	} {
@@ -147,20 +148,24 @@ func TestOfflinePlanNodeBillingFlow(t *testing.T) {
 	var used int64
 	for i, tc := range []struct {
 		base      float64
+		mode      string
 		fields    string
 		effective float64
 		charge    int64
 	}{
-		{2, `"multiplier":0`, 0, 0},
-		{2, `"alias":"entry"`, 2, 100},
-		{0, `"multiplier":0.29`, 0.29, 15},
+		{2, "both", `"multiplier":0`, 0, 0},
+		{2, "both", `"alias":"entry"`, 2, 100},
+		{2, "up_only", `"alias":"entry"`, 2, 40},
+		{2, "down_only", `"alias":"entry"`, 2, 60},
+		{2, "double_2x", `"multiplier":0.5`, 0.5, 50},
+		{0, "both", `"multiplier":0.29`, 0.29, 15},
 	} {
 		if tc.base != base {
 			update(map[string]any{"traffic_multiplier": tc.base}, nodeID)
 			base = tc.base
 		}
 		doc := fmt.Sprintf(`{"items":{"inb:%d":{%s}}}`, inboundID, tc.fields)
-		body := fmt.Sprintf(`{"NodeOverridesJSON":%q}`, doc)
+		body := fmt.Sprintf(`{"NodeOverridesJSON":%q,"traffic_calc_mode":" %s "}`, doc, strings.ToUpper(tc.mode))
 		patch, fields, err := readPlanFields(httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body)))
 		if err != nil {
 			t.Fatal(err)
@@ -180,13 +185,16 @@ func TestOfflinePlanNodeBillingFlow(t *testing.T) {
 			t.Fatalf("节点计费配置缺失 %v", err)
 		}
 		rule := cfg.Users[0].QuotaRule
+		if rule.Mode != tc.mode {
+			t.Fatalf("节点计费模式 %q，预期 %q", rule.Mode, tc.mode)
+		}
 		rate, overridden := rule.Inbounds[inboundID]
 		if rule.Multiplier != tc.base || overridden != (tc.base != tc.effective) || (overridden && rate != tc.effective) {
 			t.Fatalf("节点倍率应为 %v，基础倍率 %v", tc.effective, tc.base)
 		}
 		report := protocol.TrafficReportPayload{
 			NodeID: nodeID, XrayBootID: t.Name(), Seq: int64(i + 1), BatchID: fmt.Sprint(i + 1),
-			UserDeltas: []protocol.UserTrafficDelta{{UserID: f.user.ID, InboundID: inboundID, DownBytes: 50}},
+			UserDeltas: []protocol.UserTrafficDelta{{UserID: f.user.ID, InboundID: inboundID, UpBytes: 20, DownBytes: 30}},
 		}
 		ack, err := f.st.IngestTrafficReport(t.Context(), report, time.Now())
 		used += tc.charge

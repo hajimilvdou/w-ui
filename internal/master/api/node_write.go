@@ -38,6 +38,20 @@ func (n *nodeBillingNumber) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// --- 创建时省略模式默认双向，显式空值或未知口径不能悄悄改成双向 ---
+func readNodeTrafficMode(raw json.RawMessage) (string, error) {
+	if raw == nil {
+		return "both", nil
+	}
+	var value string
+	if json.Unmarshal(raw, &value) == nil {
+		if mode, valid := store.ParseNodeTrafficMode(value); valid {
+			return mode, nil
+		}
+	}
+	return "", errors.New("服务器流量模式请选择双向、仅上行、仅下行或取单向最大值")
+}
+
 // --- 创建和编辑接受相同的日期格式，空日期清除到期时间 ---
 func parseNodeExpiry(raw string) (*time.Time, error) {
 	raw = strings.TrimSpace(raw)
@@ -81,6 +95,12 @@ func parseNodePatch(fields map[string]json.RawMessage) (map[string]any, error) {
 			return nil, invalid
 		}
 		switch field {
+		case "traffic_calc_mode":
+			mode, err := readNodeTrafficMode(raw)
+			if err != nil {
+				return nil, err
+			}
+			patch[field] = mode
 		case "billing_expire_at":
 			var s string
 			if json.Unmarshal(raw, &s) != nil {

@@ -1591,7 +1591,7 @@ func ComputeMonthlyNodeTraffic(node store.Node, rawTotal, rawRx, rawTx int64) (u
 	rawRx, rawTx = (store.NodeTrafficDaily{NICTotalBytes: rawTotal, NICRxBytes: rawRx, NICTxBytes: rawTx}).NICDirections()
 	rx = AdjustTrafficBytes(rawRx, node.TrafficOffsetRx)
 	tx = AdjustTrafficBytes(rawTx, node.TrafficOffsetTx)
-	switch strings.ToLower(strings.TrimSpace(node.TrafficCalcMode)) {
+	switch node.EffectiveTrafficMode() {
 	case "up_only":
 		used = tx
 	case "down_only":
@@ -1740,10 +1740,6 @@ func (h *Hub) BuildPublicProbeSnapshot(ctx context.Context) protocol.ProbeSnapsh
 		}
 		if showTraffic {
 			ct := cycleTraffic[n.ID]
-			calcMode := n.TrafficCalcMode
-			if calcMode == "" {
-				calcMode = "both"
-			}
 			resetDay := n.QuotaResetDay
 			if resetDay < 1 || resetDay > 28 {
 				resetDay = 1
@@ -1752,7 +1748,7 @@ func (h *Hub) BuildPublicProbeSnapshot(ctx context.Context) protocol.ProbeSnapsh
 			pub.MonthlyUsedBytes = ct.Used
 			pub.MonthlyRxBytes = ct.Rx
 			pub.MonthlyTxBytes = ct.Tx
-			pub.TrafficCalcMode = calcMode
+			pub.TrafficCalcMode = n.EffectiveTrafficMode()
 			pub.TrafficResetDay = resetDay
 		}
 		if showSpecs {
