@@ -34,7 +34,7 @@ func TestTelemetryReconnectDropsOldCounters(t *testing.T) {
 		UserSpeeds:    map[uint]protocol.UserLiveSpeed{1: {UpBps: 100}},
 		SpeedHistory:  []LiveSpeedPoint{{UpBps: 100}},
 	}
-	h.registerAgent(&agentConn{nodeID: 1}, store.Node{ID: 1})
+	h.registerAgent(t.Context(), &agentConn{nodeID: 1}, store.Node{ID: 1})
 	h.recordTelemetry(t.Context(), old, protocol.TelemetryPushPayload{NodeID: 1, OnlineUsers: 5})
 	st := h.liveStates[1]
 	if !st.Online || len(st.SpeedHistory) != 1 || len(st.UserSpeeds) != 0 ||

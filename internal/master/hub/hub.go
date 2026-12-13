@@ -40,6 +40,7 @@ type LiveSpeedPoint struct {
 
 // NodeLiveState holds in-memory telemetry & ring buffers for one node (zero SQLite write churn).
 type NodeLiveState struct {
+	lastSession      uint64 // 断开后保留，防止更早的握手完成初始化后重新接管。
 	Online           bool
 	OfflineSince     *time.Time
 	LastConfigError  string
@@ -188,6 +189,7 @@ type Hub struct {
 	store *store.Store
 
 	agentStoreMu   sync.RWMutex
+	sessionSeq     atomic.Uint64
 	mu             sync.RWMutex
 	agents         map[uint]*agentConn
 	liveStates     map[uint]*NodeLiveState
@@ -378,7 +380,10 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 		done:          make(chan struct{}),
 		writeGate:     make(chan struct{}, 1),
 	}
-	h.registerAgent(ac, node)
+	if !h.registerAgent(r.Context(), ac, node) {
+		_ = wsConn.CloseNow()
+		return nil
+	}
 	return ac
 }
 
@@ -464,16 +469,27 @@ func (h *Hub) loadRecentCarrierHistory(ctx context.Context, node store.Node) (ma
 		log.Printf("[hub] 读取探针目标失败: %v", err)
 		return nil, nil
 	}
-	histories := make(map[uint][]float64)
-	timestamps := make(map[uint][]int64)
-	for _, target := range ResolveNodeProbeTargets(node, global) {
-		// --- 历史读取失败也要保留有效测点，允许后续采样 ---
-		histories[target.TargetID], timestamps[target.TargetID] = nil, nil
+	// --- 每次按当前配置确定有效测点，只为内存中缺失的曲线读库 ---
+	targets := ResolveNodeProbeTargets(node, global)
+	histories := make(map[uint][]float64, len(targets))
+	timestamps := make(map[uint][]int64, len(targets))
+	var missing []uint
+	h.mu.RLock()
+	st := h.liveStates[node.ID]
+	for _, target := range targets {
+		id := target.TargetID
+		histories[id], timestamps[id] = nil, nil
+		if st == nil || len(st.CarrierHistory[id]) == 0 {
+			missing = append(missing, id)
+		}
+	}
+	h.mu.RUnlock()
+	for _, id := range missing {
 		var rows []store.NodeLatencyLog
 		if err := db.Select("rtt_ms", "sampled_at").
-			Where("node_id = ? AND target_id = ?", node.ID, target.TargetID).
+			Where("node_id = ? AND target_id = ?", node.ID, id).
 			Order("sampled_at desc, id desc").Limit(maxCarrierHistoryPoints).Find(&rows).Error; err != nil {
-			log.Printf("[hub] 读取节点 %d 测点 %d 历史失败: %v", node.ID, target.TargetID, err)
+			log.Printf("[hub] 读取节点 %d 测点 %d 历史失败: %v", node.ID, id, err)
 			continue
 		}
 		history := make([]float64, len(rows))
@@ -482,24 +498,30 @@ func (h *Hub) loadRecentCarrierHistory(ctx context.Context, node store.Node) (ma
 			j := len(rows) - 1 - i
 			history[j], stamps[j] = row.RTTMs, row.SampledAt.UTC().Unix()
 		}
-		histories[target.TargetID], timestamps[target.TargetID] = history, stamps
+		histories[id], timestamps[id] = history, stamps
 	}
 	return histories, timestamps
 }
 
-func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
-	// Preload recent latency logs before acquiring write lock so Master restarts keep full 28-block history.
-	preHist, preTS := h.loadRecentCarrierHistory(context.Background(), node)
+func (h *Hub) registerAgent(ctx context.Context, ac *agentConn, node store.Node) bool {
+	// --- 在锁外查询历史之前确定连接顺序，避免慢查询颠倒同一节点的接管顺序 ---
+	seq := h.sessionSeq.Add(1)
+	preHist, preTS := h.loadRecentCarrierHistory(ctx, node)
 
 	var replacedConn *websocket.Conn
 	h.mu.Lock()
+	st := h.liveStates[ac.nodeID]
+	if ctx.Err() != nil || (st != nil && st.lastSession > seq) {
+		ac.markRetired()
+		h.mu.Unlock()
+		return false
+	}
 	if old, ok := h.agents[ac.nodeID]; ok && old != ac {
 		old.markRetired()
 		replacedConn = old.conn
 	}
 	h.agents[ac.nodeID] = ac
-	st, ok := h.liveStates[ac.nodeID]
-	if !ok {
+	if st == nil {
 		st = &NodeLiveState{
 			CarrierHistory:   preHist,
 			CarrierHistoryTS: preTS,
@@ -528,25 +550,32 @@ func (h *Hub) registerAgent(ac *agentConn, node store.Node) {
 	}
 	// --- 保留历史曲线，避免把上条连接的流量和用户数当作新数据 ---
 	wasOnline := st.Online
+	st.lastSession = seq
 	st.LastTelemetry = protocol.TelemetryPushPayload{NodeID: ac.nodeID}
 	st.UserSpeeds, st.userOrder = nil, nil
 	st.Online = true
 	st.OfflineSince = nil
-	st.LastUpdated = time.Now().UTC()
+	now := time.Now().UTC()
+	st.LastUpdated = now
 	if wasOnline {
 		h.updateGlobalSpeedLocked(st.LastUpdated.Unix())
 	}
 	h.mu.Unlock()
 
-	// Close replaced WebSocket connection OUTSIDE h.mu to prevent blocking all Hub operations.
+	// --- 旧会话已经退役，不等待对端关闭握手，避免推迟新连接首次配置 ---
 	if replacedConn != nil {
-		_ = replacedConn.Close(websocket.StatusGoingAway, "replaced by newer session")
+		_ = replacedConn.CloseNow()
 	}
 
-	now := time.Now().UTC()
 	if db := h.store.DB(); db != nil {
-		_ = db.Model(&store.Node{}).Where("id = ?", ac.nodeID).Update("last_seen_at", &now).Error
+		err := db.WithContext(ctx).Model(&store.Node{}).
+			Where("id = ? AND (last_seen_at IS NULL OR last_seen_at < ?)", ac.nodeID, now).
+			Update("last_seen_at", &now).Error
+		if err != nil && ctx.Err() == nil {
+			log.Printf("[hub] 节点 %d 最近连接时间写入失败: %v", ac.nodeID, err)
+		}
 	}
+	return true
 }
 
 func (h *Hub) detachAgentLocked(ac *agentConn, now time.Time) bool {
@@ -754,6 +783,10 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 		var tp protocol.TelemetryPushPayload
 		if err := json.Unmarshal(env.Payload, &tp); err != nil || (tp.PackedSpeeds != nil && !ac.liveSpeeds) {
 			return nil
+		}
+		// --- 旧版没有编号时沿用连接身份，显式冲突必须在更新实时数据与历史之前拒绝 ---
+		if tp.NodeID != 0 && tp.NodeID != ac.nodeID {
+			return errors.New("遥测数据不属于当前节点")
 		}
 		tp.NodeID = ac.nodeID
 		h.recordTelemetry(ctx, ac, tp)
