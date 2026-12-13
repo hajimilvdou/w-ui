@@ -132,6 +132,9 @@ func TestOfflinePlanExpiryDefaults(t *testing.T) {
 	userPath := fmt.Sprintf("users/%d", user.ID)
 	send(http.MethodPut, userPath, `{"expire_at":false}`, http.StatusBadRequest)
 	send(http.MethodPut, userPath, `{"expire_at":"2028-02-29T08:00:00+08:00"}`, http.StatusOK)
+	// --- 本地年份合法，换算为 UTC 后超出节点策略可编码的范围 ---
+	send(http.MethodPut, userPath, `{"expire_at":"9999-12-31T23:59:59-01:00"}`, http.StatusBadRequest)
+	send(http.MethodPut, userPath, `{"expire_at":"0000-01-01T00:00:00+01:00"}`, http.StatusBadRequest)
 	if err := st.ReadDB().First(&user, user.ID).Error; err != nil || user.ExpireAt == nil || user.ExpireAt.Format(time.RFC3339) != "2028-02-29T00:00:00Z" {
 		t.Errorf("到期时间未按 UTC 保存: %v, %v", user.ExpireAt, err)
 	}

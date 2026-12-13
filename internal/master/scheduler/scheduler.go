@@ -17,7 +17,7 @@ import (
 // Scheduler executes periodic low-overhead maintenance jobs on Master:
 //   - Monthly traffic reset (supporting both fixed_day and bind_date modes)
 //   - Latency log & daily traffic retention pruning
-//   - 5-minute expired-user enforcement & auto-renew sync to Agents
+//   - Scheduled auto-renewals and a five-minute expiry sweep
 //   - Daily ManagedCertificate auto-renewal hook
 type Scheduler struct {
 	store            *store.Store
@@ -47,11 +47,12 @@ func (s *Scheduler) SetSubIPCertHook(fn func(context.Context)) {
 	s.onSubIPCertRenew = fn
 }
 
-// Run 在 UTC 零点检查计费周期，启动十秒后及每小时执行维护，每五分钟检查到期用户。
+// Run 独立处理账号到期和 UTC 零点重置，启动十秒后及每小时执行维护。
 func (s *Scheduler) Run(ctx context.Context) {
-	// --- 证书检查可能跨过零点。独立唤醒额度重置，退出时等待事务结束 ---
+	// --- 证书检查可能跨过到期时刻或零点，退出时等待两个计费任务结束 ---
 	var workers sync.WaitGroup
 	workers.Go(func() { s.runQuotaClock(ctx) })
+	workers.Go(func() { s.runExpiryClock(ctx) })
 	defer workers.Wait()
 
 	initTimer := time.NewTimer(10 * time.Second)
@@ -60,19 +61,14 @@ func (s *Scheduler) Run(ctx context.Context) {
 	hourlyTicker := time.NewTicker(1 * time.Hour)
 	defer hourlyTicker.Stop()
 
-	expiryTicker := time.NewTicker(5 * time.Minute)
-	defer expiryTicker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-initTimer.C:
-			s.RunOnce(ctx, time.Now().UTC())
-		case <-expiryTicker.C:
-			s.EnforceExpiredUsers(ctx, time.Now().UTC())
+			s.runMaintenance(ctx, time.Now().UTC())
 		case <-hourlyTicker.C:
-			s.RunOnce(ctx, time.Now().UTC())
+			s.runMaintenance(ctx, time.Now().UTC())
 		}
 	}
 }
@@ -104,6 +100,10 @@ func (s *Scheduler) runQuotaClock(ctx context.Context) {
 // RunOnce executes one full maintenance pass (exported for unit tests).
 func (s *Scheduler) RunOnce(ctx context.Context, now time.Time) {
 	s.EnforceExpiredUsers(ctx, now)
+	s.runMaintenance(ctx, now)
+}
+
+func (s *Scheduler) runMaintenance(ctx context.Context, now time.Time) {
 	run := s.store.RetentionAt(now)
 	quotaErr := s.resetMonthlyUserTraffic(ctx, now)
 	if err := s.pruneOldLogs(ctx, run, quotaErr == nil); err != nil && ctx.Err() == nil {
@@ -189,8 +189,13 @@ func (groups renewalGroups) apply(tx *gorm.DB, now time.Time, expired map[uint]i
 	return renewed, nil
 }
 
-// EnforceExpiredUsers immediately kicks newly expired users (or rolls over auto_renew plans) every 5 minutes.
+// EnforceExpiredUsers 立即执行一次到期巡检。
 func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
+	s.sweepExpiry(ctx, now, nil)
+}
+
+// --- 复用巡检结果，仅登记下一次巡检之前需要自动续期的账号 ---
+func (s *Scheduler) sweepExpiry(ctx context.Context, now time.Time, window *expiryWindow) {
 	now = now.UTC()
 	expired := make(map[uint]int64)
 	renewed := false
@@ -205,17 +210,19 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 		var users []store.User
 		// --- 旧库可含带时区的日期，SQLite 按文本排序。先按索引多取一天，
 		// 再按实际时刻判断，避免漏掉本地日期已跨日的到期用户。 ---
-		return tx.Select("id", "plan_id", "expire_at").
-			Preload("Plan", func(plan *gorm.DB) *gorm.DB {
-				return plan.Select("id", "expire_action", "default_expire_days")
-			}).
-			Where("enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?", true, now.AddDate(0, 0, 1)).
+		return expiryUsers(tx).Where("expire_at <= ?", now.AddDate(0, 0, 1)).
 			FindInBatches(&users, userBatchSize, func(_ *gorm.DB, _ int) error {
 				renewals := make(renewalGroups)
 				var disable []uint
 				for i := range users {
 					u := &users[i]
-					if renewals.collect(u, now) || !u.ExpiredAt(now) {
+					if !u.ExpiredAt(now) {
+						if window != nil && u.Plan.ExpireAction == "auto_renew" && u.ExpireAt != nil && u.ExpireAt.Before(window.until) {
+							window.pending = append(window.pending, renewalDeadline{u.ID, u.ExpireAt.UTC()})
+						}
+						continue
+					}
+					if renewals.collect(u, now) {
 						continue
 					}
 					if u.Plan.ExpireAction == "" || u.Plan.ExpireAction == "disable" {
@@ -237,6 +244,9 @@ func (s *Scheduler) EnforceExpiredUsers(ctx context.Context, now time.Time) {
 	}
 
 	// -------------------- 提交后从当前数据库构建 Agent 配置 --------------------
+	if window != nil {
+		window.db = db
+	}
 	if s.recordExpiryChanges(db, expired, renewed) && s.hub != nil {
 		s.hub.BroadcastConfigSync(ctx)
 	}

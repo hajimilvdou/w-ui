@@ -208,7 +208,13 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				if s == "" {
 					patch["expire_at"] = nil
 				} else if t, err := time.Parse(time.RFC3339, s); err == nil {
-					patch["expire_at"] = t.UTC()
+					// --- 节点策略和用户回执都会按 UTC 编码，时区换算可能跨过年份边界 ---
+					utc := t.UTC()
+					if utc.Year() < 0 || utc.Year() > 9999 {
+						writeErr(w, http.StatusBadRequest, "换算为 UTC 后的到期年份超出有效范围")
+						return
+					}
+					patch["expire_at"] = utc
 				} else if t, err := time.Parse("2006-01-02", s); err == nil {
 					patch["expire_at"] = t
 				} else {
