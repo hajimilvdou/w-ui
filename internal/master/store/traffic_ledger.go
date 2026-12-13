@@ -161,13 +161,39 @@ func writeNodeTraffic(tx *gorm.DB, report *protocol.TrafficReportPayload, date s
 	return nil
 }
 
-// IngestTrafficReport atomically persists a 30s Agent traffic batch with strict replay/restart protection:
-//   - Checks AgentReportState (XrayBootID + Seq + BatchID) inside the transaction so Master restarts
-//     or out-of-order replays NEVER double-count traffic.
-//   - Applies confirmed bidirectional multiplier billing: billed = round((up + down) * node.TrafficMultiplier).
-//   - Updates both NodeTrafficDaily (3-layer reconciliation) and TrafficDaily + User.TrafficUsedBytes.
-//   - Computes and returns the authoritative BlockedClients list (disabled / expired / over-quota users)
-//     for fallback enforcement even if proactive WSS pushes were missed during jitter.
+// --- 一次读取当前倍率和本次启动的计费水位。重放不更新水位，新批次与扣量一起提交 ---
+func beginTrafficBatch(tx *gorm.DB, report *protocol.TrafficReportPayload, now time.Time) (multiplier float64, duplicate bool, err error) {
+	var state struct {
+		TrafficMultiplier float64
+		LastSeq           int64
+		LastBatchID       string
+	}
+	if err := tx.Table("nodes AS n").
+		Select("n.traffic_multiplier, b.last_seq, b.last_batch_id").
+		Joins("LEFT JOIN agent_report_boot_states AS b ON b.node_id = n.id AND b.xray_boot_id = ?", report.XrayBootID).
+		Where("n.id = ?", report.NodeID).Take(&state).Error; err != nil {
+		return 0, false, fmt.Errorf("读取节点 %d 的倍率和计费水位: %w", report.NodeID, err)
+	}
+	if report.Seq <= state.LastSeq || report.BatchID == state.LastBatchID {
+		return state.TrafficMultiplier, true, nil
+	}
+
+	written := tx.Exec(`INSERT INTO agent_report_boot_states
+		(node_id, xray_boot_id, last_seq, last_batch_id, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(node_id, xray_boot_id) DO UPDATE SET
+			last_seq = excluded.last_seq, last_batch_id = excluded.last_batch_id, updated_at = excluded.updated_at`,
+		report.NodeID, report.XrayBootID, report.Seq, report.BatchID, now.UTC())
+	if written.Error != nil {
+		return 0, false, fmt.Errorf("保存 Agent 计费水位: %w", written.Error)
+	}
+	if written.RowsAffected != 1 {
+		return 0, false, errors.New("Agent 计费水位未推进")
+	}
+	return state.TrafficMultiplier, false, nil
+}
+
+// IngestTrafficReport 原子写入节点与用户流量，重复批次仅刷新当前额度和阻断名单。
 func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.TrafficReportPayload, now time.Time) (*IngestTrafficResult, error) {
 	if report.NodeID == 0 || report.XrayBootID == "" || report.BatchID == "" || report.Seq <= 0 {
 		return nil, errors.New("invalid traffic report: missing node_id, xray_boot_id, batch_id, or seq")
@@ -187,35 +213,22 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 
 	result := &IngestTrafficResult{}
 
-	var nodeMult float64 = 1.0
-	var billedByUser map[uint]int64
-	wasBlocked := make(map[uint]bool)
-
 	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var node Node
-		if err := tx.Select("id", "traffic_multiplier").First(&node, report.NodeID).Error; err != nil {
-			return fmt.Errorf("load node %d: %w", report.NodeID, err)
+		nodeMult, duplicate, err := beginTrafficBatch(tx, &report, now)
+		if err != nil {
+			return err
 		}
-		nodeMult = node.TrafficMultiplier
-
-		// 1. Idempotency & monotonicity guard per (node_id, xray_boot_id) against stale/duplicate/replayed reports.
-		var state AgentReportBootState
-		err := tx.Where("node_id = ? AND xray_boot_id = ?", report.NodeID, report.XrayBootID).
-			Take(&state).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("读取 Agent 计费水位: %w", err)
-		}
-		result.Duplicate = err == nil &&
-			(state.LastBatchID == report.BatchID || report.Seq <= state.LastSeq)
-
-		if !result.Duplicate {
+		result.Duplicate = duplicate
+		var billedByUser map[uint]int64
+		var wasBlocked map[uint]bool
+		if !duplicate {
 			mult := billing.NodeMultiplier(nodeMult)
 
 			if err := writeNodeTraffic(tx, &report, statDate); err != nil {
 				return err
 			}
 
-			// 3. Upsert per-user TrafficDaily and increment User.TrafficUsedBytes honoring Plan calc mode & per-node multiplier override.
+			// --- 按批读取套餐与重置时间，历史明细和本周期扣量分别统计 ---
 			userIDSet := make(map[uint]struct{}, len(report.UserDeltas))
 			for _, d := range report.UserDeltas {
 				if d.UserID > 0 {
@@ -229,6 +242,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				used            int64
 			}
 			policies := make(map[uint]billingPolicy, len(userIDSet))
+			wasBlocked = make(map[uint]bool, len(userIDSet))
 			for uids := range slices.Chunk(slices.Collect(maps.Keys(userIDSet)), trafficReadBatchSize) {
 				var urows []User
 				if err := tx.Select("id", "plan_id", "quota_reset_utc_date", "quota_reset_utc_at", "enabled", "expire_at",
@@ -354,24 +368,9 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 			if err := incrementTraffic(tx, userBilledTotals); err != nil {
 				return err
 			}
-
-			// 4. Persist per-(node_id, xray_boot_id) watermark inside the same transaction so restarts/replays cannot double-count.
-			watermark := AgentReportBootState{
-				NodeID:      report.NodeID,
-				XrayBootID:  report.XrayBootID,
-				LastSeq:     report.Seq,
-				LastBatchID: report.BatchID,
-				UpdatedAt:   now.UTC(),
-			}
-			if err := tx.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "node_id"}, {Name: "xray_boot_id"}},
-				DoUpdates: clause.AssignmentColumns([]string{"last_seq", "last_batch_id", "updated_at"}),
-			}).Create(&watermark).Error; err != nil {
-				return fmt.Errorf("保存 Agent 计费水位: %w", err)
-			}
 		}
 
-		// 5. Update node heartbeat timestamp.
+		// --- 重复上报仍刷新节点在线时间 ---
 		utcNow := now.UTC()
 		if err := tx.Model(&Node{}).Where("id = ?", report.NodeID).Update("last_seen_at", &utcNow).Error; err != nil {
 			return fmt.Errorf("update node last_seen_at: %w", err)

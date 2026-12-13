@@ -109,6 +109,93 @@ func assertBillingRolledBack(t *testing.T, db *gorm.DB) {
 	}
 }
 
+// --- SQLite 触发器可以静默跳过写入。首次上报和后续推进都不能在缺少水位时确认扣量 ---
+func TestBillingWatermarkCommit(t *testing.T) {
+	for _, event := range []string{"INSERT", "UPDATE"} {
+		t.Run(event, func(t *testing.T) {
+			st, report := billingFixtureAt(t, 1, ":memory:")
+			db, ctx, now := st.DB(), t.Context(), time.Now().UTC()
+			report.ProxyBytes = 2
+			if event == "UPDATE" {
+				first := report
+				first.UserDeltas, first.ProxyBytes = nil, 0
+				if _, err := st.IngestTrafficReport(ctx, first, now); err != nil {
+					t.Fatal(err)
+				}
+				report.Seq, report.BatchID = 2, "two"
+			}
+			if err := db.Exec("CREATE TRIGGER skip_progress BEFORE " + event + " ON agent_report_boot_states BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+				t.Fatal(err)
+			}
+			if got, err := st.IngestTrafficReport(ctx, report, now); err == nil || got != nil {
+				t.Fatal("未保存批次水位却返回了成功回执")
+			}
+			if event == "INSERT" {
+				assertBillingRolledBack(t, db)
+			} else {
+				var previous AgentReportBootState
+				if err := db.Take(&previous).Error; err != nil || previous.LastSeq != 1 || previous.LastBatchID != "one" {
+					t.Fatal("写入失败后旧批次水位丢失")
+				}
+			}
+			if err := db.Exec("DROP TRIGGER skip_progress").Error; err != nil {
+				t.Fatal(err)
+			}
+			// --- 失败后按当前倍率重试，成功后再改倍率，重复批次只刷新余额 ---
+			for i, multiplier := range []float64{2, 4} {
+				if err := db.Model(&Node{}).Where("id = ?", report.NodeID).Update("traffic_multiplier", multiplier).Error; err != nil {
+					t.Fatal(err)
+				}
+				got, err := st.IngestTrafficReport(ctx, report, now)
+				if err != nil || got.Duplicate != (i > 0) || got.QuotaBilled[1] != 296 || got.QuotaRemaining[1] != int64(296/multiplier) {
+					t.Fatalf("第 %d 次重放扣量或余额错误 %v", i+1, err)
+				}
+			}
+			var user User
+			var daily TrafficDaily
+			var node NodeTrafficDaily
+			if err := db.Take(&user).Error; err != nil || user.TrafficUsedBytes != 4 {
+				t.Fatal("用户扣量没有严格执行一次")
+			}
+			if err := db.Take(&daily).Error; err != nil || daily.RawDownBytes != 2 || daily.BilledBytes != 4 {
+				t.Fatal("用户日账没有严格执行一次")
+			}
+			if err := db.Take(&node).Error; err != nil || node.ProxyTotalBytes != 2 {
+				t.Fatal("节点日账没有严格执行一次")
+			}
+		})
+	}
+}
+
+func TestBillingWatermarkIsolation(t *testing.T) {
+	st, report := billingFixtureAt(t, 1, ":memory:")
+	db, now := st.DB(), time.Now().UTC()
+	peer := Node{Name: "peer", TrafficMultiplier: 2}
+	if err := db.Create(&peer).Error; err != nil {
+		t.Fatal(err)
+	}
+	first := report.NodeID
+	ingest := func(nodeID uint, seq int64, batch string, duplicate bool, used int64) {
+		t.Helper()
+		report.NodeID, report.Seq, report.BatchID = nodeID, seq, batch
+		got, err := st.IngestTrafficReport(t.Context(), report, now)
+		if err != nil || got.Duplicate != duplicate || got.QuotaBilled[1] != 300-used {
+			t.Fatalf("节点 %d 序号 %d 重放判断或余额错误 %v", nodeID, seq, err)
+		}
+	}
+	// --- 同一启动编号在不同节点互不干扰。重复批次即使序号更大，也不能占用下一批的序号 ---
+	ingest(first, 1, "one", false, 3)
+	ingest(peer.ID, 1, "one", false, 7)
+	ingest(first, 2, "one", true, 7)
+	ingest(first, 2, "two", false, 10)
+	ingest(first, 1, "older", true, 10)
+	ingest(peer.ID, 2, "two", false, 14)
+	report.NodeID = peer.ID + 1
+	if got, err := st.IngestTrafficReport(t.Context(), report, now); err == nil || got != nil {
+		t.Fatal("节点不存在时不应确认批次")
+	}
+}
+
 func TestBillingBatchRollbackAndReplay(t *testing.T) {
 	st, report := billingFixture(t, 215)
 	ctx, now := t.Context(), time.Now().UTC()
