@@ -216,7 +216,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 			// --- 事务外的检查可能耗时，提交前重新核对归属和最后修改时间 ---
 			var current store.Inbound
-			if err := tx.Select("id, node_id, updated_at").First(&current, id).Error; err != nil {
+			if err := tx.Select("id, node_id, updated_at, enabled, protocol, listen_port, tls_mode, sni_or_domain, settings_json").First(&current, id).Error; err != nil {
 				return err
 			}
 			if current.NodeID != existing.NodeID || !current.UpdatedAt.Equal(existing.UpdatedAt) {
@@ -260,8 +260,15 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 					}
 				}
 			}
+			// --- 只改显示名称或排序时，避免无关中转节点重载 ---
+			var landingIDs []uint
+			if current.Enabled != reloaded.Enabled || current.Protocol != reloaded.Protocol ||
+				current.ListenPort != reloaded.ListenPort || current.TLSMode != reloaded.TLSMode ||
+				current.SNIOrDomain != reloaded.SNIOrDomain || current.SettingsJSON != reloaded.SettingsJSON {
+				landingIDs = []uint{id}
+			}
 			var bumpErr error
-			syncIDs, bumpErr = bumpInboundVersions(tx, current.NodeID, reloaded.NodeID)
+			syncIDs, bumpErr = bumpInboundVersions(tx, current.NodeID, reloaded.NodeID, landingIDs...)
 			return bumpErr
 		})
 		if err != nil {

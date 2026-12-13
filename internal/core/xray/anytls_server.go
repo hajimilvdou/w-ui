@@ -3,9 +3,7 @@ package xray
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -595,20 +593,27 @@ type anytlsClientBridge struct {
 	closed  bool
 }
 
-func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*anytlsClientBridge, protocol.ChainOutboundSpec, error) {
-	extra := map[string]any{}
-	if len(ch.SettingsJSON) > 0 {
-		_ = json.Unmarshal(ch.SettingsJSON, &extra)
+func parseAnyTLSLanding(ch protocol.ChainOutboundSpec) (*landingTLS, string, error) {
+	var settings struct {
+		Password string      `json:"password"`
+		SNI      string      `json:"sni"`
+		Pins     landingPins `json:"certSha256"`
 	}
-	password, _ := extra["password"].(string)
-	sni, _ := extra["sni"].(string)
-	certSha256, _ := extra["certSha256"].(string)
-	targetHost := strings.Trim(strings.TrimSpace(ch.TargetHost), "[]")
-	if sni == "" {
-		sni = targetHost
+	if err := decodeLandingSettings(ch.SettingsJSON, &settings); err != nil {
+		return nil, "", err
 	}
-	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(ch.TargetPort))
+	if settings.Password == "" {
+		return nil, "", errLandingSettings
+	}
+	landing, err := newLandingTLS(ch.TargetHost, ch.TargetPort, settings.SNI, settings.Pins, "h2", "http/1.1")
+	return landing, settings.Password, err
+}
 
+func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*anytlsClientBridge, protocol.ChainOutboundSpec, error) {
+	landing, password, err := parseAnyTLSLanding(ch)
+	if err != nil {
+		return nil, protocol.ChainOutboundSpec{}, err
+	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	cli, err := singanytls.NewClient(ctx, singanytls.ClientConfig{
 		Password:                 password,
@@ -616,41 +621,7 @@ func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 		IdleSessionTimeout:       60 * time.Second,
 		MinIdleSession:           0,
 		Logger:                   singLogger.NOP(),
-		DialOut: func(dctx context.Context) (net.Conn, error) {
-			dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-			raw, err := dialer.DialContext(dctx, "tcp", targetAddr)
-			if err != nil {
-				return nil, err
-			}
-			if tc, ok := raw.(*net.TCPConn); ok {
-				_ = tc.SetNoDelay(true)
-			}
-			tlsCfg := &tls.Config{
-				ServerName: sni,
-				NextProtos: []string{"h2", "http/1.1"},
-				MinVersion: tls.VersionTLS12,
-			}
-			if pin := strings.ToLower(strings.TrimSpace(certSha256)); len(pin) == 64 {
-				// Self-signed or pinned cert: disable standard CA chain check and verify exact leaf SHA-256.
-				tlsCfg.InsecureSkipVerify = true
-				tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-					if len(rawCerts) == 0 {
-						return errors.New("missing peer certificate")
-					}
-					sum := sha256.Sum256(rawCerts[0])
-					if hex.EncodeToString(sum[:]) != pin {
-						return errors.New("anytls landing cert sha256 mismatch")
-					}
-					return nil
-				}
-			}
-			tc := tls.Client(raw, tlsCfg)
-			if err := tc.HandshakeContext(dctx); err != nil {
-				_ = raw.Close()
-				return nil, err
-			}
-			return tc, nil
-		},
+		DialOut:                  landing.dial,
 	})
 	if err != nil {
 		cancel()

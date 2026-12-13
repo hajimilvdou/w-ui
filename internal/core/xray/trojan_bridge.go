@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -13,8 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,22 +71,20 @@ func (m *trojanChainManager) PrepareChainBridges(parentCtx context.Context, chai
 }
 
 type trojanClientBridge struct {
-	listener   net.Listener
-	targetAddr string
-	sni        string
-	certPin    string
-	keyHex     [56]byte
-	user       string
-	pass       string
-	ctx        context.Context
-	cancel     context.CancelFunc
+	listener net.Listener
+	landing  *landingTLS
+	keyHex   [56]byte
+	user     string
+	pass     string
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	connsMu sync.Mutex
 	conns   map[net.Conn]struct{}
 	closed  bool
 }
 
-func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*trojanClientBridge, protocol.ChainOutboundSpec, error) {
+func parseTrojanLanding(ch protocol.ChainOutboundSpec) (*landingTLS, string, error) {
 	var parsed struct {
 		Settings struct {
 			Servers []struct {
@@ -101,34 +95,40 @@ func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 		} `json:"settings"`
 		StreamSettings struct {
 			TLSSettings struct {
-				ServerName        string `json:"serverName"`
-				PinnedPeerCertSha string `json:"pinnedPeerCertSha256"`
+				ServerName string      `json:"serverName"`
+				Pins       landingPins `json:"pinnedPeerCertSha256"`
 			} `json:"tlsSettings"`
 		} `json:"streamSettings"`
 	}
-	_ = json.Unmarshal(ch.SettingsJSON, &parsed)
+	if err := decodeLandingSettings(ch.SettingsJSON, &parsed); err != nil {
+		return nil, "", err
+	}
 
-	targetHost := strings.Trim(strings.TrimSpace(ch.TargetHost), "[]")
+	targetHost := ch.TargetHost
 	targetPort := ch.TargetPort
 	password := ""
 	if len(parsed.Settings.Servers) > 0 {
 		if parsed.Settings.Servers[0].Address != "" {
-			targetHost = strings.Trim(strings.TrimSpace(parsed.Settings.Servers[0].Address), "[]")
+			targetHost = parsed.Settings.Servers[0].Address
 		}
-		if parsed.Settings.Servers[0].Port > 0 {
+		if parsed.Settings.Servers[0].Port != 0 {
 			targetPort = parsed.Settings.Servers[0].Port
 		}
 		password = parsed.Settings.Servers[0].Password
 	}
 	if password == "" {
-		return nil, protocol.ChainOutboundSpec{}, errors.New("missing trojan landing password")
+		return nil, "", errLandingSettings
 	}
-	sni := strings.TrimSpace(parsed.StreamSettings.TLSSettings.ServerName)
-	if sni == "" {
-		sni = targetHost
-	}
-	certPin := strings.ToLower(strings.TrimSpace(parsed.StreamSettings.TLSSettings.PinnedPeerCertSha))
+	settings := parsed.StreamSettings.TLSSettings
+	landing, err := newLandingTLS(targetHost, targetPort, settings.ServerName, settings.Pins, "http/1.1")
+	return landing, password, err
+}
 
+func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*trojanClientBridge, protocol.ChainOutboundSpec, error) {
+	landing, password, err := parseTrojanLanding(ch)
+	if err != nil {
+		return nil, protocol.ChainOutboundSpec{}, err
+	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, protocol.ChainOutboundSpec{}, err
@@ -146,16 +146,14 @@ func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	br := &trojanClientBridge{
-		listener:   ln,
-		targetAddr: net.JoinHostPort(targetHost, strconv.Itoa(targetPort)),
-		sni:        sni,
-		certPin:    certPin,
-		keyHex:     keyHex,
-		user:       bridgeUser,
-		pass:       bridgePass,
-		ctx:        ctx,
-		cancel:     cancel,
-		conns:      make(map[net.Conn]struct{}),
+		listener: ln,
+		landing:  landing,
+		keyHex:   keyHex,
+		user:     bridgeUser,
+		pass:     bridgePass,
+		ctx:      ctx,
+		cancel:   cancel,
+		conns:    make(map[net.Conn]struct{}),
 	}
 	go br.acceptLoop()
 
@@ -243,34 +241,8 @@ func (b *trojanClientBridge) acceptLoop() {
 }
 
 func (b *trojanClientBridge) dialTrojan(ctx context.Context, atyp byte, addrBytes []byte, port uint16) (net.Conn, error) {
-	raw, err := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", b.targetAddr)
+	tc, err := b.landing.dial(ctx)
 	if err != nil {
-		return nil, err
-	}
-	if tc, ok := raw.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
-	tlsCfg := &tls.Config{
-		ServerName: b.sni,
-		NextProtos: []string{"http/1.1"},
-		MinVersion: tls.VersionTLS12,
-	}
-	if len(b.certPin) == 64 {
-		tlsCfg.InsecureSkipVerify = true
-		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			if len(rawCerts) == 0 {
-				return errors.New("missing peer certificate")
-			}
-			sum := sha256.Sum256(rawCerts[0])
-			if hex.EncodeToString(sum[:]) != b.certPin {
-				return errors.New("trojan landing cert sha256 mismatch")
-			}
-			return nil
-		}
-	}
-	tc := tls.Client(raw, tlsCfg)
-	if err := tc.HandshakeContext(ctx); err != nil {
-		_ = raw.Close()
 		return nil, err
 	}
 
@@ -346,8 +318,6 @@ func (b *trojanClientBridge) handleSocks5(c net.Conn) {
 		if _, err := io.ReadFull(c, ip); err != nil {
 			return
 		}
-		a, _ := netip.AddrFromSlice(ip)
-		_ = a
 		addrBytes = ip
 	case 0x03:
 		dl := make([]byte, 1)

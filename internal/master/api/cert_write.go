@@ -61,6 +61,7 @@ func certSettingsPatch(cert *store.ManagedCertificate) (map[string]json.RawMessa
 // --- 使用事务内最新证书，版本和所有入站一起提交，提交后才下发 ---
 func deployCertToMatchingInbounds(ctx context.Context, st *store.Store, h *hub.Hub, id uint) (int, error) {
 	var ids []uint
+	var deployed int
 	err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var cert store.ManagedCertificate
 		if err := tx.First(&cert, id).Error; err != nil {
@@ -79,6 +80,7 @@ func deployCertToMatchingInbounds(ctx context.Context, st *store.Store, h *hub.H
 			return err
 		}
 		affected := make(map[uint]struct{})
+		var landingIDs []uint
 		for _, row := range rows {
 			if !matchesCertInbound(row, cert.Domain, sans) {
 				continue
@@ -114,6 +116,12 @@ func deployCertToMatchingInbounds(ctx context.Context, st *store.Store, h *hub.H
 				return err
 			}
 			affected[row.NodeID] = struct{}{}
+			landingIDs = append(landingIDs, row.ID)
+		}
+		// --- 中转只更新指纹，不计入实际部署证书的服务器数量 ---
+		deployed = len(affected)
+		if err := addLandingTransits(tx, affected, landingIDs); err != nil {
+			return err
 		}
 		ids, err = bumpAffectedNodeVersions(tx, affected)
 		if err != nil {
@@ -128,7 +136,7 @@ func deployCertToMatchingInbounds(ctx context.Context, st *store.Store, h *hub.H
 		return 0, err
 	}
 	pushAffectedNodeConfigs(h, ids)
-	return len(ids), nil
+	return deployed, nil
 }
 
 // --- 签发和部署分开处理。部署失败时已保存的证书仍可重试 ---
