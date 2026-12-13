@@ -70,21 +70,13 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	var userDaily []store.TrafficDaily
 	d30Start := now.AddDate(0, 0, -29).Format(time.DateOnly)
 	err := rdb.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Order("id asc").Find(&nodes).Error; err != nil {
+		if err := readServerLedger(tx, now, d30Start, "", "", &nodes, &nodeDaily); err != nil {
 			return err
 		}
 		if err := readAnalyticsUsers(tx, &users); err != nil {
 			return err
 		}
 		if err := tx.Select("id, node_id, name, protocol").Order("id asc").Find(&inbounds).Error; err != nil {
-			return err
-		}
-		// --- 同时覆盖 30 天趋势和每个节点当前计费周期 ---
-		fetchStart := d30Start
-		for _, n := range nodes {
-			fetchStart = min(fetchStart, hub.TrafficCycleStartDate(now, n.QuotaResetDay))
-		}
-		if err := tx.Where("stat_date BETWEEN ? AND ?", fetchStart, endDate).Find(&nodeDaily).Error; err != nil {
 			return err
 		}
 		return tx.Model(&store.TrafficDaily{}).Select("user_id, inbound_id, "+userTrafficSums).
@@ -109,20 +101,13 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	dayChain := make(map[string]int64, 32)
 	dayOther := make(map[string]int64, 32)
 	dayPeak := make(map[string]int64, 32)
-	nodePeriodBytes := make(map[uint]int64, len(nodes))
-	nodePeriodProxy := make(map[uint]int64, len(nodes))
-	nodePeriodChain := make(map[uint]int64, len(nodes))
-	nodePeriodOther := make(map[uint]int64, len(nodes))
-	var periodUsedBytes, periodProxyBytes, periodChainBytes, periodOtherBytes int64
+	servers := newServerUsage(nodes)
 	for _, nd := range nodeDaily {
 		if nd.StatDate < d30Start {
 			continue
 		}
 		bytesVal := effectiveNICBytes(nd)
 		otherVal := bytesVal - nd.ProxyTotalBytes - nd.ChainTotalBytes
-		if otherVal < 0 {
-			otherVal = 0
-		}
 		dayTotals[nd.StatDate] += bytesVal
 		dayRx[nd.StatDate] += nd.NICRxBytes
 		dayTx[nd.StatDate] += nd.NICTxBytes
@@ -133,14 +118,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 			dayPeak[nd.StatDate] = nd.PeakSpeedBps
 		}
 		if nd.StatDate >= startDate && nd.StatDate <= endDate {
-			periodUsedBytes += bytesVal
-			periodProxyBytes += nd.ProxyTotalBytes
-			periodChainBytes += nd.ChainTotalBytes
-			periodOtherBytes += otherVal
-			nodePeriodBytes[nd.NodeID] += bytesVal
-			nodePeriodProxy[nd.NodeID] += nd.ProxyTotalBytes
-			nodePeriodChain[nd.NodeID] += nd.ChainTotalBytes
-			nodePeriodOther[nd.NodeID] += otherVal
+			servers.add(nd, bytesVal)
 		}
 	}
 
@@ -182,11 +160,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	}
 
 	usage := summarizeUsage(users, userDaily, startDate)
-	inbBytes := make(map[uint]int64)
-	var periodNodeBytes int64
-	for _, td := range userDaily {
-		inbBytes[td.InboundID] += td.RawUpBytes + td.RawDownBytes
-	}
+	entries := summarizeInbounds(inbounds, userDaily)
 
 	var overLimitUsers, expiringUsers int
 	var alerts []map[string]any
@@ -264,12 +238,9 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		RegionCode string `json:"region_code"`
 		Bytes      int64  `json:"bytes"`
 	}
-	inbMap := make(map[uint]struct{}, len(inbounds))
 	topNodes := make([]topNodeRow, 0, len(inbounds)+1)
 	for _, inb := range inbounds {
-		inbMap[inb.ID] = struct{}{}
-		b := inbBytes[inb.ID]
-		periodNodeBytes += b
+		b := entries.current[inb.ID].raw()
 		topNodes = append(topNodes, topNodeRow{
 			InboundID:  inb.ID,
 			Name:       inb.Name,
@@ -279,17 +250,10 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 			Bytes:      b,
 		})
 	}
-	var deletedInbBytes int64
-	for iid, b := range inbBytes {
-		if _, exists := inbMap[iid]; !exists {
-			deletedInbBytes += b
-			periodNodeBytes += b
-		}
-	}
-	if deletedInbBytes > 0 {
+	if deletedInbBytes := entries.historical.raw(); deletedInbBytes > 0 {
 		topNodes = append(topNodes, topNodeRow{
 			InboundID:  0,
-			Name:       "已删除入站节点",
+			Name:       historicalInbound,
 			Protocol:   "HISTORICAL",
 			ServerName: "历史记录",
 			Bytes:      deletedInbBytes,
@@ -309,9 +273,8 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	cycleTraffic := hub.ComputeNodesCycleTrafficFromRows(nodes, nodeDaily, now)
 	var limitedQuotaSum, limitedUsedSum int64
 	serverStatuses := make([]map[string]any, 0, len(nodes))
-	serverDest := make([]map[string]any, 0, len(nodes))
+	serverDest := servers.rows(nodes, false)
 	for _, n := range nodes {
-		periodUsed := nodePeriodBytes[n.ID]
 		cycleUsed := cycleTraffic[n.ID].Used
 		elapsedPct := computeCycleElapsedPct(now, n.QuotaResetDay)
 		var quotaPct float64
@@ -354,14 +317,6 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 			"elapsed_pct":         math.Round(elapsedPct*10) / 10,
 			"pace_status":         status,
 		})
-		serverDest = append(serverDest, map[string]any{
-			"node_id":     n.ID,
-			"name":        n.Name,
-			"bytes":       periodUsed,
-			"proxy_bytes": nodePeriodProxy[n.ID],
-			"chain_bytes": nodePeriodChain[n.ID],
-			"other_bytes": nodePeriodOther[n.ID],
-		})
 	}
 	sort.Slice(serverDest, func(i, j int) bool {
 		return serverDest[i]["bytes"].(int64) > serverDest[j]["bytes"].(int64)
@@ -374,13 +329,15 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"kpi": map[string]any{
-			"period_used_bytes":         periodUsedBytes,
-			"period_proxy_bytes":        periodProxyBytes,
-			"period_chain_bytes":        periodChainBytes,
-			"period_other_bytes":        periodOtherBytes,
+			"period_used_bytes":         servers.all.nic,
+			"period_proxy_bytes":        servers.all.proxy,
+			"period_chain_bytes":        servers.all.chain,
+			"period_other_bytes":        servers.all.other(),
 			"period_user_bytes":         usage.all.raw(),
 			"period_billed_bytes":       usage.all.billed,
-			"period_node_bytes":         periodNodeBytes,
+			"period_node_bytes":         entries.all.raw(),
+			"deleted_inbound_bytes":     entries.historical.raw(),
+			"deleted_server_bytes":      servers.historical.nic,
 			"deleted_user_bytes":        usage.historical.raw(),
 			"deleted_user_billed_bytes": usage.historical.billed,
 			"counted_servers":           len(nodes),
@@ -563,33 +520,38 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 
 	var nodes []store.Node
 	var inbounds []store.Inbound
-	_ = a.store.ReadDB().WithContext(ctx).Find(&nodes).Error
-	_ = a.store.ReadDB().WithContext(ctx).Order("sort_order asc, id asc").Find(&inbounds).Error
-
-	nodeMap := map[uint]store.Node{}
-	for _, n := range nodes {
-		nodeMap[n.ID] = n
-	}
-
 	var daily []store.TrafficDaily
-	_ = a.store.ReadDB().WithContext(ctx).Where("stat_date >= ? AND stat_date <= ?", startDate, endDate).Find(&daily).Error
-	inbUp := map[uint]int64{}
-	inbDown := map[uint]int64{}
-	for _, d := range daily {
-		inbUp[d.InboundID] += d.RawUpBytes
-		inbDown[d.InboundID] += d.RawDownBytes
+	err := a.store.ReadDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Select("id", "name", "region_code").Find(&nodes).Error; err != nil {
+			return err
+		}
+		if err := tx.Select("id", "node_id", "name", "protocol", "entry_ip_mode", "exit_ip_mode", "enabled").
+			Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
+			return err
+		}
+		return tx.Model(&store.TrafficDaily{}).Select("inbound_id, "+rawTrafficSums).
+			Where("stat_date BETWEEN ? AND ?", startDate, endDate).Group("inbound_id").Scan(&daily).Error
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取入站流量失败")
+		return
 	}
+	nodeMap := make(map[uint]*store.Node, len(nodes))
+	for i := range nodes {
+		nodeMap[nodes[i].ID] = &nodes[i]
+	}
+	entries := summarizeInbounds(inbounds, daily)
 
 	protoCount := map[string]int{}
 	protoBytes := map[string]int64{}
 	var busiestName string
-	var busiestBytes, periodTotalBytes int64
+	var busiestBytes int64
 	activeInbCount := 0
 
-	rows := make([]map[string]any, 0, len(inbounds))
+	rows := make([]map[string]any, 0, len(inbounds)+1)
 	for _, inb := range inbounds {
-		tot := inbUp[inb.ID] + inbDown[inb.ID]
-		periodTotalBytes += tot
+		amount := entries.current[inb.ID]
+		tot := amount.raw()
 		p := strings.ToUpper(inb.Protocol)
 		protoCount[p]++
 		protoBytes[p] += tot
@@ -600,23 +562,33 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 			busiestBytes = tot
 			busiestName = inb.Name
 		}
-		srv := nodeMap[inb.NodeID]
+		var serverName, regionCode string
+		if srv := nodeMap[inb.NodeID]; srv != nil {
+			serverName, regionCode = srv.Name, srv.RegionCode
+		}
 		rows = append(rows, map[string]any{
 			"id":            inb.ID,
 			"name":          inb.Name,
-			"server_name":   srv.Name,
-			"region_code":   srv.RegionCode,
+			"server_name":   serverName,
+			"region_code":   regionCode,
 			"protocol":      p,
 			"entry_ip_mode": inb.EntryIPMode,
 			"exit_ip_mode":  inb.ExitIPMode,
-			"up_bytes":      inbUp[inb.ID],
-			"down_bytes":    inbDown[inb.ID],
+			"up_bytes":      amount.up,
+			"down_bytes":    amount.down,
 			"total_bytes":   tot,
 			"enabled":       inb.Enabled,
 		})
 	}
 
-	protoDist := make([]map[string]any, 0, len(protoCount))
+	protoDist := make([]map[string]any, 0, len(protoCount)+1)
+	if hist := entries.historical; hist.raw() > 0 {
+		rows = append(rows, map[string]any{
+			"id": 0, "name": historicalInbound, "server_name": "历史记录", "protocol": "HISTORICAL",
+			"up_bytes": hist.up, "down_bytes": hist.down, "total_bytes": hist.raw(), "enabled": false,
+		})
+		protoDist = append(protoDist, map[string]any{"protocol": "HISTORICAL", "count": 0, "bytes": hist.raw()})
+	}
 	for p, cnt := range protoCount {
 		protoDist = append(protoDist, map[string]any{"protocol": p, "count": cnt, "bytes": protoBytes[p]})
 	}
@@ -634,12 +606,13 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"kpi": map[string]any{
-			"total_nodes":        len(inbounds),
-			"server_count":       len(nodes),
-			"active_nodes":       activeInbCount,
-			"busiest_name":       busiestName,
-			"busiest_bytes":      busiestBytes,
-			"period_total_bytes": periodTotalBytes,
+			"total_nodes":           len(inbounds),
+			"server_count":          len(nodes),
+			"active_nodes":          activeInbCount,
+			"busiest_name":          busiestName,
+			"busiest_bytes":         busiestBytes,
+			"period_total_bytes":    entries.all.raw(),
+			"deleted_inbound_bytes": entries.historical.raw(),
 		},
 		"protocol_dist": protoDist,
 		"nodes":         rows,
@@ -652,9 +625,15 @@ func (a *AnalyticsHandler) HandleServersAnalytics(w http.ResponseWriter, r *http
 	now := time.Now().UTC()
 
 	var nodes []store.Node
-	_ = a.store.ReadDB().WithContext(ctx).Order("id asc").Find(&nodes).Error
-
-	cycleTraffic := hub.QueryNodesCycleTraffic(ctx, a.store, nodes, now)
+	var daily []store.NodeTrafficDaily
+	err := a.store.ReadDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return readServerLedger(tx, now, now.Format(time.DateOnly), "", "", &nodes, &daily)
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取服务器用量失败")
+		return
+	}
+	cycleTraffic := hub.ComputeNodesCycleTrafficFromRows(nodes, daily, now)
 	fxRates := hub.LoadFXRates(ctx, a.store)
 
 	liveMap := a.hub.LiveNodeSnapshot(true)
@@ -785,14 +764,17 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 	}
 
 	var nodes []store.Node
-	_ = a.store.ReadDB().WithContext(ctx).Order("id asc").Find(&nodes).Error
-
 	var nds []store.NodeTrafficDaily
-	_ = a.store.ReadDB().WithContext(ctx).Where("stat_date >= ? AND stat_date <= ?", from, to).Find(&nds).Error
-
-	cycleTraffic := hub.QueryNodesCycleTraffic(ctx, a.store, nodes, now)
-
-	var nicTotal, proxyTotal, chainTotal int64
+	d7Start := now.AddDate(0, 0, -6).Format(time.DateOnly)
+	err := a.store.ReadDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return readServerLedger(tx, now, d7Start, from, to, &nodes, &nds)
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "读取流量明细失败")
+		return
+	}
+	cycleTraffic := hub.ComputeNodesCycleTrafficFromRows(nodes, nds, now)
+	servers := newServerUsage(nodes)
 	type dayAgg struct {
 		Date       string `json:"date"`
 		ProxyBytes int64  `json:"proxy_bytes"`
@@ -800,21 +782,16 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 		OtherBytes int64  `json:"other_bytes"`
 	}
 	dayMap := map[string]*dayAgg{}
-	nodeTotals := map[uint][3]int64{} // [nic, proxy, chain]
 	node7dSum := map[uint]int64{}
-	d7Start := now.AddDate(0, 0, -6).Format("2006-01-02")
-	coversRecent7 := from <= d7Start && to >= todayStr
-
 	for _, nd := range nds {
 		nic := effectiveNICBytes(nd)
-		other := nic - nd.ProxyTotalBytes - nd.ChainTotalBytes
-		if other < 0 {
-			other = 0
+		if nd.StatDate >= d7Start && nd.StatDate <= todayStr {
+			node7dSum[nd.NodeID] += nic
 		}
-		nicTotal += nic
-		proxyTotal += nd.ProxyTotalBytes
-		chainTotal += nd.ChainTotalBytes
-
+		if nd.StatDate < from || nd.StatDate > to {
+			continue
+		}
+		servers.add(nd, nic)
 		da, ok := dayMap[nd.StatDate]
 		if !ok {
 			da = &dayAgg{Date: nd.StatDate}
@@ -822,33 +799,7 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 		}
 		da.ProxyBytes += nd.ProxyTotalBytes
 		da.ChainBytes += nd.ChainTotalBytes
-		da.OtherBytes += other
-
-		nt := nodeTotals[nd.NodeID]
-		nt[0] += nic
-		nt[1] += nd.ProxyTotalBytes
-		nt[2] += nd.ChainTotalBytes
-		nodeTotals[nd.NodeID] = nt
-
-		if coversRecent7 && nd.StatDate >= d7Start && nd.StatDate <= todayStr {
-			node7dSum[nd.NodeID] += nic
-		}
-	}
-
-	// Ensure 7-day burn-rate forecast always uses real trailing 7 days even when user filters a historical window.
-	if !coversRecent7 {
-		var nds7 []store.NodeTrafficDaily
-		_ = a.store.ReadDB().WithContext(ctx).
-			Where("stat_date >= ? AND stat_date <= ?", d7Start, todayStr).
-			Find(&nds7).Error
-		for _, nd := range nds7 {
-			node7dSum[nd.NodeID] += effectiveNICBytes(nd)
-		}
-	}
-
-	otherTotal := nicTotal - proxyTotal - chainTotal
-	if otherTotal < 0 {
-		otherTotal = 0
+		da.OtherBytes += nic - nd.ProxyTotalBytes - nd.ChainTotalBytes
 	}
 
 	dailyStacked := make([]dayAgg, 0, len(dayMap))
@@ -859,13 +810,7 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 
 	var totalQuotaRemain, totalQuotaCap int64
 	forecasts := make([]map[string]any, 0, len(nodes))
-	serverRows := make([]map[string]any, 0, len(nodes))
 	for _, n := range nodes {
-		nt := nodeTotals[n.ID]
-		nOther := nt[0] - nt[1] - nt[2]
-		if nOther < 0 {
-			nOther = 0
-		}
 		avg7 := node7dSum[n.ID] / 7
 		daysToReset := daysUntilResetDay(now, n.QuotaResetDay)
 
@@ -898,32 +843,23 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 				"early_days":      earlyDays,
 			})
 		}
-
-		serverRows = append(serverRows, map[string]any{
-			"node_id":     n.ID,
-			"name":        n.Name,
-			"nic_bytes":   nt[0],
-			"proxy_bytes": nt[1],
-			"chain_bytes": nt[2],
-			"other_bytes": nOther,
-			"quota_bytes": n.MonthlyQuotaBytes,
-		})
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"from": from,
 		"to":   to,
 		"kpi": map[string]any{
-			"nic_total_bytes":   nicTotal,
-			"proxy_total_bytes": proxyTotal,
-			"chain_total_bytes": chainTotal,
-			"other_total_bytes": otherTotal,
-			"quota_remaining":   totalQuotaRemain,
-			"quota_capacity":    totalQuotaCap,
+			"nic_total_bytes":      servers.all.nic,
+			"proxy_total_bytes":    servers.all.proxy,
+			"chain_total_bytes":    servers.all.chain,
+			"other_total_bytes":    servers.all.other(),
+			"deleted_server_bytes": servers.historical.nic,
+			"quota_remaining":      totalQuotaRemain,
+			"quota_capacity":       totalQuotaCap,
 		},
 		"daily_stacked": dailyStacked,
 		"forecasts":     forecasts,
-		"servers":       serverRows,
+		"servers":       servers.rows(nodes, true),
 	})
 }
 

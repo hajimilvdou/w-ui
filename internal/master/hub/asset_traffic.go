@@ -108,75 +108,29 @@ type NodeCycleTraffic struct {
 	Tx             int64
 }
 
-// QueryNodesCycleTraffic queries NodeTrafficDaily once for the past ~62 days and aggregates each node's
-// current cycle strictly from its configured QuotaResetDay, then applies TrafficOffsetRx/Tx & TrafficCalcMode.
+// QueryNodesCycleTraffic 只读取指定服务器从最早重置日到今天的网卡日账。
 func QueryNodesCycleTraffic(ctx context.Context, st *store.Store, nodes []store.Node, now time.Time) map[uint]NodeCycleTraffic {
-	out := make(map[uint]NodeCycleTraffic, len(nodes))
 	if st == nil || len(nodes) == 0 {
-		return out
+		return map[uint]NodeCycleTraffic{}
 	}
 
-	startByNode := make(map[uint]string, len(nodes))
-	earliestStart := ""
+	today := now.UTC().Format(time.DateOnly)
+	earliestStart := today
 	nodeIDs := make([]uint, 0, len(nodes))
 	for _, n := range nodes {
-		sd := TrafficCycleStartDate(now, n.QuotaResetDay)
-		startByNode[n.ID] = sd
+		earliestStart = min(earliestStart, TrafficCycleStartDate(now, n.QuotaResetDay))
 		nodeIDs = append(nodeIDs, n.ID)
-		if earliestStart == "" || sd < earliestStart {
-			earliestStart = sd
-		}
 	}
 
-	type dailyRow struct {
-		NodeID   uint
-		StatDate string
-		Total    int64
-		Rx       int64
-		Tx       int64
+	var rows []store.NodeTrafficDaily
+	err := st.ReadDB().WithContext(ctx).
+		Select("node_id, stat_date, nic_total_bytes, nic_rx_bytes, nic_tx_bytes").
+		Where("node_id IN ? AND stat_date BETWEEN ? AND ?", nodeIDs, earliestStart, today).
+		Find(&rows).Error
+	if err != nil {
+		return map[uint]NodeCycleTraffic{}
 	}
-	var rows []dailyRow
-	_ = st.ReadDB().WithContext(ctx).
-		Model(&store.NodeTrafficDaily{}).
-		Select("node_id, stat_date, nic_total_bytes as total, nic_rx_bytes as rx, nic_tx_bytes as tx").
-		Where("node_id IN ? AND stat_date >= ?", nodeIDs, earliestStart).
-		Scan(&rows).Error
-
-	type rawAcc struct {
-		total, rx, tx int64
-	}
-	accByNode := make(map[uint]*rawAcc, len(nodes))
-	for _, r := range rows {
-		if r.StatDate < startByNode[r.NodeID] {
-			continue
-		}
-		a := accByNode[r.NodeID]
-		if a == nil {
-			a = &rawAcc{}
-			accByNode[r.NodeID] = a
-		}
-		a.total += r.Total
-		a.rx += r.Rx
-		a.tx += r.Tx
-	}
-
-	for _, n := range nodes {
-		var rt, rrx, rtx int64
-		if a := accByNode[n.ID]; a != nil {
-			rt, rrx, rtx = a.total, a.rx, a.tx
-		}
-		used, rx, tx := ComputeMonthlyNodeTraffic(n, rt, rrx, rtx)
-		out[n.ID] = NodeCycleTraffic{
-			CycleStartDate: startByNode[n.ID],
-			RawTotal:       rt,
-			RawRx:          rrx,
-			RawTx:          rtx,
-			Used:           used,
-			Rx:             rx,
-			Tx:             tx,
-		}
-	}
-	return out
+	return ComputeNodesCycleTrafficFromRows(nodes, rows, now)
 }
 
 // ComputeNodesCycleTrafficFromRows computes cycle-accurate traffic totals from already-fetched
@@ -187,6 +141,7 @@ func ComputeNodesCycleTrafficFromRows(nodes []store.Node, dailyRows []store.Node
 		return out
 	}
 
+	today := now.UTC().Format(time.DateOnly)
 	startByNode := make(map[uint]string, len(nodes))
 	for _, n := range nodes {
 		startByNode[n.ID] = TrafficCycleStartDate(now, n.QuotaResetDay)
@@ -198,7 +153,7 @@ func ComputeNodesCycleTrafficFromRows(nodes []store.Node, dailyRows []store.Node
 	accByNode := make(map[uint]*rawAcc, len(nodes))
 	for _, r := range dailyRows {
 		sd, ok := startByNode[r.NodeID]
-		if !ok || r.StatDate < sd {
+		if !ok || r.StatDate < sd || r.StatDate > today {
 			continue
 		}
 		a := accByNode[r.NodeID]

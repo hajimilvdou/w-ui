@@ -250,7 +250,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
                   )}
                 </td>
                 <td className="py-2.5 font-mono m-muted">
-                  {s.quota_bytes > 0 ? formatBytes(s.quota_bytes) : '不限'}
+                  {s.node_id === 0 ? '—' : s.quota_bytes > 0 ? formatBytes(s.quota_bytes) : '不限'}
                 </td>
               </tr>
             ))}

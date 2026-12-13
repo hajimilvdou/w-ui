@@ -274,7 +274,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
             const topNodeItems = (dash.top_nodes || []).map((n: any) => ({
               label: n.name,
               value: n.bytes || 0,
-              sub: `${(n.protocol || '').toUpperCase()} · ${n.server_name || '—'}`,
+              sub: n.inbound_id === 0 ? '历史记录' : `${(n.protocol || '').toUpperCase()} · ${n.server_name || '—'}`,
             }))
             const nicTotal = Number(dash.kpi.period_used_bytes) || 0
             const proxyTotal = Number(dash.kpi.period_proxy_bytes) || 0
@@ -746,7 +746,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
             <KpiCard
               icon={<Server className="w-4 h-4" style={{ color: 'var(--m-blue)' }} />}
               label="协议种类"
-              value={`${(nodesData.protocol_dist || []).length} 种`}
+              value={`${(nodesData.protocol_dist || []).filter((p: any) => p.count > 0).length} 种`}
               sub={`代理总计 ${formatBytes(nodesData.kpi.period_total_bytes || 0)}`}
             />
           </div>
@@ -787,11 +787,11 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                       </div>
                     </div>
                     <SimpleDonut
-                      segments={pdist.map((p: any, i: number) => ({
-                        name: p.protocol,
+                      segments={pdist.filter((p: any) => showBytes || p.count > 0).map((p: any, i: number) => ({
+                        name: p.count === 0 ? '已删除入站' : p.protocol,
                         value: showBytes ? Number(p.bytes) || 0 : Number(p.count) || 0,
                         valueText: showBytes ? formatBytes(p.bytes || 0) : `${p.count || 0} 个`,
-                        sub: showBytes ? `${p.count || 0} 个入站` : formatBytes(p.bytes || 0),
+                        sub: p.count === 0 ? '历史记录' : showBytes ? `${p.count || 0} 个入站` : formatBytes(p.bytes || 0),
                         color: PALETTE[i % PALETTE.length],
                       }))}
                       centerLabel={showBytes ? formatBytes(totalProtoBytes) : `${nodesData.kpi.total_nodes} 个`}
@@ -831,7 +831,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                               <div className="flex items-center justify-between gap-1">
                                 <span className="text-xs font-semibold truncate">{n.name}</span>
                                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded m-card shrink-0">
-                                  {n.protocol}
+                                  {n.id === 0 ? '历史' : n.protocol}
                                 </span>
                               </div>
                               <div className="mt-2 flex items-end justify-between gap-1">
@@ -879,9 +879,9 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                         {n.server_name}
                       </span>
                     </td>
-                    <td className="py-2.5 pr-3 font-mono">{n.protocol}</td>
+                    <td className="py-2.5 pr-3 font-mono">{n.id === 0 ? '—' : n.protocol}</td>
                     <td className="py-2.5 pr-3 text-[11px] m-muted">
-                      入:{formatEntryExitLabel(n.entry_ip_mode)} / 出:{formatEntryExitLabel(n.exit_ip_mode)}
+                      {n.id === 0 ? '—' : `入:${formatEntryExitLabel(n.entry_ip_mode)} / 出:${formatEntryExitLabel(n.exit_ip_mode)}`}
                     </td>
                     <td className="py-2.5 pr-3 font-mono">{formatBytes(n.up_bytes)}</td>
                     <td className="py-2.5 pr-3 font-mono">{formatBytes(n.down_bytes)}</td>
