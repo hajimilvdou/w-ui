@@ -8,11 +8,71 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"w-ui/internal/core"
 	"w-ui/pkg/protocol"
 )
+
+// --- 虚拟时钟驱动真实流量计数与回执处理，不依赖遥测、网卡或代理实例 ---
+func TestBillingScheduleQuotaAfterReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		tracker := core.NewTrafficTracker()
+		enforcer := core.NewPolicyEnforcer(tracker)
+		enforcer.UpsertUser(protocol.UserPolicy{UserID: 1, UUID: t.Name(), Enabled: true, QuotaRemainingBytes: 100})
+		var schedule billingSchedule
+		schedule.billingSec.Store(300)
+		var reports []int64
+		checks := 0
+		go schedule.runBillingSchedule(ctx, func() bool {
+			checks++
+			return enforcer.ShouldFlushQuotaEarly()
+		}, func() {
+			_, sent, _ := tracker.SnapshotBillingDelta()
+			reports = append(reports, sent)
+		})
+		advance := func(seconds int, want ...int64) {
+			t.Helper()
+			time.Sleep(time.Duration(seconds) * time.Second)
+			synctest.Wait()
+			if !slices.Equal(reports, want) {
+				t.Fatalf("上报字节 %v，预期 %v", reports, want)
+			}
+		}
+		advance(0, 0)
+		tracker.Counter(1, 1).AddDown(20)
+		advance(2, 0)
+		schedule.monitorOnly.Store(true)
+		schedule.billingOnline.Store(true)
+		advance(2, 0)
+		if checks != 0 {
+			t.Fatal("断线或纯监控时仍扫描用户流量")
+		}
+		schedule.monitorOnly.Store(false)
+		advance(2, 0)
+		// --- 离线批次已入账，重复回执把余额更新到当前待上报量 ---
+		_, disconnect := enforcer.ApplyQuotaAck(&protocol.TrafficAckPayload{
+			OK: true, Duplicate: true, QuotaRemaining: map[uint]int64{1: 20},
+		}, nil)
+		disconnect()
+		advance(2, 0, 20)
+		tracker.Counter(1, 1).AddUp(20)
+		schedule.billingSec.Store(11)
+		advance(2, 0, 20, 20)
+		// --- 奇数秒的常规期限不能被提前上报推迟，断线后仍需结算 ---
+		schedule.billingOnline.Store(false)
+		tracker.Counter(1, 1).AddUp(3)
+		advance(1, 0, 20, 20, 3)
+		advance(11, 0, 20, 20, 3, 0)
+		cancel()
+		advance(12, 0, 20, 20, 3, 0)
+	})
+}
 
 // --- 旧批次、重试位和停机批次必须按序保留，重复启动不能无限扩容 ---
 func TestBillingShutdownFullQueue(t *testing.T) {

@@ -74,14 +74,12 @@ type Runner struct {
 	lastCarriers     []protocol.CarrierSample
 	lastProxyHash    string
 	watchLive        atomic.Bool
-	monitorOnly      atomic.Bool
 	telemetrySec     atomic.Int64
-	billingSec       atomic.Int64
 	reportSeq        atomic.Int64
 	lastBootID       string
 	selfUpdating     atomic.Bool
-	urgentBillingCh  chan struct{}
 	trafficReady     chan struct{}
+	billingSchedule
 	billingWriter
 	snapshotDirty bool
 }
@@ -131,16 +129,15 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	eng.SetBrutalController(brutalMgr.Controller())
 
 	r := &Runner{
-		cfg:             cfg,
-		snapStore:       snapStore,
-		engine:          eng,
-		collector:       probe.NewCollector(),
-		tuner:           tuner,
-		brutalMgr:       brutalMgr,
-		fwMgr:           firewall.NewManager(),
-		processBootID:   "proc-" + uuid.NewString(),
-		urgentBillingCh: make(chan struct{}, 1),
-		trafficReady:    make(chan struct{}, 1),
+		cfg:           cfg,
+		snapStore:     snapStore,
+		engine:        eng,
+		collector:     probe.NewCollector(),
+		tuner:         tuner,
+		brutalMgr:     brutalMgr,
+		fwMgr:         firewall.NewManager(),
+		processBootID: "proc-" + uuid.NewString(),
+		trafficReady:  make(chan struct{}, 1),
 	}
 	r.monitorOnly.Store(cfg.MonitorOnly)
 	r.telemetrySec.Store(int64(cfg.TelemetrySec))
@@ -449,6 +446,8 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	session.trafficParts = response.Header.Get(protocol.HeaderTrafficParts) == "1"
 	session.liveSpeeds = response.Header.Get(protocol.HeaderLiveSpeeds) == "1"
 	defer session.stop()
+	r.billingOnline.Store(true)
+	defer r.billingOnline.Store(false)
 
 	session.workers.Go(func() { r.telemetryLoop(session, creds.NodeID) })
 	session.workers.Go(func() { replayBilling(session.ctx, r.snapStore, r.trafficReady, session.send) })
@@ -977,12 +976,6 @@ func (r *Runner) telemetryLoop(session *controlSession, nodeID uint) {
 				tp.ActiveConns = rt.ActiveConns
 				tp.OnlineUsers = rt.OnlineUsers
 				tp.UserSpeeds = rt.UserSpeeds
-				if r.engine.ShouldFlushQuotaEarly() {
-					select {
-					case r.urgentBillingCh <- struct{}{}:
-					default:
-					}
-				}
 			}
 
 			if ip := detectedIPs.Load(); ip != nil && (ip.IPv4 != "" || ip.IPv6 != "" || ip.CountryCode != "") {
@@ -1095,38 +1088,10 @@ func (r *Runner) captureBilling(nodeID uint) *protocol.TrafficReportPayload {
 }
 
 func (r *Runner) billingLoop(ctx context.Context, nodeID uint) {
-	curRepSec := r.billingSec.Load()
-	if curRepSec < 10 {
-		curRepSec = 30
-	}
-	ticker := time.NewTicker(time.Duration(curRepSec) * time.Second)
-	defer ticker.Stop()
-
-	flush := func() {
+	r.runBillingSchedule(ctx, r.engine.ShouldFlushQuotaEarly, func() {
 		r.snapshotBillingToQueue(nodeID)
 		notifyBilling(r.trafficReady)
-	}
-	flush()
-
-	var lastUrgent time.Time
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-r.urgentBillingCh:
-			if time.Since(lastUrgent) < 2*time.Second {
-				continue
-			}
-			lastUrgent = time.Now()
-			flush()
-		case <-ticker.C:
-			if nextSec := r.billingSec.Load(); nextSec >= 10 && nextSec != curRepSec {
-				curRepSec = nextSec
-				ticker.Reset(time.Duration(curRepSec) * time.Second)
-			}
-			flush()
-		}
-	}
+	})
 }
 
 type carrierSchedule struct {

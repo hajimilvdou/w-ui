@@ -1,13 +1,55 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"w-ui/pkg/protocol"
 )
+
+// --- 常规计费在断线时继续运行，提前上报只在控制连接可用时检查 ---
+type billingSchedule struct {
+	billingSec    atomic.Int64
+	billingOnline atomic.Bool
+	monitorOnly   atomic.Bool
+}
+
+func (s *billingSchedule) runBillingSchedule(ctx context.Context, quotaDue func() bool, flush func()) {
+	const checkInterval = 2 * time.Second
+	lastReport := time.Now()
+	timer := time.NewTimer(checkInterval)
+	defer timer.Stop()
+	flush()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		// --- 依据上次常规上报计算期限，缩短周期后无需等待旧定时器到期 ---
+		sec := s.billingSec.Load()
+		if sec < 10 || sec > math.MaxInt64/int64(time.Second) {
+			sec = 30
+		}
+		now := time.Now()
+		interval := time.Duration(sec) * time.Second
+		remaining := interval - now.Sub(lastReport)
+		if remaining <= 0 {
+			lastReport = now
+			remaining = interval
+			flush()
+		} else if s.billingOnline.Load() && !s.monitorOnly.Load() && quotaDue() {
+			flush()
+		}
+		// --- 常规上报与额度检查共用一个时钟，避免同时结算，提前上报不推迟常规周期 ---
+		timer.Reset(time.Until(now.Add(min(checkInterval, remaining))))
+	}
+}
 
 // --- 先保住已取出的批次，再推进计数器。停机重试复用同一份数据和序号 ---
 type billingWriter struct {
