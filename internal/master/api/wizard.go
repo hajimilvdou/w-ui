@@ -596,15 +596,9 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 			prefix = "user"
 		}
 
-		var plan store.Plan
-		if err := st.DB().WithContext(ctx).First(&plan, req.PlanID).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, "所选套餐不存在")
-			return
-		}
-
-		expAt, err := initialUserExpiry(plan.DefaultExpireDays, req.ExpireDays, req.NeverExpire)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		db := st.DB().WithContext(ctx)
+		if err := requirePlan(db, req.PlanID); err != nil {
+			writePlanError(w, err)
 			return
 		}
 
@@ -650,9 +644,11 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 		}
 		created := make([]createdItem, 0, req.Count)
 
-		err = st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err := createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expAt *time.Time) error {
 			var existingNames []string
-			_ = tx.Model(&store.User{}).Where("username LIKE ?", prefix+"%").Pluck("username", &existingNames).Error
+			if err := tx.Model(&store.User{}).Where("username LIKE ?", prefix+"%").Pluck("username", &existingNames).Error; err != nil {
+				return err
+			}
 			used := make(map[string]bool, len(existingNames))
 			for _, name := range existingNames {
 				used[strings.ToLower(name)] = true
@@ -698,7 +694,7 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 			return nil
 		})
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, "批量创建用户失败: "+err.Error())
+			writePlanError(w, err)
 			return
 		}
 
@@ -733,8 +729,8 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"count":     len(out),
-			"plan_id":   plan.ID,
-			"plan_name": plan.Name,
+			"plan_id":   req.PlanID,
+			"plan_name": created[0].User.Plan.Name,
 			"users":     out,
 		})
 	}

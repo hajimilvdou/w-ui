@@ -14,12 +14,14 @@ import (
 	"w-ui/internal/master/store"
 )
 
-func TestOfflinePlanExpiryDefaults(t *testing.T) {
+// --- 直接驱动内存路由，覆盖套餐与用户接口，不启动服务 ---
+func offlinePlanRouter(t *testing.T) (*store.Store, func(method, path, body string, status int) *httptest.ResponseRecorder) {
+	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = st.Close() }()
+	t.Cleanup(func() { _ = st.Close() })
 	deps := AdminDeps{Store: st}
 	router := chi.NewRouter()
 	registerAdminPlanRoutes(router, deps)
@@ -34,6 +36,11 @@ func TestOfflinePlanExpiryDefaults(t *testing.T) {
 		}
 		return rec
 	}
+	return st, send
+}
+
+func TestOfflinePlanExpiryDefaults(t *testing.T) {
+	st, send := offlinePlanRouter(t)
 	create := func(body string, days int, monthly bool) store.Plan {
 		t.Helper()
 		rec := send(http.MethodPost, "plans", body, http.StatusCreated)

@@ -2,12 +2,15 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
 	"w-ui/internal/master/sub"
@@ -20,7 +23,11 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- Plans (套餐管理) ----
 	pr.Get("/api/plans", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.Plan
-		_ = st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error
+		if err := st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error; err != nil {
+			log.Printf("[api] 读取套餐列表失败: %v", err)
+			writeErr(w, http.StatusInternalServerError, "读取套餐列表失败")
+			return
+		}
 		writeJSON(w, http.StatusOK, list)
 	})
 	pr.Post("/api/plans", func(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +92,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			overrides["default_expire_days"] = 0
 		}
 		if err := createWithOverrides(st.DB().WithContext(r.Context()), &p, overrides); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writePlanError(w, err)
 			return
 		}
 		p.MonthlyResetEnabled = wantReset
@@ -118,8 +125,13 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 				return
 			}
 		}
-		if err := st.DB().WithContext(r.Context()).Model(&store.Plan{}).Where("id = ?", id).Updates(patch).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		result := st.DB().WithContext(r.Context()).Model(&store.Plan{}).Where("id = ?", id).Updates(patch)
+		if result.Error != nil {
+			writePlanError(w, result.Error)
+			return
+		}
+		if result.RowsAffected == 0 {
+			writeErr(w, http.StatusNotFound, "套餐不存在")
 			return
 		}
 		if h != nil {
@@ -130,12 +142,33 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Delete("/api/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var userCnt int64
-		_ = st.ReadDB().WithContext(r.Context()).Model(&store.User{}).Where("plan_id = ?", id).Count(&userCnt).Error
+		// --- 关联检查与删除共用写事务，停用用户也保留套餐归属 ---
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Model(&store.User{}).Where("plan_id = ?", id).Count(&userCnt).Error; err != nil || userCnt > 0 {
+				return err
+			}
+			result := tx.Where("id = ?", id).Delete(&store.Plan{})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			return nil
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "套餐不存在")
+			return
+		}
+		if err != nil {
+			log.Printf("[api] 删除套餐 %d 失败: %v", id, err)
+			writeErr(w, http.StatusInternalServerError, "删除套餐失败")
+			return
+		}
 		if userCnt > 0 {
 			writeErr(w, http.StatusConflict, fmt.Sprintf("该套餐下仍有 %d 名用户正在使用，请先将用户切换至其他套餐后再删除", userCnt))
 			return
 		}
-		_ = st.DB().WithContext(r.Context()).Delete(&store.Plan{}, id).Error
 		auditAdmin(r, st, "plan.delete", fmt.Sprintf("plan#%d", id), fmt.Sprintf("删除套餐 id=%d", id))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})

@@ -87,14 +87,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "用户名和套餐不能为空")
 			return
 		}
-		var plan store.Plan
-		if err := st.ReadDB().WithContext(r.Context()).First(&plan, req.PlanID).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, "所选套餐不存在")
-			return
-		}
-		expAt, err := initialUserExpiry(plan.DefaultExpireDays, req.ExpireDays, req.NeverExpire)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		db := st.DB().WithContext(r.Context())
+		if err := requirePlan(db, req.PlanID); err != nil {
+			writePlanError(w, err)
 			return
 		}
 		if req.Password == "" {
@@ -122,18 +117,24 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			PasswordHash: pwHash,
 			UUID:         uuid.NewString(),
 			SubToken:     subTok,
-			PlanID:       plan.ID,
-			ExpireAt:     expAt,
+			PlanID:       req.PlanID,
 			Enabled:      true,
 			SubEnabled:   true,
 		}
-		if err := st.DB().WithContext(r.Context()).Create(&u).Error; err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		err = createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expiry *time.Time) error {
+			u.ExpireAt = expiry
+			if err := tx.Create(&u).Error; err != nil {
+				return err
+			}
+			u.Plan = plan
+			return nil
+		})
+		if err != nil {
+			writePlanError(w, err)
 			return
 		}
-		u.Plan = plan
 		pushCommittedUser(u)
-		auditAdmin(r, st, "user.create", u.Username, fmt.Sprintf("创建用户 id=%d plan=%s", u.ID, plan.Name))
+		auditAdmin(r, st, "user.create", u.Username, fmt.Sprintf("创建用户 id=%d plan=%s", u.ID, u.Plan.Name))
 		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"user":             u,
@@ -199,6 +200,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			if len(patch) == 0 {
 				return nil
 			}
+			if err := validatePlanChange(tx, patch); err != nil {
+				return err
+			}
 			res := tx.Model(&store.User{}).Where("id = ? AND uuid = ?", u.ID, u.UUID).Updates(patch)
 			if res.Error != nil {
 				return res.Error
@@ -213,7 +217,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writePlanError(w, err)
 			return
 		}
 		pushCommittedUser(u)
@@ -356,18 +360,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		action := strings.ToLower(strings.TrimSpace(req.Action))
-		var users []store.User
-		if err := st.ReadDB().WithContext(ctx).Preload("Plan").Where("id IN ?", req.UserIDs).Find(&users).Error; err != nil || len(users) == 0 {
-			writeErr(w, http.StatusNotFound, "未找到匹配的用户")
-			return
-		}
-
-		ids := make([]uint, 0, len(users))
-		for i := range users {
-			ids = append(ids, users[i].ID)
-		}
-
-		var targetPlan store.Plan
+		ids := req.UserIDs
 		switch action {
 		case "renew_days":
 			if req.Days <= 0 || req.Days > 36500 {
@@ -377,10 +370,6 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		case "set_plan":
 			if req.PlanID == 0 {
 				writeErr(w, http.StatusBadRequest, "请选择目标套餐")
-				return
-			}
-			if err := st.ReadDB().WithContext(ctx).First(&targetPlan, req.PlanID).Error; err != nil {
-				writeErr(w, http.StatusBadRequest, "目标套餐不存在")
 				return
 			}
 		case "never_expire", "enable", "disable", "delete":
@@ -394,7 +383,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			switch action {
 			case "renew_days":
 				var current []store.User
-				if err := tx.Where("id IN ?", ids).Find(&current).Error; err != nil {
+				if err := tx.Select("id", "expire_at").Where("id IN ?", ids).Find(&current).Error; err != nil {
 					return err
 				}
 				if len(current) == 0 {
@@ -417,11 +406,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				}
 				affected = int(res.RowsAffected)
 			case "set_plan":
-				res := tx.Model(&store.User{}).Where("id IN ?", ids).Update("plan_id", targetPlan.ID)
-				if res.Error != nil {
-					return res.Error
-				}
-				affected = int(res.RowsAffected)
+				var err error
+				affected, err = switchUserPlans(tx, ids, req.PlanID)
+				return err
 			case "enable", "disable":
 				want := action == "enable"
 				res := tx.Model(&store.User{}).Where("id IN ?", ids).Update("enabled", want)
@@ -436,17 +423,12 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				}
 				affected = int(res.RowsAffected)
 			}
+			if affected == 0 {
+				return gorm.ErrRecordNotFound
+			}
 			return nil
 		}); err != nil {
-			if errors.Is(err, store.ErrInvalidExpiry) {
-				writeErr(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				writeErr(w, http.StatusNotFound, "未找到匹配的用户")
-				return
-			}
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writePlanError(w, err)
 			return
 		}
 
