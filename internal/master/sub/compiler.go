@@ -116,9 +116,20 @@ func IsBrowserUA(userAgent string) bool {
 	return strings.Contains(ua, "mozilla/") || strings.Contains(ua, "chrome/") || strings.Contains(ua, "safari/") || strings.Contains(ua, "firefox/")
 }
 
+func (format ClientFormat) usesGroups() bool {
+	return format == FormatClash || format == FormatSingBox || format == FormatSurge
+}
+
 // Render compiles unified ProxyNodeIR items + visual GroupSpecs into deterministic Clash/Mihomo YAML,
 // Surge .conf, sing-box JSON, or Base64 share URI output.
 func Render(nodes []ProxyNodeIR, opts RenderOptions) (contentType string, body []byte, err error) {
+	// --- 默认策略组与模板策略组同样参与名称分配 ---
+	if opts.Format.usesGroups() && len(opts.Groups) == 0 {
+		opts.Groups = []GroupSpec{
+			{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"自动选择", "DIRECT"}},
+			{Name: "自动选择", Type: "url-test", IncludeAll: true, URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
+		}
+	}
 	switch opts.Format {
 	case FormatClash:
 		out, err := renderClashYAML(nodes, opts)
@@ -151,15 +162,54 @@ func displayNodeName(n ProxyNodeIR, appendMult bool) string {
 	return name
 }
 
-// prepareDisplayNodes assigns unique display names to all nodes (avoiding fatal duplicate proxy name
-// errors in Clash/sing-box/Surge) and remaps DialerProxy references to the resolved transit display name.
-func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) []ProxyNodeIR {
+// --- 单次渲染共享同一张名称表，优先保留策略组，其次是逻辑节点，最后是双栈端点 ---
+type displayNames map[string]int
+
+func (used displayNames) claim(name string) string {
+	final := name
+	if count := used[name]; count > 0 {
+		for k := count + 1; ; k++ {
+			final = fmt.Sprintf("%s (%d)", name, k)
+			if used[final] == 0 {
+				used[name] = k
+				break
+			}
+		}
+	}
+	used[final] = 1
+	return final
+}
+
+func (used displayNames) expand(node ProxyNodeIR) ([]ProxyNodeIR, bool) {
+	endpoints, fallback := node.ExpandDualStackEntry()
+	if fallback {
+		for i := range endpoints {
+			endpoints[i].Name = used.claim(endpoints[i].Name)
+		}
+	}
+	return endpoints, fallback
+}
+
+func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR, displayNames) {
 	var supported func(string) bool
+	used := make(displayNames, len(nodes)+len(opts.Groups))
+	if opts.Format.usesGroups() {
+		used["DIRECT"], used["REJECT"] = 1, 1
+		if opts.Format == FormatSingBox {
+			used["direct"] = 1
+		}
+		for _, group := range opts.Groups {
+			name := group.Name
+			if opts.Format == FormatSurge {
+				name = sanitizeSurgeName(name)
+			}
+			used[name] = 1
+		}
+	}
 	if opts.Format == FormatSurge {
 		supported = isSurgeSupportedProtocol
 	}
 	out := make([]ProxyNodeIR, len(nodes))
-	used := make(map[string]int, len(nodes))
 
 	for i, raw := range nodes {
 		n := raw
@@ -170,23 +220,11 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) []ProxyNodeIR 
 		if cand == "" {
 			cand = fmt.Sprintf("node-%d", i+1)
 		}
-		finalName := cand
-		if cnt := used[cand]; cnt > 0 {
-			for k := cnt + 1; ; k++ {
-				alt := fmt.Sprintf("%s (%d)", cand, k)
-				if used[alt] == 0 {
-					finalName = alt
-					used[cand] = k
-					break
-				}
-			}
-		}
-		used[finalName] = 1
-		n.Name = finalName
+		n.Name = used.claim(cand)
 		out[i] = n
 	}
 
-	return resolveDialers(nodes, out, supported)
+	return resolveDialers(nodes, out, supported), used
 }
 
 var clashRuleReplacer = strings.NewReplacer("\r", "", "\n", " ")

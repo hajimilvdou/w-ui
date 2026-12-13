@@ -35,12 +35,6 @@ func writeMbpsQuotedLine(b *bytes.Buffer, prefix string, mbps int) {
 
 func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	groups := opts.Groups
-	if len(groups) == 0 {
-		groups = []GroupSpec{
-			{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"自动选择", "DIRECT"}},
-			{Name: "自动选择", Type: "url-test", IncludeAll: true, URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
-		}
-	}
 	primaryGroup := groups[0].Name
 	hardened := !opts.DisableHardenedSecurity
 	blockQUIC := !opts.DisableBlockQUIC
@@ -143,12 +137,12 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		Members   []string
 	}
 	var fallbacks []fallbackEntry
-	prepared := prepareDisplayNodes(nodes, opts)
+	prepared, names := prepareDisplayNodes(nodes, opts)
 	logicalNodes := make([]ProxyNodeIR, 0, len(prepared))
 
 	b.WriteString("proxies:\n")
 	for _, node := range prepared {
-		endpoints, needFB := node.ExpandDualStackEntry()
+		endpoints, needFB := names.expand(node)
 		if len(endpoints) == 0 {
 			continue
 		}

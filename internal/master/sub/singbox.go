@@ -9,12 +9,12 @@ import (
 )
 
 func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
-	prepared := prepareDisplayNodes(nodes, opts)
+	prepared, names := prepareDisplayNodes(nodes, opts)
 	nodeOutbounds := make([]map[string]any, 0, len(prepared)+4)
 	logicalNodes := make([]ProxyNodeIR, 0, len(prepared))
 
 	for _, node := range prepared {
-		endpoints, needFB := node.ExpandDualStackEntry()
+		endpoints, needFB := names.expand(node)
 		if len(endpoints) == 0 {
 			continue
 		}
@@ -41,12 +41,6 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 	}
 
 	groups := opts.Groups
-	if len(groups) == 0 {
-		groups = []GroupSpec{
-			{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"自动选择", "DIRECT"}},
-			{Name: "自动选择", Type: "url-test", IncludeAll: true, URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
-		}
-	}
 
 	groupOutbounds := make([]map[string]any, 0, len(groups))
 	for _, g := range groups {

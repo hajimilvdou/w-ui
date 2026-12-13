@@ -45,7 +45,7 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		Members   []string
 	}
 	var fallbacks []surgeFallback
-	prepared := prepareDisplayNodes(nodes, opts)
+	prepared, names := prepareDisplayNodes(nodes, opts)
 	emittedLogical := make([]ProxyNodeIR, 0, len(prepared))
 
 	b.WriteString("[Proxy]\n")
@@ -57,11 +57,10 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 			continue
 		}
 
-		endpoints, needFB := node.ExpandDualStackEntry()
+		endpoints, needFB := names.expand(node)
 		if needFB {
 			members := make([]string, 0, len(endpoints))
 			for _, ep := range endpoints {
-				ep.Name = sanitizeSurgeName(ep.Name)
 				if line, ok := formatSurgeProxyLine(ep, opts.SkipValidCAPin); ok {
 					b.WriteString(line + "\n")
 					members = append(members, ep.Name)
@@ -85,12 +84,6 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	}
 
 	groups := opts.Groups
-	if len(groups) == 0 {
-		groups = []GroupSpec{
-			{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"自动选择", "DIRECT"}},
-			{Name: "自动选择", Type: "url-test", IncludeAll: true, URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
-		}
-	}
 
 	b.WriteString("\n[Proxy Group]\n")
 	for _, g := range groups {
@@ -297,10 +290,9 @@ func formatSurgeProxyLine(n ProxyNodeIR, skipValidCAPin bool) (string, bool) {
 }
 
 func sanitizeSurgeName(s string) string {
-	s = strings.TrimSpace(s)
 	s = strings.ReplaceAll(s, ",", " ")
 	s = strings.ReplaceAll(s, "=", "-")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", "")
-	return s
+	return strings.TrimSpace(s)
 }

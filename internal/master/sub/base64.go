@@ -18,14 +18,14 @@ func ExportURIs(nodes []ProxyNodeIR) ([]byte, []ProxyNodeIR) {
 }
 
 func renderBase64URIs(nodes []ProxyNodeIR, opts RenderOptions, exported *[]ProxyNodeIR) []byte {
-	prepared := prepareDisplayNodes(nodes, opts)
+	prepared, names := prepareDisplayNodes(nodes, opts)
 	lines := make([]string, 0, len(prepared)*2)
 	for _, node := range prepared {
 		// --- 单条分享链接无法表达前置依赖，禁止把链式落地节点降为独立直连 ---
 		if node.requiresDialer() {
 			continue
 		}
-		endpoints, _ := node.ExpandDualStackEntry()
+		endpoints, _ := names.expand(node)
 		for _, ep := range endpoints {
 			if uri := formatSingleURI(ep); uri != "" {
 				lines = append(lines, uri)

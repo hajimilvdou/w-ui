@@ -28,7 +28,7 @@ func TestDialerReferences(t *testing.T) {
 		t.Fatal("渲染修改了原始节点，影响后续导出")
 	}
 	nodes[1].Multiplier = 2
-	prepared := prepareDisplayNodes(nodes, RenderOptions{Format: FormatClash, AppendMultLabel: true})
+	prepared, _ := prepareDisplayNodes(nodes, RenderOptions{Format: FormatClash, AppendMultLabel: true})
 	if len(prepared) != 3 || prepared[2].DialerProxy != "entry [×2]" {
 		t.Fatal("倍率改变名称后前置引用未同步")
 	}
