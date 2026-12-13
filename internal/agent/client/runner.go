@@ -562,11 +562,9 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			return
 		}
 		// Authoritative fallback blocklist + remaining quota threshold refresh.
-		r.engine.SetBlockedUsers(ack.BlockedClients)
-		r.engine.UpdateQuotaRemaining(ack.QuotaRemaining)
 		r.invalidateProxyConfigHash()
 
-		if snap := r.engine.SaveQuotaBlockList(ack.BlockedClients, r.snapshotDirty); snap != nil {
+		if snap := r.engine.ApplyQuotaAck(&ack, r.snapshotDirty); snap != nil {
 			if err := r.saveAppliedSnapshot(snap); err != nil {
 				log.Printf("[agent] 保存额度阻断快照失败: %v", err)
 				return
@@ -670,6 +668,7 @@ func applyUserDeltaToConfig(snap *protocol.ConfigSyncPayload, delta protocol.Use
 				if snap.Users[i].UserID == u.UserID {
 					if delta.QuotaOnly {
 						snap.Users[i].QuotaRemainingBytes = -1
+						snap.Users[i].QuotaBilledBytes = 0
 					} else {
 						snap.Users[i].Enabled = false
 					}

@@ -1,4 +1,5 @@
-package store
+// Package billing 提供主控入账和节点预估共用的流量计费计算。
+package billing
 
 import (
 	"errors"
@@ -7,12 +8,22 @@ import (
 	"strconv"
 )
 
-var errTrafficOverflow = errors.New("流量计数超过可存储范围，未入账")
+// ErrOverflow 表示计算结果超出了账本的存储范围。
+var ErrOverflow = errors.New("流量计数超过可存储范围，未入账")
 
-// --- 每批只转换一次相同倍率。使用配置的十进制值，避免 50 * 0.29 向下误舍入 ---
-type billingRates map[float64]*big.Rat
+// NodeMultiplier 保留零倍率的免费语义，历史负值沿用账本的一倍计费。
+func NodeMultiplier(mult float64) float64 {
+	if mult < 0 {
+		return 1
+	}
+	return mult
+}
 
-func (rates billingRates) charge(mode string, up, down int64, multiplier float64) (int64, error) {
+// Rates 在单次计算中缓存十进制倍率，避免 50 * 0.29 向下误舍入。
+type Rates map[float64]*big.Rat
+
+// Charge 对同一用户和入站的非负上下行增量计算一次扣量。
+func (rates Rates) Charge(mode string, up, down int64, multiplier float64) (int64, error) {
 	// --- 调用方已将两个方向各自限制为非负 int64，合计可安全放入 uint64 ---
 	base := uint64(up) + uint64(down)
 	switch mode {
@@ -26,7 +37,7 @@ func (rates billingRates) charge(mode string, up, down int64, multiplier float64
 	}
 	if multiplier == 1 {
 		if base > math.MaxInt64 || (mode == "double_2x" && base > math.MaxInt64/2) {
-			return 0, errTrafficOverflow
+			return 0, ErrOverflow
 		}
 		if mode == "double_2x" {
 			base *= 2
@@ -55,7 +66,7 @@ func (rates billingRates) charge(mode string, up, down int64, multiplier float64
 		amount.Add(&amount, big.NewInt(1))
 	}
 	if !amount.IsInt64() {
-		return 0, errTrafficOverflow
+		return 0, ErrOverflow
 	}
 	return amount.Int64(), nil
 }

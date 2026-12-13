@@ -5,8 +5,18 @@ import (
 	"testing"
 	"time"
 
+	"w-ui/internal/billing"
 	"w-ui/pkg/protocol"
 )
+
+func TestBillingRateQuotaThreshold(t *testing.T) {
+	u := User{Enabled: true, Plan: Plan{TrafficLimitBytes: 100}}
+	for mult, want := range map[float64]int64{-1: 100, 0: 0, 1: 100, 2: 50, 1e-20: math.MaxInt64} {
+		if got := ComputeQuotaRemainingBytes(&u, mult, time.Now()); got != want {
+			t.Errorf("倍率 %g 阈值为 %d，期望 %d", mult, got, want)
+		}
+	}
+}
 
 func TestBillingRateDecimal(t *testing.T) {
 	st, report := billingFixtureAt(t, 1, ":memory:")
@@ -108,7 +118,7 @@ func TestBillingRateDailyOverflowReplay(t *testing.T) {
 }
 
 func TestBillingRateModes(t *testing.T) {
-	rates := make(billingRates)
+	rates := make(billing.Rates)
 	for _, tc := range []struct {
 		mode       string
 		up, down   int64
@@ -122,7 +132,7 @@ func TestBillingRateModes(t *testing.T) {
 		{"both", math.MaxInt64, math.MaxInt64, 0.5, math.MaxInt64},
 		{"double_2x", math.MaxInt64, math.MaxInt64, 0, 0},
 	} {
-		got, err := rates.charge(tc.mode, tc.up, tc.down, tc.multiplier)
+		got, err := rates.Charge(tc.mode, tc.up, tc.down, tc.multiplier)
 		if err != nil || got != tc.want {
 			t.Errorf("%s ×%g，实际 %d，期望 %d，错误 %v", tc.mode, tc.multiplier, got, tc.want, err)
 		}

@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"w-ui/internal/billing"
 	"w-ui/pkg/protocol"
 )
 
@@ -221,8 +222,24 @@ func NewPolicyEnforcer(tracker *TrafficTracker) *PolicyEnforcer {
 	}
 }
 
-// UpdateQuotaRemaining 应用完整回执中的动态额度，缺省条目归零，不改写用户长期启用配置。
+// --- 旧协议继续按原始流量阈值判断。负数始终表示已耗尽 ---
+func (st *userState) setQuota(raw, billed int64) {
+	st.policy.QuotaRemainingBytes = raw
+	st.policy.QuotaBilledBytes = billed
+	if st.policy.QuotaRule != nil && raw >= 0 && billed > 0 {
+		st.quotaRem.Store(billed)
+	} else {
+		st.quotaRem.Store(raw)
+	}
+}
+
+// UpdateQuotaRemaining 兼容仅包含原始流量阈值的回执。
 func (e *PolicyEnforcer) UpdateQuotaRemaining(rem map[uint]int64) {
+	e.UpdateQuotaBalances(rem, nil)
+}
+
+// UpdateQuotaBalances 应用完整回执，缺省条目归零，不改写用户长期启用配置。
+func (e *PolicyEnforcer) UpdateQuotaBalances(rem, billed map[uint]int64) {
 	var toClose []*SessionHandle
 	e.mu.Lock()
 	for uid, st := range e.usersByID {
@@ -231,8 +248,7 @@ func (e *PolicyEnforcer) UpdateQuotaRemaining(rem map[uint]int64) {
 		}
 		val := rem[uid]
 		st.mu.Lock()
-		st.policy.QuotaRemainingBytes = val
-		st.quotaRem.Store(val)
+		st.setQuota(val, billed[uid])
 		if val < 0 {
 			if st.policy.UUID != "" {
 				e.blockedUUIDs[st.policy.UUID] = struct{}{}
@@ -255,19 +271,38 @@ func (e *PolicyEnforcer) ShouldFlushQuotaEarly() bool {
 	if e.tracker == nil {
 		return false
 	}
-	pending := e.tracker.PendingUserBytes()
+	pending, _, _ := e.tracker.billingDelta(false)
 	if len(pending) == 0 {
 		return false
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	for uid, used := range pending {
-		if st, ok := e.usersByID[uid]; ok && st != nil {
-			rem := st.quotaRem.Load()
-			if rem != 0 && used >= rem {
-				return true
+	rates := make(billing.Rates)
+	used := make(map[uint]int64)
+	for _, d := range pending {
+		st := e.usersByID[d.UserID]
+		if st == nil {
+			continue
+		}
+		rem := st.quotaRem.Load()
+		if rem == 0 {
+			continue
+		}
+		if rem < 0 {
+			return true
+		}
+		mode, mult := "", 1.0
+		if rule := st.policy.QuotaRule; rule != nil {
+			mode, mult = rule.Mode, rule.Multiplier
+			if value, ok := rule.Inbounds[d.InboundID]; ok {
+				mult = value
 			}
 		}
+		charge, err := rates.Charge(mode, d.UpBytes, d.DownBytes, mult)
+		if err != nil || charge >= rem-used[d.UserID] {
+			return true
+		}
+		used[d.UserID] += charge
 	}
 	return false
 }
@@ -306,7 +341,7 @@ func (e *PolicyEnforcer) SyncUsers(users []protocol.UserPolicy, blockedUUIDs []s
 		}
 		e.userIDByUUID[u.UUID] = u.UserID
 		st.policy = u
-		st.quotaRem.Store(u.QuotaRemainingBytes)
+		st.setQuota(u.QuotaRemainingBytes, u.QuotaBilledBytes)
 		st.applySpeedLimit(prevKbps, u.SpeedLimitKbps, !ok)
 
 		_, isBlocked := e.blockedUUIDs[u.UUID]
@@ -363,7 +398,7 @@ func (e *PolicyEnforcer) UpsertUser(u protocol.UserPolicy) {
 	}
 	e.userIDByUUID[u.UUID] = u.UserID
 	st.policy = u
-	st.quotaRem.Store(u.QuotaRemainingBytes)
+	st.setQuota(u.QuotaRemainingBytes, u.QuotaBilledBytes)
 	st.applySpeedLimit(prevKbps, u.SpeedLimitKbps, !ok)
 	if u.Enabled {
 		delete(e.blockedUUIDs, u.UUID)
@@ -446,8 +481,7 @@ func (e *PolicyEnforcer) BlockQuotaUser(userUUID string) {
 	if uid, ok := e.userIDByUUID[userUUID]; ok {
 		if st, exists := e.usersByID[uid]; exists && st != nil {
 			st.mu.Lock()
-			st.policy.QuotaRemainingBytes = -1
-			st.quotaRem.Store(-1)
+			st.setQuota(-1, 0)
 			for sh := range st.sessions {
 				toClose = append(toClose, sh)
 			}

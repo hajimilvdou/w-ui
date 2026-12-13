@@ -731,6 +731,7 @@ func (h *Hub) handleTrafficReport(ctx context.Context, ac *agentConn, env *proto
 				ack.Duplicate = res.Duplicate
 				ack.BlockedClients = res.BlockedClients
 				ack.QuotaRemaining = res.QuotaRemaining
+				ack.QuotaBilled = res.QuotaBilled
 			}
 			return protocol.NewEnvelope(protocol.MsgTrafficAck, env.ID, ack)
 		})
@@ -1157,14 +1158,14 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, nodeID, userID uint, ke
 	if node.MonitorOnly {
 		return nil, nil
 	}
-	policy.QuotaRemainingBytes = store.ComputeQuotaRemainingBytes(&user, node.TrafficMultiplier, now)
-
 	var inbounds []store.Inbound
 	if err := db.Select("id", "tag", "tags_json").
 		Where("node_id = ? AND enabled = ?", nodeID, true).
 		Order("id asc").Find(&inbounds).Error; err != nil {
 		return nil, err
 	}
+	rule := nodeQuotaRule(&user.Plan, acl, node.TrafficMultiplier, inbounds)
+	setQuotaThreshold(&policy, &user, node.TrafficMultiplier, rule, now)
 	nodeName := strings.ToLower(node.Name)
 	var allow, deny []string
 	for _, inb := range inbounds {

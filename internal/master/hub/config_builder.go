@@ -14,6 +14,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"w-ui/internal/billing"
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 )
@@ -64,6 +65,39 @@ func GenerateSS2022Key(bits int) (string, error) {
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(b), nil
+}
+
+// --- 全量与增量共用相同的计费参数，普通双向一倍计费无需附加规则 ---
+func nodeQuotaRule(plan *store.Plan, acl *store.PlanNodePolicy, mult float64, inbounds []store.Inbound) *protocol.QuotaRule {
+	if acl == nil {
+		return nil
+	}
+	mult = billing.NodeMultiplier(mult)
+	rule := &protocol.QuotaRule{Mode: plan.TrafficCalcMode, Multiplier: mult}
+	if len(acl.Items) > 0 {
+		for _, inb := range inbounds {
+			rate := acl.Items[fmt.Sprintf("inb:%d", inb.ID)].Multiplier
+			if rate == nil || *rate < 0 || *rate == mult {
+				continue
+			}
+			if rule.Inbounds == nil {
+				rule.Inbounds = make(map[uint]float64)
+			}
+			rule.Inbounds[inb.ID] = *rate
+		}
+	}
+	if len(rule.Inbounds) == 0 && (mult == 0 || (mult == 1 && (rule.Mode == "both" || rule.Mode == ""))) {
+		return nil
+	}
+	return rule
+}
+
+func setQuotaThreshold(policy *protocol.UserPolicy, u *store.User, mult float64, rule *protocol.QuotaRule, now time.Time) {
+	policy.QuotaRemainingBytes = store.ComputeQuotaRemainingBytes(u, mult, now)
+	if rule != nil && u.EffectiveTrafficLimit() > 0 {
+		policy.QuotaRule = rule
+		policy.QuotaBilledBytes = u.QuotaBalanceAdjustment(policy.QuotaRemainingBytes)
+	}
 }
 
 // BuildNodeConfig compiles the complete authoritative ConfigSyncPayload for nodeID from SQLite.
@@ -169,6 +203,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	userPolicies := make([]protocol.UserPolicy, 0, len(users)+1)
 	userProxyEnabled := make([]bool, len(users))
 	planACLs := make(map[uint]*store.PlanNodePolicy, 8)
+	quotaRules := make(map[uint]*protocol.QuotaRule, 8)
 	blocked := make([]string, 0)
 	for i := range users {
 		u := &users[i]
@@ -183,6 +218,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 					acl = nil
 				}
 				planACLs[u.PlanID] = acl
+				quotaRules[u.PlanID] = nodeQuotaRule(&u.Plan, acl, node.TrafficMultiplier, inbounds)
 			}
 			proxyEnabled = acl != nil
 		}
@@ -190,18 +226,19 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		if !proxyEnabled || u.IsBlockedAt(now) {
 			blocked = append(blocked, u.UUID)
 		}
-		userPolicies = append(userPolicies, protocol.UserPolicy{
-			UserID:              u.ID,
-			Username:            u.Username,
-			UUID:                u.UUID,
-			Password:            deriveSS2022UserKey(u.UUID),
-			SpeedLimitKbps:      u.EffectiveSpeedLimitKbps(),
-			MaxConnections:      u.Plan.MaxConnections,
-			MaxOnlineIPs:        u.Plan.MaxOnlineIPs,
-			OverLimitAction:     u.Plan.OverLimitAction,
-			QuotaRemainingBytes: store.ComputeQuotaRemainingBytes(u, node.TrafficMultiplier, now),
-			Enabled:             proxyEnabled,
-		})
+		policy := protocol.UserPolicy{
+			UserID:          u.ID,
+			Username:        u.Username,
+			UUID:            u.UUID,
+			Password:        deriveSS2022UserKey(u.UUID),
+			SpeedLimitKbps:  u.EffectiveSpeedLimitKbps(),
+			MaxConnections:  u.Plan.MaxConnections,
+			MaxOnlineIPs:    u.Plan.MaxOnlineIPs,
+			OverLimitAction: u.Plan.OverLimitAction,
+			Enabled:         proxyEnabled,
+		}
+		setQuotaThreshold(&policy, u, node.TrafficMultiplier, quotaRules[u.PlanID], now)
+		userPolicies = append(userPolicies, policy)
 	}
 	if len(landingBridgeInbs) > 0 {
 		bridgeUUID := deriveChainBridgeUUID(node.Secret, node.ID)

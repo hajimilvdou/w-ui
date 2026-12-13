@@ -474,9 +474,11 @@ func (e *Engine) SetBlockedUsers(blockedKeys []string) {
 	e.enforcer.SetBlockedUUIDs(blockedKeys)
 }
 
-// SaveQuotaBlockList reconciles the stored rollback snapshot's BlockedUsers and quota sign with
-// Master's authoritative blocked list, returning a cloned snapshot only when persistence is needed.
-func (e *Engine) SaveQuotaBlockList(blockedKeys []string, force bool) *protocol.ConfigSyncPayload {
+// ApplyQuotaAck 同步运行中的余额和回滚快照；仅在阻断状态变化或上次落盘失败时请求写盘。
+func (e *Engine) ApplyQuotaAck(ack *protocol.TrafficAckPayload, force bool) *protocol.ConfigSyncPayload {
+	blockedKeys := ack.BlockedClients
+	e.SetBlockedUsers(blockedKeys)
+	e.enforcer.UpdateQuotaBalances(ack.QuotaRemaining, ack.QuotaBilled)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.instance == nil || e.lastCfg == nil {
@@ -503,15 +505,14 @@ func (e *Engine) SaveQuotaBlockList(blockedKeys []string, force bool) *protocol.
 			}
 			continue
 		}
+		previous := u.QuotaRemainingBytes
+		u.QuotaRemainingBytes = ack.QuotaRemaining[u.UserID]
+		u.QuotaBilledBytes = ack.QuotaBilled[u.UserID]
 		if _, isBlocked := blockedSet[u.UUID]; isBlocked {
-			if u.QuotaRemainingBytes >= 0 {
-				u.QuotaRemainingBytes = -1
-				quotaChanged = true
-			}
-		} else if u.QuotaRemainingBytes < 0 {
-			u.QuotaRemainingBytes = 0
-			quotaChanged = true
+			u.QuotaRemainingBytes = -1
+			u.QuotaBilledBytes = 0
 		}
+		quotaChanged = quotaChanged || (previous < 0) != (u.QuotaRemainingBytes < 0)
 	}
 
 	nextBlocked := make([]string, 0, len(nextSet))
@@ -555,11 +556,6 @@ func (e *Engine) RememberAppliedConfig(cfg *protocol.ConfigSyncPayload) {
 // IsUserBlocked reports whether key is currently in the authoritative blocked_clients set.
 func (e *Engine) IsUserBlocked(key string) bool {
 	return e.enforcer.IsBlockedUUID(key)
-}
-
-// UpdateQuotaRemaining refreshes per-user remaining byte thresholds from Master TrafficAck.
-func (e *Engine) UpdateQuotaRemaining(rem map[uint]int64) {
-	e.enforcer.UpdateQuotaRemaining(rem)
 }
 
 // ShouldFlushQuotaEarly reports whether any quota-limited user reached their local threshold.
@@ -722,6 +718,13 @@ func cloneProxyConfig(cfg *protocol.ConfigSyncPayload) *protocol.ConfigSyncPaylo
 		cp.ChainOutbounds[i].SettingsJSON = slices.Clone(cfg.ChainOutbounds[i].SettingsJSON)
 	}
 	cp.Users = slices.Clone(cfg.Users)
+	for i, user := range cp.Users {
+		if user.QuotaRule != nil {
+			rule := *user.QuotaRule
+			rule.Inbounds = maps.Clone(rule.Inbounds)
+			cp.Users[i].QuotaRule = &rule
+		}
+	}
 	cp.BlockedUsers = slices.Clone(cfg.BlockedUsers)
 	cp.ProbeTargets = slices.Clone(cfg.ProbeTargets)
 	if cfg.BrutalConfig != nil {

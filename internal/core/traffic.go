@@ -103,30 +103,35 @@ func (t *TrafficTracker) AddChainBytes(n int64) {
 // SnapshotBillingDelta atomically drains all non-zero per-(user, inbound) billing deltas
 // along with node-wide proxy and chain byte deltas for a 30s TrafficReport batch.
 func (t *TrafficTracker) SnapshotBillingDelta() (deltas []TrafficDelta, proxyBytes int64, chainBytes int64) {
-	proxyBytes = t.proxyDelta.Swap(0)
-	chainBytes = t.chainDelta.Swap(0)
+	return t.billingDelta(true)
+}
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
+// --- 提前上报检查与正式快照共用入站合并规则，预览不能推进计费基线 ---
+func (t *TrafficTracker) billingDelta(drain bool) (deltas []TrafficDelta, proxyBytes int64, chainBytes int64) {
+	if drain {
+		proxyBytes = t.proxyDelta.Swap(0)
+		chainBytes = t.chainDelta.Swap(0)
+		t.mu.Lock()
+		defer t.mu.Unlock()
+	} else {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+	}
 
 	var merged map[userInboundKey]int
 	for k, c := range t.counters {
 		curUp := c.up.Load()
 		prevUp := c.billedUp.Load()
-		up := curUp - prevUp
-		if up > 0 {
+		up := max(curUp-prevUp, 0)
+		if drain && up > 0 {
 			c.billedUp.Store(curUp)
-		} else {
-			up = 0
 		}
 
 		curDn := c.down.Load()
 		prevDn := c.billedDn.Load()
-		dn := curDn - prevDn
-		if dn > 0 {
+		dn := max(curDn-prevDn, 0)
+		if drain && dn > 0 {
 			c.billedDn.Store(curDn)
-		} else {
-			dn = 0
 		}
 
 		if up == 0 && dn == 0 {
@@ -143,7 +148,7 @@ func (t *TrafficTracker) SnapshotBillingDelta() (deltas []TrafficDelta, proxyByt
 
 		uiKey := userInboundKey{UserID: k.UserID, InboundID: k.InboundID}
 		if merged == nil {
-			merged = make(map[userInboundKey]int, len(t.counters))
+			merged = make(map[userInboundKey]int, min(len(t.counters), 256))
 		}
 		if idx, exists := merged[uiKey]; exists {
 			deltas[idx].UpBytes += up
@@ -200,18 +205,10 @@ func (t *TrafficTracker) SampleUserSpeeds(elapsedSeconds float64) map[uint][2]in
 
 // PendingUserBytes returns the currently unbilled (since last SnapshotBillingDelta) byte sum per userID.
 func (t *TrafficTracker) PendingUserBytes() map[uint]int64 {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
+	deltas, _, _ := t.billingDelta(false)
 	out := make(map[uint]int64)
-	for k, c := range t.counters {
-		if k.UserID == 0 {
-			continue
-		}
-		pendingUp := c.up.Load() - c.billedUp.Load()
-		pendingDn := c.down.Load() - c.billedDn.Load()
-		if tot := pendingUp + pendingDn; tot > 0 {
-			out[k.UserID] += tot
-		}
+	for _, d := range deltas {
+		out[d.UserID] += d.UpBytes + d.DownBytes
 	}
 	return out
 }

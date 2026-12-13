@@ -14,6 +14,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	"w-ui/internal/billing"
 	"w-ui/pkg/protocol"
 )
 
@@ -54,6 +55,19 @@ type IngestTrafficResult struct {
 	BlockedClients    []string       // Authoritative blocked User UUIDs to piggyback on traffic.ack
 	NewlyBlockedUsers []User         // Users newly exceeding quota in this report (pushed cluster-wide)
 	QuotaRemaining    map[uint]int64 // Per-user local early-flush remaining raw-byte threshold
+	QuotaBilled       map[uint]int64 // 仅传与旧版原始字节阈值不同的正余额
+}
+
+// QuotaBalanceAdjustment 返回新版节点需要的计费字节余额，相同余额和停用状态复用原值。
+func (u *User) QuotaBalanceAdjustment(raw int64) int64 {
+	limit := u.EffectiveTrafficLimit()
+	if raw < 0 || limit <= 0 || u.TrafficUsedBytes >= limit {
+		return 0
+	}
+	if remaining := limit - u.TrafficUsedBytes; remaining != raw {
+		return remaining
+	}
+	return 0
 }
 
 // ComputeQuotaRemainingBytes calculates the raw-equivalent local byte threshold before a user hits their quota on nodeMult.
@@ -69,14 +83,21 @@ func ComputeQuotaRemainingBytes(u *User, nodeMult float64, now time.Time) int64 
 	if u.IsBlockedAt(now) || u.TrafficUsedBytes >= limit {
 		return -1
 	}
-	if nodeMult <= 0 {
+	scale := billing.NodeMultiplier(nodeMult)
+	if scale == 0 {
 		return 0
 	}
-	scale := nodeMult
 	if u.Plan.TrafficCalcMode == "double_2x" {
 		scale *= 2.0
 	}
-	raw := int64(math.Round(float64(limit-u.TrafficUsedBytes) / scale))
+	if scale == 1 {
+		return limit - u.TrafficUsedBytes
+	}
+	rounded := math.Round(float64(limit-u.TrafficUsedBytes) / scale)
+	if rounded >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	raw := int64(rounded)
 	if raw < 1 {
 		raw = 1
 	}
@@ -131,10 +152,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 			(state.LastBatchID == report.BatchID || report.Seq <= state.LastSeq)
 
 		if !result.Duplicate {
-			mult := node.TrafficMultiplier
-			if mult < 0 {
-				mult = 1.0
-			}
+			mult := billing.NodeMultiplier(nodeMult)
 
 			// 2. Upsert NodeTrafficDaily (3-layer server reconciliation: NIC vs Proxy vs Chain).
 			nicDelta := maxInt64(0, report.NICDeltaBytes)
@@ -218,7 +236,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				Items map[string]nodeOverrideItem `json:"items"`
 			}
 			planOverrides := make(map[uint]nodeOverridesDoc)
-			rates := make(billingRates)
+			rates := make(billing.Rates)
 
 			type trafficDailyKey struct {
 				userID    uint
@@ -248,14 +266,14 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 						}
 					}
 				}
-				billed, err := rates.charge(policy.mode, up, down, effMult)
+				billed, err := rates.Charge(policy.mode, up, down, effMult)
 				if err != nil {
 					return err
 				}
 				if policy.quotaEligible {
 					total := userBilledTotals[d.UserID]
 					if billed > math.MaxInt64-total || policy.used > math.MaxInt64-(total+billed) {
-						return errTrafficOverflow
+						return billing.ErrOverflow
 					}
 					userBilledTotals[d.UserID] = total + billed
 				}
@@ -264,7 +282,7 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				if idx, exists := trafficRowIdx[key]; exists {
 					row := &trafficRows[idx]
 					if up > math.MaxInt64-row.RawUpBytes || down > math.MaxInt64-row.RawDownBytes || billed > math.MaxInt64-row.BilledBytes {
-						return errTrafficOverflow
+						return billing.ErrOverflow
 					}
 					row.RawUpBytes += up
 					row.RawDownBytes += down
@@ -356,8 +374,15 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 						result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, *u)
 					}
 				}
-				if rem := ComputeQuotaRemainingBytes(u, nodeMult, now); rem != 0 {
+				rem := ComputeQuotaRemainingBytes(u, nodeMult, now)
+				if rem != 0 {
 					remaining[u.ID] = rem
+				}
+				if balance := u.QuotaBalanceAdjustment(rem); balance > 0 {
+					if result.QuotaBilled == nil {
+						result.QuotaBilled = make(map[uint]int64)
+					}
+					result.QuotaBilled[u.ID] = balance
 				}
 			}
 			return nil
