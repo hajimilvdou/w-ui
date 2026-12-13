@@ -48,30 +48,57 @@ type RenderOptions struct {
 	CustomRules             []CustomRuleProvider // Optional extra remote rule-providers
 }
 
-// SniffClientFormat detects target subscription format from explicit query parameter (?t=) or User-Agent.
+// SniffClientFormat 返回订阅的输出格式，供无需查询模板的预览等入口使用。
 func SniffClientFormat(queryFormat, userAgent string) ClientFormat {
+	format, _ := ResolveClientTarget(queryFormat, userAgent)
+	return format
+}
+
+// ResolveClientTarget 同时确定响应格式和模板类别，显式指定的格式优先于客户端标识。
+func ResolveClientTarget(queryFormat, userAgent string) (ClientFormat, string) {
 	q := strings.ToLower(strings.TrimSpace(queryFormat))
+	var format ClientFormat
 	switch q {
 	case "clash", "mihomo", "stash", "yaml":
-		return FormatClash
+		format = FormatClash
 	case "surge", "surge5", "conf":
-		return FormatSurge
-	case "singbox", "sing-box", "sfa", "sfi", "json":
-		return FormatSingBox
+		format = FormatSurge
+	case "singbox", "sing-box", "sfa", "sfi", "sfm", "sft", "json":
+		format = FormatSingBox
 	case "base64", "uri", "v2ray", "shadowrocket":
-		return FormatURI
+		return FormatURI, ""
+	}
+	if format != "" {
+		return format, string(format)
 	}
 
 	ua := strings.ToLower(userAgent)
 	switch {
 	case strings.Contains(ua, "surge"):
-		return FormatSurge
-	case strings.Contains(ua, "sing-box") || strings.Contains(ua, "sfa") || strings.Contains(ua, "sfi") || strings.Contains(ua, "sfm"):
-		return FormatSingBox
-	case strings.Contains(ua, "clash") || strings.Contains(ua, "mihomo") || strings.Contains(ua, "stash") || strings.Contains(ua, "flclash"):
-		return FormatClash
+		format = FormatSurge
+	case strings.Contains(ua, "sing-box"), strings.Contains(ua, "singbox"),
+		strings.Contains(ua, "sfa"), strings.Contains(ua, "sfi"), strings.Contains(ua, "sfm"), strings.Contains(ua, "sft"):
+		format = FormatSingBox
+	case strings.Contains(ua, "clash"), strings.Contains(ua, "mihomo"), strings.Contains(ua, "stash"):
+		format = FormatClash
 	default:
-		return FormatURI
+		return FormatURI, ""
+	}
+
+	// --- 兼容旧版模板映射，Loon 和 Quantumult X 没有独立的文件渲染器 ---
+	switch q {
+	case "loon":
+		return format, "loon"
+	case "qx", "quantumultx":
+		return format, "quantumultx"
+	}
+	switch {
+	case strings.Contains(ua, "loon"):
+		return format, "loon"
+	case strings.Contains(ua, "quantumult"):
+		return format, "quantumultx"
+	default:
+		return format, string(format)
 	}
 }
 

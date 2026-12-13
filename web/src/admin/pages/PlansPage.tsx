@@ -87,16 +87,14 @@ const CLIENT_TEMPLATE_ROWS = [
     title: 'Clash / mihomo',
     ext: '.yaml',
     badge: '',
-    desc: 'Clash Verge、mihomo、Stash、Shadowrocket 等走转换的客户端',
-    fallbackNote: '用目录同类型最早的一份',
+    desc: 'Clash Verge、mihomo、Stash 等使用 YAML 的客户端',
   },
   {
     key: 'singbox',
     title: 'sing-box',
     ext: '.json',
-    badge: '新增',
+    badge: '',
     desc: 'sing-box、SFA / SFI / SFM / SFT',
-    fallbackNote: '只输出节点，不带分流规则',
   },
   {
     key: 'surge',
@@ -104,23 +102,20 @@ const CLIENT_TEMPLATE_ROWS = [
     ext: '.conf',
     badge: '',
     desc: 'Surge iOS / Mac 原生托管配置',
-    fallbackNote: '用目录同类型最早的一份',
   },
   {
     key: 'loon',
     title: 'Loon',
-    ext: '.lcf',
-    badge: '',
-    desc: 'Loon iOS 客户端',
-    fallbackNote: '用 Clash 模板转换',
+    ext: '',
+    badge: '兼容映射',
+    desc: '仅在自动识别出可用配置格式时套用，不生成 .lcf 文件',
   },
   {
     key: 'quantumultx',
     title: 'Quantumult X',
-    ext: '.qx',
-    badge: '新增',
-    desc: 'Quantumult X 客户端',
-    fallbackNote: '用目录同类型最早的一份',
+    ext: '',
+    badge: '兼容映射',
+    desc: '仅在自动识别出可用配置格式时套用，不生成 .qx 文件',
   },
 ] as const
 
@@ -831,20 +826,30 @@ const PlanEditorModal: React.FC<{
                 <div>
                   <div className="text-sm font-bold">订阅模板</div>
                   <div className="text-[11px] m-muted mt-0.5">
-                    用户拉订阅时按客户端类型（订阅链接里的 <code>?t=</code> 或 User-Agent）选用对应的模板；没指定的用系统默认。
+                    订阅链接指定的格式优先，未指定时根据客户端自动识别。Base64 纯链接不使用分流模板。
                   </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium">套餐默认模板</div>
+                  <SkinSelect
+                    testId="plan-tpl-default"
+                    className="w-full"
+                    value={draft.defaultTplID}
+                    onChange={(v) => patch({ defaultTplID: Number(v) || 0 })}
+                    options={[
+                      { value: 0, label: '按客户端类型自动选择' },
+                      ...templates.map((t) => ({ value: t.ID, label: t.Name, badge: t.ClientFamily || 'clash' })),
+                    ]}
+                  />
                 </div>
 
                 <div className="rounded-2xl border m-border divide-y divide-[var(--m-border)] overflow-hidden">
                   {CLIENT_TEMPLATE_ROWS.map((row) => {
                     const currentVal = draft.clientTemplates[row.key] || 0
-                    const matching = templates.filter(
-                      (t) =>
-                        t.ClientFamily?.toLowerCase() === row.key ||
-                        (row.key === 'clash' && (!t.ClientFamily || t.ClientFamily === 'clash'))
-                    )
+                    const matching = templates.filter((t) => (t.ClientFamily?.trim().toLowerCase() || 'clash') === row.key)
                     const opts = [
-                      { value: 0, label: '跟随系统默认' },
+                      { value: 0, label: '跟随套餐默认模板' },
                       ...matching.map((t) => ({
                         value: t.ID,
                         label: t.Name,
@@ -890,12 +895,6 @@ const PlanEditorModal: React.FC<{
                             }
                             options={opts}
                           />
-                          {currentVal === 0 && (
-                            <div className="flex items-center gap-1.5 text-[10px] m-muted">
-                              <span className="px-1.5 py-0.2 rounded m-amber-pill font-medium">无默认</span>
-                              <span>→ {row.fallbackNote}</span>
-                            </div>
-                          )}
                         </div>
                       </div>
                     )
@@ -906,23 +905,23 @@ const PlanEditorModal: React.FC<{
                   <div className="text-[11px] font-semibold">选用顺序</div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] m-muted">
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      用户自己的默认模板(仅 Clash)
+                      用户指定的同类型模板
                     </span>
                     <span>→</span>
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      套餐指定的
+                      套餐的客户端专用模板
                     </span>
                     <span>→</span>
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      系统默认
+                      套餐默认模板
                     </span>
                     <span>→</span>
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      同类型最早的一份(sing-box 除外)
+                      同类型最早的模板
                     </span>
                     <span>→</span>
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      用 Clash 模板转换
+                      模板库最早的模板
                     </span>
                   </div>
                 </div>

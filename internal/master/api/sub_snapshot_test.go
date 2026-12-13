@@ -26,7 +26,12 @@ type subscriptionFixture struct {
 
 func newSubscriptionFixture(t *testing.T) *subscriptionFixture {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "sub.db"))
+	return newSubscriptionFixtureAt(t, ":memory:")
+}
+
+func newSubscriptionFixtureAt(t *testing.T, path string) *subscriptionFixture {
+	t.Helper()
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +68,8 @@ func (f *subscriptionFixture) pull(format string) *httptest.ResponseRecorder {
 }
 
 func TestSubscriptionSnapshotAcrossUpdates(t *testing.T) {
-	f := newSubscriptionFixture(t)
+	// --- 只有并发快照测试需要文件库提供独立的读写连接 ---
+	f := newSubscriptionFixtureAt(t, filepath.Join(t.TempDir(), "sub.db"))
 	updated := false
 	// --- 在读完旧套餐后一次性提交三个变更，当前请求应读到完整的旧版本 ---
 	if err := f.st.ReadDB().Callback().Query().After("gorm:query").Register("test:update_subscription", func(tx *gorm.DB) {

@@ -77,7 +77,8 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var user store.User
-	opts := sub.RenderOptions{Format: sub.SniffClientFormat(queryFmt, r.UserAgent()), AppendMultLabel: true}
+	format, family := sub.ResolveClientTarget(queryFmt, r.UserAgent())
+	opts := sub.RenderOptions{Format: format, AppendMultLabel: true}
 	nodes, err := loadUserNodes(ctx, h.store, &user, func(tx *gorm.DB) error {
 		if err := tx.Preload("Plan").First(&user, "sub_token = ?", token).Error; err != nil {
 			return err
@@ -85,7 +86,7 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !user.Enabled || !user.SubEnabled {
 			return gorm.ErrRecordNotFound
 		}
-		return applySubscriptionTemplate(tx, &user, &opts, queryFmt, r.UserAgent())
+		return applySubscriptionTemplate(tx, &user, &opts, family)
 	})
 	if err != nil {
 		release()
@@ -635,23 +636,10 @@ func inboundToNodeIR(srv *store.Node, inb store.Inbound, user *store.User) sub.P
 	return ir
 }
 
-// --- 纯链接格式不使用模板，其他格式优先使用用户指定的同类模板 ---
-func applySubscriptionTemplate(tx *gorm.DB, user *store.User, opts *sub.RenderOptions, queryFmt, userAgent string) error {
+// --- 纯链接不读取模板，模板类别与输出格式来自同一次识别 ---
+func applySubscriptionTemplate(tx *gorm.DB, user *store.User, opts *sub.RenderOptions, family string) error {
 	if opts.Format == sub.FormatURI {
 		return nil
-	}
-	family := "clash"
-	qLow := strings.ToLower(strings.TrimSpace(queryFmt))
-	uaLow := strings.ToLower(userAgent)
-	switch {
-	case qLow == "loon" || strings.Contains(uaLow, "loon"):
-		family = "loon"
-	case qLow == "qx" || qLow == "quantumultx" || strings.Contains(uaLow, "quantumult"):
-		family = "quantumultx"
-	case opts.Format == sub.FormatSingBox:
-		family = "singbox"
-	case opts.Format == sub.FormatSurge:
-		family = "surge"
 	}
 	tpl, err := findSubscriptionTemplate(tx, user, family)
 	if err != nil {
@@ -701,7 +689,8 @@ func findSubscriptionTemplate(tx *gorm.DB, user *store.User, family string) (*st
 		return &tpl, nil
 	}
 	var tpl store.SubTemplate
-	err := query.Where("client_family = ?", family).First(&tpl).Error
+	// --- 与用户偏好共用忽略大小写和首尾空格的匹配规则 ---
+	err := query.Where("lower(trim(client_family)) = ?", family).First(&tpl).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		err = query.First(&tpl).Error
 	}
