@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"gorm.io/gorm"
+
 	"w-ui/internal/master/store"
 )
 
@@ -104,10 +106,33 @@ type NodeCycleTraffic struct {
 	Tx             int64
 }
 
-// QueryNodesCycleTraffic 只读取指定服务器从最早重置日到今天的网卡日账。
-func QueryNodesCycleTraffic(ctx context.Context, st *store.Store, nodes []store.Node, now time.Time) map[uint]NodeCycleTraffic {
-	if st == nil || len(nodes) == 0 {
-		return map[uint]NodeCycleTraffic{}
+// LoadNodeUsage 在同一快照读取节点和配额。日账失败时保留节点，供非流量监控继续使用。
+func LoadNodeUsage(db *gorm.DB, now time.Time, withTraffic bool) ([]store.Node, map[uint]NodeCycleTraffic, error) {
+	var nodes []store.Node
+	var traffic map[uint]NodeCycleTraffic
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Omit("Secret", "SecretHash", "InstallTokenHash").Find(&nodes).Error; err != nil {
+			nodes = nil
+			return err
+		}
+		if !withTraffic || len(nodes) == 0 {
+			return nil
+		}
+		// --- 保留事务连接，清除仅适用于节点表的筛选和排序 ---
+		var err error
+		traffic, err = QueryNodesCycleTraffic(tx.Session(&gorm.Session{NewDB: true}), nodes, now)
+		return err
+	})
+	if err != nil {
+		return nodes, nil, err
+	}
+	return nodes, traffic, nil
+}
+
+// QueryNodesCycleTraffic 从调用方的读事务中查询指定节点的本周期用量。
+func QueryNodesCycleTraffic(tx *gorm.DB, nodes []store.Node, now time.Time) (map[uint]NodeCycleTraffic, error) {
+	if len(nodes) == 0 {
+		return map[uint]NodeCycleTraffic{}, nil
 	}
 
 	today := now.UTC().Format(time.DateOnly)
@@ -119,14 +144,14 @@ func QueryNodesCycleTraffic(ctx context.Context, st *store.Store, nodes []store.
 	}
 
 	var rows []store.NodeTrafficDaily
-	err := st.ReadDB().WithContext(ctx).
+	err := tx.
 		Select("node_id, stat_date, nic_total_bytes, nic_rx_bytes, nic_tx_bytes").
 		Where("node_id IN ? AND stat_date BETWEEN ? AND ?", nodeIDs, earliestStart, today).
 		Find(&rows).Error
 	if err != nil {
-		return map[uint]NodeCycleTraffic{}
+		return nil, err
 	}
-	return ComputeNodesCycleTrafficFromRows(nodes, rows, now)
+	return ComputeNodesCycleTrafficFromRows(nodes, rows, now), nil
 }
 
 // ComputeNodesCycleTrafficFromRows computes cycle-accurate traffic totals from already-fetched

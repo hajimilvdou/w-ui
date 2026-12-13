@@ -30,21 +30,34 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		now := time.Now().UTC()
 		rdb := st.ReadDB().WithContext(r.Context())
 		var nodes []store.Node
-		_ = rdb.Order("sort_order asc, id asc").Find(&nodes).Error
+		var cycleTraffic map[uint]hub.NodeCycleTraffic
 
 		type inbCountRow struct {
 			NodeID uint  `gorm:"column:node_id"`
 			Cnt    int64 `gorm:"column:cnt"`
 		}
 		var inbCountRows []inbCountRow
-		_ = rdb.Model(&store.Inbound{}).Select("node_id, COUNT(*) AS cnt").Group("node_id").Scan(&inbCountRows).Error
+		err := rdb.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Omit("Secret", "SecretHash", "InstallTokenHash").Order("sort_order asc, id asc").Find(&nodes).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&store.Inbound{}).Select("node_id, COUNT(*) AS cnt").Group("node_id").Scan(&inbCountRows).Error; err != nil {
+				return err
+			}
+			var err error
+			cycleTraffic, err = hub.QueryNodesCycleTraffic(tx, nodes, now)
+			return err
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取服务器列表和周期用量失败")
+			return
+		}
 		inbCounts := make(map[uint]int64, len(inbCountRows))
 		for _, row := range inbCountRows {
 			inbCounts[row.NodeID] = row.Cnt
 		}
 
 		liveMap := h.LiveNodeSnapshot(false)
-		cycleTraffic := hub.QueryNodesCycleTraffic(r.Context(), st, nodes, now)
 		fxRates := hub.LoadFXRates(r.Context(), st)
 		out := make([]map[string]any, 0, len(nodes))
 		for _, n := range nodes {

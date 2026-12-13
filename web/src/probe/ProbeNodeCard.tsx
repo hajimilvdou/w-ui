@@ -247,7 +247,7 @@ export const ProbeNodeCard: React.FC<NodeGridCardProps> = React.memo(
             </div>
             <div className="flex justify-between mt-1">
               <span style={{ color: 'var(--p-muted)' }}>{msg.out}</span>
-              <span className="font-mono">{formatBytes(n.net_out_total)}</span>
+              <span className="font-mono">{showTraffic ? formatBytes(n.net_out_total) : '—'}</span>
             </div>
           </div>
           <div>
@@ -259,7 +259,7 @@ export const ProbeNodeCard: React.FC<NodeGridCardProps> = React.memo(
             </div>
             <div className="flex justify-between mt-1">
               <span style={{ color: 'var(--p-muted)' }}>{msg.in}</span>
-              <span className="font-mono">{formatBytes(n.net_in_total)}</span>
+              <span className="font-mono">{showTraffic ? formatBytes(n.net_in_total) : '—'}</span>
             </div>
           </div>
         </div>

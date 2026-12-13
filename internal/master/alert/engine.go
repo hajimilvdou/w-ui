@@ -224,7 +224,8 @@ type nodeWatchState struct {
 	offlineStartAt  time.Time
 	breachSince     map[string]time.Time
 	lastMetricAlert map[string]time.Time
-	trafficDedup    map[string]bool
+	trafficCycle    string
+	trafficLevel    string
 	expiryDedup     map[string]bool
 }
 
@@ -273,7 +274,6 @@ func (e *Engine) stateFor(nodeID uint) *nodeWatchState {
 		st = &nodeWatchState{
 			breachSince:     make(map[string]time.Time),
 			lastMetricAlert: make(map[string]time.Time),
-			trafficDedup:    make(map[string]bool),
 			expiryDedup:     make(map[string]bool),
 		}
 		e.states[nodeID] = st
@@ -295,18 +295,15 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, asyncDispatch bool
 		return
 	}
 
-	var nodes []store.Node
-	if err := e.store.ReadDB().WithContext(ctx).Find(&nodes).Error; err != nil || len(nodes) == 0 {
+	nodes, cycleTraffic, err := hub.LoadNodeUsage(e.store.ReadDB().WithContext(ctx), now, cfg.Rules.TrafficEnabled)
+	if err != nil && ctx.Err() == nil {
+		log.Printf("[alert] 读取节点或配额失败，跳过不可用的检查: %v", err)
+	}
+	if len(nodes) == 0 || ctx.Err() != nil {
 		return
 	}
 
 	liveMap := e.hub.AlertSnapshot()
-
-	// Load cycle-accurate node traffic sums (respecting QuotaResetDay, TrafficCalcMode, and offsets).
-	var cycleTraffic map[uint]hub.NodeCycleTraffic
-	if cfg.Rules.TrafficEnabled {
-		cycleTraffic = hub.QueryNodesCycleTraffic(ctx, e.store, nodes, now)
-	}
 
 	var toDispatch []Notification
 	liveNodeIDs := make(map[uint]struct{}, len(nodes))
@@ -424,35 +421,29 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, asyncDispatch bool
 		}
 
 		// 3. Monthly Traffic Quota Alerting (cycle-accurate).
-		if cfg.Rules.TrafficEnabled && n.MonthlyQuotaBytes > 0 {
-			ct := cycleTraffic[n.ID]
+		if ct, available := cycleTraffic[n.ID]; available && n.MonthlyQuotaBytes > 0 {
 			used := ct.Used
 			pct := float64(used) / float64(n.MonthlyQuotaBytes) * 100.0
-			cycleKey := ct.CycleStartDate
-			if cycleKey == "" {
-				cycleKey = now.Format("2006-01")
-			}
-			if len(ws.trafficDedup) > 16 {
-				clear(ws.trafficDedup)
+			// --- 每个周期只允许升级，校正后回落不补发低级别预警 ---
+			if ws.trafficCycle != ct.CycleStartDate {
+				ws.trafficCycle, ws.trafficLevel = ct.CycleStartDate, ""
 			}
 			type tLevel struct {
-				tag      string
 				severity string
 				thresh   float64
 			}
 			levels := []tLevel{
-				{"crit", "critical", cfg.Rules.TrafficCritPct},
-				{"warn", "warning", cfg.Rules.TrafficWarnPct},
+				{"critical", cfg.Rules.TrafficCritPct},
+				{"warning", cfg.Rules.TrafficWarnPct},
 			}
 			for _, lvDef := range levels {
 				if lvDef.thresh <= 0 || pct < lvDef.thresh {
 					continue
 				}
-				dedupKey := fmt.Sprintf("%s:%s", cycleKey, lvDef.tag)
-				if ws.trafficDedup[dedupKey] {
+				if ws.trafficLevel == "critical" || ws.trafficLevel == lvDef.severity {
 					break
 				}
-				ws.trafficDedup[dedupKey] = true
+				ws.trafficLevel = lvDef.severity
 				toDispatch = append(toDispatch, Notification{
 					NodeID:   n.ID,
 					NodeName: n.Name,

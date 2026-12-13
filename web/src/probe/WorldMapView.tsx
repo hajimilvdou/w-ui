@@ -98,12 +98,13 @@ function project(lat: number, lon: number): { x: number; y: number } {
 
 interface WorldMapViewProps {
   nodes: ProbeNode[]
+  showTraffic: boolean
   lang: 'zh' | 'en'
   msg: ProbeMessages
   onSelectNode: (id: number) => void
 }
 
-export const WorldMapView: React.FC<WorldMapViewProps> = ({ nodes, lang, msg, onSelectNode }) => {
+export const WorldMapView: React.FC<WorldMapViewProps> = ({ nodes, showTraffic, lang, msg, onSelectNode }) => {
   const clusters = useMemo(() => {
     const map = new Map<string, ProbeNode[]>()
     nodes.forEach((n) => {
@@ -379,9 +380,11 @@ export const WorldMapView: React.FC<WorldMapViewProps> = ({ nodes, lang, msg, on
                       <div className="flex items-center justify-between font-mono text-[11px] pt-1.5 border-t" style={{ borderColor: 'var(--p-border)' }}>
                         <span style={{ color: 'var(--p-warn)' }}>↑ {formatSpeed(n.net_up_bps)}</span>
                         <span style={{ color: 'var(--p-ok)' }}>↓ {formatSpeed(n.net_down_bps)}</span>
-                        <span style={{ color: 'var(--p-muted)' }}>
-                          {n.monthly_quota_bytes > 0 ? `${formatBytes(n.monthly_used_bytes)}/${formatBytes(n.monthly_quota_bytes)}` : formatBytes(n.monthly_used_bytes)}
-                        </span>
+                        {showTraffic && (
+                          <span style={{ color: 'var(--p-muted)' }}>
+                            {n.monthly_quota_bytes > 0 ? `${formatBytes(n.monthly_used_bytes)}/${formatBytes(n.monthly_quota_bytes)}` : formatBytes(n.monthly_used_bytes)}
+                          </span>
+                        )}
                       </div>
                     </div>
                   )

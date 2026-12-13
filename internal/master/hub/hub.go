@@ -1543,13 +1543,11 @@ func (h *Hub) BuildPublicProbeSnapshot(ctx context.Context) protocol.ProbeSnapsh
 
 	fxRates := LoadFXRates(ctx, h.store)
 
-	var nodes []store.Node
-	_ = h.store.ReadDB().WithContext(ctx).Where("public_visible = ?", true).Order("sort_order asc, id asc").Find(&nodes).Error
-
-	// Query each node's real monthly cycle traffic respecting its individual QuotaResetDay (1..28).
-	var cycleTraffic map[uint]NodeCycleTraffic
-	if showTraffic {
-		cycleTraffic = QueryNodesCycleTraffic(ctx, h.store, nodes, now)
+	query := h.store.ReadDB().WithContext(ctx).Where("public_visible = ?", true).Order("sort_order asc, id asc")
+	nodes, cycleTraffic, err := LoadNodeUsage(query, now, showTraffic)
+	if err != nil {
+		// --- 仅本次快照隐藏用量，下一次成功读取后自动恢复 ---
+		showTraffic = false
 	}
 
 	// Authoritative enabled global probe targets — guarantees Settings <-> Homepage 1:1 parity!

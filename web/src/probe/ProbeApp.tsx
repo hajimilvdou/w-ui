@@ -501,7 +501,9 @@ export const ProbeApp: React.FC = () => {
   }, [nodes, group, region, statusFilter, searchQuery, sortBy])
 
   const totalSpeed = (snap?.total_up_bps || 0) + (snap?.total_down_bps || 0)
+  const showTraffic = snap?.show_traffic !== false
   const totalTransfer = (snap?.total_out_bytes || 0) + (snap?.total_in_bytes || 0)
+  const summaryColumns = showTraffic && snap?.billing_visible ? 'lg:grid-cols-4' : showTraffic || snap?.billing_visible ? 'lg:grid-cols-3' : 'lg:grid-cols-2'
   const onlinePct = snap && snap.total_count > 0 ? (snap.online_count / snap.total_count) * 100 : 0
   const offlineCount = Math.max(0, (snap?.total_count ?? 0) - (snap?.online_count ?? 0))
   const classicClass = skin === 'classic' ? (dark ? 'probe-dark' : 'probe-light') : ''
@@ -678,7 +680,7 @@ export const ProbeApp: React.FC = () => {
             node={detailNode}
             allNodes={nodes}
             billingVisible={!!snap?.billing_visible}
-            showTraffic={snap?.show_traffic !== false}
+            showTraffic={showTraffic}
             showExpire={snap?.show_expire !== false}
             showCarriers={snap?.show_carriers !== false}
             showSpecs={snap?.show_specs !== false}
@@ -694,7 +696,7 @@ export const ProbeApp: React.FC = () => {
           <>
             {/* Top KPI Summary Cards */}
             <section
-              className={`grid grid-cols-1 sm:grid-cols-2 ${snap?.billing_visible ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-3.5 text-xs`}
+              className={`grid grid-cols-1 sm:grid-cols-2 ${summaryColumns} gap-3.5 text-xs`}
             >
               <div className="p-card p-4 space-y-2.5">
                 <div className="flex items-center justify-between" style={{ color: 'var(--p-muted)' }}>
@@ -731,16 +733,18 @@ export const ProbeApp: React.FC = () => {
                 </div>
               </div>
 
-              <div className="p-card p-4 space-y-1.5">
-                <div style={{ color: 'var(--p-muted)' }}>{msg.totalTransfer}</div>
-                <div className="p-kpi-num text-2xl font-bold font-mono">{formatBytes(totalTransfer)}</div>
-                <div className="flex items-center justify-between font-mono">
-                  <span style={{ color: 'var(--p-muted)' }}>
-                    ↑ {formatBytes(snap?.total_out_bytes)} · ↓ {formatBytes(snap?.total_in_bytes)}
-                  </span>
-                  <span style={{ color: 'var(--p-info)' }}>{msg.normal}</span>
+              {showTraffic && (
+                <div className="p-card p-4 space-y-1.5">
+                  <div style={{ color: 'var(--p-muted)' }}>{msg.totalTransfer}</div>
+                  <div className="p-kpi-num text-2xl font-bold font-mono">{formatBytes(totalTransfer)}</div>
+                  <div className="flex items-center justify-between font-mono">
+                    <span style={{ color: 'var(--p-muted)' }}>
+                      ↑ {formatBytes(snap?.total_out_bytes)} · ↓ {formatBytes(snap?.total_in_bytes)}
+                    </span>
+                    <span style={{ color: 'var(--p-info)' }}>{msg.normal}</span>
+                  </div>
                 </div>
-              </div>
+              )}
 
               {snap?.billing_visible && (() => {
                 const sym = snap.asset_symbol || '¥'
@@ -941,12 +945,12 @@ export const ProbeApp: React.FC = () => {
                 <div>{msg.noNodes}</div>
               </div>
             ) : viewMode === 'map' ? (
-              <WorldMapView nodes={filtered} lang={lang} msg={msg} onSelectNode={(id) => openNodeDetail(id)} />
+              <WorldMapView nodes={filtered} showTraffic={showTraffic} lang={lang} msg={msg} onSelectNode={(id) => openNodeDetail(id)} />
             ) : viewMode === 'table' ? (
               <CompactTableView
                 nodes={filtered}
                 billingVisible={!!snap?.billing_visible}
-                showTraffic={snap?.show_traffic !== false}
+                showTraffic={showTraffic}
                 showExpire={snap?.show_expire !== false}
                 showRemaining={snap?.show_remaining_value !== false}
                 showSpecs={snap?.show_specs !== false}
@@ -958,7 +962,7 @@ export const ProbeApp: React.FC = () => {
               <RingGaugeView
                 nodes={filtered}
                 billingVisible={!!snap?.billing_visible}
-                showTraffic={snap?.show_traffic !== false}
+                showTraffic={showTraffic}
                 showExpire={snap?.show_expire !== false}
                 showRemaining={snap?.show_remaining_value !== false}
                 showSpecs={snap?.show_specs !== false}
@@ -980,7 +984,7 @@ export const ProbeApp: React.FC = () => {
                     node={n}
                     isWide={viewMode === 'wide'}
                     billingVisible={!!snap?.billing_visible}
-                    showTraffic={snap?.show_traffic !== false}
+                    showTraffic={showTraffic}
                     showExpire={snap?.show_expire !== false}
                     showCarriers={snap?.show_carriers !== false}
                     showSpecs={snap?.show_specs !== false}

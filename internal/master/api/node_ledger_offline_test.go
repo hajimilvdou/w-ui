@@ -83,7 +83,11 @@ func TestOfflineNodeLedgerHistory(t *testing.T) {
 	if cards.KPI["period_used"] != 70.0 || len(cards.Servers) != 1 {
 		t.Errorf("服务器页误计已删除服务器或未来流量 %+v", cards)
 	}
-	if got := hub.QueryNodesCycleTraffic(t.Context(), st, []store.Node{node}, now)[node.ID].Used; got != 70 {
+	traffic, err := hub.QueryNodesCycleTraffic(st.ReadDB().WithContext(t.Context()), []store.Node{node}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := traffic[node.ID].Used; got != 70 {
 		t.Errorf("当前周期用量应为 70，实际 %d", got)
 	}
 	var detail struct {

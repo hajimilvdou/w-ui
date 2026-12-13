@@ -289,7 +289,7 @@ export const ProbeDetailView: React.FC<NodeDetailViewProps> = ({
                   ↑ {formatSpeed(n.net_up_bps)}
                 </div>
                 <div className="font-mono text-[11px]" style={{ color: 'var(--p-muted)' }}>
-                  {msg.out} {formatBytes(n.net_out_total)}
+                  {msg.out} {showTraffic ? formatBytes(n.net_out_total) : '—'}
                 </div>
               </div>
               <div className="p-3 rounded-xl p-subtle space-y-1">
@@ -300,7 +300,7 @@ export const ProbeDetailView: React.FC<NodeDetailViewProps> = ({
                   ↓ {formatSpeed(n.net_down_bps)}
                 </div>
                 <div className="font-mono text-[11px]" style={{ color: 'var(--p-muted)' }}>
-                  {msg.in} {formatBytes(n.net_in_total)}
+                  {msg.in} {showTraffic ? formatBytes(n.net_in_total) : '—'}
                 </div>
               </div>
             </div>
