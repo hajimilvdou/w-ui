@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { changedFields } from '../src/admin/pages/planLimits.ts'
-import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, setNodeMultiplier, validPlanCatalog } from '../src/admin/pages/planNodes.ts'
+import { NodeInputError, nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, validPlanCatalog } from '../src/admin/pages/planNodes.ts'
 
 const catalog = [
   { key: 'inb:1', server_name: 'First', tags: [' Blue '] },
@@ -9,16 +9,39 @@ const catalog = [
   { key: 'inb:4', server_name: 'Third', tags: ['other'] },
 ]
 
-test('空白倍率恢复继承，显式零倍率免费，清除时保持其他配置', () => {
-  const initial = { 'inb:1': { alias: 'entry' } }
-  const free = setNodeMultiplier(initial, 'inb:1', '0')
-  assert.equal(free['inb:1'].multiplier, 0)
-  assert.deepEqual(setNodeMultiplier(free, 'inb:1', ''), initial)
-  const decimal = setNodeMultiplier(initial, 'inb:2', '0.29')
-  assert.equal(decimal['inb:2'].multiplier, 0.29)
-  assert.deepEqual(setNodeMultiplier(decimal, 'inb:2', ''), initial)
-  for (const raw of ['-2', 'NaN', '1e999']) assert.equal(setNodeMultiplier(decimal, 'inb:2', raw), decimal)
-  assert.deepEqual(initial, { 'inb:1': { alias: 'entry' } })
+test('空白倍率恢复继承，显式零倍率免费，保留其他配置与草稿原文', () => {
+  const original = { alias: 'entry', multiplier: 1.2, quota_gb: 3, extra: true }
+  const draft = planNodeDraft({ items: { 'inb:1': original } }, [], catalog)
+  const save = (multiplier) => {
+    const item = { ...original, multiplier }
+    const fields = planNodeFields({ ...draft, nodeItems: { 'inb:1': item, 'inb:2': { multiplier: '' } } })
+    assert.equal(item.multiplier, multiplier)
+    assert.equal('inb:2' in fields.items, false)
+    return fields.items['inb:1']
+  }
+  assert.deepEqual(save(''), { alias: 'entry', quota_gb: 3, extra: true })
+  for (const raw of ['0', '0.', '0.00e-400']) assert.equal(save(raw).multiplier, 0)
+  for (const raw of ['.29', '0.29', '2.9E-1']) assert.equal(save(raw).multiplier, 0.29)
+  assert.equal(draft.nodeItems['inb:1'].multiplier, 1.2)
+})
+
+test('无效倍率和节点限制不能静默免费或覆盖旧值，筛选外的节点也能定位', () => {
+  const draft = planNodeDraft({ explicit_selection: true }, [], [])
+  const key = 'inb:9'
+  for (const [field, inputs] of Object.entries({
+    multiplier: ['1e-400', '-1E-400', '1e999', '0x10', '1e', '-', 'NaN', '-2'],
+    max_conns: ['1.5', '-1', '9007199254740992'],
+    speed_mbps: ['-1', '1e-400'],
+    quota_gb: ['-', 'Infinity'],
+  })) {
+    for (const raw of inputs) {
+      const nodeItems = { [key]: { [field]: raw } }
+      assert.throws(() => planNodeFields({ ...draft, nodeItems }),
+        (err) => err instanceof NodeInputError && err.section === 'nodes' && err.key === key)
+    }
+  }
+  draft.nodeItems[key] = { multiplier: '0.5', speed_mbps: '1.5', max_conns: '2', quota_gb: '0' }
+  assert.deepEqual(planNodeFields(draft).items[key], { multiplier: 0.5, speed_mbps: 1.5, max_conns: 2, quota_gb: 0 })
 })
 
 test('目录缺失不等于空目录', () => {

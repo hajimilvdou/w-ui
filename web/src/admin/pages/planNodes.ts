@@ -1,4 +1,6 @@
 import type { ChainRouteModel, PlanModel } from '../types'
+import { billingNumber } from './nodeBilling.ts'
+import { planCount, PlanInputError } from './planLimits.ts'
 
 export interface CatalogNodeItem {
   key: string
@@ -16,13 +18,15 @@ export interface PlanCatalog {
   chains: Pick<ChainRouteModel, 'ID' | 'Name' | 'ChainType' | 'DeliveryMode'>[]
 }
 
-export interface NodeOverrideItem {
+export interface NodeOverrideItem<T = number> {
   alias?: string
-  multiplier?: number
-  speed_mbps?: number
-  max_conns?: number
-  quota_gb?: number
+  multiplier?: T
+  speed_mbps?: T
+  max_conns?: T
+  quota_gb?: T
 }
+
+export type NodeOverrideDraft = NodeOverrideItem<string | number>
 
 export interface NodeOverridesDoc {
   explicit_selection?: boolean
@@ -30,20 +34,42 @@ export interface NodeOverridesDoc {
   items?: Record<string, NodeOverrideItem>
 }
 
-/** 留空恢复继承，只有明确填入 0 才免计流量。保留别名及其余独立设置。 */
-export function setNodeMultiplier(items: Record<string, NodeOverrideItem>, key: string, raw: string) {
-  const next = { ...items }
-  const item = { ...items[key] }
-  if (raw.trim() === '') {
-    delete item.multiplier
-  } else {
-    const value = Number(raw)
-    if (!Number.isFinite(value) || value < 0) return items
-    item.multiplier = value
+/** 定位被搜索或分组筛选隐藏的错误行。 */
+export class NodeInputError extends PlanInputError {
+  readonly key: string
+
+  constructor(key: string, message: string) {
+    super('nodes', `${key} 的${message}`)
+    this.key = key
   }
-  if (Object.keys(item).length) next[key] = item
-  else delete next[key]
-  return next
+}
+
+export const nodeNumberFields = [
+  ['multiplier', '倍率'],
+  ['speed_mbps', '限速 Mbps'],
+  ['max_conns', '连接数'],
+  ['quota_gb', '节点流量 (GB)'],
+] as const
+
+// --- 输入时保留小数和未完成的文本，保存时才解析。空白倍率恢复继承，显式零免费 ---
+function nodeItemFields(key: string, source: NodeOverrideDraft) {
+  const { multiplier, speed_mbps, max_conns, quota_gb, ...rest } = source
+  const item: NodeOverrideItem = rest
+  for (const [field, label] of nodeNumberFields) {
+    const raw = source[field]
+    if (typeof raw !== 'string') {
+      if (raw !== undefined) item[field] = raw
+    } else if (raw.trim()) {
+      try {
+        const value = field === 'max_conns' ? planCount(raw.trim()) : billingNumber(raw, label)
+        if (value === null) throw new Error('连接数请填写 0 或正整数')
+        item[field] = value
+      } catch (err) {
+        throw new NodeInputError(key, err instanceof Error ? err.message : `${label}无效`)
+      }
+    }
+  }
+  return item
 }
 
 /** 区分成功返回的空目录与缺失、损坏的响应。 */
@@ -119,15 +145,19 @@ export function planNodeDraft(doc: NodeOverridesDoc, tags: string[], catalog: Ca
   const selectedKeys = explicitNodeSelection
     ? [...new Set(doc.selected_keys)]
     : taggedNodes(tags, catalog).map((item) => item.key)
-  return { explicitNodeSelection, selectedKeys, nodeItems: { ...doc.items } }
+  const nodeItems: Record<string, NodeOverrideDraft> = { ...doc.items }
+  return { explicitNodeSelection, selectedKeys, nodeItems }
 }
 
 /** 保存时不按目录裁剪。暂时停用的节点仍属于原套餐，只有管理员可移除。 */
 export function planNodeFields(draft: ReturnType<typeof planNodeDraft>): NodeOverridesDoc {
+  const items = Object.fromEntries(Object.entries(draft.nodeItems)
+    .map(([key, source]) => [key, nodeItemFields(key, source ?? {})] as const)
+    .filter(([, item]) => Object.keys(item).length > 0))
   return {
     explicit_selection: draft.explicitNodeSelection,
     selected_keys: draft.explicitNodeSelection ? draft.selectedKeys : [],
-    items: draft.nodeItems,
+    items,
   }
 }
 

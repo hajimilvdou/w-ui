@@ -92,8 +92,10 @@ export type NodeDraft = ReturnType<typeof nodeBillingDraft>
 
 /** 保留显式零价格和零倍率，拒绝空值及数值溢出或下溢。 */
 export function billingNumber(text: string, label: string) {
-  const value = Number(text)
-  if (!text.trim() || !Number.isFinite(value) || value < 0 || (value === 0 && !/^0+(\.0*)?$/.test(text))) {
+  const raw = text.trim()
+  const value = Number(raw)
+  const decimal = /^(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.exec(raw)
+  if (!decimal || !Number.isFinite(value) || (value === 0 && /[1-9]/.test(decimal[1]))) {
     throw new Error(`${label}无效，请填写 0 或正数`)
   }
   return value

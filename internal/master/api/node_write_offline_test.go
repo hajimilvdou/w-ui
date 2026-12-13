@@ -73,6 +73,28 @@ func TestOfflineNodeWritePolicy(t *testing.T) {
 	check(8, 1000, 1)
 }
 
+func TestOfflineNodeBillingNumbers(t *testing.T) {
+	st, send := offlineNodeRouter(t, "nodes")
+	node := store.Node{Name: "original", TrafficMultiplier: 0.29, BillingAmount: 1.2, ConfigVersion: 8}
+	if err := st.DB().Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"traffic_multiplier", "billing_amount"} {
+		for _, raw := range []string{"1e-400", "-1E-400", "1e400", "-1", `"0"`} {
+			body := fmt.Sprintf(`{"name":"invalid",%q:%s}`, field, raw)
+			if send(http.MethodPost, "", body) != http.StatusBadRequest ||
+				send(http.MethodPut, fmt.Sprint(node.ID), body) != http.StatusBadRequest {
+				t.Fatalf("%s 接受了 %s", field, raw)
+			}
+		}
+	}
+	var rows []store.Node
+	if err := st.DB().Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].Name != node.Name ||
+		rows[0].TrafficMultiplier != node.TrafficMultiplier || rows[0].BillingAmount != node.BillingAmount || rows[0].ConfigVersion != 8 {
+		t.Fatalf("无效输入改写了服务器或配置版本 %v", err)
+	}
+}
+
 func TestOfflineNodeWriteAtomic(t *testing.T) {
 	st, send := offlineNodeRouter(t, "nodes")
 	db := st.DB()

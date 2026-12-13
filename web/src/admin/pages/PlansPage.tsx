@@ -19,8 +19,8 @@ import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, SubTemplateModel, ToastFn } from '../types'
 import { changedFields, planCount, PlanInputError, planCountFields, planLimitDraft, planLimitFields, type PlanCountDraft } from './planLimits'
 import { forwardInputs, forwardSelection, planExtraFields, readForwardQuota, readPlanExtras, throttleInputs, type PlanExtras } from './planExtras'
-import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, setNodeMultiplier, validPlanCatalog } from './planNodes'
-import type { CatalogNodeItem, NodeOverrideItem, PlanCatalog } from './planNodes'
+import { NodeInputError, nodeNumberFields, nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, validPlanCatalog } from './planNodes'
+import type { CatalogNodeItem, NodeOverrideDraft, PlanCatalog } from './planNodes'
 
 type SectionID = 'basic' | 'template' | 'cycle' | 'limits' | 'forward' | 'nodes'
 
@@ -374,7 +374,7 @@ interface PlanDraft extends PlanCountDraft, PlanExtras {
   usePlanNodeNames: boolean
   explicitNodeSelection: boolean
   selectedKeys: string[]
-  nodeItems: Record<string, NodeOverrideItem>
+  nodeItems: Record<string, NodeOverrideDraft>
   repairing: boolean
 }
 
@@ -568,7 +568,7 @@ const PlanEditorModal: React.FC<{
     const q = nodeSearch.trim().toLowerCase()
     return orderedCatalog.filter((n) => {
       if (nodeGroupFilter !== 'ALL' && (n.group || '默认') !== nodeGroupFilter) return false
-      if (q && !n.name.toLowerCase().includes(q) && !n.protocol.toLowerCase().includes(q) && !n.server_name.toLowerCase().includes(q)) {
+      if (q && n.key.toLowerCase() !== q && !n.name.toLowerCase().includes(q) && !n.protocol.toLowerCase().includes(q) && !n.server_name.toLowerCase().includes(q)) {
         return false
       }
       return true
@@ -597,7 +597,7 @@ const PlanEditorModal: React.FC<{
     patch({ explicitNodeSelection: true, selectedKeys: next })
   }
 
-  const updateNodeItem = (key: string, partial: Partial<NodeOverrideItem>) => {
+  const updateNodeItem = (key: string, partial: NodeOverrideDraft) => {
     patch({
       nodeItems: {
         ...draft.nodeItems,
@@ -674,6 +674,10 @@ const PlanEditorModal: React.FC<{
       onSaved()
     } catch (err: any) {
       if (err instanceof PlanInputError) setSection(err.section)
+      if (err instanceof NodeInputError) {
+        setNodeGroupFilter('ALL')
+        setNodeSearch(err.key)
+      }
       notify(err.message, 'err')
     } finally {
       writing.current = false
@@ -1369,10 +1373,9 @@ const PlanEditorModal: React.FC<{
                         <th className="py-2 px-3 font-medium">
                           {draft.usePlanNodeNames ? '套餐内节点名称 (留空用原名)' : '原节点名称'}
                         </th>
-                        <th className="py-2 px-2 font-medium w-24">倍率</th>
-                        <th className="py-2 px-2 font-medium w-24">限速 Mbps</th>
-                        <th className="py-2 px-2 font-medium w-20">连接数</th>
-                        <th className="py-2 px-2 font-medium w-28">节点流量 (GB)</th>
+                        {nodeNumberFields.map(([field, label]) => (
+                          <th key={field} className="py-2 px-2 font-medium w-24">{label}</th>
+                        ))}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--m-border)]">
@@ -1449,61 +1452,21 @@ const PlanEditorModal: React.FC<{
                                   </div>
                                 </div>
                               </td>
-                              <td className="py-2 px-2">
-                                <div className="flex items-center gap-1">
-                                  <input
-                                    type="number"
-                                    step="any"
-                                    min="0"
-                                    className="m-input w-16 py-1 px-2 text-center font-mono text-[11px]"
-                                    value={ov.multiplier ?? ''}
-                                    placeholder={String(item.multiplier)}
-                                    aria-label={`${item.name} 倍率，默认 ${item.multiplier}`}
-                                    onChange={(e) => {
-                                      const { value, validity } = e.currentTarget
-                                      if (validity.badInput) return
-                                      patch({ nodeItems: setNodeMultiplier(draft.nodeItems, item.key, value) })
-                                    }}
-                                  />
-                                  <span className="m-muted font-mono">×</span>
-                                </div>
-                              </td>
-                              <td className="py-2 px-2">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  className="m-input w-20 py-1 px-2 text-center font-mono text-[11px]"
-                                  value={ov.speed_mbps || ''}
-                                  placeholder="∞"
-                                  onChange={(e) =>
-                                    updateNodeItem(item.key, { speed_mbps: Math.max(0, Number(e.target.value) || 0) })
-                                  }
-                                />
-                              </td>
-                              <td className="py-2 px-2">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  className="m-input w-16 py-1 px-2 text-center font-mono text-[11px]"
-                                  value={ov.max_conns || ''}
-                                  placeholder="∞"
-                                  onChange={(e) =>
-                                    updateNodeItem(item.key, { max_conns: Math.max(0, Number(e.target.value) || 0) })
-                                  }
-                                />
-                              </td>
-                              <td className="py-2 px-2">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  className="m-input w-24 py-1 px-2 text-center font-mono text-[11px]"
-                                  value={ov.quota_gb || ''}
-                                  placeholder="∞"
-                                  onChange={(e) =>
-                                    updateNodeItem(item.key, { quota_gb: Math.max(0, Number(e.target.value) || 0) })
-                                  }
-                                />
-                              </td>
+                              {nodeNumberFields.map(([field, label]) => (
+                                <td key={field} className="py-2 px-2">
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      inputMode={field === 'max_conns' ? 'numeric' : 'decimal'}
+                                      className="m-input w-full min-w-0 py-1 px-2 text-center font-mono text-[11px]"
+                                      value={ov[field] ?? ''}
+                                      placeholder={field === 'multiplier' ? String(item.multiplier) : '∞'}
+                                      aria-label={`${item.name} ${label}${field === 'multiplier' ? `，默认 ${item.multiplier}` : ''}`}
+                                      onChange={(e) => updateNodeItem(item.key, { [field]: e.currentTarget.value })}
+                                    />
+                                    {field === 'multiplier' && <span className="m-muted font-mono">×</span>}
+                                  </div>
+                                </td>
+                              ))}
                             </tr>
                           )
                         })

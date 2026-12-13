@@ -18,7 +18,7 @@ export function planCount(text: string) {
 
 /** 让编辑器在校验失败时跳转到对应设置页。 */
 export class PlanInputError extends Error {
-  readonly section: 'cycle' | 'limits' | 'forward'
+  readonly section: 'cycle' | 'limits' | 'forward' | 'nodes'
 
   constructor(section: PlanInputError['section'], message: string) {
     super(message)

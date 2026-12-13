@@ -92,13 +92,26 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 		(slices.Contains(fields, "NodeTagsJSON") && p.NodeTagsJSON == "") {
 		return p, nil, errors.New("套餐节点权限不能为空字符串")
 	}
-	policy, err := p.NodePolicy()
-	if err != nil {
+	if _, err := p.NodePolicy(); err != nil {
 		return p, nil, err
 	}
-	for _, item := range policy.Items {
-		if item.Multiplier != nil && *item.Multiplier < 0 {
-			return p, nil, errors.New("节点倍率不能为负数")
+	// --- 沿用套餐授权校验，额外从原文检查新提交的数字，保留未识别字段 ---
+	if p.NodeOverridesJSON != "" {
+		var overrides struct {
+			Items map[string]struct {
+				Multiplier *nodeBillingNumber `json:"multiplier"`
+				SpeedMbps  *nodeBillingNumber `json:"speed_mbps"`
+				MaxConns   int64              `json:"max_conns"`
+				QuotaGB    *nodeBillingNumber `json:"quota_gb"`
+			} `json:"items"`
+		}
+		if json.Unmarshal([]byte(p.NodeOverridesJSON), &overrides) != nil {
+			return p, nil, errors.New("节点倍率、限速和额度请填写 0 或可表示的正数")
+		}
+		for _, item := range overrides.Items {
+			if item.MaxConns < 0 || item.MaxConns >= 1<<53 {
+				return p, nil, errors.New("节点连接数请填写有效的非负整数")
+			}
 		}
 	}
 	if _, err := store.ExpiryAfterDays(time.Now(), p.DefaultExpireDays); err != nil {

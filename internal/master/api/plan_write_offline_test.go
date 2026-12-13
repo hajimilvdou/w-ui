@@ -4,9 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
 )
 
 // --- 两套字段名共用校验，按字节保存整数，部分更新保留未提交的限制 ---
@@ -101,6 +106,93 @@ func TestOfflinePlanWriteRejectInvalid(t *testing.T) {
 	var got []store.Plan
 	if err := st.DB().Find(&got).Error; err != nil || len(got) != 1 || got[0].Name != p.Name || got[0].SpeedLimitKbps != 256 {
 		t.Fatalf("invalid edit persisted: %v", err)
+	}
+}
+
+func TestOfflinePlanNodeBillingNumbers(t *testing.T) {
+	st, send := offlinePlanRouter(t)
+	body := func(fields string) string {
+		doc := `{"items":{"inb:1":{` + fields + `}}}`
+		return fmt.Sprintf(`{"Name":"example","NodeOverridesJSON":%q}`, doc)
+	}
+	original := `"multiplier":2.9e-1,"max_conns":1,"alias":"one"`
+	send(http.MethodPost, "plans", body(original), http.StatusCreated)
+	var plan store.Plan
+	if err := st.DB().First(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("plans/%d", plan.ID)
+	for _, field := range []string{
+		`"multiplier":1e-400`, `"multiplier":-1E-400`, `"multiplier":-1`, `"multiplier":1e400`,
+		`"max_conns":-1`, `"max_conns":0.1`, `"max_conns":9007199254740992`, `"quota_gb":-1`, `"speed_mbps":1e-400`,
+	} {
+		send(http.MethodPut, path, body(field), http.StatusBadRequest)
+		send(http.MethodPost, "plans", body(field), http.StatusBadRequest)
+	}
+	var rows []store.Plan
+	if err := st.DB().Find(&rows).Error; err != nil || len(rows) != 1 || rows[0].NodeOverridesJSON != plan.NodeOverridesJSON {
+		t.Fatalf("无效输入改写了套餐 %v", err)
+	}
+	for _, field := range []string{`"multiplier":0`, `"multiplier":0.00E-400`, `"multiplier":null`, `"alias":"one"`} {
+		send(http.MethodPut, path, body(field), http.StatusOK)
+	}
+}
+
+// --- 从管理端保存到订阅展示、节点配置和账本，全部使用内存数据 ---
+func TestOfflinePlanNodeBillingFlow(t *testing.T) {
+	f := newSubscriptionFixture(t)
+	nodeID, inboundID := f.inbound.NodeID, f.inbound.ID
+	update := offlineNodeEditor(t, f.st, nodeID)
+	base := 1.0
+	var used int64
+	for i, tc := range []struct {
+		base      float64
+		fields    string
+		effective float64
+		charge    int64
+	}{
+		{2, `"multiplier":0`, 0, 0},
+		{2, `"alias":"entry"`, 2, 100},
+		{0, `"multiplier":0.29`, 0.29, 15},
+	} {
+		if tc.base != base {
+			update(map[string]any{"traffic_multiplier": tc.base}, nodeID)
+			base = tc.base
+		}
+		doc := fmt.Sprintf(`{"items":{"inb:%d":{%s}}}`, inboundID, tc.fields)
+		body := fmt.Sprintf(`{"NodeOverridesJSON":%q}`, doc)
+		patch, fields, err := readPlanFields(httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sync, err := savePlanEdit(f.st.DB(), f.plan.ID, &patch, fields, ""); err != nil || !sync {
+			t.Fatalf("未触发套餐同步 %v", err)
+		}
+		if err := f.st.DB().First(&f.user.Plan, f.plan.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		nodes, err := buildUserNodesIR(f.st.ReadDB(), &f.user)
+		if err != nil || len(nodes) != 1 || nodes[0].Multiplier != tc.effective {
+			t.Fatalf("订阅倍率应为 %v，错误 %v", tc.effective, err)
+		}
+		cfg, err := hub.BuildNodeConfig(t.Context(), f.st, nodeID)
+		if err != nil || len(cfg.Users) != 1 || cfg.Users[0].QuotaRule == nil {
+			t.Fatalf("节点计费配置缺失 %v", err)
+		}
+		rule := cfg.Users[0].QuotaRule
+		rate, overridden := rule.Inbounds[inboundID]
+		if rule.Multiplier != tc.base || overridden != (tc.base != tc.effective) || (overridden && rate != tc.effective) {
+			t.Fatalf("节点倍率应为 %v，基础倍率 %v", tc.effective, tc.base)
+		}
+		report := protocol.TrafficReportPayload{
+			NodeID: nodeID, XrayBootID: t.Name(), Seq: int64(i + 1), BatchID: fmt.Sprint(i + 1),
+			UserDeltas: []protocol.UserTrafficDelta{{UserID: f.user.ID, InboundID: inboundID, DownBytes: 50}},
+		}
+		ack, err := f.st.IngestTrafficReport(t.Context(), report, time.Now())
+		used += tc.charge
+		if err != nil || ack.Duplicate || ack.QuotaBilled[f.user.ID] != f.plan.TrafficLimitBytes-used {
+			t.Fatalf("倍率 %v 下应累计扣除 %d 字节，错误 %v", tc.effective, used, err)
+		}
 	}
 }
 

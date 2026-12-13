@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,29 @@ import (
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
 )
+
+var errNodeBillingNumber = errors.New("节点计费数值无效，请填写 0 或可表示的正数")
+
+// --- 仅在写入时检查原始数字，历史配置仍按原有规则读取 ---
+type nodeBillingNumber float64
+
+func (n *nodeBillingNumber) UnmarshalJSON(raw []byte) error {
+	var value float64
+	if json.Unmarshal(raw, &value) != nil || value < 0 || string(raw) == "null" {
+		return errNodeBillingNumber
+	}
+	// float64 下溢会静默变成 0。只检查尾数，避免把 0e10 误判为非零。
+	if value == 0 {
+		if i := bytes.IndexAny(raw, "eE"); i >= 0 {
+			raw = raw[:i]
+		}
+		if bytes.ContainsAny(raw, "123456789") {
+			return errNodeBillingNumber
+		}
+	}
+	*n = nodeBillingNumber(value)
+	return nil
+}
 
 // --- 创建和编辑接受相同的日期格式，空日期清除到期时间 ---
 func parseNodeExpiry(raw string) (*time.Time, error) {
@@ -85,11 +109,11 @@ func parseNodePatch(fields map[string]json.RawMessage) (map[string]any, error) {
 			}
 			patch[field] = v
 		case "traffic_multiplier", "billing_amount":
-			var v float64
-			if json.Unmarshal(raw, &v) != nil || v < 0 {
+			var v nodeBillingNumber
+			if json.Unmarshal(raw, &v) != nil {
 				return nil, invalid
 			}
-			patch[field] = v
+			patch[field] = float64(v)
 		case "has_ipv4", "has_ipv6", "billing_auto_renew", "monitor_only", "public_visible":
 			var v bool
 			if json.Unmarshal(raw, &v) != nil {

@@ -162,40 +162,43 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Post("/api/nodes", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Name              string   `json:"name"`
-			GroupName         string   `json:"group_name"`
-			RegionCode        string   `json:"region_code"`
-			SortOrder         int      `json:"sort_order"`
-			PublicHost        string   `json:"public_host"`
-			PublicIPv4        string   `json:"public_ipv4"`
-			PublicIPv6        string   `json:"public_ipv6"`
-			NICInterface      string   `json:"nic_interface"`
-			TrafficMultiplier *float64 `json:"traffic_multiplier"`
-			MonthlyQuotaBytes int64    `json:"monthly_quota_bytes"`
-			TrafficCalcMode   string   `json:"traffic_calc_mode"`
-			TrafficOffsetRx   int64    `json:"traffic_offset_rx"`
-			TrafficOffsetTx   int64    `json:"traffic_offset_tx"`
-			QuotaResetDay     int      `json:"quota_reset_day"`
-			BillingCurrency   string   `json:"billing_currency"`
-			BillingAmount     float64  `json:"billing_amount"`
-			BillingCycle      string   `json:"billing_cycle"`
-			BillingExpireAt   string   `json:"billing_expire_at"`
-			BillingAutoRenew  bool     `json:"billing_auto_renew"`
-			TagsJSON          string   `json:"tags_json"`
-			Remark            string   `json:"remark"`
-			MonitorOnly       bool     `json:"monitor_only"`
-			TelemetrySec      int      `json:"telemetry_sec"`
-			ReportSec         int      `json:"report_sec"`
-			PingMode          string   `json:"ping_mode"`
-			CustomTargetsJSON string   `json:"custom_targets_json"`
-			PublicVisible     *bool    `json:"public_visible"`
+			Name              string             `json:"name"`
+			GroupName         string             `json:"group_name"`
+			RegionCode        string             `json:"region_code"`
+			SortOrder         int                `json:"sort_order"`
+			PublicHost        string             `json:"public_host"`
+			PublicIPv4        string             `json:"public_ipv4"`
+			PublicIPv6        string             `json:"public_ipv6"`
+			NICInterface      string             `json:"nic_interface"`
+			TrafficMultiplier *nodeBillingNumber `json:"traffic_multiplier"`
+			MonthlyQuotaBytes int64              `json:"monthly_quota_bytes"`
+			TrafficCalcMode   string             `json:"traffic_calc_mode"`
+			TrafficOffsetRx   int64              `json:"traffic_offset_rx"`
+			TrafficOffsetTx   int64              `json:"traffic_offset_tx"`
+			QuotaResetDay     int                `json:"quota_reset_day"`
+			BillingCurrency   string             `json:"billing_currency"`
+			BillingAmount     nodeBillingNumber  `json:"billing_amount"`
+			BillingCycle      string             `json:"billing_cycle"`
+			BillingExpireAt   string             `json:"billing_expire_at"`
+			BillingAutoRenew  bool               `json:"billing_auto_renew"`
+			TagsJSON          string             `json:"tags_json"`
+			Remark            string             `json:"remark"`
+			MonitorOnly       bool               `json:"monitor_only"`
+			TelemetrySec      int                `json:"telemetry_sec"`
+			ReportSec         int                `json:"report_sec"`
+			PingMode          string             `json:"ping_mode"`
+			CustomTargetsJSON string             `json:"custom_targets_json"`
+			PublicVisible     *bool              `json:"public_visible"`
 		}
-		if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Name) == "" {
+		if err := readJSON(r, &req); errors.Is(err, errNodeBillingNumber) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		} else if err != nil || strings.TrimSpace(req.Name) == "" {
 			writeErr(w, http.StatusBadRequest, "节点名称不能为空")
 			return
 		}
-		if req.MonthlyQuotaBytes < 0 || req.BillingAmount < 0 {
-			writeErr(w, http.StatusBadRequest, "月流量额度和价格不能为负数")
+		if req.MonthlyQuotaBytes < 0 {
+			writeErr(w, http.StatusBadRequest, "月流量额度不能为负数")
 			return
 		}
 		billingExpireAt, err := parseNodeExpiry(req.BillingExpireAt)
@@ -212,11 +215,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		trafficMult := 1.0
 		if req.TrafficMultiplier != nil {
-			if *req.TrafficMultiplier < 0 {
-				writeErr(w, http.StatusBadRequest, "流量倍率不能为负数")
-				return
-			}
-			trafficMult = *req.TrafficMultiplier
+			trafficMult = float64(*req.TrafficMultiplier)
 		}
 		if req.TrafficCalcMode == "" {
 			req.TrafficCalcMode = "both"
@@ -269,7 +268,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			TrafficOffsetTx:    req.TrafficOffsetTx,
 			QuotaResetDay:      req.QuotaResetDay,
 			BillingCurrency:    req.BillingCurrency,
-			BillingAmount:      req.BillingAmount,
+			BillingAmount:      float64(req.BillingAmount),
 			BillingCycle:       req.BillingCycle,
 			BillingExpireAt:    billingExpireAt,
 			BillingAutoRenew:   req.BillingAutoRenew,
