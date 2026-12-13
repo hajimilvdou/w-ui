@@ -605,117 +605,6 @@ func (r *Runner) invalidateProxyConfigHash() {
 	r.mu.Unlock()
 }
 
-func applyUserDeltaToConfig(snap *protocol.ConfigSyncPayload, delta protocol.UserDeltaPayload) {
-	u := delta.User
-	switch delta.Action {
-	case protocol.UserDeltaUpsert:
-		upsertSnapshotUser(snap, u)
-		// Update BlockedUsers slice
-		filtered := snap.BlockedUsers[:0]
-		for _, bu := range snap.BlockedUsers {
-			if bu != u.UUID {
-				filtered = append(filtered, bu)
-			}
-		}
-		if !u.Enabled && u.UUID != "" {
-			filtered = append(filtered, u.UUID)
-		}
-		snap.BlockedUsers = filtered
-		// Update per-inbound UserIDs ACL
-		tagSet := make(map[string]struct{}, len(delta.InboundTags))
-		for _, t := range delta.InboundTags {
-			tagSet[t] = struct{}{}
-		}
-		for i := range snap.Inbounds {
-			inb := &snap.Inbounds[i]
-			if inb.UserIDs == nil {
-				continue
-			}
-			_, want := tagSet[inb.Tag]
-			if len(tagSet) == 0 {
-				want = true
-			}
-			want = want && u.Enabled
-			has := false
-			nextIDs := make([]uint, 0, len(inb.UserIDs)+1)
-			for _, id := range inb.UserIDs {
-				if id == u.UserID {
-					has = true
-					if !want {
-						continue
-					}
-				}
-				nextIDs = append(nextIDs, id)
-			}
-			if want && !has {
-				nextIDs = append(nextIDs, u.UserID)
-			}
-			inb.UserIDs = nextIDs
-		}
-
-	case protocol.UserDeltaRemove, protocol.UserDeltaBlock:
-		if delta.Action == protocol.UserDeltaRemove {
-			if len(delta.InboundTags) == 0 {
-				nextUsers := snap.Users[:0]
-				for _, existing := range snap.Users {
-					if existing.UserID != u.UserID {
-						nextUsers = append(nextUsers, existing)
-					}
-				}
-				snap.Users = nextUsers
-			}
-		} else {
-			for i := range snap.Users {
-				if snap.Users[i].UserID == u.UserID {
-					if delta.QuotaOnly {
-						snap.Users[i].QuotaRemainingBytes = -1
-						snap.Users[i].QuotaBilledBytes = 0
-					} else {
-						snap.Users[i].Enabled = false
-					}
-				}
-			}
-			if u.UUID != "" {
-				already := false
-				for _, bu := range snap.BlockedUsers {
-					if bu == u.UUID {
-						already = true
-						break
-					}
-				}
-				if !already {
-					snap.BlockedUsers = append(snap.BlockedUsers, u.UUID)
-				}
-			}
-			if delta.QuotaOnly {
-				return
-			}
-		}
-		tagSet := make(map[string]struct{}, len(delta.InboundTags))
-		for _, t := range delta.InboundTags {
-			tagSet[t] = struct{}{}
-		}
-		for i := range snap.Inbounds {
-			inb := &snap.Inbounds[i]
-			if inb.UserIDs == nil {
-				continue
-			}
-			if len(tagSet) > 0 {
-				if _, match := tagSet[inb.Tag]; !match {
-					continue
-				}
-			}
-			nextIDs := make([]uint, 0, len(inb.UserIDs))
-			for _, id := range inb.UserIDs {
-				if id != u.UserID {
-					nextIDs = append(nextIDs, id)
-				}
-			}
-			inb.UserIDs = nextIDs
-		}
-	}
-}
-
 // saveAppliedSnapshot 把已应用的配置写入离线快照，并记录是否需要重试。
 func (r *Runner) saveAppliedSnapshot(cfg *protocol.ConfigSyncPayload) error {
 	err := r.snapStore.saveRuntimeConfig(cfg, r.brutalMgr.ActiveCustomPorts)
@@ -730,13 +619,7 @@ func (r *Runner) applyUserDelta(delta protocol.UserDeltaPayload) error {
 	snap, err := r.engine.ApplyUserDeltaWithSnapshot(delta, func(next *protocol.ConfigSyncPayload) {
 		applyUserDeltaToConfig(next, delta)
 	})
-	if err != nil {
-		return err
-	}
-	if err := r.saveAppliedSnapshot(snap); err != nil {
-		return fmt.Errorf("保存用户授权快照: %w", err)
-	}
-	return nil
+	return commitDeltaSnapshot(snap, err, r.saveAppliedSnapshot)
 }
 
 func (r *Runner) applyEgress(ctx context.Context, hasIPv4, hasIPv6 bool) error {

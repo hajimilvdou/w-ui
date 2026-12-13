@@ -147,6 +147,45 @@ func TestOfflineConfigSwitchRoutes(t *testing.T) {
 	}
 }
 
+func TestOfflineConfigSwitchPartialRevocation(t *testing.T) {
+	u := protocol.UserPolicy{UserID: 1, UUID: "member", Enabled: true}
+	spec := protocol.InboundRuntimeSpec{Tag: "a", InboundID: 1, Protocol: "vless", UserIDs: []uint{1}}
+	cfg := &protocol.ConfigSyncPayload{Users: []protocol.UserPolicy{u}, Inbounds: []protocol.InboundRuntimeSpec{spec}}
+	e := offlineQuotaEngine(cfg)
+	e.inbMeta[spec.Tag] = spec
+	e.appliedInboundUsers[spec.Tag] = map[string]struct{}{u.UUID: {}}
+	e.enforcer.ApplyInboundConfig(cfg)()
+	handle, err := e.enforcer.AcquireSession(u.UUID, spec.InboundID, "", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Release()
+	// --- 空实例没有入站管理器，模拟会话已撤权但入站账号删除失败 ---
+	delta := protocol.UserDeltaPayload{Action: protocol.UserDeltaRemove, InboundTags: []string{spec.Tag}, User: u}
+	snap, err := e.ApplyUserDeltaWithSnapshot(delta, func(next *protocol.ConfigSyncPayload) {
+		next.Inbounds[0].UserIDs = []uint{}
+	})
+	if err == nil || !e.aclNeedsReload || handle.Err() == nil {
+		t.Fatal("撤权应立即断开会话，并通知主控重试入站同步")
+	}
+	assertRevoked := func(cfg *protocol.ConfigSyncPayload) {
+		t.Helper()
+		if cfg == nil || cfg.Inbounds[0].UserIDs == nil || len(cfg.Inbounds[0].UserIDs) != 0 {
+			t.Fatal("部分失败后仍可从快照恢复已撤销的入站权限")
+		}
+	}
+	assertRevoked(snap)
+	assertRevoked(e.lastCfg)
+	// --- 补发前的授权失败不能写入快照，额度回执也不能带回旧名单 ---
+	delta.Action = protocol.UserDeltaUpsert
+	if retry, err := e.ApplyUserDeltaWithSnapshot(delta, func(*protocol.ConfigSyncPayload) {
+		t.Error("未生效的授权不应写入回滚配置")
+	}); err == nil || retry != nil {
+		t.Fatal("入站待重载时意外授权")
+	}
+	assertRevoked(e.ApplyQuotaAck(&protocol.TrafficAckPayload{OK: true}, true))
+}
+
 func TestOfflineConfigSwitchAtomicDelta(t *testing.T) {
 	u := protocol.UserPolicy{UserID: 1, UUID: "member", Enabled: true, QuotaRemainingBytes: 100}
 	spec := protocol.InboundRuntimeSpec{Tag: "a", InboundID: 1, Protocol: "http", UserIDs: []uint{1}}

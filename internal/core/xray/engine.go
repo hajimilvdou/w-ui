@@ -291,7 +291,7 @@ func (e *Engine) ApplyUserDelta(delta protocol.UserDeltaPayload) error {
 }
 
 // ApplyUserDeltaWithSnapshot 在同一临界区提交授权及回滚配置，防止出口切换读到旧权限。
-// update 只修改传入的配置副本，磁盘写入留到返回后执行。
+// update 只修改传入的副本。撤权生效后即使入站清理报错，调用方也要保存返回的非空快照。
 func (e *Engine) ApplyUserDeltaWithSnapshot(delta protocol.UserDeltaPayload, update func(*protocol.ConfigSyncPayload)) (*protocol.ConfigSyncPayload, error) {
 	var changes policyChanges
 	e.mu.Lock()
@@ -299,36 +299,48 @@ func (e *Engine) ApplyUserDeltaWithSnapshot(delta protocol.UserDeltaPayload, upd
 	if update != nil && (e.instance == nil || e.lastCfg == nil) {
 		return nil, errors.New("代理运行配置尚未初始化")
 	}
-	if err := e.applyUserDeltaLocked(delta, &changes); err != nil || update == nil {
+	applied, err := e.applyUserDeltaLocked(delta, &changes)
+	if !applied || update == nil {
 		return nil, err
 	}
-	return e.updateRollbackUsersLocked(update), nil
+	return e.updateRollbackUsersLocked(update), err
 }
 
-func (e *Engine) applyUserDeltaLocked(delta protocol.UserDeltaPayload, changes *policyChanges) error {
+// --- 返回策略是否生效。入站清理失败仍需完整重载，不能据此恢复旧权限 ---
+func (e *Engine) applyUserDeltaLocked(delta protocol.UserDeltaPayload, changes *policyChanges) (bool, error) {
 	u := delta.User
 	// --- 按 ID 移除的旧接口可以省略 UUID，其余操作必须指向同一用户 ---
 	if u.UserID == 0 || (u.UUID == "" && delta.Action != protocol.UserDeltaRemove) {
-		return errors.New("增量缺少用户标识")
+		return false, errors.New("增量缺少用户标识")
 	}
 	if u.UUID != "" {
 		if err := e.enforcer.CheckUserIdentity(u.UserID, u.UUID); err != nil {
-			return err
+			return false, err
 		}
 	}
 	switch delta.Action {
 	case protocol.UserDeltaUpsert:
-		return e.addUserLocked(delta.InboundTags, u, changes)
+		// --- 开通先确认入站就绪，停用则先撤销会话权限 ---
+		if u.Enabled {
+			if err := e.updateMembershipLocked(delta.InboundTags, u); err != nil {
+				return false, err
+			}
+		}
+		changes.add(e.enforcer.ApplyInboundUser(u, e.inboundIDsLocked(delta.InboundTags)))
+		if !u.Enabled {
+			return true, e.updateMembershipLocked(delta.InboundTags, u)
+		}
+		return true, nil
 	case protocol.UserDeltaBlock:
 		if delta.QuotaOnly {
 			changes.add(e.enforcer.ApplyQuotaBlock(u.UUID))
-			return nil
+			return true, nil
 		}
 		fallthrough
 	case protocol.UserDeltaRemove:
-		return e.removeUserLocked(delta.InboundTags, u.UserID, u.UUID, changes)
+		return true, e.removeUserLocked(delta.InboundTags, u.UserID, u.UUID, changes)
 	default:
-		return errors.New("不支持的用户增量操作")
+		return false, errors.New("不支持的用户增量操作")
 	}
 }
 
@@ -343,20 +355,6 @@ func (e *Engine) inboundIDsLocked(tags []string) map[uint]struct{} {
 		}
 	}
 	return ids
-}
-
-func (e *Engine) addUserLocked(inboundTags []string, u protocol.UserPolicy, changes *policyChanges) error {
-	// --- 禁用立即生效，启用则等所有入站处理成功 ---
-	if u.Enabled {
-		if err := e.updateMembershipLocked(inboundTags, u); err != nil {
-			return err
-		}
-	}
-	changes.add(e.enforcer.ApplyInboundUser(u, e.inboundIDsLocked(inboundTags)))
-	if !u.Enabled {
-		return e.updateMembershipLocked(inboundTags, u)
-	}
-	return nil
 }
 
 // userManagersLocked 先确认主入站和附属入站都可更新，再执行变更。

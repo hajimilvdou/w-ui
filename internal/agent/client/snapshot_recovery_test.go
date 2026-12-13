@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -64,6 +65,55 @@ func TestOfflineSnapshotRevocationFailure(t *testing.T) {
 	fresh, err := openOfflineStore(t, dir).loadOfflineConfig()
 	if err != nil || fresh.Version != 2 || len(fresh.Inbounds) != 1 || fresh.Inbounds[0].UserIDs == nil || len(fresh.Inbounds[0].UserIDs) != 0 {
 		t.Fatalf("重试后未保留明确的空授权列表: %v", err)
+	}
+}
+
+func TestOfflineSnapshotPartialRevocation(t *testing.T) {
+	dir := queueTestDir(t)
+	store := openOfflineStore(t, dir)
+	u := protocol.UserPolicy{UserID: 1, UUID: "member", Enabled: true}
+	cfg := &protocol.ConfigSyncPayload{NodeID: 3, Users: []protocol.UserPolicy{u}, Inbounds: []protocol.InboundRuntimeSpec{
+		{Tag: "a", InboundID: 1, UserIDs: []uint{1}},
+		{Tag: "b", InboundID: 2, UserIDs: []uint{1}},
+	}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("入站清理失败")
+	if err := commitDeltaSnapshot(nil, failure, func(*protocol.ConfigSyncPayload) error {
+		t.Fatal("未生效的增量不应写盘")
+		return nil
+	}); !errors.Is(err, failure) {
+		t.Fatal("遗漏增量错误")
+	}
+	check := func(delta protocol.UserDeltaPayload, applyErr error, enabled, a, b bool) {
+		t.Helper()
+		applyUserDeltaToConfig(cfg, delta)
+		if err := commitDeltaSnapshot(cfg, applyErr, store.SaveConfig); err != applyErr {
+			t.Fatalf("写盘后增量结果错误 %v", err)
+		}
+		got, err := openOfflineStore(t, dir).loadOfflineConfig()
+		blocked := !enabled || delta.QuotaOnly
+		if err != nil || len(got.Users) != 1 || got.Users[0].Enabled != enabled || len(got.Inbounds) != 2 ||
+			slices.Contains(got.BlockedUsers, u.UUID) != blocked || (got.Users[0].QuotaRemainingBytes < 0) != delta.QuotaOnly {
+			t.Fatalf("重启后用户状态错误 %v", err)
+		}
+		for i, allow := range []bool{a, b} {
+			if ids := got.Inbounds[i].UserIDs; ids == nil || slices.Contains(ids, u.UserID) != allow {
+				t.Fatalf("重启后入站 %d 的授权错误 %v", i, ids)
+			}
+		}
+	}
+	check(protocol.UserDeltaPayload{Action: protocol.UserDeltaRemove, User: u, InboundTags: []string{"a"}}, failure, true, false, true)
+	check(protocol.UserDeltaPayload{Action: protocol.UserDeltaUpsert, User: u}, nil, true, true, true)
+	check(protocol.UserDeltaPayload{Action: protocol.UserDeltaBlock, User: u, InboundTags: []string{"b"}}, failure, true, true, false)
+	check(protocol.UserDeltaPayload{Action: protocol.UserDeltaBlock, User: u, QuotaOnly: true}, nil, true, true, false)
+	check(protocol.UserDeltaPayload{Action: protocol.UserDeltaUpsert, User: u, InboundTags: []string{"b"}}, nil, true, false, true)
+	check(protocol.UserDeltaPayload{Action: protocol.UserDeltaBlock, User: u}, failure, false, false, false)
+	diskErr := errors.New("写盘失败")
+	err := commitDeltaSnapshot(cfg, failure, func(*protocol.ConfigSyncPayload) error { return diskErr })
+	if !errors.Is(err, failure) || !errors.Is(err, diskErr) {
+		t.Fatal("入站与写盘同时失败时遗漏错误")
 	}
 }
 
