@@ -104,6 +104,63 @@ func ComputeQuotaRemainingBytes(u *User, nodeMult float64, now time.Time) int64 
 	return raw
 }
 
+// NICDirections 保留实测方向，仅将旧版未区分方向的剩余流量均分，奇数字节归发送侧。
+func (d NodeTrafficDaily) NICDirections() (rx, tx int64) {
+	rx, tx = max(0, d.NICRxBytes), max(0, d.NICTxBytes)
+	if d.NICTotalBytes > rx && d.NICTotalBytes-rx > tx {
+		unknown := d.NICTotalBytes - rx - tx
+		rx += unknown / 2
+		tx += unknown - unknown/2
+	}
+	return rx, tx
+}
+
+// --- 网卡、代理和链式日账与用户扣量共用事务，失败时不得推进批次水位 ---
+func writeNodeTraffic(tx *gorm.DB, report *protocol.TrafficReportPayload, date string) error {
+	row := NodeTrafficDaily{
+		NodeID: report.NodeID, StatDate: date,
+		NICTotalBytes:   max(0, report.NICDeltaBytes),
+		NICRxBytes:      max(0, report.NICRxDeltaBytes),
+		NICTxBytes:      max(0, report.NICTxDeltaBytes),
+		ProxyTotalBytes: max(0, report.ProxyBytes),
+		ChainTotalBytes: max(0, report.ChainBytes),
+		PeakSpeedBps:    max(0, report.PeakSpeedBps),
+	}
+	if row.NICRxBytes > math.MaxInt64-row.NICTxBytes {
+		return billing.ErrOverflow
+	}
+	if row.NICTotalBytes == 0 {
+		row.NICTotalBytes = row.NICRxBytes + row.NICTxBytes
+	} else if row.NICRxBytes == 0 && row.NICTxBytes == 0 {
+		row.NICRxBytes, row.NICTxBytes = row.NICDirections()
+	}
+
+	// --- 在同一条 SQL 内先检查剩余空间，防止 SQLite 将溢出的整数转成浮点数 ---
+	written := tx.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "stat_date"}, {Name: "node_id"}},
+		DoUpdates: clause.Assignments(map[string]any{
+			"nic_total_bytes":   gorm.Expr("nic_total_bytes + excluded.nic_total_bytes"),
+			"nic_rx_bytes":      gorm.Expr("nic_rx_bytes + excluded.nic_rx_bytes"),
+			"nic_tx_bytes":      gorm.Expr("nic_tx_bytes + excluded.nic_tx_bytes"),
+			"proxy_total_bytes": gorm.Expr("proxy_total_bytes + excluded.proxy_total_bytes"),
+			"chain_total_bytes": gorm.Expr("chain_total_bytes + excluded.chain_total_bytes"),
+			"peak_speed_bps":    gorm.Expr("MAX(peak_speed_bps, excluded.peak_speed_bps)"),
+		}),
+		Where: clause.Where{Exprs: []clause.Expression{gorm.Expr(
+			"nic_total_bytes <= ? AND nic_rx_bytes <= ? AND nic_tx_bytes <= ? AND proxy_total_bytes <= ? AND chain_total_bytes <= ?",
+			math.MaxInt64-row.NICTotalBytes, math.MaxInt64-row.NICRxBytes, math.MaxInt64-row.NICTxBytes,
+			math.MaxInt64-row.ProxyTotalBytes, math.MaxInt64-row.ChainTotalBytes,
+		)}},
+	}).Create(&row)
+	if written.Error != nil {
+		return fmt.Errorf("写入节点流量日账: %w", written.Error)
+	}
+	if written.RowsAffected != 1 {
+		return fmt.Errorf("节点流量日账累计失败: %w", billing.ErrOverflow)
+	}
+	return nil
+}
+
 // IngestTrafficReport atomically persists a 30s Agent traffic batch with strict replay/restart protection:
 //   - Checks AgentReportState (XrayBootID + Seq + BatchID) inside the transaction so Master restarts
 //     or out-of-order replays NEVER double-count traffic.
@@ -154,44 +211,8 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 		if !result.Duplicate {
 			mult := billing.NodeMultiplier(nodeMult)
 
-			// 2. Upsert NodeTrafficDaily (3-layer server reconciliation: NIC vs Proxy vs Chain).
-			nicDelta := maxInt64(0, report.NICDeltaBytes)
-			nicRx := maxInt64(0, report.NICRxDeltaBytes)
-			nicTx := maxInt64(0, report.NICTxDeltaBytes)
-			if nicRx == 0 && nicTx == 0 && nicDelta > 0 {
-				// Backward compatibility with older agents that only send combined nic_delta_bytes.
-				nicRx = nicDelta / 2
-				nicTx = nicDelta - nicRx
-			}
-			if nicDelta == 0 && (nicRx > 0 || nicTx > 0) {
-				nicDelta = nicRx + nicTx
-			}
-			proxyDelta := maxInt64(0, report.ProxyBytes)
-			chainDelta := maxInt64(0, report.ChainBytes)
-			peakSpeed := maxInt64(0, report.PeakSpeedBps)
-
-			nodeDaily := NodeTrafficDaily{
-				StatDate:        statDate,
-				NodeID:          report.NodeID,
-				NICTotalBytes:   nicDelta,
-				NICRxBytes:      nicRx,
-				NICTxBytes:      nicTx,
-				ProxyTotalBytes: proxyDelta,
-				ChainTotalBytes: chainDelta,
-				PeakSpeedBps:    peakSpeed,
-			}
-			if err := tx.Clauses(clause.OnConflict{
-				Columns: []clause.Column{{Name: "stat_date"}, {Name: "node_id"}},
-				DoUpdates: clause.Assignments(map[string]any{
-					"nic_total_bytes":   gorm.Expr("nic_total_bytes + ?", nicDelta),
-					"nic_rx_bytes":      gorm.Expr("nic_rx_bytes + ?", nicRx),
-					"nic_tx_bytes":      gorm.Expr("nic_tx_bytes + ?", nicTx),
-					"proxy_total_bytes": gorm.Expr("proxy_total_bytes + ?", proxyDelta),
-					"chain_total_bytes": gorm.Expr("chain_total_bytes + ?", chainDelta),
-					"peak_speed_bps":    gorm.Expr("CASE WHEN ? > peak_speed_bps THEN ? ELSE peak_speed_bps END", peakSpeed, peakSpeed),
-				}),
-			}).Create(&nodeDaily).Error; err != nil {
-				return fmt.Errorf("upsert node_traffic_daily: %w", err)
+			if err := writeNodeTraffic(tx, &report, statDate); err != nil {
+				return err
 			}
 
 			// 3. Upsert per-user TrafficDaily and increment User.TrafficUsedBytes honoring Plan calc mode & per-node multiplier override.
@@ -246,8 +267,8 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 			trafficRows := make([]TrafficDaily, 0, len(report.UserDeltas))
 			trafficRowIdx := make(map[trafficDailyKey]int, len(report.UserDeltas))
 			for _, d := range report.UserDeltas {
-				up := maxInt64(0, d.UpBytes)
-				down := maxInt64(0, d.DownBytes)
+				up := max(0, d.UpBytes)
+				down := max(0, d.DownBytes)
 				if d.UserID == 0 || (up == 0 && down == 0) {
 					continue
 				}
@@ -399,11 +420,4 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 		return nil, err
 	}
 	return result, nil
-}
-
-func maxInt64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
 }

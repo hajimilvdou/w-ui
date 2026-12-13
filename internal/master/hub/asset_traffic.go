@@ -95,6 +95,25 @@ func TrafficCycleStartDate(now time.Time, resetDay int) string {
 	return TrafficCycleStart(now, resetDay).Format(time.DateOnly)
 }
 
+// AdjustTrafficBytes 用于只读汇总和手动校准，结果限制在非负整数范围，避免超大用量回绕为零。
+func AdjustTrafficBytes(base, delta int64) int64 {
+	base = max(0, base)
+	if delta > math.MaxInt64-base {
+		return math.MaxInt64
+	}
+	return max(0, base+delta)
+}
+
+type nicTotals struct{ total, rx, tx int64 }
+
+// --- 先补齐当天缺失的方向，再跨天累加，保留每天的奇数字节归属 ---
+func (v *nicTotals) addDay(d store.NodeTrafficDaily) {
+	rx, tx := d.NICDirections()
+	v.total = AdjustTrafficBytes(v.total, max(0, d.NICTotalBytes))
+	v.rx = AdjustTrafficBytes(v.rx, rx)
+	v.tx = AdjustTrafficBytes(v.tx, tx)
+}
+
 // NodeCycleTraffic holds raw and calibrated traffic totals for one node's active billing traffic cycle.
 type NodeCycleTraffic struct {
 	CycleStartDate string
@@ -168,36 +187,25 @@ func ComputeNodesCycleTrafficFromRows(nodes []store.Node, dailyRows []store.Node
 		startByNode[n.ID] = TrafficCycleStartDate(now, n.QuotaResetDay)
 	}
 
-	type rawAcc struct {
-		total, rx, tx int64
-	}
-	accByNode := make(map[uint]*rawAcc, len(nodes))
+	accByNode := make(map[uint]nicTotals, len(nodes))
 	for _, r := range dailyRows {
 		sd, ok := startByNode[r.NodeID]
 		if !ok || r.StatDate < sd || r.StatDate > today {
 			continue
 		}
 		a := accByNode[r.NodeID]
-		if a == nil {
-			a = &rawAcc{}
-			accByNode[r.NodeID] = a
-		}
-		a.total += r.NICTotalBytes
-		a.rx += r.NICRxBytes
-		a.tx += r.NICTxBytes
+		a.addDay(r)
+		accByNode[r.NodeID] = a
 	}
 
 	for _, n := range nodes {
-		var rt, rrx, rtx int64
-		if a := accByNode[n.ID]; a != nil {
-			rt, rrx, rtx = a.total, a.rx, a.tx
-		}
-		used, rx, tx := ComputeMonthlyNodeTraffic(n, rt, rrx, rtx)
+		a := accByNode[n.ID]
+		used, rx, tx := ComputeMonthlyNodeTraffic(n, a.total, a.rx, a.tx)
 		out[n.ID] = NodeCycleTraffic{
 			CycleStartDate: startByNode[n.ID],
-			RawTotal:       rt,
-			RawRx:          rrx,
-			RawTx:          rtx,
+			RawTotal:       a.total,
+			RawRx:          a.rx,
+			RawTx:          a.tx,
 			Used:           used,
 			Rx:             rx,
 			Tx:             tx,

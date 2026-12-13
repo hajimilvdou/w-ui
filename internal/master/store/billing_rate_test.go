@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -114,6 +115,78 @@ func TestBillingRateDailyOverflowReplay(t *testing.T) {
 	var user User
 	if err := db.First(&user, 1).Error; err != nil || user.TrafficUsedBytes != 6 {
 		t.Fatal("重放未按一次完整批次计费")
+	}
+}
+
+func TestBillingNodeDailyOverflowRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		initial NodeTrafficDaily
+		delta   protocol.TrafficReportPayload
+	}{
+		{"收发合计", NodeTrafficDaily{}, protocol.TrafficReportPayload{NICRxDeltaBytes: math.MaxInt64, NICTxDeltaBytes: 1}},
+		{"网卡日累计", NodeTrafficDaily{NICTotalBytes: math.MaxInt64}, protocol.TrafficReportPayload{NICDeltaBytes: 1}},
+		{"接收日累计", NodeTrafficDaily{NICRxBytes: math.MaxInt64}, protocol.TrafficReportPayload{NICRxDeltaBytes: 1}},
+		{"发送日累计", NodeTrafficDaily{NICTxBytes: math.MaxInt64}, protocol.TrafficReportPayload{NICTxDeltaBytes: 1}},
+		{"代理日累计", NodeTrafficDaily{ProxyTotalBytes: math.MaxInt64}, protocol.TrafficReportPayload{ProxyBytes: 1}},
+		{"链式日累计", NodeTrafficDaily{ChainTotalBytes: math.MaxInt64}, protocol.TrafficReportPayload{ChainBytes: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, valid := billingFixtureAt(t, 1, ":memory:")
+			db := st.DB()
+			now := time.Now().UTC()
+			before := tc.initial
+			before.NodeID, before.StatDate = valid.NodeID, now.Format(time.DateOnly)
+			before.PeakSpeedBps = 12
+			if err := db.Create(&before).Error; err != nil {
+				t.Fatal(err)
+			}
+			bad := tc.delta
+			bad.NodeID, bad.XrayBootID, bad.Seq, bad.BatchID = valid.NodeID, valid.XrayBootID, valid.Seq, valid.BatchID
+			bad.UserDeltas, bad.PeakSpeedBps = valid.UserDeltas, 50
+			if res, err := st.IngestTrafficReport(t.Context(), bad, now); !errors.Is(err, billing.ErrOverflow) || res != nil {
+				t.Fatalf("节点计数越界仍返回入账结果或错误类型不符: %v", err)
+			}
+			var after NodeTrafficDaily
+			if err := db.First(&after, before.ID).Error; err != nil || after != before {
+				t.Fatalf("写入失败后节点日账发生变化: %+v, %v", after, err)
+			}
+			// --- 修正同一序号后必须允许重报，随后重复到达不再扣量 ---
+			for _, dup := range []bool{false, true} {
+				res, err := st.IngestTrafficReport(t.Context(), valid, now)
+				if err != nil || res.Duplicate != dup {
+					t.Fatalf("重报水位异常: %v", err)
+				}
+			}
+			var user User
+			if err := db.First(&user, 1).Error; err != nil || user.TrafficUsedBytes != 3 {
+				t.Fatalf("用户应仅扣一次，实扣 %d: %v", user.TrafficUsedBytes, err)
+			}
+		})
+	}
+}
+
+func TestBillingNodeDailyExactLimit(t *testing.T) {
+	st, report := billingFixtureAt(t, 1, ":memory:")
+	now := time.Now().UTC()
+	report.NICDeltaBytes, report.ProxyBytes, report.PeakSpeedBps = math.MaxInt64-2, math.MaxInt64-2, 5
+	if _, err := st.IngestTrafficReport(t.Context(), report, now); err != nil {
+		t.Fatal(err)
+	}
+	report.Seq++
+	report.BatchID = "two"
+	report.NICDeltaBytes, report.NICRxDeltaBytes, report.NICTxDeltaBytes = 0, 1, 1
+	report.ProxyBytes, report.PeakSpeedBps = 2, 8
+	for range 2 {
+		if _, err := st.IngestTrafficReport(t.Context(), report, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got NodeTrafficDaily
+	if err := st.DB().First(&got).Error; err != nil || got.NICTotalBytes != math.MaxInt64 ||
+		got.NICRxBytes != math.MaxInt64/2 || got.NICTxBytes != math.MaxInt64/2+1 ||
+		got.ProxyTotalBytes != math.MaxInt64 || got.PeakSpeedBps != 8 {
+		t.Fatalf("恰好达到上限时应保留精确整数和峰值: %+v, %v", got, err)
 	}
 }
 

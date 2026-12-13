@@ -49,7 +49,7 @@ func dateWindowForRange(rangeName string, now time.Time) (startDate, endDate str
 // ensuring NIC total is never less than the observed proxy + chain traffic on that day.
 func effectiveNICBytes(nd store.NodeTrafficDaily) int64 {
 	nic := nd.NICTotalBytes
-	floor := nd.ProxyTotalBytes + nd.ChainTotalBytes
+	floor := hub.AdjustTrafficBytes(nd.ProxyTotalBytes, nd.ChainTotalBytes)
 	if nic < floor {
 		nic = floor
 	}
@@ -94,29 +94,25 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		peakSpeedBps = max(peakSpeedBps, pt.UpBps+pt.DownBps)
 	}
 
-	dayTotals := make(map[string]int64, 32)
-	dayRx := make(map[string]int64, 32)
-	dayTx := make(map[string]int64, 32)
-	dayProxy := make(map[string]int64, 32)
-	dayChain := make(map[string]int64, 32)
-	dayOther := make(map[string]int64, 32)
-	dayPeak := make(map[string]int64, 32)
+	// --- 按日期合并同一行的流量、方向和峰值，避免反复查找多个映射 ---
+	type dayUsage struct {
+		serverBytes
+		rx, tx, peak int64
+	}
+	days := make(map[string]dayUsage, 32)
 	servers := newServerUsage(nodes)
 	for _, nd := range nodeDaily {
 		if nd.StatDate < d30Start {
 			continue
 		}
 		bytesVal := effectiveNICBytes(nd)
-		otherVal := bytesVal - nd.ProxyTotalBytes - nd.ChainTotalBytes
-		dayTotals[nd.StatDate] += bytesVal
-		dayRx[nd.StatDate] += nd.NICRxBytes
-		dayTx[nd.StatDate] += nd.NICTxBytes
-		dayProxy[nd.StatDate] += nd.ProxyTotalBytes
-		dayChain[nd.StatDate] += nd.ChainTotalBytes
-		dayOther[nd.StatDate] += otherVal
-		if nd.PeakSpeedBps > dayPeak[nd.StatDate] {
-			dayPeak[nd.StatDate] = nd.PeakSpeedBps
-		}
+		day := days[nd.StatDate]
+		day.add(nd, bytesVal)
+		rx, tx := nd.NICDirections()
+		day.rx = hub.AdjustTrafficBytes(day.rx, rx)
+		day.tx = hub.AdjustTrafficBytes(day.tx, tx)
+		day.peak = max(day.peak, nd.PeakSpeedBps)
+		days[nd.StatDate] = day
 		if nd.StatDate >= startDate && nd.StatDate <= endDate {
 			servers.add(nd, bytesVal)
 		}
@@ -136,27 +132,18 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	dailySeries := make([]dailyPoint, 0, 30)
 	for i := 29; i >= 0; i-- {
 		d := now.AddDate(0, 0, -i).Format("2006-01-02")
+		day := days[d]
 		dailySeries = append(dailySeries, dailyPoint{
-			Date:         d,
-			Bytes:        dayTotals[d],
-			RxBytes:      dayRx[d],
-			TxBytes:      dayTx[d],
-			ProxyBytes:   dayProxy[d],
-			ChainBytes:   dayChain[d],
-			OtherBytes:   dayOther[d],
-			PeakSpeedBps: dayPeak[d],
+			Date: d, Bytes: day.nic, RxBytes: day.rx, TxBytes: day.tx,
+			ProxyBytes: day.proxy, ChainBytes: day.chain, OtherBytes: day.other, PeakSpeedBps: day.peak,
 		})
 	}
 	for i := range dailySeries {
-		var sum int64
-		cnt := 0
-		for j := maxInt(0, i-6); j <= i; j++ {
-			sum += dailySeries[j].Bytes
-			cnt++
+		var sum byteSum
+		for j := max(0, i-6); j <= i; j++ {
+			sum.add(dailySeries[j].Bytes)
 		}
-		if cnt > 0 {
-			dailySeries[i].Avg7Bytes = sum / int64(cnt)
-		}
+		dailySeries[i].Avg7Bytes = sum.average(uint64(min(i+1, 7)))
 	}
 
 	usage := summarizeUsage(users, userDaily, startDate)
@@ -271,7 +258,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 
 	// Server status with cycle-elapsed tick & cycle-accurate quota ratio (reuses single nodeDaily query).
 	cycleTraffic := hub.ComputeNodesCycleTrafficFromRows(nodes, nodeDaily, now)
-	var limitedQuotaSum, limitedUsedSum int64
+	var limitedQuotaSum, limitedUsedSum float64
 	serverStatuses := make([]map[string]any, 0, len(nodes))
 	serverDest := servers.rows(nodes, false)
 	for _, n := range nodes {
@@ -280,8 +267,8 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		var quotaPct float64
 		status := "normal"
 		if n.MonthlyQuotaBytes > 0 {
-			limitedQuotaSum += n.MonthlyQuotaBytes
-			limitedUsedSum += cycleUsed
+			limitedQuotaSum += float64(n.MonthlyQuotaBytes)
+			limitedUsedSum += float64(cycleUsed)
 			quotaPct = math.Min(100, float64(cycleUsed)/float64(n.MonthlyQuotaBytes)*100.0)
 			status = quotaPace(quotaPct, elapsedPct, cycleUsed >= n.MonthlyQuotaBytes)
 			if status == "exhaust_early" || status == "exhausted" {
@@ -325,7 +312,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 
 	var limitedQuotaPct float64
 	if limitedQuotaSum > 0 {
-		limitedQuotaPct = math.Round(float64(limitedUsedSum)/float64(limitedQuotaSum)*1000) / 10
+		limitedQuotaPct = math.Round(limitedUsedSum/limitedQuotaSum*1000) / 10
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -333,7 +320,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 			"period_used_bytes":         servers.all.nic,
 			"period_proxy_bytes":        servers.all.proxy,
 			"period_chain_bytes":        servers.all.chain,
-			"period_other_bytes":        servers.all.other(),
+			"period_other_bytes":        servers.all.other,
 			"period_user_bytes":         usage.all.raw(),
 			"period_billed_bytes":       usage.all.billed,
 			"period_node_bytes":         entries.all.raw(),
@@ -648,7 +635,7 @@ func (a *AnalyticsHandler) HandleServersAnalytics(w http.ResponseWriter, r *http
 
 	for _, n := range nodes {
 		used := cycleTraffic[n.ID].Used
-		totalUsed += used
+		totalUsed = hub.AdjustTrafficBytes(totalUsed, used)
 		elapsedPct := computeCycleElapsedPct(now, n.QuotaResetDay)
 		var usedPct float64
 		if n.MonthlyQuotaBytes > 0 {
@@ -782,34 +769,27 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 		ChainBytes int64  `json:"chain_bytes"`
 		OtherBytes int64  `json:"other_bytes"`
 	}
-	dayMap := map[string]*dayAgg{}
+	dayMap := map[string]serverBytes{}
 	node7dSum := make(map[uint]weeklyNIC, len(nodes))
 	for _, nd := range nds {
 		nic := effectiveNICBytes(nd)
 		if _, current := servers.current[nd.NodeID]; current && nd.StatDate >= d7Start && nd.StatDate <= todayStr {
 			v := node7dSum[nd.NodeID]
-			v.total += nd.NICTotalBytes
-			v.rx += nd.NICRxBytes
-			v.tx += nd.NICTxBytes
+			v.addDay(nd)
 			node7dSum[nd.NodeID] = v
 		}
 		if nd.StatDate < from || nd.StatDate > to {
 			continue
 		}
 		servers.add(nd, nic)
-		da, ok := dayMap[nd.StatDate]
-		if !ok {
-			da = &dayAgg{Date: nd.StatDate}
-			dayMap[nd.StatDate] = da
-		}
-		da.ProxyBytes += nd.ProxyTotalBytes
-		da.ChainBytes += nd.ChainTotalBytes
-		da.OtherBytes += nic - nd.ProxyTotalBytes - nd.ChainTotalBytes
+		day := dayMap[nd.StatDate]
+		day.add(nd, nic)
+		dayMap[nd.StatDate] = day
 	}
 
 	dailyStacked := make([]dayAgg, 0, len(dayMap))
-	for _, v := range dayMap {
-		dailyStacked = append(dailyStacked, *v)
+	for date, v := range dayMap {
+		dailyStacked = append(dailyStacked, dayAgg{Date: date, ProxyBytes: v.proxy, ChainBytes: v.chain, OtherBytes: v.other})
 	}
 	sort.Slice(dailyStacked, func(i, j int) bool { return dailyStacked[i].Date < dailyStacked[j].Date })
 
@@ -819,8 +799,8 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 		if n.MonthlyQuotaBytes > 0 {
 			cycle := cycleTraffic[n.ID]
 			rem := max(int64(0), n.MonthlyQuotaBytes-cycle.Used)
-			totalQuotaRemain += rem
-			totalQuotaCap += n.MonthlyQuotaBytes
+			totalQuotaRemain = hub.AdjustTrafficBytes(totalQuotaRemain, rem)
+			totalQuotaCap = hub.AdjustTrafficBytes(totalQuotaCap, n.MonthlyQuotaBytes)
 			daysLeft := daysUntilResetDay(now, n.QuotaResetDay)
 			forecast := forecastQuota(n, cycle, node7dSum[n.ID], daysLeft)
 			forecasts = append(forecasts, map[string]any{
@@ -846,7 +826,7 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 			"nic_total_bytes":      servers.all.nic,
 			"proxy_total_bytes":    servers.all.proxy,
 			"chain_total_bytes":    servers.all.chain,
-			"other_total_bytes":    servers.all.other(),
+			"other_total_bytes":    servers.all.other,
 			"deleted_server_bytes": servers.historical.nic,
 			"quota_remaining":      totalQuotaRemain,
 			"quota_capacity":       totalQuotaCap,

@@ -1562,31 +1562,18 @@ func (h *Hub) IsNodeOnline(nodeID uint) bool {
 // ComputeMonthlyNodeTraffic calculates monthly (used, rx, tx) bytes for a node
 // applying manual calibration offsets and configured TrafficCalcMode (both | up_only | down_only | max).
 func ComputeMonthlyNodeTraffic(node store.Node, rawTotal, rawRx, rawTx int64) (used, rx, tx int64) {
-	if rawRx == 0 && rawTx == 0 && rawTotal > 0 {
-		rawRx = rawTotal / 2
-		rawTx = rawTotal - rawRx
-	}
-	rx = rawRx + node.TrafficOffsetRx
-	tx = rawTx + node.TrafficOffsetTx
-	if rx < 0 {
-		rx = 0
-	}
-	if tx < 0 {
-		tx = 0
-	}
+	rawRx, rawTx = (store.NodeTrafficDaily{NICTotalBytes: rawTotal, NICRxBytes: rawRx, NICTxBytes: rawTx}).NICDirections()
+	rx = AdjustTrafficBytes(rawRx, node.TrafficOffsetRx)
+	tx = AdjustTrafficBytes(rawTx, node.TrafficOffsetTx)
 	switch strings.ToLower(strings.TrimSpace(node.TrafficCalcMode)) {
 	case "up_only":
 		used = tx
 	case "down_only":
 		used = rx
 	case "max":
-		if tx > rx {
-			used = tx
-		} else {
-			used = rx
-		}
+		used = max(rx, tx)
 	default: // both
-		used = rx + tx
+		used = AdjustTrafficBytes(rx, tx)
 	}
 	return used, rx, tx
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"math"
+	"math/bits"
 	"strings"
 	"time"
 
@@ -33,18 +34,62 @@ func quotaPace(usedPct, elapsedPct float64, exhausted bool) string {
 	}
 }
 
-type weeklyNIC struct{ total, rx, tx int64 }
-
 type quotaForecast struct {
 	average                             int64
 	projected, daysToExhaust, earlyDays float64
 }
 
+// --- 七天的总字节数可能超出 int64，先保留进位，求出日均值后再限制显示范围 ---
+type byteSum struct{ hi, lo uint64 }
+
+func (s *byteSum) add(n int64) {
+	lo, carry := bits.Add64(s.lo, uint64(max(0, n)), 0)
+	s.lo, s.hi = lo, s.hi+carry
+}
+
+func (s byteSum) average(days uint64) int64 {
+	if s.hi >= days {
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(s.hi, s.lo, days)
+	return int64(min(q, math.MaxInt64))
+}
+
+func (s byteSum) estimate() float64 {
+	return float64(s.hi)*0x1p64 + float64(s.lo)
+}
+
+type weeklyNIC struct{ rx, tx byteSum }
+
+func (w *weeklyNIC) addDay(day store.NodeTrafficDaily) {
+	rx, tx := day.NICDirections()
+	w.rx.add(rx)
+	w.tx.add(tx)
+}
+
+func (w weeklyNIC) usage(mode string) byteSum {
+	switch mode {
+	case "up_only":
+		return w.tx
+	case "down_only":
+		return w.rx
+	case "max":
+		if w.rx.hi > w.tx.hi || (w.rx.hi == w.tx.hi && w.rx.lo > w.tx.lo) {
+			return w.rx
+		}
+		return w.tx
+	default:
+		lo, carry := bits.Add64(w.rx.lo, w.tx.lo, 0)
+		return byteSum{hi: w.rx.hi + w.tx.hi + carry, lo: lo}
+	}
+}
+
 // --- 七日速率只取实际网卡增量，手动校准值已包含在当期用量中 ---
 func forecastQuota(n store.Node, cycle hub.NodeCycleTraffic, week weeklyNIC, daysLeft float64) quotaForecast {
-	weekly, rx, tx := hub.ComputeMonthlyNodeTraffic(store.Node{TrafficCalcMode: n.TrafficCalcMode}, week.total, week.rx, week.tx)
-	f := quotaForecast{average: weekly / 7}
-	if cycle.Used >= n.MonthlyQuotaBytes || weekly == 0 {
+	mode := strings.ToLower(strings.TrimSpace(n.TrafficCalcMode))
+	weekly := week.usage(mode)
+	f := quotaForecast{average: weekly.average(7)}
+	if cycle.Used >= n.MonthlyQuotaBytes || weekly == (byteSum{}) {
 		return f
 	}
 
@@ -52,30 +97,33 @@ func forecastQuota(n store.Node, cycle hub.NodeCycleTraffic, week weeklyNIC, day
 	baseRx, baseTx := float64(cycle.Rx), float64(cycle.Tx)
 	if n.TrafficOffsetRx < 0 || n.TrafficOffsetTx < 0 {
 		_, rawRx, rawTx := hub.ComputeMonthlyNodeTraffic(store.Node{}, cycle.RawTotal, cycle.RawRx, cycle.RawTx)
-		baseRx = float64(rawRx + n.TrafficOffsetRx)
-		baseTx = float64(rawTx + n.TrafficOffsetTx)
+		if n.TrafficOffsetRx < 0 {
+			baseRx = float64(rawRx + n.TrafficOffsetRx)
+		}
+		if n.TrafficOffsetTx < 0 {
+			baseTx = float64(rawTx + n.TrafficOffsetTx)
+		}
 	}
 
 	// --- 每个方向分别外推。双向合计时，单向先触顶也算耗尽 ---
 	days := math.Inf(1)
-	project := func(base float64, increment int64) {
+	project := func(base, increment float64) {
 		if increment <= 0 {
 			return
 		}
-		days = min(days, (float64(n.MonthlyQuotaBytes)-base)*7/float64(increment))
-		add := base - float64(cycle.Used) + float64(increment)*daysLeft/7
+		days = min(days, (float64(n.MonthlyQuotaBytes)-base)*7/increment)
+		add := base - float64(cycle.Used) + increment*daysLeft/7
 		f.projected = max(f.projected, add)
 	}
-	mode := strings.ToLower(strings.TrimSpace(n.TrafficCalcMode))
 	if mode != "up_only" {
-		project(baseRx, rx)
+		project(baseRx, week.rx.estimate())
 	}
 	if mode != "down_only" {
-		project(baseTx, tx)
+		project(baseTx, week.tx.estimate())
 	}
 	if mode != "max" && mode != "up_only" && mode != "down_only" {
 		// 两个方向分别扣减后再相加，等于取 0、上行、下行、两者之和的最大值。
-		project(baseRx+baseTx, weekly)
+		project(baseRx+baseTx, weekly.estimate())
 	}
 	f.daysToExhaust = math.Floor(days)
 	f.earlyDays = max(0, math.Ceil(daysLeft-days))
