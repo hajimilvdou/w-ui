@@ -782,6 +782,10 @@ func (h *Hub) handleTrafficReport(ctx context.Context, ac *agentConn, env *proto
 	if err := json.Unmarshal(env.Payload, &tr); err != nil {
 		return fmt.Errorf("解码计费上报帧失败: %w", err)
 	}
+	// --- 旧版未填编号时仍按连接归属处理，显式冲突不能改写为当前节点后入账 ---
+	if tr.NodeID != 0 && tr.NodeID != ac.nodeID {
+		return errors.New("计费批次不属于当前节点")
+	}
 	tr.NodeID = ac.nodeID
 	var ledgerDB *gorm.DB
 	var res *store.IngestTrafficResult

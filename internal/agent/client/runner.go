@@ -38,13 +38,6 @@ import (
 
 const authFileName = "agent_auth.json"
 
-// AuthCredentials are persisted on disk (0600) after one-time install-token registration.
-type AuthCredentials struct {
-	NodeID     uint   `json:"node_id"`
-	NodeSecret string `json:"node_secret"`
-	MasterWS   string `json:"master_ws"`
-}
-
 // RunnerConfig configures an Agent daemon instance (remote or local standalone).
 type RunnerConfig struct {
 	DataDir      string
@@ -193,6 +186,20 @@ func (r *Runner) Run(parent context.Context) error {
 }
 
 func (r *Runner) run(ctx context.Context) error {
+	// --- 先确认身份，再读取任何离线权限和待上报流量。已有本地凭据时无需连接主控 ---
+	creds, err := r.ensureCredentials(ctx)
+	if err != nil {
+		return err
+	}
+	store, err := r.snapStore.forNode(creds, r.cfg.Embedded, r.cfg.MasterWSURL)
+	if err != nil {
+		return fmt.Errorf("绑定节点本地数据: %w", err)
+	}
+	r.snapStore = store
+	r.mu.Lock()
+	r.nodeID = creds.NodeID
+	r.mu.Unlock()
+
 	// 0. Probe live VPS IPv4/IPv6 egress so dual_prefer_* modes transparently fail over
 	// when the VPS only has one reachable stack (e.g. IPv4-only VPS with dual_prefer_v6).
 	if !r.cfg.MonitorOnly {
@@ -240,15 +247,6 @@ func (r *Runner) run(ctx context.Context) error {
 			}
 		}
 	}
-
-	// 2. Load or obtain persistent node credentials.
-	creds, err := r.ensureCredentials(ctx)
-	if err != nil {
-		return err
-	}
-	r.mu.Lock()
-	r.nodeID = creds.NodeID
-	r.mu.Unlock()
 
 	billingCtx, stopBilling := context.WithCancel(ctx)
 	billingDone := make(chan struct{})
@@ -308,7 +306,7 @@ func (r *Runner) daemonCtx() context.Context {
 
 func (r *Runner) ensureCredentials(ctx context.Context) (*AuthCredentials, error) {
 	// Pre-provisioned standalone mode credentials take direct precedence.
-	if r.cfg.NodeID > 0 && r.cfg.NodeSecret != "" && r.cfg.MasterWSURL != "" {
+	if r.cfg.NodeID > 0 || r.cfg.NodeSecret != "" {
 		return &AuthCredentials{
 			NodeID:     r.cfg.NodeID,
 			NodeSecret: r.cfg.NodeSecret,
@@ -319,12 +317,11 @@ func (r *Runner) ensureCredentials(ctx context.Context) (*AuthCredentials, error
 	authPath := filepath.Join(r.cfg.DataDir, authFileName)
 	if b, err := os.ReadFile(authPath); err == nil {
 		var saved AuthCredentials
-		if json.Unmarshal(b, &saved) == nil && saved.NodeID > 0 && saved.NodeSecret != "" {
-			if r.cfg.MasterWSURL != "" {
-				saved.MasterWS = r.cfg.MasterWSURL
-			}
+		if json.Unmarshal(b, &saved) == nil && saved.validIdentity() {
 			return &saved, nil
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("读取节点凭据: %w", err)
 	}
 
 	if r.cfg.InstallToken == "" || r.cfg.MasterWSURL == "" {
@@ -335,7 +332,15 @@ func (r *Runner) ensureCredentials(ctx context.Context) (*AuthCredentials, error
 	if err != nil {
 		return nil, err
 	}
-	b, _ := json.MarshalIndent(creds, "", "  ")
+	if !creds.validIdentity() {
+		return nil, errors.New("主控返回的节点凭据不完整")
+	}
+	// --- 先保存一次性注册结果。即使创建数据目录时中断，下次也不接管旧身份的数据 ---
+	creds.ScopedState = true
+	b, err := json.MarshalIndent(creds, "", "  ")
+	if err != nil {
+		return nil, err
+	}
 	if err := atomicWriteFile(authPath, b); err != nil {
 		return nil, err
 	}
@@ -470,8 +475,8 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 	switch env.Type {
 	case protocol.MsgConfigSync:
 		var cfg protocol.ConfigSyncPayload
-		if err := json.Unmarshal(env.Payload, &cfg); err != nil {
-			sendConfigAck(env.ID, protocol.ConfigAckPayload{Error: "配置格式错误，已保留原配置"}, send)
+		if err := r.snapStore.decodeNodeConfig(env.Payload, &cfg); err != nil {
+			sendConfigAck(env.ID, protocol.ConfigAckPayload{Error: err.Error()}, send)
 			return
 		}
 		r.collector.SetNICFilter(cfg.NICInterface)

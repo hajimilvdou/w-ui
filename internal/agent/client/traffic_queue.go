@@ -129,7 +129,7 @@ func (s *SnapshotStore) trafficIndexLocked() ([]trafficRecord, error) {
 		return s.queue.remaining(s.dataDir)
 	}
 	s.queue = trafficIndex{}
-	records, err := scanTrafficQueue(path)
+	records, err := s.scanTrafficQueue(path)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		// --- 只有截断才尝试恢复。扫描器已经关闭文件，可在 Windows 上原子替换 ---
 		data, readErr := os.ReadFile(path)
@@ -143,7 +143,7 @@ func (s *SnapshotStore) trafficIndexLocked() ([]trafficRecord, error) {
 		if err != nil {
 			return nil, err
 		}
-		records, err = scanTrafficQueue(path)
+		records, err = s.scanTrafficQueue(path)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("读取计费队列: %w", err)
@@ -153,7 +153,7 @@ func (s *SnapshotStore) trafficIndexLocked() ([]trafficRecord, error) {
 }
 
 // --- 冷启动先校验整条队列，每次只解析一批，避免跳过损坏项推进计费水位 ---
-func scanTrafficQueue(path string) ([]trafficRecord, error) {
+func (s *SnapshotStore) scanTrafficQueue(path string) ([]trafficRecord, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -172,6 +172,9 @@ func scanTrafficQueue(path string) ([]trafficRecord, error) {
 		var batch protocol.TrafficReportPayload
 		if err := json.Unmarshal(raw, &batch); err != nil {
 			return nil, fmt.Errorf("计费队列格式不兼容: %w", err)
+		}
+		if err := s.checkNode(batch.NodeID); err != nil {
+			return nil, err
 		}
 		if !hasBatchIdentity(&batch) {
 			return nil, fmt.Errorf("计费队列第 %d 项缺少标识或序号", len(records)+1)

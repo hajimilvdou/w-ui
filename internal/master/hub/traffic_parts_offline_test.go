@@ -11,6 +11,17 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+func TestOfflineTrafficRejectForeignNode(t *testing.T) {
+	env, err := protocol.NewEnvelope(protocol.MsgTrafficReport, "foreign", protocol.TrafficReportPayload{NodeID: 8, XrayBootID: "test", Seq: 1, BatchID: "foreign"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// --- 在查询账本、分配回执或写连接前就应拒绝 ---
+	if err := (&Hub{}).handleTrafficReport(t.Context(), &agentConn{nodeID: 7}, env); err == nil || err.Error() != "计费批次不属于当前节点" {
+		t.Fatalf("错发批次未被拒绝: %v", err)
+	}
+}
+
 // --- 全部计费数据只进入内存库，不创建连接。重复入站用于独立核算预期扣量 ---
 func TestOfflineTrafficReportParts(t *testing.T) {
 	st, err := store.Open(":memory:")

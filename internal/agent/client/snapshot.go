@@ -32,6 +32,7 @@ const (
 // TrafficReport batches so Agent continues serving proxies & enforcing limits even if
 // Master is temporarily unreachable or blocked.
 type SnapshotStore struct {
+	nodeID   uint       // 启动时绑定，之后不可变
 	configMu sync.Mutex // 配置序列化和落盘不占用计费队列锁
 	mu       sync.Mutex
 	dataDir  string
@@ -80,6 +81,9 @@ func commitAppliedConfig(cfg protocol.ConfigSyncPayload, save func(*protocol.Con
 func (s *SnapshotStore) SaveConfig(cfg *protocol.ConfigSyncPayload) error {
 	if cfg == nil {
 		return errors.New("nil config snapshot")
+	}
+	if err := s.checkNode(cfg.NodeID); err != nil {
+		return err
 	}
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
@@ -162,7 +166,7 @@ func (s *SnapshotStore) readConfigLocked() (*protocol.ConfigSyncPayload, error) 
 		return nil, err
 	}
 	var cfg protocol.ConfigSyncPayload
-	if err := json.Unmarshal(b, &cfg); err != nil {
+	if err := s.decodeNodeConfig(b, &cfg); err != nil {
 		return nil, fmt.Errorf("decode snapshot.json: %w", err)
 	}
 	return &cfg, nil
@@ -200,6 +204,9 @@ func checkTrafficRetry(stored, batch *protocol.TrafficReportPayload) error {
 }
 
 func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload, mode queueMode) error {
+	if err := s.checkNode(batch.NodeID); err != nil {
+		return err
+	}
 	if !hasBatchIdentity(&batch) {
 		return errors.New("计费批次缺少标识或序号")
 	}
@@ -368,6 +375,9 @@ func (s *SnapshotStore) readDeferredTraffic(path string, queue []trafficRecord) 
 	if err := json.Unmarshal(data, &retry); err != nil || !hasReplayIdentity(&retry) {
 		return nil, errors.New("待恢复的计费批次无效，已保留原文件")
 	}
+	if err := s.checkNode(retry.NodeID); err != nil {
+		return nil, err
+	}
 	if i := trafficBatchIndex(queue, retry.BatchID); i >= 0 {
 		var stored protocol.TrafficReportPayload
 		if err := s.decodeTrafficLocked(queue[i], &stored); err != nil {
@@ -417,6 +427,9 @@ func (s *SnapshotStore) recoverTruncatedQueueLocked(path string, data []byte) ([
 		}
 		if err != nil {
 			return nil, fmt.Errorf("计费队列中段损坏，已保留原文件: %w", err)
+		}
+		if err := s.checkNode(batch.NodeID); err != nil {
+			return nil, err
 		}
 		if !hasReplayIdentity(&batch) {
 			return nil, errors.New("计费批次标识不完整，已保留原文件")
