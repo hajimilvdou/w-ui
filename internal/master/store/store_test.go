@@ -9,12 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"w-ui/internal/testutil"
 	"w-ui/pkg/protocol"
 )
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testutil.TempDir(t)
 	st, err := Open(filepath.Join(dir, "test-w-ui.db"))
 	if err != nil {
 		t.Fatalf("Open test store failed: %v", err)
@@ -217,7 +218,7 @@ func TestConcurrentIngestAndHotBackup(t *testing.T) {
 	}
 
 	// Verify VACUUM INTO hot backup produces a readable valid SQLite snapshot.
-	backupPath := filepath.Join(t.TempDir(), "backup.db")
+	backupPath := filepath.Join(testutil.TempDir(t), "backup.db")
 	if err := st.BackupTo(ctx, backupPath); err != nil {
 		t.Fatalf("BackupTo failed: %v", err)
 	}
@@ -341,4 +342,3 @@ func TestCrossBootReplayDedupAndBatchedTrafficUpsert(t *testing.T) {
 		t.Fatalf("expected full rollback on plan lookup failure, got ndCnt=%d bootCnt=%d", ndCnt, bootCnt)
 	}
 }
-
