@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -501,10 +502,16 @@ func TestSnapshotCheckpointResumeWithRetry(t *testing.T) {
 	}
 	store = checkRestartedQueue(t, store.dataDir, append(queue[2:], retry))
 	var sent []string
-	flushPendingTraffic(t.Context(), store, func(env *protocol.Envelope) error {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ready := make(chan struct{}, 1)
+	replayBilling(ctx, store, ready, func(env *protocol.Envelope) error {
 		sent = append(sent, env.ID)
-		if err := store.AckTrafficBatch(env.ID); err != nil {
+		if err := store.ackTrafficBatch(env.ID, ready); err != nil {
 			t.Fatal(err)
+		}
+		if env.ID == retry.BatchID {
+			cancel()
 		}
 		return nil
 	})

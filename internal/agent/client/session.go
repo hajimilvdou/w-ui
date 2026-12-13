@@ -131,8 +131,9 @@ func replayBilling(ctx context.Context, store *SnapshotStore, ready <-chan struc
 	case <-ready:
 	default:
 	}
+	var window replayWindow
 	for ctx.Err() == nil {
-		flushPendingTraffic(ctx, store, send)
+		window.flushPendingTraffic(ctx, store, send)
 		select {
 		case <-ctx.Done():
 			return
@@ -141,7 +142,18 @@ func replayBilling(ctx context.Context, store *SnapshotStore, ready <-chan struc
 	}
 }
 
-func flushPendingTraffic(ctx context.Context, store *SnapshotStore, send func(*protocol.Envelope) error) {
+// --- 每条控制连接单独记录已发送的批次，不持有载荷，重连后从磁盘队首重新开始 ---
+const (
+	replayWindowSize = 4
+	replayRetryDelay = 10 * time.Second
+)
+
+type replayWindow struct {
+	sent    [replayWindowSize]trafficRecord
+	retryAt time.Time
+}
+
+func (w *replayWindow) flushPendingTraffic(ctx context.Context, store *SnapshotStore, send func(*protocol.Envelope) error) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -150,9 +162,48 @@ func flushPendingTraffic(ctx context.Context, store *SnapshotStore, send func(*p
 		log.Printf("[agent] 读取待重放的计费队列失败: %v", err)
 		return
 	}
-	for _, b := range batches {
+	w.sendPending(ctx, store, batches, send)
+}
+
+// --- 普通批次合计不超过单帧载荷预算。需要分段的大批次独占窗口 ---
+func replayPrefix(batches []trafficRecord) []trafficRecord {
+	batches = batches[:min(len(batches), replayWindowSize)]
+	remaining := protocol.ControlMessageLimit
+	for i, b := range batches {
+		if i > 0 && b.size > remaining {
+			return batches[:i]
+		}
+		remaining -= b.size
+	}
+	return batches
+}
+
+func (w *replayWindow) sendPending(ctx context.Context, store *SnapshotStore, batches []trafficRecord, send func(*protocol.Envelope) error) {
+	// --- 回执可合并或乱序，按持久化顺序保留未确认记录，重连不继承旧窗口 ---
+	batches = replayPrefix(batches)
+	if len(batches) > 0 && w.sent[0].id != batches[0].id {
+		w.retryAt = time.Now().Add(replayRetryDelay)
+	}
+	var next [replayWindowSize]trafficRecord
+	for i, b := range batches {
+		if pos := trafficBatchIndex(w.sent[:], b.id); pos >= 0 {
+			next[i] = w.sent[pos]
+		}
+	}
+	w.sent = next
+	for i, b := range batches {
 		if ctx.Err() != nil {
 			return
+		}
+		if sent := w.sent[i]; sent.id != "" {
+			if sent.digest != b.digest {
+				log.Print("[agent] 等待确认时计费批次内容发生变化，已暂停本次重放")
+				return
+			}
+			// --- 短时间内的计费通知只补发新批次。无进展时只重试队首 ---
+			if i != 0 || time.Now().Before(w.retryAt) {
+				continue
+			}
 		}
 		payload, err := store.replayPayload(b)
 		if err != nil {
@@ -169,6 +220,10 @@ func flushPendingTraffic(ctx context.Context, store *SnapshotStore, send func(*p
 		env := &protocol.Envelope{Type: protocol.MsgTrafficReport, ID: b.id, Timestamp: time.Now().Unix(), Payload: payload}
 		if err := send(env); err != nil {
 			return
+		}
+		w.sent[i] = b
+		if i == 0 {
+			w.retryAt = time.Now().Add(replayRetryDelay)
 		}
 	}
 }

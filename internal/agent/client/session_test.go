@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"w-ui/pkg/protocol"
 )
@@ -108,7 +109,7 @@ func TestControlSessionTrafficReplay(t *testing.T) {
 		return nil
 	})
 	defer legacy.stop()
-	flushPendingTraffic(legacy.ctx, store, legacy.send)
+	new(replayWindow).flushPendingTraffic(legacy.ctx, store, legacy.send)
 	if writes != 0 || legacy.ctx.Err() != nil {
 		t.Fatal("未协商时发送了超限批次、跳过队首或取消了会话")
 	}
@@ -126,7 +127,7 @@ func TestControlSessionTrafficReplay(t *testing.T) {
 	})
 	defer broken.stop()
 	broken.trafficParts = true
-	flushPendingTraffic(broken.ctx, store, broken.send)
+	new(replayWindow).flushPendingTraffic(broken.ctx, store, broken.send)
 	if writes != 2 || !errors.Is(context.Cause(broken.ctx), failure) {
 		t.Fatal("分段写入失败后未立即停止")
 	}
@@ -142,10 +143,18 @@ func TestControlSessionTrafficReplay(t *testing.T) {
 	})
 	defer retry.stop()
 	retry.trafficParts = true
-	flushPendingTraffic(retry.ctx, store, retry.send)
+	var window replayWindow
+	window.flushPendingTraffic(retry.ctx, store, retry.send)
 	pending, err := store.PendingTrafficBatches()
-	if err != nil || !slices.Equal(delivered, []string{"large", "next"}) || len(pending) != 2 || pending[0].Seq != 1 || pending[1].Seq != 2 {
+	if err != nil || !slices.Equal(delivered, []string{"large"}) || len(pending) != 2 || pending[0].Seq != 1 || pending[1].Seq != 2 {
 		t.Fatalf("重放顺序错误或回执前提前清理 %v %v", delivered, err)
+	}
+	if err := store.AckTrafficBatch(first.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	window.flushPendingTraffic(retry.ctx, store, retry.send)
+	if !slices.Equal(delivered, []string{"large", "next"}) {
+		t.Fatalf("分段批次确认后未继续重放: %v", delivered)
 	}
 }
 
@@ -207,6 +216,142 @@ func TestControlSessionStopsWorkersOnWriteFailure(t *testing.T) {
 	}
 }
 
+// --- 主控暂未确认，反复触发紧急计费也不应整队重发 ---
+func TestReplayBillingSlowMaster(t *testing.T) {
+	store := fullTrafficQueue(t, queueTestDir(t))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ready := make(chan struct{}, 1)
+		var sent []string
+		go replayBilling(ctx, store, ready, func(env *protocol.Envelope) error {
+			sent = append(sent, env.ID)
+			return nil
+		})
+		synctest.Wait()
+		initial := len(sent)
+		for range 3 {
+			time.Sleep(2 * time.Second)
+			ready <- struct{}{}
+			synctest.Wait()
+		}
+		if !slices.Equal(sent, []string{"1", "2", "3", "4"}) {
+			t.Fatalf("未收到回执，初次发送 %d 批，三次通知后共发送 %d 批", initial, len(sent))
+		}
+		time.Sleep(4 * time.Second)
+		notifyBilling(ready)
+		synctest.Wait()
+		if !slices.Equal(sent, []string{"1", "2", "3", "4", "1"}) {
+			t.Fatalf("等待超时只能重试队首: %v", sent)
+		}
+		// --- 乱序确认第二批，先补入第五批；随后两次确认应继续推进 ---
+		for _, id := range []string{"2", "1", "3"} {
+			if err := store.ackTrafficBatch(id, ready); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		if !slices.Equal(sent, []string{"1", "2", "3", "4", "1", "5", "6", "7"}) {
+			t.Fatalf("乱序回执导致漏发或重复: %v", sent)
+		}
+		cancel()
+		synctest.Wait()
+		// --- 未确认批次仍在磁盘，重连无需等旧会话超时 ---
+		var replayed []string
+		new(replayWindow).flushPendingTraffic(t.Context(), store, func(env *protocol.Envelope) error {
+			replayed = append(replayed, env.ID)
+			return nil
+		})
+		if !slices.Equal(replayed, []string{"4", "5", "6", "7"}) {
+			t.Fatalf("重连时的未确认队列异常: %v", replayed)
+		}
+	})
+}
+
+// --- 满队列、重试位和停机预留位一起恢复。仅靠回执唤醒，不能依赖新的计费定时器 ---
+func TestReplayBillingDrainFullQueue(t *testing.T) {
+	dir := queueTestDir(t)
+	store := fullTrafficQueue(t, dir)
+	for i, mode := range []queueMode{queueDrained, queueShutdown} {
+		n := maxPendingBatches + i + 1
+		batch := protocol.TrafficReportPayload{NodeID: 7, XrayBootID: "older", Seq: int64(n), BatchID: strconv.Itoa(n)}
+		if err := store.enqueueTrafficBatch(batch, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	ready := make(chan struct{}, 1)
+	sent := 0
+	replayBilling(ctx, store, ready, func(env *protocol.Envelope) error {
+		sent++
+		if env.ID != strconv.Itoa(sent) {
+			t.Fatalf("第 %d 批实际收到 %s", sent, env.ID)
+		}
+		if err := store.ackTrafficBatch(env.ID, ready); err != nil {
+			t.Fatal(err)
+		}
+		if sent == maxPendingBatches+2 {
+			cancel()
+		}
+		return nil
+	})
+	if sent != maxPendingBatches+2 {
+		t.Fatalf("仅发送 %d 批", sent)
+	}
+	checkRestartedQueue(t, dir, []protocol.TrafficReportPayload{})
+}
+
+func TestReplayBillingAckProgress(t *testing.T) {
+	store, _ := checkpointQueue(t)
+	ready := make(chan struct{}, 1)
+	blocker := filepath.Join(store.dataDir, trafficAckFileName+".tmp")
+	if err := os.Mkdir(blocker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ackTrafficBatch("1", ready); err == nil || len(ready) != 0 {
+		t.Fatal("确认进度写入失败却释放了位置")
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		if err := store.ackTrafficBatch(id, ready); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-ready:
+	default:
+		t.Fatal("确认成功没有唤醒重放任务")
+	}
+	if err := store.ackTrafficBatch("2", ready); err != nil || len(ready) != 0 {
+		t.Fatalf("重复回执错误触发重放: %v", err)
+	}
+}
+
+func TestReplayBillingByteBudget(t *testing.T) {
+	const limit = protocol.ControlMessageLimit
+	for _, tc := range []struct {
+		sizes []int
+		want  int
+	}{
+		{nil, 0},
+		{[]int{1, 2, 3, 4, 5}, 4},
+		{[]int{limit - 1, 1, 1}, 2},
+		{[]int{1, limit}, 1},
+		{[]int{limit + 1, 1}, 1},
+	} {
+		queue := make([]trafficRecord, len(tc.sizes))
+		for i, n := range tc.sizes {
+			queue[i].size = n
+		}
+		if got := len(replayPrefix(queue)); got != tc.want {
+			t.Errorf("载荷 %v 应发 %d 批，得到 %d", tc.sizes, tc.want, got)
+		}
+	}
+}
+
 func TestReplayBillingReconnectCoalescesPendingSignal(t *testing.T) {
 	store, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
@@ -229,7 +374,8 @@ func TestReplayBillingReconnectCoalescesPendingSignal(t *testing.T) {
 		if !slices.Equal(sent, []string{"first"}) {
 			t.Errorf("离线积压通知导致重复重放: %v", sent)
 		}
-		// --- 同一批未收到确认时，下一次周期仍应重试 ---
+		// --- 同一批未收到确认时，下一次常规计费周期仍应重试 ---
+		time.Sleep(10 * time.Second)
 		ready <- struct{}{}
 		synctest.Wait()
 		if !slices.Equal(sent, []string{"first", "first"}) {
@@ -253,7 +399,7 @@ func TestReplayBillingIndexMovesDuringSend(t *testing.T) {
 	appendBatch("second", 2)
 	appendBatch("third", 3)
 	var sent []string
-	flushPendingTraffic(t.Context(), store, func(env *protocol.Envelope) error {
+	new(replayWindow).flushPendingTraffic(t.Context(), store, func(env *protocol.Envelope) error {
 		var batch protocol.TrafficReportPayload
 		if err := json.Unmarshal(env.Payload, &batch); err != nil || batch.BatchID != env.ID {
 			t.Fatalf("批次与信封不一致: %v", err)
@@ -298,7 +444,7 @@ func TestReplayBillingIndexLegacyQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	sent := 0
-	flushPendingTraffic(t.Context(), store, func(env *protocol.Envelope) error {
+	new(replayWindow).flushPendingTraffic(t.Context(), store, func(env *protocol.Envelope) error {
 		sent++
 		var batch protocol.TrafficReportPayload
 		if err := json.Unmarshal(env.Payload, &batch); err != nil || batch.BatchID != "two" ||
@@ -397,13 +543,23 @@ func BenchmarkTrafficQueue(b *testing.B) {
 				default:
 					sent := 0
 					ctx, cancel := context.WithCancel(b.Context())
-					flushPendingTraffic(ctx, s, func(env *protocol.Envelope) error {
-						sent++
-						if op == "first" {
-							cancel()
+					index, err := s.replayIndex()
+					if err != nil {
+						b.Fatal(err)
+					}
+					var window replayWindow
+					for chunk := range slices.Chunk(index, replayWindowSize) {
+						window.sendPending(ctx, s, chunk, func(env *protocol.Envelope) error {
+							sent++
+							if op == "first" {
+								cancel()
+							}
+							return nil
+						})
+						if ctx.Err() != nil {
+							break
 						}
-						return nil
-					})
+					}
 					cancel()
 					if (op == "first" && sent != 1) || (op == "replay" && sent != len(queue)) {
 						b.Fatal(sent)

@@ -579,7 +579,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 				return
 			}
 		}
-		if err := r.snapStore.AckTrafficBatch(ack.BatchID); err != nil {
+		if err := r.snapStore.ackTrafficBatch(ack.BatchID, r.trafficReady); err != nil {
 			log.Printf("[agent] 确认计费批次 %s 失败: %v", ack.BatchID, err)
 		}
 
@@ -1234,10 +1234,7 @@ func (r *Runner) billingLoop(ctx context.Context, nodeID uint) {
 
 	flush := func() {
 		r.snapshotBillingToQueue(nodeID)
-		select {
-		case r.trafficReady <- struct{}{}:
-		default:
-		}
+		notifyBilling(r.trafficReady)
 	}
 	flush()
 

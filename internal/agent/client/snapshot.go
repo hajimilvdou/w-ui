@@ -247,6 +247,11 @@ func (s *SnapshotStore) pendingIndexLocked() ([]trafficRecord, error) {
 
 // AckTrafficBatch removes batchID from the offline replay queue once Master confirms persistence.
 func (s *SnapshotStore) AckTrafficBatch(batchID string) error {
+	return s.ackTrafficBatch(batchID, nil)
+}
+
+// --- 只有回执已落盘、队列实际前进后才通知发送方。重复回执和提交失败不释放位置 ---
+func (s *SnapshotStore) ackTrafficBatch(batchID string, ready chan<- struct{}) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -258,8 +263,18 @@ func (s *SnapshotStore) AckTrafficBatch(batchID string) error {
 	if i < 0 {
 		return nil
 	}
-	_, err = s.commitTrafficLocked(queue, i)
-	return err
+	if _, err := s.commitTrafficLocked(queue, i); err != nil {
+		return err
+	}
+	notifyBilling(ready)
+	return nil
+}
+
+func notifyBilling(ready chan<- struct{}) {
+	select {
+	case ready <- struct{}{}:
+	default:
+	}
 }
 
 // --- 主队列已写入、重试文件尚未清理时崩溃。先核对两份数据，再处理本次回执 ---
