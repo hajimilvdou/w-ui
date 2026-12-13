@@ -1203,20 +1203,44 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 	if rawReadDB == nil {
 		return nil, errors.New("database unavailable")
 	}
-	db := rawReadDB.WithContext(ctx)
+	// --- 用户、套餐、节点名和入站标签必须来自同一提交。全量回退另起快照，避免嵌套占用读连接 ---
 	var user store.User
-	err := queryAuthorizedUsers(db).Where("id = ? AND uuid = ?", userID, key).Take(&user).Error
+	var node store.Node
+	var inbounds []store.Inbound
+	var acl *store.PlanNodePolicy
+	var blocked, quotaOnly bool
+	var now time.Time
+	err := rawReadDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := queryAuthorizedUsers(tx).Where("id = ? AND uuid = ?", userID, key).Take(&user).Error; err != nil {
+			return err
+		}
+		var policyErr error
+		acl, policyErr = user.NodePolicy()
+		now = time.Now().UTC()
+		blocked = policyErr != nil || user.IsBlockedAt(now)
+		quotaOnly = blocked && policyErr == nil && user.ProxyEnabledAt(now)
+		if blocked && !quotaOnly {
+			return nil
+		}
+		if err := tx.Select("id", "name", "monitor_only", "traffic_multiplier").First(&node, nodeID).Error; err != nil {
+			return err
+		}
+		if node.MonitorOnly || (quotaOnly && !revokeOnly) {
+			return nil
+		}
+		return tx.Select("id", "tag", "tags_json").
+			Where("node_id = ? AND enabled = ?", nodeID, true).
+			Order("id asc").Find(&inbounds).Error
+	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-
-	now := time.Now().UTC()
-	acl, policyErr := user.NodePolicy()
-	blocked := policyErr != nil || user.IsBlockedAt(now)
-	quotaOnly := blocked && policyErr == nil && user.ProxyEnabledAt(now)
+	if node.MonitorOnly {
+		return nil, nil
+	}
 	policy := protocol.UserPolicy{
 		UserID:          user.ID,
 		Username:        user.Username,
@@ -1244,17 +1268,6 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 		return frames, err
 	}
 
-	var node store.Node
-	err = db.Select("id", "name", "monitor_only", "traffic_multiplier").First(&node, nodeID).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if node.MonitorOnly {
-		return nil, nil
-	}
 	if quotaOnly && !revokeOnly {
 		frame, err := h.buildConfigFrame(ctx, ac, uuid.NewString(), "")
 		if err != nil {
@@ -1269,12 +1282,6 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 		}
 	}
 
-	var inbounds []store.Inbound
-	if err := db.Select("id", "tag", "tags_json").
-		Where("node_id = ? AND enabled = ?", nodeID, true).
-		Order("id asc").Find(&inbounds).Error; err != nil {
-		return nil, err
-	}
 	nodeName := strings.ToLower(node.Name)
 	var allow, deny []string
 	for _, inb := range inbounds {

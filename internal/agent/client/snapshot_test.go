@@ -8,28 +8,19 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strconv"
 	"testing"
 	"time"
 
 	"w-ui/internal/core"
+	"w-ui/internal/testutil"
 	"w-ui/pkg/protocol"
 )
 
-// --- Windows 删除重命名后的文件可能短暂返回目录非空，最终清理仍由 testing 负责 ---
 func queueTestDir(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
-	if runtime.GOOS == "windows" {
-		t.Cleanup(func() {
-			if err := os.RemoveAll(dir); errors.Is(err, os.ErrExist) {
-				time.Sleep(30 * time.Millisecond)
-			}
-		})
-	}
-	return dir
+	return testutil.TempDir(t)
 }
 
 // --- 一次写入满队列，避免用逐批重写的方式准备测试数据 ---

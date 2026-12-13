@@ -11,12 +11,13 @@ import (
 	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
+	"w-ui/internal/testutil"
 	"w-ui/pkg/protocol"
 )
 
 func telemetryTestStore(t *testing.T) *store.Store {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "telemetry.db"))
+	st, err := store.Open(filepath.Join(testutil.TempDir(t), "telemetry.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

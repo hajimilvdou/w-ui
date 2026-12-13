@@ -100,37 +100,31 @@ func setQuotaThreshold(policy *protocol.UserPolicy, u *store.User, mult float64,
 	}
 }
 
-// BuildNodeConfig compiles the complete authoritative ConfigSyncPayload for nodeID from SQLite.
+// BuildNodeConfig 从同一份数据库快照编译节点配置，释放读连接后再补齐 TLS 参数。
 func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protocol.ConfigSyncPayload, error) {
-	now := time.Now().UTC()
 	rawReadDB := st.ReadDB()
 	if rawReadDB == nil {
 		return nil, fmt.Errorf("load node %d: database unavailable", nodeID)
 	}
-	rdb := rawReadDB.WithContext(ctx)
-
-	var node store.Node
-	if err := rdb.First(&node, nodeID).Error; err != nil {
-		return nil, fmt.Errorf("load node %d: %w", nodeID, err)
+	var snapshot nodeConfigSnapshot
+	if err := rawReadDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return snapshot.load(tx, nodeID)
+	}); err != nil {
+		return nil, err
 	}
-
-	probeEnabled := st.IsProbeEnabled(ctx)
+	node := snapshot.node
 	var probeSpecs []protocol.ProbeTargetSpec
-	if probeEnabled {
-		var targets []store.ProbeTarget
-		if err := rdb.Where("enabled = ?", true).Order("sort_order asc, id asc").Find(&targets).Error; err != nil {
-			return nil, err
-		}
-		probeSpecs = ResolveNodeProbeTargets(node, targets)
+	if snapshot.probeEnabled {
+		probeSpecs = ResolveNodeProbeTargets(node, snapshot.targets)
 	}
 
 	telSec := node.TelemetrySec
 	if telSec <= 0 {
-		if !probeEnabled {
+		if !snapshot.probeEnabled {
 			// Pure proxy mode: lightweight 10s heartbeat for admin status without probe overhead.
 			telSec = 10
 		} else {
-			if raw := strings.TrimSpace(st.GetSetting(ctx, store.SettingProbeWSIntervalSec, "2")); raw != "" {
+			if raw := snapshot.probeInterval; raw != "" {
 				var parsed int
 				if _, serr := fmt.Sscanf(raw, "%d", &parsed); serr == nil && parsed > 0 {
 					telSec = parsed
@@ -166,30 +160,10 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	}
 	cfg.BrutalConfig = protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON)
 
-	var inbounds []store.Inbound
-	if err := rdb.Where("node_id = ? AND enabled = ?", nodeID, true).Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
-		return nil, err
-	}
-
-	var users []store.User
-	if err := queryAuthorizedUsers(rdb).Find(&users).Error; err != nil {
-		return nil, err
-	}
-
-	var chains []store.ChainRoute
-	if err := rdb.Where("transit_node_id = ? AND enabled = ?", nodeID, true).Find(&chains).Error; err != nil {
-		return nil, err
-	}
-
-	// Check whether any enabled server-side node_to_node chain targets an inbound on THIS node as its landing hop.
-	var incomingChains []store.ChainRoute
-	if err := rdb.Select("chain_type", "delivery_mode", "landing_inbound_id").
-		Where("landing_node_id = ? AND enabled = ?", nodeID, true).
-		Find(&incomingChains).Error; err != nil {
-		return nil, fmt.Errorf("load incoming chains: %w", err)
-	}
+	now := time.Now().UTC()
+	inbounds, users := snapshot.inbounds, snapshot.users
 	landingBridgeInbs := make(map[uint]bool)
-	for _, ch := range incomingChains {
+	for _, ch := range snapshot.incoming {
 		ct := strings.ToLower(strings.TrimSpace(ch.ChainType))
 		if (ct == "" || ct == "node_to_node") && !strings.EqualFold(ch.DeliveryMode, "client_dialer") {
 			landingBridgeInbs[ch.LandingInboundID] = true
@@ -266,7 +240,6 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	// Map each inbound to its authorized users based on Plan explicit node selection or NodeTagsJSON.
 	nodeNameLower := strings.ToLower(node.Name)
 	inbSpecs := make([]protocol.InboundRuntimeSpec, 0, len(inbounds))
-	inbByID := make(map[uint]store.Inbound, len(inbounds))
 	// --- 以完整套餐授权组合复用只读列表，末位单独记录桥接用户 ---
 	mask := make([]byte, len(plans)+2)
 	lists := make(map[string][]uint)
@@ -275,7 +248,6 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			return nil, err
 		}
 		inb := inbounds[i]
-		inbByID[inb.ID] = inb
 		inbTagsLower := store.LowerNodeTags(inb.TagsJSON)
 
 		clear(mask)
@@ -330,73 +302,23 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		})
 	}
 
-	// Preload all landing nodes & inbounds referenced by server-side node_to_node chains in 2 batched queries.
-	landingNodeIDSet := make(map[uint]struct{})
-	landingInbIDSet := make(map[uint]struct{})
-	for _, ch := range chains {
-		if strings.EqualFold(ch.DeliveryMode, "client_dialer") {
-			continue
-		}
-		if _, ok := inbByID[ch.TransitInboundID]; !ok {
-			continue
-		}
-		ct := strings.ToLower(strings.TrimSpace(ch.ChainType))
-		if ct == "" || ct == "node_to_node" {
-			if ch.LandingNodeID > 0 {
-				landingNodeIDSet[ch.LandingNodeID] = struct{}{}
+	for _, landing := range snapshot.landingInbounds {
+		if landing != nil && landing.Enabled && landing.NodeID != nodeID {
+			if err := ensurePersistedInboundTLS(ctx, st, landing); err != nil {
+				return nil, err
 			}
-			if ch.LandingInboundID > 0 {
-				landingInbIDSet[ch.LandingInboundID] = struct{}{}
-			}
-		}
-	}
-	landingNodeByID := make(map[uint]store.Node, len(landingNodeIDSet))
-	if len(landingNodeIDSet) > 0 {
-		ids := make([]uint, 0, len(landingNodeIDSet))
-		for id := range landingNodeIDSet {
-			ids = append(ids, id)
-		}
-		var lNodes []store.Node
-		if err := rdb.Select("id", "public_host", "public_ipv4", "public_ipv6", "secret").
-			Where("id IN ?", ids).
-			Find(&lNodes).Error; err != nil {
-			return nil, fmt.Errorf("load landing nodes: %w", err)
-		}
-		for _, ln := range lNodes {
-			landingNodeByID[ln.ID] = ln
-		}
-	}
-	landingInbByID := make(map[uint]store.Inbound, len(landingInbIDSet))
-	if len(landingInbIDSet) > 0 {
-		ids := make([]uint, 0, len(landingInbIDSet))
-		for id := range landingInbIDSet {
-			ids = append(ids, id)
-		}
-		var lInbs []store.Inbound
-		if err := rdb.Select("id", "node_id", "enabled", "protocol", "listen_port", "tls_mode", "sni_or_domain", "settings_json").
-			Where("id IN ?", ids).
-			Find(&lInbs).Error; err != nil {
-			return nil, fmt.Errorf("load landing inbounds: %w", err)
-		}
-		for i := range lInbs {
-			if lInbs[i].Enabled {
-				if err := ensurePersistedInboundTLS(ctx, st, &lInbs[i]); err != nil {
-					return nil, err
-				}
-			}
-			landingInbByID[lInbs[i].ID] = lInbs[i]
 		}
 	}
 
 	// Build server-side Xray chain outbounds (node_to_node / node_to_socks5 / node_to_http).
 	// Chains configured as client_dialer are rendered purely in subscriptions via dialer-proxy/detour.
-	chainSpecs := make([]protocol.ChainOutboundSpec, 0, len(chains))
-	for _, ch := range chains {
+	chainSpecs := make([]protocol.ChainOutboundSpec, 0, len(snapshot.chains))
+	for _, ch := range snapshot.chains {
 		if strings.EqualFold(ch.DeliveryMode, "client_dialer") {
 			continue
 		}
-		transitInb, ok := inbByID[ch.TransitInboundID]
-		if !ok {
+		transitInb := snapshot.local[ch.TransitInboundID]
+		if transitInb == nil {
 			continue
 		}
 		chainType := strings.ToLower(strings.TrimSpace(ch.ChainType))
@@ -425,14 +347,14 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			})
 
 		case "node_to_node":
-			landingNode, okNode := landingNodeByID[ch.LandingNodeID]
-			landingInb, okInb := landingInbByID[ch.LandingInboundID]
-			if !okNode || !okInb || !landingInb.Enabled || landingInb.NodeID != ch.LandingNodeID {
+			landingNode := snapshot.landingNodes[ch.LandingNodeID]
+			landingInb := snapshot.landingInbounds[ch.LandingInboundID]
+			if landingNode == nil || landingInb == nil || !landingInb.Enabled || landingInb.NodeID != ch.LandingNodeID {
 				return nil, fmt.Errorf("链路 %d 的落地入站不可用", ch.ID)
 			}
 			targetHost := landingNode.LandingHost()
 			bridgeUUID := deriveChainBridgeUUID(landingNode.Secret, landingNode.ID)
-			outSettings := buildLandingOutboundSettings(landingInb, targetHost, bridgeUUID)
+			outSettings := buildLandingOutboundSettings(*landingInb, targetHost, bridgeUUID)
 			chainSpecs = append(chainSpecs, protocol.ChainOutboundSpec{
 				RouteID:           ch.ID,
 				TransitInboundTag: transitInb.Tag,
