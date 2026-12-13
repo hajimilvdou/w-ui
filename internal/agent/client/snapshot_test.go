@@ -80,6 +80,41 @@ func TestSnapshotStorePreservesIncompatibleQueue(t *testing.T) {
 	}
 }
 
+func TestSnapshotSharedQuotaRules(t *testing.T) {
+	st, err := NewSnapshotStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := &protocol.QuotaRule{Multiplier: 2, Inbounds: map[uint]float64{1: 0}}
+	cfg := &protocol.ConfigSyncPayload{Users: []protocol.UserPolicy{
+		{UserID: 1, QuotaRule: rule, QuotaBilledBytes: 5},
+		{UserID: 2, QuotaRule: rule, QuotaBilledBytes: 7},
+		{UserID: 3, QuotaRule: rule, QuotaBilledBytes: 9},
+	}}
+	roundTrip := func() {
+		t.Helper()
+		if err := st.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err = st.LoadConfig()
+		if err != nil || len(cfg.Users) != 3 || cfg.Users[0].QuotaRule == nil || cfg.Users[0].QuotaRule != cfg.Users[2].QuotaRule {
+			t.Fatalf("读取共享规则失败 %v", err)
+		}
+	}
+	roundTrip()
+	upsertSnapshotUser(cfg, protocol.UserPolicy{UserID: 2, QuotaRule: rule, QuotaBilledBytes: 8})
+	if cfg.Users[0].QuotaRule != cfg.Users[1].QuotaRule || cfg.Users[1].QuotaBilledBytes != 8 {
+		t.Fatal("单独更新余额后未保留同一套餐的分组")
+	}
+	// --- 中间的用户切换套餐、更新余额，其余两人仍然共享 ---
+	upsertSnapshotUser(cfg, protocol.UserPolicy{UserID: 2, QuotaRule: &protocol.QuotaRule{Multiplier: 3}, QuotaBilledBytes: 12})
+	roundTrip()
+	if cfg.Users[1].QuotaRule == nil || cfg.Users[1].QuotaRule.Multiplier != 3 || cfg.Users[0].QuotaRule.Multiplier != 2 ||
+		cfg.Users[0].QuotaBilledBytes != 5 || cfg.Users[1].QuotaBilledBytes != 12 || cfg.Users[2].QuotaBilledBytes != 9 {
+		t.Fatal("更换套餐影响了其他用户的规则或余额")
+	}
+}
+
 func TestSnapshotStoreConfigAndTrafficReplay(t *testing.T) {
 	st, err := NewSnapshotStore(t.TempDir())
 	if err != nil {

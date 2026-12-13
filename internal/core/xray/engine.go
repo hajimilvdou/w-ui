@@ -717,14 +717,7 @@ func cloneProxyConfig(cfg *protocol.ConfigSyncPayload) *protocol.ConfigSyncPaylo
 	for i := range cp.ChainOutbounds {
 		cp.ChainOutbounds[i].SettingsJSON = slices.Clone(cfg.ChainOutbounds[i].SettingsJSON)
 	}
-	cp.Users = slices.Clone(cfg.Users)
-	for i, user := range cp.Users {
-		if user.QuotaRule != nil {
-			rule := *user.QuotaRule
-			rule.Inbounds = maps.Clone(rule.Inbounds)
-			cp.Users[i].QuotaRule = &rule
-		}
-	}
+	cp.Users = protocol.CloneUserPolicies(cfg.Users)
 	cp.BlockedUsers = slices.Clone(cfg.BlockedUsers)
 	cp.ProbeTargets = slices.Clone(cfg.ProbeTargets)
 	if cfg.BrutalConfig != nil {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -37,12 +38,29 @@ func NewSnapshotStore(dataDir string) (*SnapshotStore, error) {
 	return &SnapshotStore{dataDir: dataDir}, nil
 }
 
+// --- 仅余额等字段变化时继续共用原规则，改套餐时替换指针 ---
+func upsertSnapshotUser(snap *protocol.ConfigSyncPayload, user protocol.UserPolicy) {
+	for i := range snap.Users {
+		if snap.Users[i].UserID != user.UserID {
+			continue
+		}
+		old, next := snap.Users[i].QuotaRule, user.QuotaRule
+		if old != nil && next != nil && old.Mode == next.Mode &&
+			old.Multiplier == next.Multiplier && maps.Equal(old.Inbounds, next.Inbounds) {
+			user.QuotaRule = old
+		}
+		snap.Users[i] = user
+		return
+	}
+	snap.Users = append(snap.Users, user)
+}
+
 // SaveConfig atomically writes cfg to snapshot.json (temp + fsync + rename).
 func (s *SnapshotStore) SaveConfig(cfg *protocol.ConfigSyncPayload) error {
 	if cfg == nil {
 		return errors.New("nil config snapshot")
 	}
-	b, err := json.MarshalIndent(cfg, "", "  ")
+	b, err := json.MarshalIndent(cfg.WithQuotaGroups(), "", "  ")
 	if err != nil {
 		return err
 	}

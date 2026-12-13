@@ -384,6 +384,7 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	headers.Set(protocol.HeaderNodeID, strconv.FormatUint(uint64(creds.NodeID), 10))
 	headers.Set(protocol.HeaderTimestamp, strconv.FormatInt(now, 10))
 	headers.Set(protocol.HeaderSignature, sig)
+	headers.Set(protocol.HeaderQuotaGroups, "1")
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, _, err := websocket.Dial(dialCtx, creds.MasterWS, &websocket.DialOptions{
@@ -417,20 +418,14 @@ func computeProxyConfigHash(cfg *protocol.ConfigSyncPayload) string {
 	if cfg == nil {
 		return ""
 	}
-	type proxyOnly struct {
-		MonitorOnly    bool                          `json:"monitor_only"`
-		Inbounds       []protocol.InboundRuntimeSpec `json:"inbounds"`
-		ChainOutbounds []protocol.ChainOutboundSpec  `json:"chain_outbounds"`
-		Users          []protocol.UserPolicy         `json:"users"`
-		BlockedUsers   []string                      `json:"blocked_users"`
-	}
-	b, err := json.Marshal(proxyOnly{
+	proxyOnly := protocol.ConfigSyncPayload{
 		MonitorOnly:    cfg.MonitorOnly,
 		Inbounds:       cfg.Inbounds,
 		ChainOutbounds: cfg.ChainOutbounds,
 		Users:          cfg.Users,
 		BlockedUsers:   cfg.BlockedUsers,
-	})
+	}
+	b, err := json.Marshal(proxyOnly.WithQuotaGroups())
 	if err != nil {
 		return ""
 	}
@@ -598,17 +593,7 @@ func applyUserDeltaToConfig(snap *protocol.ConfigSyncPayload, delta protocol.Use
 	u := delta.User
 	switch delta.Action {
 	case protocol.UserDeltaUpsert:
-		found := false
-		for i := range snap.Users {
-			if snap.Users[i].UserID == u.UserID {
-				snap.Users[i] = u
-				found = true
-				break
-			}
-		}
-		if !found {
-			snap.Users = append(snap.Users, u)
-		}
+		upsertSnapshotUser(snap, u)
 		// Update BlockedUsers slice
 		filtered := snap.BlockedUsers[:0]
 		for _, bu := range snap.BlockedUsers {

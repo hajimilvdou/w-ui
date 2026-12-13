@@ -43,7 +43,7 @@ func TestOfflinePlanPolicySync(t *testing.T) {
 	h := &Hub{store: st}
 	check := func(want protocol.UserDeltaAction) {
 		t.Helper()
-		frames, err := h.buildCurrentUserDelta(t.Context(), node.ID, b.ID, b.UUID)
+		frames, err := h.buildCurrentUserDelta(t.Context(), &agentConn{nodeID: node.ID}, b.ID, b.UUID)
 		if err != nil || len(frames) != 1 {
 			t.Fatalf("增量消息异常 %v", err)
 		}

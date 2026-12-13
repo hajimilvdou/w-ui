@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func TestOfflineQuotaMeter(t *testing.T) {
 		t.Fatal("全量配置应保留旧阈值并仅下发本机覆盖倍率")
 	}
 	h := &Hub{store: st}
-	frames, err := h.buildCurrentUserDelta(t.Context(), node.ID, user.ID, user.UUID)
+	frames, err := h.buildCurrentUserDelta(t.Context(), &agentConn{nodeID: node.ID}, user.ID, user.UUID)
 	if err != nil || len(frames) != 1 {
 		t.Fatalf("增量配置异常 %v", err)
 	}
@@ -123,6 +124,32 @@ func TestOfflineQuotaMeter(t *testing.T) {
 	tracker.Counter(user.ID, 2).AddDown(1)
 	if !enf.ShouldFlushQuotaEarly() {
 		t.Fatal("免费服务器的收费入站未提前上报")
+	}
+
+	// --- 额度耗尽时增量会回退为全量，兼容旧节点的内联规则 ---
+	create(&store.User{Username: "another", UUID: t.Name() + "-2", SubToken: t.Name() + "-2", PlanID: plan.ID})
+	if err := st.DB().Model(&user).Update("traffic_used_bytes", 100).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, shared := range []bool{false, true} {
+		ac := &agentConn{nodeID: node.ID, quotaGroups: shared}
+		frames, err := h.buildCurrentUserDelta(t.Context(), ac, user.ID, user.UUID)
+		if err != nil || len(frames) != 1 || frames[0].Type != protocol.MsgConfigSync {
+			t.Fatalf("未回退到全量配置 %v", err)
+		}
+		raw := frames[0].Payload
+		if bytes.Contains(raw, []byte(`"quota_groups"`)) != shared || bytes.Contains(raw, []byte(`"quota_rule"`)) == shared {
+			t.Fatal("未按节点支持的格式发送规则")
+		}
+		var full protocol.ConfigSyncPayload
+		if err := json.Unmarshal(raw, &full); err != nil || len(full.Users) != 2 {
+			t.Fatalf("全量回退解析异常 %v", err)
+		}
+		for _, u := range full.Users {
+			if u.QuotaRule == nil || u.QuotaRule.Inbounds[2] != 0.29 || (u.QuotaRemainingBytes < 0) != (u.UserID == user.ID) {
+				t.Fatal("合并规则后用户余额或倍率异常")
+			}
+		}
 	}
 }
 

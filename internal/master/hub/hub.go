@@ -56,6 +56,7 @@ var errAgentRetired = errors.New("Agent 连接已结束")
 
 type agentConn struct {
 	nodeID           uint
+	quotaGroups      bool
 	conn             *websocket.Conn
 	done             chan struct{}
 	writeGate        chan struct{}
@@ -334,10 +335,11 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 	wsConn.SetReadLimit(4 << 20) // 4 MiB ceiling for config/telemetry frames
 
 	ac := &agentConn{
-		nodeID:    nodeID,
-		conn:      wsConn,
-		done:      make(chan struct{}),
-		writeGate: make(chan struct{}, 1),
+		nodeID:      nodeID,
+		quotaGroups: r.Header.Get(protocol.HeaderQuotaGroups) == "1",
+		conn:        wsConn,
+		done:        make(chan struct{}),
+		writeGate:   make(chan struct{}, 1),
 	}
 	h.registerAgent(ac, node)
 	return ac
@@ -877,6 +879,14 @@ func (h *Hub) pushConfigToAgent(ctx context.Context, ac *agentConn) error {
 	return h.pushConfigWithID(ctx, ac, uuid.NewString())
 }
 
+// --- 首次推送、重同步和增量回退都按当前连接声明的格式编码 ---
+func (ac *agentConn) configFrame(id string, cfg *protocol.ConfigSyncPayload) (*protocol.Envelope, error) {
+	if ac.quotaGroups {
+		return protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg.WithQuotaGroups())
+	}
+	return protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg)
+}
+
 func (h *Hub) pushConfigWithID(ctx context.Context, ac *agentConn, id string) error {
 	if ac == nil {
 		return nil // Agent offline; will auto-sync on next reconnect.
@@ -887,7 +897,7 @@ func (h *Hub) pushConfigWithID(ctx context.Context, ac *agentConn, id string) er
 			if err != nil {
 				return nil, err
 			}
-			return protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg)
+			return ac.configFrame(id, cfg)
 		})
 	})
 }
@@ -1074,13 +1084,14 @@ func (h *Hub) PushPlanScopedUserDelta(ctx context.Context, user *store.User) {
 	h.forEachAgent(ctx, func(nodeCtx context.Context, ac *agentConn) error {
 		return ac.sendFramesBuilt(nodeCtx, func(sendCtx context.Context) ([]*protocol.Envelope, error) {
 			return buildForCurrentAgent(h, ac, func() ([]*protocol.Envelope, error) {
-				return h.buildCurrentUserDelta(sendCtx, ac.nodeID, id, key)
+				return h.buildCurrentUserDelta(sendCtx, ac, id, key)
 			})
 		})
 	})
 }
 
-func (h *Hub) buildCurrentUserDelta(ctx context.Context, nodeID, userID uint, key string) ([]*protocol.Envelope, error) {
+func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID uint, key string) ([]*protocol.Envelope, error) {
+	nodeID := ac.nodeID
 	rawReadDB := h.store.ReadDB()
 	if rawReadDB == nil {
 		return nil, errors.New("database unavailable")
@@ -1140,7 +1151,7 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, nodeID, userID uint, ke
 		if err != nil {
 			return nil, err
 		}
-		frame, err := protocol.NewEnvelope(protocol.MsgConfigSync, uuid.NewString(), cfg)
+		frame, err := ac.configFrame(uuid.NewString(), cfg)
 		if err != nil {
 			return nil, err
 		}
