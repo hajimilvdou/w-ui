@@ -15,9 +15,9 @@ import { apiFetch, formatBytes } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
-import { fetchSwr, readSwrCache } from '@shared/swrCache'
+import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, SubTemplateModel, ToastFn } from '../types'
-import { changedFields, planLimitDraft, planLimitFields } from './planLimits'
+import { changedFields, planCount, PlanCountError, planCountFields, planLimitDraft, planLimitFields, type PlanCountDraft } from './planLimits'
 import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, setNodeMultiplier, validPlanCatalog } from './planNodes'
 import type { CatalogNodeItem, NodeOverrideItem, PlanCatalog } from './planNodes'
 
@@ -48,7 +48,7 @@ const CALC_MODE_OPTIONS = [
 
 const EXPIRE_ACTION_OPTIONS = [
   { value: 'disable', label: '到期后停用', description: '到达过期时间立即阻断连接并暂停订阅' },
-  { value: 'throttle', label: '到期后限速保活', description: '到期后维持低速连接，提醒用户续期' },
+  { value: 'throttle', label: '到期后保留启用状态', description: '过期后暂停代理访问，保留账号启用状态，续期后恢复' },
   { value: 'auto_renew', label: '到期后自动续期重置', description: '到期自动顺延一个计量周期并清零已用流量' },
 ]
 
@@ -159,7 +159,9 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const deletePlan = async (p: PlanModel) => {
     if (!(await confirm({ title: '删除套餐', message: `确认删除套餐「${p.Name}」？`, confirmLabel: '确认删除', danger: true }))) return
     try {
-      await apiFetch(`./api/plans/${p.ID}`, { method: 'DELETE' })
+      const reply = await apiFetch<{ ok: boolean }>(`./api/plans/${p.ID}`, { method: 'DELETE' })
+      if (reply?.ok !== true) throw new Error('未收到套餐删除确认，请刷新核对')
+      clearSwrCache(['./api/plans'])
       notify('套餐已删除')
       load()
     } catch (err: any) {
@@ -328,6 +330,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           onSaved={() => {
             setCreating(false)
             setEditing(null)
+            clearSwrCache(['./api/plans', './api/users'])
             load()
           }}
         />
@@ -360,21 +363,15 @@ const ToggleSwitch: React.FC<{ checked: boolean; onChange: (v: boolean) => void;
   </button>
 )
 
-interface PlanDraft {
+interface PlanDraft extends PlanCountDraft {
   name: string
   desc: string
   quotaGB: string
   calcMode: string
   clientTemplates: Record<string, number>
   defaultTplID: number
-  expireDays: number
-  monthlyResetEnabled: boolean
-  resetMode: string
-  resetDay: number
   expireAction: string
   speedMbps: string
-  maxConns: number
-  maxIPs: number
   overLimitAction: string
   autoThrottleRules: AutoThrottleRule[]
   forwardQuota: ForwardQuotaSpec
@@ -404,13 +401,13 @@ function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem
     calcMode: plan?.TrafficCalcMode || 'both',
     clientTemplates,
     defaultTplID: plan?.DefaultTemplateID || 0,
-    expireDays: plan ? plan.DefaultExpireDays : 30,
+    expireDays: String(plan?.DefaultExpireDays ?? 30),
     monthlyResetEnabled: plan ? plan.MonthlyResetEnabled !== false : true,
     resetMode: plan?.ResetMode || 'fixed_day',
-    resetDay: plan?.ResetDay || 1,
+    resetDay: String(plan?.ResetDay || 1),
     expireAction: plan?.ExpireAction || 'disable',
-    maxConns: plan?.MaxConnections || 0,
-    maxIPs: plan?.MaxOnlineIPs ?? 0,
+    maxConns: String(plan?.MaxConnections ?? 0),
+    maxIPs: String(plan?.MaxOnlineIPs ?? 0),
     overLimitAction: plan?.OverLimitAction || 'reject_new',
     autoThrottleRules,
     forwardQuota: {
@@ -442,6 +439,7 @@ const PlanEditorModal: React.FC<{
   const { issue, replaceSelection } = useMemo(() => planPolicyView(plan), [plan])
   const [section, setSection] = useState<SectionID>(issue ? 'nodes' : 'basic')
   const [saving, setSaving] = useState(false)
+  const writing = useRef(false)
 
   // Node tab local UI state
   const [nodeSearch, setNodeSearch] = useState('')
@@ -465,7 +463,7 @@ const PlanEditorModal: React.FC<{
         draft.expireDays !== initialDraft.expireDays ||
         draft.monthlyResetEnabled !== initialDraft.monthlyResetEnabled ||
         draft.resetMode !== initialDraft.resetMode ||
-        draft.resetDay !== initialDraft.resetDay ||
+        (draft.monthlyResetEnabled && draft.resetMode === 'fixed_day' && draft.resetDay !== initialDraft.resetDay) ||
         draft.expireAction !== initialDraft.expireAction,
       limits:
         draft.speedMbps !== initialDraft.speedMbps ||
@@ -497,6 +495,7 @@ const PlanEditorModal: React.FC<{
   }, [dirtySections])
 
   const handleClose = async () => {
+    if (writing.current) return
     if (
       dirtyLabels.length > 0 &&
       !(await confirm({
@@ -516,19 +515,22 @@ const PlanEditorModal: React.FC<{
   const availableCount = useMemo(() => catalogNodes.filter((n) => selection.has(n.key)).length, [catalogNodes, selection])
   const missingCount = selection.size - availableCount
   const allSelected = availableCount === catalogNodes.length
-  const expireLabel =
-    draft.expireAction === 'throttle' ? '到期限速' : draft.expireAction === 'auto_renew' ? '到期自动续期' : '到期停用'
+  const expireLabel = EXPIRE_ACTION_OPTIONS.find(option => option.value === draft.expireAction)?.label ?? '未知到期策略'
+  const expireDays = planCount(draft.expireDays)
+  const maxConns = planCount(draft.maxConns)
+  const maxIPs = planCount(draft.maxIPs)
+  const resetDay = planCount(draft.resetDay)
   const resetLabel = !draft.monthlyResetEnabled
     ? '不按月重置'
     : draft.resetMode === 'bind_date'
       ? '按绑定日重置'
-      : `每月 ${draft.resetDay} 日重置`
+      : resetDay && resetDay <= 31 ? `每月 ${resetDay} 日重置` : '重置日待填写'
 
   const sections: Array<{ id: SectionID; label: string; sub: string; badge?: string }> = [
     {
       id: 'basic',
       label: '基本信息',
-        sub: `${draft.name || '未命名'} · ${Number(draft.quotaGB) > 0 ? `${draft.quotaGB} GB` : '不限'} · ${calcModeShort(draft.calcMode)}`,
+      sub: `${draft.name || '未命名'} · ${!draft.quotaGB ? '额度待填写' : Number(draft.quotaGB) === 0 ? '不限' : `${draft.quotaGB} GB`} · ${calcModeShort(draft.calcMode)}`,
     },
     {
       id: 'template',
@@ -538,12 +540,16 @@ const PlanEditorModal: React.FC<{
     {
       id: 'cycle',
       label: '周期与到期',
-      sub: `${draft.expireDays > 0 ? `${draft.expireDays} 天` : '永久'} · ${resetLabel} · ${expireLabel}`,
+      sub: `${expireDays === null ? '有效期待填写' : expireDays === 0 ? '永久' : `${expireDays} 天`} · ${resetLabel} · ${expireLabel}`,
     },
     {
       id: 'limits',
       label: '限速与连接',
-        sub: `${Number(draft.speedMbps) > 0 ? `${draft.speedMbps}M` : '不限速'} · ${draft.maxConns > 0 ? `${draft.maxConns}连接` : '连接不限'} · ${draft.maxIPs > 0 ? `${draft.maxIPs} IP` : 'IP 不限'}`,
+      sub: [
+        !draft.speedMbps ? '限速待填写' : Number(draft.speedMbps) === 0 ? '不限速' : `${draft.speedMbps}M`,
+        maxConns === null ? '连接数待填写' : maxConns === 0 ? '连接不限' : `${maxConns}连接`,
+        maxIPs === null ? 'IP 数待填写' : maxIPs === 0 ? 'IP 不限' : `${maxIPs} IP`,
+      ].join(' · '),
     },
     {
       id: 'forward',
@@ -635,11 +641,7 @@ const PlanEditorModal: React.FC<{
       TrafficCalcMode: draft.calcMode,
       MonthlyResetEnabled: draft.monthlyResetEnabled,
       ResetMode: draft.resetMode,
-      ResetDay: Math.max(1, Math.min(31, Number(draft.resetDay) || 1)),
       ExpireAction: draft.expireAction,
-      DefaultExpireDays: Math.max(0, Number(draft.expireDays) || 0),
-      MaxConnections: Math.max(0, Number(draft.maxConns) || 0),
-      MaxOnlineIPs: Math.max(0, Number(draft.maxIPs) || 0),
       OverLimitAction: draft.overLimitAction,
       AutoThrottleRulesJSON: JSON.stringify(draft.autoThrottleRules),
       ForwardQuotaJSON: JSON.stringify(draft.forwardQuota),
@@ -652,18 +654,26 @@ const PlanEditorModal: React.FC<{
   }
 
   const save = async () => {
+    if (writing.current) return
     if (!draft.name.trim()) {
       setSection('basic')
       notify('套餐名称不能为空', 'err')
       return
     }
+    writing.current = true
     setSaving(true)
     try {
       const fields = planFields(draft)
       const payload = {
         ...(plan ? changedFields(fields, planFields(initialDraft)) : fields),
+        ...planCountFields(draft, plan ? initialDraft : undefined),
         ...planLimitFields(draft, plan ? initialDraft : undefined),
         ...(plan ? nodeRepairFields(plan, draft, draft.repairing) : {}),
+      }
+      const body = JSON.stringify(payload)
+      if (body === '{}') {
+        notify('当前套餐没有待保存的修改')
+        return
       }
       if (draft.repairing && !(await confirm({
         title: '确认修复套餐节点权限？',
@@ -671,16 +681,22 @@ const PlanEditorModal: React.FC<{
         confirmLabel: '确认修复',
         danger: true,
       }))) return
-      await apiFetch(plan ? `./api/plans/${plan.ID}` : './api/plans', {
+      const reply = await apiFetch<{ ID?: number; ok?: boolean }>(plan ? `./api/plans/${plan.ID}` : './api/plans', {
         method: plan ? 'PUT' : 'POST',
         headers: draft.repairing ? { 'If-Match': JSON.stringify(plan?.NodeRepairVersion) } : undefined,
-        body: JSON.stringify(payload),
+        body,
       })
+      const confirmed = plan ? reply?.ok === true : Number.isSafeInteger(reply?.ID) && (reply.ID ?? 0) > 0
+      if (!confirmed) {
+        throw new Error('未收到套餐保存确认，请刷新核对')
+      }
       notify(draft.repairing ? '套餐节点权限已修复' : plan ? '套餐模板已保存' : '套餐模板创建成功')
       onSaved()
     } catch (err: any) {
+      if (err instanceof PlanCountError) setSection(err.section)
       notify(err.message, 'err')
     } finally {
+      writing.current = false
       setSaving(false)
     }
   }
@@ -689,6 +705,7 @@ const PlanEditorModal: React.FC<{
     <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5">
       <div
         data-plan-editor-modal="true"
+        inert={saving}
         className="m-card w-full max-w-5xl h-[min(86vh,760px)] flex flex-col overflow-hidden"
       >
         {/* Top Modal Header */}
@@ -928,15 +945,15 @@ const PlanEditorModal: React.FC<{
                 <div className="text-sm font-bold">周期与到期</div>
 
                 <div>
-                  <label className="block font-medium mb-1.5">计量周期 (天) *</label>
+                  <label className="block font-medium mb-1.5">默认有效期 (天) *</label>
                   <input
                     type="number"
                     min={0}
                     className="m-input w-full font-mono"
                     value={draft.expireDays}
-                    onChange={(e) => patch({ expireDays: Math.max(0, Number(e.target.value)) })}
+                    onChange={(e) => patch({ expireDays: e.target.value })}
                   />
-                  <div className="text-[11px] m-muted mt-1">填 0 表示永久有效（不自动设置到期时间）</div>
+                  <div className="text-[11px] m-muted mt-1">新用户默认继承此天数，填 0 表示永久。已有用户的到期时间保持不变。</div>
                 </div>
 
                 <div className="p-4 rounded-2xl border m-border space-y-3.5">
@@ -967,7 +984,7 @@ const PlanEditorModal: React.FC<{
                         <div>
                           <div className="font-medium">按绑定日期重置</div>
                           <div className="text-[11px] m-muted">
-                            每个用户在自己绑定（开通）的那一天重置，例如 15 号绑定就每月 15 日重置。
+                            按账号开通时的 UTC 日期重置，更换套餐不会改变开通日。
                           </div>
                         </div>
                       </label>
@@ -995,9 +1012,7 @@ const PlanEditorModal: React.FC<{
                             max={31}
                             className="m-input w-full font-mono"
                             value={draft.resetDay}
-                            onChange={(e) =>
-                              patch({ resetDay: Math.max(1, Math.min(31, Number(e.target.value) || 1)) })
-                            }
+                            onChange={(e) => patch({ resetDay: e.target.value })}
                           />
                           <div className="text-[10px] m-muted leading-relaxed">
                             范围 1–31；当月没有该日期时，在当月最后一天重置。修改日期后，仍按此套餐重置的已绑定用户会一并按新日期执行。
@@ -1017,6 +1032,9 @@ const PlanEditorModal: React.FC<{
                     onChange={(v) => patch({ expireAction: v })}
                     options={EXPIRE_ACTION_OPTIONS}
                   />
+                  {draft.expireAction === 'auto_renew' && expireDays === 0 && (
+                    <p className="text-[11px] m-muted">永久用户没有到期日。单独设置了到期日的用户到期后自动续期 30 天并清零已用流量。</p>
+                  )}
                 </div>
               </div>
             )}
@@ -1055,7 +1073,7 @@ const PlanEditorModal: React.FC<{
                       min={0}
                       className="m-input w-full font-mono"
                       value={draft.maxConns}
-                      onChange={(e) => patch({ maxConns: Math.max(0, Number(e.target.value)) })}
+                      onChange={(e) => patch({ maxConns: e.target.value })}
                       placeholder="0 表示不限制"
                     />
                     <div className="text-[10px] m-muted mt-1">
@@ -1070,7 +1088,7 @@ const PlanEditorModal: React.FC<{
                       min={0}
                       className="m-input w-full font-mono"
                       value={draft.maxIPs}
-                      onChange={(e) => patch({ maxIPs: Math.max(0, Number(e.target.value)) })}
+                      onChange={(e) => patch({ maxIPs: e.target.value })}
                       placeholder="0 = 不限制"
                     />
                     <div className="text-[10px] m-muted mt-1">0 = 不限。每台服务器按 60 秒滑动窗口各自统计。</div>
@@ -1081,7 +1099,7 @@ const PlanEditorModal: React.FC<{
                     <SkinSelect
                       testId="plan-over-limit-action"
                       className="w-full"
-                      disabled={draft.maxConns === 0 && draft.maxIPs === 0}
+                      disabled={maxConns === 0 && maxIPs === 0}
                       value={draft.overLimitAction}
                       onChange={(v) => patch({ overLimitAction: v })}
                       options={OVER_LIMIT_OPTIONS}

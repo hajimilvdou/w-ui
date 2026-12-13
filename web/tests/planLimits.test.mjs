@@ -1,6 +1,41 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { changedFields, planLimitDraft, planLimitFields, userLimitFields } from '../src/admin/pages/planLimits.ts'
+import { changedFields, planCount, planCountFields, planLimitDraft, planLimitFields, userLimitFields } from '../src/admin/pages/planLimits.ts'
+
+const initialCounts = {
+  expireDays: '90', maxConns: '150', maxIPs: '3',
+  monthlyResetEnabled: true, resetMode: 'fixed_day', resetDay: '31',
+}
+
+test('默认有效期和连接上限只有明确填写零才表示永久或不限', () => {
+  assert.deepEqual(planCountFields(initialCounts), {
+    DefaultExpireDays: 90, MaxConnections: 150, MaxOnlineIPs: 3, ResetDay: 31,
+  })
+  for (const field of ['expireDays', 'maxConns', 'maxIPs']) {
+    for (const text of ['', ' ', '-1', '0.5', '1e-400', '9007199254740993']) {
+      assert.equal(planCount(text), null)
+      assert.throws(() => planCountFields({ ...initialCounts, [field]: text }, initialCounts),
+        { section: field === 'expireDays' ? 'cycle' : 'limits' })
+    }
+  }
+  const changed = { ...initialCounts, expireDays: '0', maxConns: '0', maxIPs: '0' }
+  assert.deepEqual(JSON.parse(JSON.stringify(planCountFields(changed, initialCounts))), {
+    DefaultExpireDays: 0, MaxConnections: 0, MaxOnlineIPs: 0,
+  })
+})
+
+test('不回写未改动的旧整数，固定日不生效时保留原设置', () => {
+  const legacy = { ...initialCounts, maxIPs: '9007199254740992' }
+  assert.equal(JSON.stringify(planCountFields({ ...legacy, maxConns: '0150' }, legacy)), '{}')
+  for (const resetDay of ['', '0', '32', '1.5']) {
+    const draft = { ...initialCounts, resetDay }
+    assert.throws(() => planCountFields(draft, initialCounts), { section: 'cycle' })
+    assert.equal(planCountFields({ ...draft, resetMode: 'bind_date' }, initialCounts).ResetDay, undefined)
+    assert.equal(planCountFields({ ...draft, monthlyResetEnabled: false }, initialCounts).ResetDay, undefined)
+    assert.throws(() => planCountFields(draft, { ...draft, monthlyResetEnabled: false }), /重置日/)
+  }
+  assert.equal(planCountFields({ ...initialCounts, resetDay: '1' }, initialCounts).ResetDay, 1)
+})
 
 test('小数限额按原始字节和 Kbps 往返', () => {
   assert.deepEqual(planLimitDraft(268435456, 256), { quotaGB: '0.25', speedMbps: '0.256' })

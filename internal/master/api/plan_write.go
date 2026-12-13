@@ -76,6 +76,13 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 	if p.TrafficLimitBytes < 0 || p.SpeedLimitKbps < 0 || p.MaxConnections < 0 || p.MaxOnlineIPs < 0 {
 		return p, nil, errors.New("套餐额度、速率和连接限制不能为负数")
 	}
+	// --- 省略重置日时沿用原值或建表默认值，显式填写必须与实际调度范围一致 ---
+	if slices.Contains(fields, "ResetDay") && (p.ResetDay < 1 || p.ResetDay > 31) {
+		return p, nil, errors.New("每月重置日必须为 1 到 31 的整数")
+	}
+	if slices.Contains(fields, "ResetMode") && p.ResetMode != "fixed_day" && p.ResetMode != "bind_date" {
+		return p, nil, errors.New("请选择按固定日或绑定日重置")
+	}
 	// --- 未提交的权限字段保持原样，显式清空必须传合法的空对象或空数组 ---
 	if (slices.Contains(fields, "NodeOverridesJSON") && p.NodeOverridesJSON == "") ||
 		(slices.Contains(fields, "NodeTagsJSON") && p.NodeTagsJSON == "") {

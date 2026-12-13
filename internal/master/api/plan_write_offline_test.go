@@ -91,6 +91,7 @@ func TestOfflinePlanWriteRejectInvalid(t *testing.T) {
 	}
 	path := fmt.Sprintf("plans/%d", p.ID)
 	for _, field := range []string{
+		`"ResetDay":0`, `"reset_day":-1`, `"reset_day":32`, `"ResetDay":1.5`, `"reset_mode":"unknown"`, `"ResetMode":""`,
 		`"traffic_limit_bytes":1.5`, `"TrafficLimitBytes":-1`, `"MaxOnlineIPs":-1`, `"max_connections":-1`, `"speed_limit_kbps":-1`, `"SpeedLimitKbps":null`, `"speed_limit_kbps":0,"SpeedLimitKbps":1`, `"max_connections":"2"`, `"traffic_limit_bytes":9223372036854775808`,
 	} {
 		body := `{"Name":"invalid",` + field + `}`
@@ -100,5 +101,32 @@ func TestOfflinePlanWriteRejectInvalid(t *testing.T) {
 	var got []store.Plan
 	if err := st.DB().Find(&got).Error; err != nil || len(got) != 1 || got[0].Name != p.Name || got[0].SpeedLimitKbps != 256 {
 		t.Fatalf("invalid edit persisted: %v", err)
+	}
+}
+
+func TestOfflinePlanResetSettings(t *testing.T) {
+	st, send := offlinePlanRouter(t)
+	created := send(http.MethodPost, "plans", `{"Name":"monthly"}`, http.StatusCreated)
+	var plan store.Plan
+	if err := json.Unmarshal(created.Body.Bytes(), &plan); err != nil || plan.ResetDay != 1 || plan.ResetMode != "fixed_day" {
+		t.Fatalf("省略重置设置应使用每月 1 日 %v", err)
+	}
+	path := fmt.Sprintf("plans/%d", plan.ID)
+	// --- 切换重置方式、暂停月度重置不应丢失上一次指定的固定日 ---
+	for _, edit := range []struct {
+		body    string
+		mode    string
+		enabled bool
+	}{
+		{`{"reset_day":31}`, "fixed_day", true},
+		{`{"reset_mode":"bind_date"}`, "bind_date", true},
+		{`{"MonthlyResetEnabled":false}`, "bind_date", false},
+		{`{"ResetMode":"fixed_day","monthly_reset_enabled":true}`, "fixed_day", true},
+	} {
+		send(http.MethodPut, path, edit.body, http.StatusOK)
+		var got store.Plan
+		if err := st.DB().First(&got, plan.ID).Error; err != nil || got.ResetDay != 31 || got.ResetMode != edit.mode || got.MonthlyResetEnabled != edit.enabled {
+			t.Fatalf("重置设置未按字段保存 %s，错误 %v", edit.body, err)
+		}
 	}
 }

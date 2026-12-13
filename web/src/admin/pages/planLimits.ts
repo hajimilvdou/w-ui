@@ -1,6 +1,57 @@
 export const BYTES_PER_GB = 1024 ** 3
 const KBPS_PER_MBPS = 1000
 
+export interface PlanCountDraft {
+  expireDays: string
+  maxConns: string
+  maxIPs: string
+  monthlyResetEnabled: boolean
+  resetMode: string
+  resetDay: string
+}
+
+/** 空白、小数或超出安全整数范围的输入不能被解释成永久或不限。 */
+export function planCount(text: string) {
+  const value = Number(text)
+  return /^\d+$/.test(text) && Number.isSafeInteger(value) ? value : null
+}
+
+/** 让编辑器在校验失败时跳转到对应设置页。 */
+export class PlanCountError extends Error {
+  section: 'cycle' | 'limits'
+
+  constructor(section: 'cycle' | 'limits', message: string) {
+    super(message)
+    this.section = section
+  }
+}
+
+/** 只校验待写入的整数，隐藏的固定日保留数据库原值。 */
+export function planCountFields(draft: PlanCountDraft, initial?: PlanCountDraft) {
+  function limit(field: 'expireDays' | 'maxConns' | 'maxIPs', label: string) {
+    if (draft[field] === initial?.[field]) return undefined
+    const value = planCount(draft[field])
+    if (value === null) {
+      throw new PlanCountError(field === 'expireDays' ? 'cycle' : 'limits', `${label}请填写 0 或正整数`)
+    }
+    return value === Number(initial?.[field]) ? undefined : value
+  }
+
+  let resetDay: number | undefined
+  if (draft.monthlyResetEnabled && draft.resetMode === 'fixed_day' &&
+      (draft.resetDay !== initial?.resetDay || !initial?.monthlyResetEnabled || initial.resetMode !== 'fixed_day')) {
+    const day = planCount(draft.resetDay)
+    if (day === null || day < 1 || day > 31) throw new PlanCountError('cycle', '每月重置日请填写 1 到 31 的整数')
+    if (day !== Number(initial?.resetDay)) resetDay = day
+  }
+  return {
+    ResetDay: resetDay,
+    DefaultExpireDays: limit('expireDays', '默认有效期'),
+    MaxConnections: limit('maxConns', '连接数限制'),
+    MaxOnlineIPs: limit('maxIPs', '同时在线 IP 数'),
+  }
+}
+
 /** 保留小数及输入框的空值，只有明确填写 0 才表示不限。 */
 export function planLimitDraft(bytes: number | null, kbps: number | null) {
   return {
