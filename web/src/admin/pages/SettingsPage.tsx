@@ -32,7 +32,7 @@ import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, prefetchSwr, readSwrCache, writeSwrCache } from '@shared/swrCache'
 import { SkinID } from '@shared/themes'
-import { ProbeSkinModel, ProbeTargetModel, ToastFn } from '../types'
+import { ProbeTargetModel, ToastFn } from '../types'
 import { useListOrder } from '../useListOrder'
 import { ProbeIntegrationsCard } from './ProbeIntegrationsCard'
 import { ProbeTrafficValuePanel } from './ProbeTrafficValuePanel'
@@ -40,6 +40,7 @@ import { AlertSettingsPanel } from './AlertSettingsPanel'
 import { agentReleaseRequest, masterReleaseRequest, releaseLabel, validDigest, type ReleaseCheck } from './settings/releaseCheck'
 import { confirmedSettings, SettingsDraft } from './settings/settingsDraft'
 import { SkinsPanel } from './settings/SkinsPanel'
+import { SkinChange, SkinList, SkinWriter, skinsURL } from './settings/skinChanges'
 import { SecurityAuditPanel } from './settings/SecurityAuditPanel'
 import { BackupRestorePanel } from './settings/BackupRestorePanel'
 import { SubIPCertStatus, SubIPCertWarningModal } from '../components/SubIPCertWarningModal'
@@ -66,7 +67,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onTabChange,
 }) => {
   const confirm = useConfirm()
-  const cachedSkins = readSwrCache<{ active_skin_id: string; skins: ProbeSkinModel[] }>('./api/probe-skins')
   const cachedSettings = readSwrCache<Record<string, string>>('./api/settings')
   const [tab, setTabState] = useState<SettingsSubTab>(initialTab || 'probe')
   const draftRef = useRef<SettingsDraft | null>(null)
@@ -74,8 +74,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const draft = draftRef.current
   const [settings, setSettings] = useState(() => draft.values)
   const [loadError, setLoadError] = useState(false)
-  const [skins, setSkins] = useState<ProbeSkinModel[]>(() => cachedSkins?.skins || [])
-  const [activeSkinId, setActiveSkinId] = useState<string>(() => cachedSkins?.active_skin_id || '')
+  const [skinList, setSkinList] = useState(() => readSwrCache<SkinList>(skinsURL))
+  const [skinWriter] = useState(() => new SkinWriter())
+  const [savingSkin, setSavingSkin] = useState(false)
+  const [skinLoadError, setSkinLoadError] = useState(false)
   const [targets, setTargets] = useState<ProbeTargetModel[]>(() => readSwrCache<ProbeTargetModel[]>('./api/probe-targets') || [])
   const [loaded, setLoaded] = useState<boolean>(() => hasSwrCache('./api/settings'))
   const [saving, setSaving] = useState(false)
@@ -288,12 +290,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   }
 
   const loadSkins = async () => {
+    setSkinLoadError(false)
     try {
-      const sk = await fetchSwr<{ active_skin_id: string; skins: ProbeSkinModel[] }>('./api/probe-skins')
-      setSkins(sk?.skins || [])
-      setActiveSkinId(sk?.active_skin_id || '')
+      const incoming = await fetchSwr<SkinList>(skinsURL)
+      setSkinList(readSwrCache<SkinList>(skinsURL) ?? incoming)
     } catch (err: any) {
-      if (err?.name !== 'AbortError') notify(err.message, 'err')
+      if (err?.name !== 'AbortError') {
+        setSkinLoadError(true)
+        notify(err.message, 'err')
+      }
     }
   }
 
@@ -322,6 +327,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
 
     setSettings(draft.publish(confirmed, sent))
+  }
+
+  // --- 切换标签时仍由设置页持有写入状态，避免回到皮肤页后重复提交 ---
+  const changeSkin = async (change: SkinChange): Promise<boolean> => {
+    if (!skinList || savingSkin || purgingProbe || skinWriter.pending) return false
+    setSavingSkin(true)
+    try {
+      const saved = await skinWriter.save(apiFetch, () => readSwrCache<SkinList>(skinsURL) ?? skinList, change)
+      if (!saved) return false
+      if (saved.fields) publishSavedSettings(saved.fields)
+      if (saved.list) setSkinList(writeSwrCache(skinsURL, saved.list))
+      return true
+    } catch (err: any) {
+      notify(err.message, 'err')
+      // --- 处理其他管理员已切换、删除部分完成或回执丢失 ---
+      clearSwrCache([skinsURL, './api/settings'])
+      await Promise.all([loadSkins(), loadSettings()])
+      return false
+    } finally {
+      setSavingSkin(false)
+    }
   }
 
   const saveSettings = async (keys: readonly string[]): Promise<boolean> => {
@@ -472,7 +498,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       confirmLabel: '确认清理并关闭',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || savingSkin) return
     setPurgingProbe(true)
     try {
       const res = await apiFetch<{
@@ -491,7 +517,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           `已关闭探针并清理：延迟记录 ${res.deleted_latency || 0} 条、趋势记录 ${res.deleted_metrics || 0} 条、自定义皮肤 ${res.deleted_skins || 0} 套`,
         )
       }
-      loadAll()
+      clearSwrCache([skinsURL])
+      setSkinList(undefined)
+      await loadAll()
     } catch (err: any) {
       notify(err.message, 'err')
     } finally {
@@ -590,7 +618,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <button
                   type="button"
                   data-probe-master-toggle="true"
-                  disabled={togglingProbe || purgingProbe}
+                  disabled={togglingProbe || purgingProbe || savingSkin}
                   onClick={() => toggleProbeModule(!probeEnabled)}
                   className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-semibold transition cursor-pointer disabled:opacity-50 ${
                     probeEnabled ? 'm-subtle border m-border hover:opacity-85' : 'm-cocoa shadow-sm'
@@ -602,7 +630,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <button
                   type="button"
                   data-probe-purge-btn="true"
-                  disabled={togglingProbe || purgingProbe}
+                  disabled={togglingProbe || purgingProbe || savingSkin}
                   onClick={purgeProbeModule}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-red-400/40 text-red-500 hover:bg-red-500/10 font-medium transition cursor-pointer disabled:opacity-50"
                   title="关闭探针并清空全部历史延迟、趋势表及自定义探针皮肤"
@@ -1122,17 +1150,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       )}
 
       {/* ==================== TAB 2: SKIN APPEARANCE (8 BUILT-IN SKINS + CUSTOM SKIN UPLOAD) ==================== */}
-      {tab === 'skins' && (
+      {tab === 'skins' && !skinList && (
+        skinLoadError
+          ? <button type="button" onClick={loadSkins} className="m-cocoa rounded-xl px-3 py-1.5 cursor-pointer">重新加载皮肤</button>
+          : <div className="m-muted">正在加载皮肤…</div>
+      )}
+      {tab === 'skins' && skinList && (
         <SkinsPanel
           settings={settings}
-          setVal={setVal}
-          skins={skins}
-          activeSkinId={activeSkinId}
-          setActiveSkinId={setActiveSkinId}
+          skins={skinList.skins}
+          activeSkinId={skinList.active_skin_id}
+          changeSkin={changeSkin}
+          busy={savingSkin || purgingProbe}
           activePanelSkin={activePanelSkin}
           activePanelNight={activePanelNight}
           onApplyPanelSkin={onApplyPanelSkin}
-          loadAll={loadAll}
           notify={notify}
         />
       )}

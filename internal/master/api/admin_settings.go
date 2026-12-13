@@ -76,10 +76,13 @@ func publishGatewaySettings(deps AdminDeps) *gateway.DomainConfig {
 	return deps.Gateway.RefreshConfig(build)
 }
 
-func saveActiveProbeSkin(ctx context.Context, st *store.Store, id string) error {
-	return st.UpdateWithSettings(ctx, map[string]string{
-		store.SettingActiveProbeSkin: id,
-	}, func(tx *gorm.DB) error {
+// --- 内置主题和自定义皮肤的启用状态必须在同一事务内切换 ---
+func saveActiveProbeSkin(ctx context.Context, st *store.Store, id, theme string) error {
+	values := map[string]string{store.SettingActiveProbeSkin: id}
+	if theme != "" {
+		values[store.SettingProbeTheme] = theme
+	}
+	return st.UpdateWithSettings(ctx, values, func(tx *gorm.DB) error {
 		if err := tx.Model(&store.ProbeSkin{}).Where("active = ?", true).
 			Update("active", false).Error; err != nil {
 			return err
@@ -157,8 +160,14 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Get("/api/probe-skins", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.ProbeSkin
-		_ = st.ReadDB().WithContext(r.Context()).Order("created_at desc").Find(&list).Error
+		probeSkinMu.Lock()
+		err := st.ReadDB().WithContext(r.Context()).Order("created_at desc").Find(&list).Error
 		activeID := st.GetSetting(r.Context(), store.SettingActiveProbeSkin, "")
+		probeSkinMu.Unlock()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取皮肤列表失败")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"active_skin_id": activeID, "skins": list})
 	})
 	pr.Post("/api/probe-skins/upload", func(w http.ResponseWriter, r *http.Request) {
@@ -243,7 +252,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "当前数据目录中找不到可用的皮肤文件")
 			return
 		}
-		if err := saveActiveProbeSkin(r.Context(), st, id); err != nil {
+		if err := saveActiveProbeSkin(r.Context(), st, id, ""); err != nil {
 			probeSkinMu.Unlock()
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				writeErr(w, http.StatusNotFound, "skin not found")
@@ -256,28 +265,59 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		probeSkinMu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active_skin_id": id})
 	})
-	pr.Post("/api/probe-skins/reset-default", func(w http.ResponseWriter, r *http.Request) {
+	useBuiltin := func(w http.ResponseWriter, r *http.Request, theme string, expected *string) {
 		probeSkinMu.Lock()
-		if err := saveActiveProbeSkin(r.Context(), st, ""); err != nil {
+		if expected != nil && *expected != st.GetSetting(r.Context(), store.SettingActiveProbeSkin, "") {
 			probeSkinMu.Unlock()
-			writeErr(w, http.StatusInternalServerError, "恢复默认皮肤失败")
+			writeErr(w, http.StatusConflict, "当前皮肤已变化，请刷新后重新确认")
+			return
+		}
+		if err := saveActiveProbeSkin(r.Context(), st, "", theme); err != nil {
+			probeSkinMu.Unlock()
+			writeErr(w, http.StatusInternalServerError, "保存内置皮肤失败")
 			return
 		}
 		if deps.Skins != nil {
 			deps.Skins.Activate(nil)
 		}
+		if theme == "" {
+			theme = st.GetSetting(r.Context(), store.SettingProbeTheme, "classic")
+		}
 		probeSkinMu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active_skin_id": ""})
+		if h != nil && st.IsProbeEnabled(r.Context()) {
+			go h.BroadcastProbeRefresh(context.Background())
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active_skin_id": "", "probe_builtin_theme": theme})
+	}
+	pr.Post("/api/probe-skins/reset-default", func(w http.ResponseWriter, r *http.Request) {
+		useBuiltin(w, r, "", nil)
+	})
+	pr.Post("/api/probe-skins/builtin", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Theme    string  `json:"theme"`
+			Expected *string `json:"expected_active_skin_id"`
+		}
+		if readJSON(r, &req) != nil || req.Expected == nil {
+			writeErr(w, http.StatusBadRequest, "请提供内置主题和当前皮肤编号")
+			return
+		}
+		switch req.Theme {
+		case "classic", "mochi-clay", "matcha-washi", "tactile-keycap", "polar-glass", "cozy-pixel", "rose-bento", "liquid-latte":
+			useBuiltin(w, r, req.Theme, req.Expected)
+		default:
+			writeErr(w, http.StatusBadRequest, "不支持的内置主题")
+		}
 	})
 	pr.Delete("/api/probe-skins/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
 		ctx := r.Context()
 		probeSkinMu.Lock()
+		activeID := strings.TrimSpace(st.GetSetting(ctx, store.SettingActiveProbeSkin, ""))
 		var rec store.ProbeSkin
 		err := st.ReadDB().WithContext(ctx).First(&rec, "id = ?", id).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			probeSkinMu.Unlock()
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active_skin_id": activeID})
 			return
 		}
 		if err != nil {
@@ -285,12 +325,13 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "读取皮肤记录失败")
 			return
 		}
-		if rec.Active || strings.TrimSpace(st.GetSetting(ctx, store.SettingActiveProbeSkin, "")) == id {
-			if err := saveActiveProbeSkin(ctx, st, ""); err != nil {
+		if activeID == id {
+			if err := saveActiveProbeSkin(ctx, st, "", ""); err != nil {
 				probeSkinMu.Unlock()
 				writeErr(w, http.StatusInternalServerError, "重置当前皮肤状态失败")
 				return
 			}
+			activeID = ""
 			if deps.Skins != nil {
 				deps.Skins.Activate(nil)
 			}
@@ -298,7 +339,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		if deps.Skins != nil {
 			if err := deps.Skins.Remove(rec.ID, rec.Kind); err != nil {
 				probeSkinMu.Unlock()
-				writeErr(w, http.StatusInternalServerError, "清理皮肤文件失败: "+err.Error())
+				writeErr(w, http.StatusInternalServerError, "清理皮肤文件失败，请检查数据目录权限后重试")
 				return
 			}
 		}
@@ -308,7 +349,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		probeSkinMu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "active_skin_id": activeID})
 	})
 
 	// ---- System Settings & SQLite Hot Backup ----

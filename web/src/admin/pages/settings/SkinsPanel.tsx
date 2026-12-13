@@ -1,36 +1,36 @@
 import React, { useRef, useState } from 'react'
 import { Check, CheckCircle2, Monitor, Moon, Palette, RotateCcw, Sun, Trash2, Upload } from 'lucide-react'
-import { apiFetch, formatBytes } from '@shared/format'
+import { formatBytes } from '@shared/format'
 import { normalizeSkinID, SKINS, SkinID } from '@shared/themes'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { ProbeSkinModel, ToastFn } from '../../types'
+import type { SkinChange } from './skinChanges'
 
 interface SkinsPanelProps {
   settings: Record<string, string>
-  setVal: (k: string, v: string) => void
+  changeSkin: (change: SkinChange) => Promise<boolean>
   skins: ProbeSkinModel[]
   activeSkinId: string
-  setActiveSkinId: (id: string) => void
+  busy: boolean
   activePanelSkin: SkinID
   activePanelNight: boolean
   onApplyPanelSkin?: (id: SkinID, night?: boolean) => void
-  loadAll: () => Promise<void>
   notify: ToastFn
 }
 
 export const SkinsPanel: React.FC<SkinsPanelProps> = ({
   settings,
-  setVal,
+  changeSkin,
   skins,
   activeSkinId,
-  setActiveSkinId,
+  busy,
   activePanelSkin,
   activePanelNight,
   onApplyPanelSkin,
-  loadAll,
   notify,
 }) => {
   const confirm = useConfirm()
+  const panelNight = settings.panel_builtin_night === undefined ? activePanelNight : settings.panel_builtin_night === 'true'
   const [skinName, setSkinName] = useState('')
   const [uploadingSkin, setUploadingSkin] = useState(false)
   const fileRef = useRef<HTMLInputElement | null>(null)
@@ -43,27 +43,21 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
     fd.append('file', file)
     if (skinName.trim()) fd.append('name', skinName.trim())
     try {
-      await apiFetch('./api/probe-skins/upload', { method: 'POST', body: fd })
-      notify('自定义探针皮肤已上传，点击「立即启用」即可生效')
-      setSkinName('')
-      if (fileRef.current) fileRef.current.value = ''
-      loadAll()
-    } catch (err: any) {
-      notify(err.message, 'err')
+      if (await changeSkin({ kind: 'upload', body: fd })) {
+        notify('自定义探针皮肤已上传，点击「立即启用」即可生效')
+        setSkinName('')
+      }
     } finally {
+      if (fileRef.current) fileRef.current.value = ''
       setUploadingSkin(false)
     }
   }
 
   const activateSkin = async (id: string) => {
-    try {
-      await apiFetch(`./api/probe-skins/${id}/activate`, { method: 'POST' })
-      notify('已热切换公共探针皮肤，访问 / 立即生效')
-      loadAll()
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
+    if (await changeSkin({ kind: 'activate', id })) notify('已热切换公共探针皮肤，访问 / 立即生效')
   }
+
+  const useBuiltin = (theme: SkinID) => changeSkin({ kind: 'builtin', theme, expected: activeSkinId })
 
   const resetDefaultSkin = async () => {
     const ok = await confirm({
@@ -71,14 +65,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
       message: '确认停用当前自定义皮肤包并恢复内置默认探针皮肤？',
       confirmLabel: '确认恢复',
     })
-    if (!ok) return
-    try {
-      await apiFetch('./api/probe-skins/reset-default', { method: 'POST' })
-      notify('已一键恢复默认内置探针皮肤')
-      loadAll()
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
+    if (ok && await useBuiltin(normalizeSkinID(settings.probe_builtin_theme))) notify('已恢复内置探针皮肤')
   }
 
   const deleteSkin = async (id: string) => {
@@ -88,18 +75,11 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
       confirmLabel: '确认删除',
       danger: true,
     })
-    if (!ok) return
-    try {
-      await apiFetch(`./api/probe-skins/${id}`, { method: 'DELETE' })
-      notify('皮肤包已删除')
-      loadAll()
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
+    if (ok && await changeSkin({ kind: 'delete', id })) notify('皮肤包已删除')
   }
 
   return (
-    <div className="space-y-5 text-[13px] w-full min-h-[540px]" data-settings-panel="skins">
+    <fieldset disabled={busy} aria-busy={busy} className="min-w-0 space-y-5 text-[13px] w-full min-h-[540px]" data-settings-panel="skins">
       {/* Built-In 8-Skin Preset Studio */}
       <div className="m-card p-6 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -122,15 +102,8 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
               type="button"
               onClick={async () => {
                 const next = settings.probe_builtin_night === 'false' ? 'true' : 'false'
-                setVal('probe_builtin_night', next)
-                try {
-                  await apiFetch('./api/settings', {
-                    method: 'PUT',
-                    body: JSON.stringify({ probe_builtin_night: next }),
-                  })
+                if (await changeSkin({ kind: 'settings', fields: { probe_builtin_night: next } })) {
                   notify(`公共探针默认已切为${next === 'true' ? '夜间深色' : '日间浅色'}`)
-                } catch (err: any) {
-                  notify(err.message, 'err')
                 }
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-subtle font-medium cursor-pointer border m-border"
@@ -141,23 +114,16 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
             <button
               type="button"
               onClick={async () => {
-                const nextNight = !activePanelNight
-                setVal('panel_builtin_night', nextNight ? 'true' : 'false')
-                onApplyPanelSkin?.(activePanelSkin, nextNight)
-                try {
-                  await apiFetch('./api/settings', {
-                    method: 'PUT',
-                    body: JSON.stringify({ panel_builtin_night: nextNight ? 'true' : 'false' }),
-                  })
+                const nextNight = !panelNight
+                if (await changeSkin({ kind: 'settings', fields: { panel_builtin_night: String(nextNight) } })) {
+                  onApplyPanelSkin?.(activePanelSkin, nextNight)
                   notify(`管理面板默认已切为${nextNight ? '夜间深色' : '日间浅色'}`)
-                } catch (err: any) {
-                  notify(err.message, 'err')
                 }
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-subtle font-medium cursor-pointer border m-border"
             >
-              {activePanelNight ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-              <span>面板默认：{activePanelNight ? '夜间' : '日间'}</span>
+              {panelNight ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+              <span>面板默认：{panelNight ? '夜间' : '日间'}</span>
             </button>
           </div>
         </div>
@@ -166,7 +132,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
           {SKINS.map((sk) => {
             const probeSel = !activeSkinId && normalizeSkinID(settings.probe_builtin_theme) === sk.id
             const panelSel = normalizeSkinID(settings.panel_builtin_theme || activePanelSkin) === sk.id
-            const pal = activePanelNight ? sk.nightSwatches : sk.daySwatches
+            const pal = panelNight ? sk.nightSwatches : sk.daySwatches
             return (
               <div
                 key={sk.id}
@@ -209,20 +175,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
                         })
                         if (!ok) return
                       }
-                      setVal('probe_builtin_theme', sk.id)
-                      try {
-                        if (activeSkinId) {
-                          await apiFetch('./api/probe-skins/reset-default', { method: 'POST' })
-                          setActiveSkinId('')
-                        }
-                        await apiFetch('./api/settings', {
-                          method: 'PUT',
-                          body: JSON.stringify({ probe_builtin_theme: sk.id }),
-                        })
-                        notify(`公共探针默认皮肤已热切换为「${sk.name}」`)
-                      } catch (err: any) {
-                        notify(err.message, 'err')
-                      }
+                      if (await useBuiltin(sk.id)) notify(`公共探针默认皮肤已热切换为「${sk.name}」`)
                     }}
                     className={`flex-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
                       probeSel ? 'm-cocoa' : 'm-subtle hover:opacity-85 border m-border'
@@ -236,16 +189,9 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
                     type="button"
                     data-apply-panel-skin={sk.id}
                     onClick={async () => {
-                      setVal('panel_builtin_theme', sk.id)
-                      onApplyPanelSkin?.(sk.id)
-                      try {
-                        await apiFetch('./api/settings', {
-                          method: 'PUT',
-                          body: JSON.stringify({ panel_builtin_theme: sk.id }),
-                        })
+                      if (await changeSkin({ kind: 'settings', fields: { panel_builtin_theme: sk.id } })) {
+                        onApplyPanelSkin?.(sk.id)
                         notify(`面板默认皮肤已设为「${sk.name}」并实时生效`)
-                      } catch (err: any) {
-                        notify(err.message, 'err')
                       }
                     }}
                     className={`flex-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
@@ -318,7 +264,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
         {skins.length > 0 && (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {skins.map((sk) => {
-              const isAct = sk.ID === activeSkinId || sk.Active
+              const isAct = sk.ID === activeSkinId
               return (
                 <div
                   key={sk.ID}
@@ -364,6 +310,6 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
           </div>
         )}
       </div>
-    </div>
+    </fieldset>
   )
 }
