@@ -106,10 +106,13 @@ func (m *anytlsManager) PrepareChainBridges(ctx context.Context, chains []protoc
 	return out, nil
 }
 
-// StartInbounds binds and serves all protocol=="anytls" inbounds in cfg, dispatching streams through inst.
-func (m *anytlsManager) StartInbounds(ctx context.Context, cfg *protocol.ConfigSyncPayload, inst *xcore.Instance) error {
-	usersByID := make(map[uint]protocol.UserPolicy, len(cfg.Users))
-	for _, u := range cfg.Users {
+// StartInbounds 按编译后的 AnyTLS 入站及出口策略启动监听。
+func (m *anytlsManager) StartInbounds(ctx context.Context, specs []protocol.InboundRuntimeSpec, users []protocol.UserPolicy, inst *xcore.Instance) error {
+	if len(specs) == 0 {
+		return nil
+	}
+	usersByID := make(map[uint]protocol.UserPolicy, len(users))
+	for _, u := range users {
 		if u.Enabled {
 			usersByID[u.UserID] = u
 		}
@@ -119,13 +122,11 @@ func (m *anytlsManager) StartInbounds(ctx context.Context, cfg *protocol.ConfigS
 	bCtrl := m.brutalCtrl
 	m.mu.Unlock()
 
-	started := make(map[string]*anytlsInbound)
-	for _, spec := range cfg.Inbounds {
-		if !strings.EqualFold(strings.TrimSpace(spec.Protocol), "anytls") {
-			continue
-		}
-		inbUsers := resolveInboundUsers(spec.UserIDs, usersByID, cfg.Users)
-		srv, err := startAnyTLSInbound(ctx, spec, inbUsers, inst, bCtrl)
+	dns := newUoTDNS(ctx, net.DefaultResolver.LookupNetIP)
+	started := make(map[string]*anytlsInbound, len(specs))
+	for _, spec := range specs {
+		inbUsers := resolveInboundUsers(spec.UserIDs, usersByID, users)
+		srv, err := startAnyTLSInbound(ctx, spec, inbUsers, inst, bCtrl, dns)
 		if err != nil {
 			for _, s := range started {
 				s.Close()
@@ -170,6 +171,7 @@ func (m *anytlsManager) SyncInboundUsers(tag string, users []protocol.UserPolicy
 
 type anytlsInbound struct {
 	spec          protocol.InboundRuntimeSpec
+	dns           *uotDNS
 	inst          *xcore.Instance
 	paddingScheme []byte
 	listener      net.Listener
@@ -189,7 +191,7 @@ type anytlsInbound struct {
 	svcPtr  atomic.Pointer[singanytls.Service]
 }
 
-func startAnyTLSInbound(parentCtx context.Context, spec protocol.InboundRuntimeSpec, users []protocol.UserPolicy, inst *xcore.Instance, brutalCtrl *brutal.Controller) (*anytlsInbound, error) {
+func startAnyTLSInbound(parentCtx context.Context, spec protocol.InboundRuntimeSpec, users []protocol.UserPolicy, inst *xcore.Instance, brutalCtrl *brutal.Controller, dns *uotDNS) (*anytlsInbound, error) {
 	extra := map[string]any{}
 	if len(spec.SettingsJSON) > 0 {
 		_ = json.Unmarshal(spec.SettingsJSON, &extra)
@@ -233,6 +235,7 @@ func startAnyTLSInbound(parentCtx context.Context, spec protocol.InboundRuntimeS
 	ctx, cancel := context.WithCancel(parentCtx)
 	a := &anytlsInbound{
 		spec:          spec,
+		dns:           dns,
 		inst:          inst,
 		paddingScheme: padBytes,
 		listener:      ln,
@@ -595,89 +598,6 @@ func parseAnyTLSPaddingScheme(extra map[string]any) []byte {
 		return []byte(raw)
 	}
 	return anytlsPadding.DefaultPaddingScheme
-}
-
-type uotDNSEntry struct {
-	ip        net.IP
-	expiresAt time.Time
-}
-
-var (
-	uotDNSMu    sync.RWMutex
-	uotDNSCache = make(map[string]uotDNSEntry)
-)
-
-func resolveUoTFQDN(ctx context.Context, fqdn string, exitMode protocol.IPStackMode) net.IP {
-	fqdn = strings.ToLower(strings.TrimSpace(fqdn))
-	if fqdn == "" {
-		return nil
-	}
-	cacheKey := string(exitMode) + "|" + fqdn
-	now := time.Now()
-	uotDNSMu.RLock()
-	if ent, ok := uotDNSCache[cacheKey]; ok && now.Before(ent.expiresAt) {
-		uotDNSMu.RUnlock()
-		return ent.ip
-	}
-	uotDNSMu.RUnlock()
-
-	resCtx, resCancel := context.WithTimeout(ctx, 3*time.Second)
-	ips, err := net.DefaultResolver.LookupIPAddr(resCtx, fqdn)
-	resCancel()
-	if err != nil || len(ips) == 0 {
-		return nil
-	}
-
-	var v4, v6 net.IP
-	for _, ia := range ips {
-		if len(ia.IP) == 0 {
-			continue
-		}
-		if ip4 := ia.IP.To4(); ip4 != nil {
-			if v4 == nil {
-				v4 = ip4
-			}
-		} else if v6 == nil {
-			v6 = ia.IP
-		}
-	}
-	var chosen net.IP
-	switch exitMode {
-	case protocol.IPModeV4Only:
-		chosen = v4
-	case protocol.IPModeV6Only:
-		chosen = v6
-	case protocol.IPModeDualPreferV6:
-		if v6 != nil {
-			chosen = v6
-		} else {
-			chosen = v4
-		}
-	default:
-		if v4 != nil {
-			chosen = v4
-		} else {
-			chosen = v6
-		}
-	}
-	if chosen == nil {
-		return nil
-	}
-
-	uotDNSMu.Lock()
-	if len(uotDNSCache) >= 256 {
-		for k, v := range uotDNSCache {
-			if !now.Before(v.expiresAt) {
-				delete(uotDNSCache, k)
-			}
-		}
-		if len(uotDNSCache) >= 256 {
-			clear(uotDNSCache)
-		}
-	}
-	uotDNSCache[cacheKey] = uotDNSEntry{ip: chosen, expiresAt: now.Add(60 * time.Second)}
-	uotDNSMu.Unlock()
-	return chosen
 }
 
 // ==================== AnyTLS Landing Chain Bridge (Loopback SOCKS5 -> AnyTLS Client) ====================

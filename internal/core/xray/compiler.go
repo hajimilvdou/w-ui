@@ -26,9 +26,10 @@ const (
 // CompiledConfig holds the compiled Xray protobuf config plus per-inbound metadata
 // required by WuiDispatcher (InboundID and chain attribution).
 type CompiledConfig struct {
-	ProtoConfig *xcore.Config
-	RawJSON     []byte
-	TagMeta     map[string]inboundMeta
+	ProtoConfig    *xcore.Config
+	RawJSON        []byte
+	TagMeta        map[string]inboundMeta
+	anyTLSInbounds []protocol.InboundRuntimeSpec
 }
 
 // EgressCapabilities reports actual live IPv4/IPv6 internet reachability probed on the VPS.
@@ -39,28 +40,40 @@ type EgressCapabilities struct {
 
 // ExitOutboundTag maps W-UI ExitIPMode to the corresponding Xray Freedom outbound tag assuming full dual-stack.
 func ExitOutboundTag(mode protocol.IPStackMode) string {
-	return ExitOutboundTagWithEgress(mode, EgressCapabilities{HasIPv4: true, HasIPv6: true})
-}
-
-// ExitOutboundTagWithEgress maps W-UI ExitIPMode with true VPS-side auto-failover for dual_prefer_* modes:
-// on an IPv4-only VPS, dual_prefer_v6 transparently degrades to direct-v4 so AAAA domains never hit ENETUNREACH;
-// on an IPv6-only VPS, dual_prefer_v4 transparently degrades to direct-v6.
-func ExitOutboundTagWithEgress(mode protocol.IPStackMode, cap EgressCapabilities) string {
 	switch mode {
 	case protocol.IPModeV4Only:
 		return OutboundDirectV4
 	case protocol.IPModeV6Only:
 		return OutboundDirectV6
 	case protocol.IPModeDualPreferV6:
-		if !cap.HasIPv6 && cap.HasIPv4 {
-			return OutboundDirectV4
-		}
 		return OutboundDirectV6V4
 	default:
-		if !cap.HasIPv4 && cap.HasIPv6 {
-			return OutboundDirectV6
-		}
 		return OutboundDirectV4V6
+	}
+}
+
+// ExitOutboundTagWithEgress maps W-UI ExitIPMode with true VPS-side auto-failover for dual_prefer_* modes:
+// on an IPv4-only VPS, dual_prefer_v6 transparently degrades to direct-v4 so AAAA domains never hit ENETUNREACH;
+// on an IPv6-only VPS, dual_prefer_v4 transparently degrades to direct-v6.
+func ExitOutboundTagWithEgress(mode protocol.IPStackMode, cap EgressCapabilities) string {
+	return ExitOutboundTag(effectiveExitMode(mode, cap))
+}
+
+// --- 直连路由和 AnyTLS 的多目标 UDP 解析必须使用同一个生效模式 ---
+func effectiveExitMode(mode protocol.IPStackMode, cap EgressCapabilities) protocol.IPStackMode {
+	switch mode {
+	case protocol.IPModeV4Only, protocol.IPModeV6Only:
+		return mode
+	case protocol.IPModeDualPreferV6:
+		if !cap.HasIPv6 && cap.HasIPv4 {
+			return protocol.IPModeV4Only
+		}
+		return mode
+	default:
+		if !cap.HasIPv4 && cap.HasIPv6 {
+			return protocol.IPModeV6Only
+		}
+		return protocol.IPModeDualPreferV4
 	}
 }
 
@@ -127,11 +140,12 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 	}
 
 	tagMeta := make(map[string]inboundMeta, len(cfg.Inbounds))
+	var anyTLSInbounds []protocol.InboundRuntimeSpec
 	inbounds := make([]map[string]any, 0, len(cfg.Inbounds))
 	rules := make([]map[string]any, 0, len(cfg.Inbounds)+len(cfg.ChainOutbounds))
 
 	for _, spec := range cfg.Inbounds {
-		_, isChain := chainByInboundTag[spec.Tag]
+		chain, isChain := chainByInboundTag[spec.Tag]
 		tagMeta[spec.Tag] = inboundMeta{
 			InboundID: spec.InboundID,
 			IsChain:   isChain,
@@ -139,9 +153,10 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 
 		// Routing rule is ALWAYS emitted — including for in-process AnyTLS inbounds whose streams
 		// are dispatched directly into Xray via xcore.Dial with session.Inbound{Tag: spec.Tag}.
-		targetOutbound := ExitOutboundTagWithEgress(spec.ExitIPMode, egress)
-		if ch, ok := chainByInboundTag[spec.Tag]; ok {
-			targetOutbound = ch.OutboundTag
+		targetOutbound := chain.OutboundTag
+		if !isChain {
+			spec.ExitIPMode = effectiveExitMode(spec.ExitIPMode, egress)
+			targetOutbound = ExitOutboundTag(spec.ExitIPMode)
 		}
 		rules = append(rules, map[string]any{
 			"type":        "field",
@@ -151,6 +166,7 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 
 		// AnyTLS listeners are served natively by anytlsManager (github.com/anytls/sing-anytls).
 		if strings.EqualFold(strings.TrimSpace(spec.Protocol), "anytls") {
+			anyTLSInbounds = append(anyTLSInbounds, spec)
 			continue
 		}
 
@@ -220,9 +236,10 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 	}
 
 	return &CompiledConfig{
-		ProtoConfig: pbConfig,
-		RawJSON:     rawJSON,
-		TagMeta:     tagMeta,
+		ProtoConfig:    pbConfig,
+		RawJSON:        rawJSON,
+		TagMeta:        tagMeta,
+		anyTLSInbounds: anyTLSInbounds,
 	}, nil
 }
 
@@ -839,4 +856,3 @@ func buildChainOutboundJSON(ch protocol.ChainOutboundSpec) (map[string]any, erro
 	}
 	return obj, nil
 }
-

@@ -33,6 +33,7 @@ type uotSession struct {
 	client    *uot.Conn
 	packet    *singBuf.Buffer
 	mode      protocol.IPStackMode
+	dns       *uotDNS
 	connected bool
 	idle      *time.Timer
 }
@@ -63,6 +64,7 @@ func (a *anytlsInbound) handleUoT(parent context.Context, stream net.Conn, legac
 		client:    uot.NewConn(uotStream{stream}, *req),
 		packet:    singBuf.With(*scratch),
 		mode:      a.spec.ExitIPMode,
+		dns:       a.dns,
 		connected: req.IsConnect,
 	}
 	target := req.Destination
@@ -118,9 +120,8 @@ func (s *uotSession) readPacket(ctx context.Context) (M.Socksaddr, error) {
 		if s.connected || dest.IsIP() {
 			return dest.Unwrap(), nil
 		}
-		ip := resolveUoTFQDN(ctx, dest.Fqdn, s.mode)
-		if len(ip) > 0 {
-			return M.SocksaddrFrom(M.AddrFromIP(ip).Unmap(), dest.Port), nil
+		if ip := s.dns.resolve(ctx, dest.Fqdn, s.mode); ip.IsValid() {
+			return M.SocksaddrFrom(ip, dest.Port), nil
 		}
 	}
 	return M.Socksaddr{}, ctx.Err()

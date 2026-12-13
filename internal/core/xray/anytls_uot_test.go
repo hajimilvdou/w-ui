@@ -19,6 +19,8 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
+
+	"w-ui/pkg/protocol"
 )
 
 // --- 只注册内存回送链路，不启动内核、监听器或真实出站 ---
@@ -41,6 +43,13 @@ func offlineUoT(t *testing.T, req uot.Request, legacy bool) (*uot.Conn, context.
 		t.Fatal(err)
 	}
 	a := &anytlsInbound{inst: inst}
+	a.spec.ExitIPMode = protocol.IPModeDualPreferV6
+	a.dns = newUoTDNS(t.Context(), func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		if network != "ip" || host != "entry.invalid" {
+			return nil, errors.New("非预期的模拟解析请求")
+		}
+		return []netip.Addr{testDNSv4, testDNSv6}, nil
+	})
 	server, client := net.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -82,7 +91,7 @@ func TestOfflineUoTFrames(t *testing.T) {
 		{"旧版多目标", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			first := M.SocksaddrFrom(netip.MustParseAddr("2001:db8::1"), 9001)
+			first := M.SocksaddrFrom(testDNSv6, 9001)
 			client, _, _ := offlineUoT(t, uot.Request{IsConnect: tc.connected, Destination: first}, tc.legacy)
 			reply := make([]byte, 64*1024)
 			for i, size := range []int{7, buf.Size + 1, buf.Size, 60 * 1024, 3} {
@@ -91,7 +100,11 @@ func TestOfflineUoTFrames(t *testing.T) {
 					dest.Port += uint16(i)
 				}
 				body := bytes.Repeat([]byte{byte(i + 1)}, size)
-				if _, err := client.WriteTo(body, dest); err != nil {
+				target := dest
+				if !tc.connected && i%2 == 0 {
+					target = M.Socksaddr{Fqdn: "entry.invalid", Port: dest.Port}
+				}
+				if _, err := client.WriteTo(body, target); err != nil {
 					t.Fatalf("第 %d 包写入失败: %v", i+1, err)
 				}
 				n, src, err := client.ReadFrom(reply)

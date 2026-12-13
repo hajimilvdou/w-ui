@@ -227,7 +227,7 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 	}
 
 	// Start in-process AnyTLS inbounds backed by inst's WuiDispatcher + Freedom/Chain outbounds.
-	if err := e.anytlsMgr.StartInbounds(runCtx, cfg, inst); err != nil {
+	if err := e.anytlsMgr.StartInbounds(runCtx, compiled.anyTLSInbounds, cfg.Users, inst); err != nil {
 		e.brutalMgr.Stop()
 		_ = inst.Close()
 		e.anytlsMgr.Stop()
