@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -165,22 +166,12 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, list)
 	})
 	pr.Post("/api/templates", func(w http.ResponseWriter, r *http.Request) {
-		var payload struct {
-			store.SubTemplate
-			UserVisible *bool `json:"UserVisible"`
-		}
-		if err := readJSON(r, &payload); err != nil || strings.TrimSpace(payload.Name) == "" {
-			writeErr(w, http.StatusBadRequest, "模板名称不能为空")
+		tpl, _, err := readTemplateFields(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		tpl := payload.SubTemplate
-		tpl.ID = 0
-		tpl.IsBuiltin = false
-		wantVisible := true
-		if payload.UserVisible != nil {
-			wantVisible = *payload.UserVisible
-		}
-		tpl.UserVisible = wantVisible
+		wantVisible := tpl.UserVisible
 		if tpl.ClientFamily == "" {
 			tpl.ClientFamily = "clash"
 		}
@@ -189,12 +180,6 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		if tpl.CDNMirror == "" {
 			tpl.CDNMirror = sub.MirrorFastlyJSDelivr
-		}
-		if tpl.GroupsSpecJSON == "" {
-			tpl.GroupsSpecJSON = "[]"
-		}
-		if tpl.CustomRulesJSON == "" {
-			tpl.CustomRulesJSON = "[]"
 		}
 		var overrides map[string]any
 		if !wantVisible {
@@ -209,18 +194,20 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	})
 	pr.Put("/api/templates/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var patch map[string]any
-		if err := readJSON(r, &patch); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid json")
+		patch, fields, err := readTemplateFields(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		stripProtectedKeys(patch, "id", "is_builtin", "created_at", "updated_at")
-		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 			var tpl store.SubTemplate
 			if err := tx.Select("id").First(&tpl, id).Error; err != nil {
 				return err
 			}
-			return requireSingleWrite(tx.Model(&tpl).Updates(patch))
+			if len(fields) == 0 {
+				return nil
+			}
+			return requireSingleWrite(tx.Model(&tpl).Select(fields).Updates(&patch))
 		})
 		if err != nil {
 			writeTemplateError(w, err)
@@ -238,17 +225,22 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	})
 	pr.Post("/api/templates/preview", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Format      string                   `json:"format"`
-			Groups      []sub.GroupSpec          `json:"groups"`
-			RuleSource  string                   `json:"rule_source"`
-			CDNMirror   string                   `json:"cdn_mirror"`
-			CustomRules []sub.CustomRuleProvider `json:"custom_rules"`
+			Format      string          `json:"format"`
+			Groups      json.RawMessage `json:"groups"`
+			RuleSource  string          `json:"rule_source"`
+			CDNMirror   string          `json:"cdn_mirror"`
+			CustomRules json.RawMessage `json:"custom_rules"`
 		}
 		if err := readJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid payload")
 			return
 		}
-		// Render against current live nodes using a synthetic preview user.
+		content, err := decodeTemplateContent(req.Groups, req.CustomRules)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// --- 模板有效后再加载预览数据 ---
 		previewUser := &store.User{Username: "preview", UUID: "00000000-0000-0000-0000-000000000000"}
 		nodes, err := loadUserNodes(r.Context(), st, previewUser, nil)
 		if err != nil {
@@ -267,10 +259,10 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			AppendMultLabel:         true,
 			DisableHardenedSecurity: !hardenedSec,
 			DisableBlockQUIC:        !blockQUIC,
-			Groups:                  req.Groups,
+			Groups:                  content.Groups,
 			RuleSource:              req.RuleSource,
 			CDNMirror:               req.CDNMirror,
-			CustomRules:             req.CustomRules,
+			CustomRules:             content.CustomRules,
 		})
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())

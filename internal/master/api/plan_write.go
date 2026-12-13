@@ -31,15 +31,30 @@ func readEditFields(r *http.Request) (map[string]json.RawMessage, error) {
 	return values, nil
 }
 
+// --- 只解析明确允许的字段，分别保留零值与缺省语义 ---
+func decodeEditFields(r *http.Request, targets map[string]any) ([]string, error) {
+	values, err := readEditFields(r)
+	if err != nil {
+		return nil, err
+	}
+	fields := make([]string, 0, len(values))
+	for name, dest := range targets {
+		value, ok := values[strings.ToLower(name)]
+		if !ok {
+			continue
+		}
+		if string(value) == "null" || json.Unmarshal(value, dest) != nil {
+			return nil, fmt.Errorf("字段 %s 格式错误", name)
+		}
+		fields = append(fields, name)
+	}
+	return fields, nil
+}
+
 // --- 创建和编辑使用相同的字段类型。直接解码整数，避免字节额度经过浮点数 ---
 func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 	p := store.Plan{MonthlyResetEnabled: true}
-	values, err := readEditFields(r)
-	if err != nil {
-		return p, nil, err
-	}
-	fields := make([]string, 0, len(values))
-	for name, dest := range map[string]any{
+	fields, err := decodeEditFields(r, map[string]any{
 		"Name": &p.Name, "Description": &p.Description,
 		"TrafficLimitBytes": &p.TrafficLimitBytes, "TrafficCalcMode": &p.TrafficCalcMode,
 		"MonthlyResetEnabled": &p.MonthlyResetEnabled, "ResetMode": &p.ResetMode, "ResetDay": &p.ResetDay,
@@ -49,15 +64,9 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 		"ForwardQuotaJSON": &p.ForwardQuotaJSON, "UsePlanNodeNames": &p.UsePlanNodeNames,
 		"DefaultTemplateID": &p.DefaultTemplateID, "ClientTemplatesJSON": &p.ClientTemplatesJSON,
 		"NodeTagsJSON": &p.NodeTagsJSON, "NodeOverridesJSON": &p.NodeOverridesJSON,
-	} {
-		value, ok := values[strings.ToLower(name)]
-		if !ok {
-			continue
-		}
-		if string(value) == "null" || json.Unmarshal(value, dest) != nil {
-			return p, nil, fmt.Errorf("套餐字段 %s 格式错误", name)
-		}
-		fields = append(fields, name)
+	})
+	if err != nil {
+		return p, nil, err
 	}
 	p.Name = strings.TrimSpace(p.Name)
 	if slices.Contains(fields, "Name") && p.Name == "" {

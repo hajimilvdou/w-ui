@@ -216,20 +216,50 @@ func compileCachedRegexp(pattern string) *regexp.Regexp {
 	return re
 }
 
+// --- 校验和渲染使用相同的正则表达式，避免把编译失败当成未设置过滤条件 ---
+func groupPatterns(g GroupSpec) (include, exclude, kind *regexp.Regexp) {
+	if strings.TrimSpace(g.Filter) != "" {
+		include = compileCachedRegexp("(?i)" + g.Filter)
+	}
+	if strings.TrimSpace(g.ExcludeFilter) != "" {
+		exclude = compileCachedRegexp("(?i)" + g.ExcludeFilter)
+	}
+	if strings.TrimSpace(g.IncludeType) != "" {
+		kind = compileCachedRegexp("(?i)^(" + g.IncludeType + ")$")
+	}
+	return
+}
+
+// ValidateGroups 检查策略组名称和过滤条件，错误只包含位置和字段名。
+func ValidateGroups(groups []GroupSpec) error {
+	seen := make(map[string]struct{}, len(groups))
+	for i, group := range groups {
+		name := strings.TrimSpace(group.Name)
+		if name == "" {
+			return fmt.Errorf("第 %d 个策略组缺少名称", i+1)
+		}
+		if _, ok := seen[name]; ok {
+			return fmt.Errorf("第 %d 个策略组的名称重复", i+1)
+		}
+		seen[name] = struct{}{}
+		include, exclude, kind := groupPatterns(group)
+		switch {
+		case include == nil && strings.TrimSpace(group.Filter) != "":
+			return fmt.Errorf("第 %d 个策略组的包含表达式无效", i+1)
+		case exclude == nil && strings.TrimSpace(group.ExcludeFilter) != "":
+			return fmt.Errorf("第 %d 个策略组的排除表达式无效", i+1)
+		case kind == nil && strings.TrimSpace(group.IncludeType) != "":
+			return fmt.Errorf("第 %d 个策略组的类型表达式无效", i+1)
+		}
+	}
+	return nil
+}
+
 func matchGroupNodes(g GroupSpec, nodes []ProxyNodeIR) []ProxyNodeIR {
 	if !g.IncludeAll && g.Filter == "" && g.IncludeType == "" && !g.OnlySelfHost && !g.OnlyExternal {
 		return nil
 	}
-	var incRe, excRe, typeRe *regexp.Regexp
-	if strings.TrimSpace(g.Filter) != "" {
-		incRe = compileCachedRegexp("(?i)" + g.Filter)
-	}
-	if strings.TrimSpace(g.ExcludeFilter) != "" {
-		excRe = compileCachedRegexp("(?i)" + g.ExcludeFilter)
-	}
-	if strings.TrimSpace(g.IncludeType) != "" {
-		typeRe = compileCachedRegexp("(?i)^(" + g.IncludeType + ")$")
-	}
+	incRe, excRe, typeRe := groupPatterns(g)
 
 	out := make([]ProxyNodeIR, 0, len(nodes))
 	for _, n := range nodes {

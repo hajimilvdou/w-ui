@@ -6,6 +6,7 @@ import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { CustomRuleProvider, GroupSpec, RuleSourceInfo, SubTemplateModel, ToastFn } from '../types'
+import { schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
 
 const DEFAULT_GROUP: GroupSpec = {
   name: '自动测速',
@@ -22,14 +23,6 @@ const MIRROR_PRESETS = [
   { id: 'github_raw', label: 'GitHub Raw 官方直连' },
   { id: 'custom', label: '自定义 GitHub 反代前缀' },
 ]
-
-function safeParseList<T>(raw?: string): T[] {
-  try {
-    return JSON.parse(raw || '[]')
-  } catch {
-    return []
-  }
-}
 
 export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
@@ -51,11 +44,16 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     return m === 'fastly_jsdelivr' || m === 'github_raw' ? '' : m
   })
   const [userVisible, setUserVisible] = useState(() => firstCached?.UserVisible ?? true)
-  const [groups, setGroups] = useState<GroupSpec[]>(() => safeParseList<GroupSpec>(firstCached?.GroupsSpecJSON))
-  const [customRules, setCustomRules] = useState<CustomRuleProvider[]>(() => safeParseList<CustomRuleProvider>(firstCached?.CustomRulesJSON))
+  const [initialDraft] = useState(() => templateDraft(firstCached))
+  const [groups, setGroups] = useState(initialDraft.groups)
+  const [customRules, setCustomRules] = useState(initialDraft.customRules)
+  const [repairGroups, setRepairGroups] = useState(initialDraft.repairGroups)
+  const [repairRules, setRepairRules] = useState(initialDraft.repairRules)
+  const needsRepair = repairGroups !== null || repairRules !== null
   const [previewFmt, setPreviewFmt] = useState<'clash' | 'singbox'>('clash')
-  const [previewText, setPreviewText] = useState('')
-  const [previewCount, setPreviewCount] = useState(0)
+  const [refresh, setRefresh] = useState(0)
+  const [preview, setPreview] = useState<TemplatePreview | null>(null)
+  const [previewError, setPreviewError] = useState('')
 
   const effectiveMirror = cdnMirror === 'custom' ? customMirror.trim() || 'fastly_jsdelivr' : cdnMirror
 
@@ -92,46 +90,52 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       setCustomMirror(m)
     }
     setUserVisible(t.UserVisible)
-    setGroups(safeParseList<GroupSpec>(t.GroupsSpecJSON))
-    setCustomRules(safeParseList<CustomRuleProvider>(t.CustomRulesJSON))
+    const draft = templateDraft(t)
+    setGroups(draft.groups)
+    setCustomRules(draft.customRules)
+    setRepairGroups(draft.repairGroups)
+    setRepairRules(draft.repairRules)
+  }
+
+  const applyRepair = () => {
+    const draft = templateDraft({
+      GroupsSpecJSON: repairGroups ?? '[]',
+      CustomRulesJSON: repairRules ?? '[]',
+    })
+    if (draft.repairGroups !== null || draft.repairRules !== null) {
+      notify('列表格式仍无效，请填写由对象组成的 JSON 数组', 'err')
+      return
+    }
+    if (repairGroups !== null) setGroups(draft.groups)
+    if (repairRules !== null) setCustomRules(draft.customRules)
+    setRepairGroups(null)
+    setRepairRules(null)
   }
 
   useEffect(() => {
     load()
   }, [])
 
-  const runPreview = async (
-    gs = groups,
-    fmt = previewFmt,
-    rs = ruleSource,
-    mir = effectiveMirror,
-    crs = customRules,
-  ) => {
-    try {
-      const res = await apiFetch('./api/templates/preview', {
-        method: 'POST',
-        body: JSON.stringify({
-          format: fmt,
-          groups: gs,
-          rule_source: rs,
-          cdn_mirror: mir,
-          custom_rules: crs,
-        }),
-      })
-      setPreviewText(res.preview || '')
-      setPreviewCount(res.node_count || 0)
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
-  }
-
   useEffect(() => {
-    if (!selected) return
-    const t = window.setTimeout(() => {
-      runPreview(groups, previewFmt, ruleSource, effectiveMirror, customRules)
-    }, 220)
-    return () => window.clearTimeout(t)
-  }, [selected?.ID, previewFmt, ruleSource, cdnMirror, customMirror, groups, customRules])
+    setPreview(null)
+    setPreviewError('')
+    if (!selected || needsRepair) return
+    return schedulePreview(
+      (signal) => apiFetch<TemplatePreview>('./api/templates/preview', {
+        method: 'POST',
+        signal,
+        body: JSON.stringify({
+          format: previewFmt,
+          groups,
+          rule_source: ruleSource,
+          cdn_mirror: effectiveMirror,
+          custom_rules: customRules,
+        }),
+      }),
+      setPreview,
+      setPreviewError,
+    )
+  }, [selected?.ID, needsRepair, previewFmt, ruleSource, effectiveMirror, groups, customRules, refresh])
 
   const createNew = async () => {
     try {
@@ -164,7 +168,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   }
 
   const saveCurrent = async () => {
-    if (!selected) return
+    if (!selected || needsRepair) return
     try {
       await apiFetch(`./api/templates/${selected.ID}`, {
         method: 'PUT',
@@ -181,7 +185,6 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       notify('分流模板与上游规则源已保存')
       clearSwrCache(['./api/templates'])
       await load(selected.ID)
-      runPreview(groups, previewFmt, ruleSource, effectiveMirror, customRules)
     } catch (err: any) {
       notify(err.message, 'err')
     }
@@ -262,13 +265,49 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 )}
                 <button
                   onClick={saveCurrent}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl m-cocoa font-medium"
+                  disabled={needsRepair}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl m-cocoa font-medium disabled:opacity-50"
                 >
                   <Save className="w-3.5 h-3.5" />
                   保存模板
                 </button>
               </div>
             </div>
+
+            {previewError && !needsRepair && (
+              <div className="rounded-2xl m-subtle p-4 space-y-2">
+                <p role="alert">{previewError}</p>
+                <button
+                  onClick={() => {
+                    setRepairGroups(JSON.stringify(groups, null, 2))
+                    setRepairRules(JSON.stringify(customRules, null, 2))
+                  }}
+                  className="px-3 py-1.5 rounded-xl m-cocoa"
+                >
+                  编辑列表 JSON
+                </button>
+              </div>
+            )}
+            {needsRepair && (
+              <div className="rounded-2xl m-subtle p-4 space-y-3">
+                <p role="alert">请修正下方列表并重新载入，确认预览后再保存。空列表请填写 []。</p>
+                {repairGroups !== null && (
+                  <label className="block space-y-1">
+                    <span>策略组 JSON</span>
+                    <textarea className="m-input w-full font-mono" rows={6}
+                      value={repairGroups} onChange={(e) => setRepairGroups(e.target.value)} />
+                  </label>
+                )}
+                {repairRules !== null && (
+                  <label className="block space-y-1">
+                    <span>自定义规则 JSON</span>
+                    <textarea className="m-input w-full font-mono" rows={6}
+                      value={repairRules} onChange={(e) => setRepairRules(e.target.value)} />
+                  </label>
+                )}
+                <button onClick={applyRepair} className="px-3 py-1.5 rounded-xl m-cocoa">重新载入列表</button>
+              </div>
+            )}
 
             {/* Basic Meta */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
@@ -377,7 +416,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             </div>
 
             {/* Extra Custom Remote Rule Providers */}
-            <div className="space-y-2 pt-2 border-t m-border">
+            <div hidden={repairRules !== null} className="space-y-2 pt-2 border-t m-border">
               <div className="flex items-center justify-between">
                 <span className="font-semibold">附加自定义远程规则集 (可选，优先匹配)</span>
                 <button
@@ -461,7 +500,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             </div>
 
             {/* Visual Proxy Groups */}
-            <div className="space-y-3 pt-2 border-t m-border">
+            <div hidden={repairGroups !== null} className="space-y-3 pt-2 border-t m-border">
               <div className="flex items-center justify-between">
                 <span className="font-semibold">代理策略组列表 ({groups.length})</span>
                 <button
@@ -556,7 +595,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               <div>
                 <div className="text-sm font-semibold">实时订阅编译预览</div>
                 <div className="text-[11px] m-muted">
-                  当前实时编译 {previewCount} 个节点（自动注入 GitHub 上游规则集、双栈回退与 X25519MLKEM768）
+                  {needsRepair ? '等待修复模板' : previewError ? '预览失败' : preview ? `已编译 ${preview.node_count} 个节点` : '正在生成预览…'}
                 </div>
               </div>
               <div className="flex items-center gap-1 shrink-0">
@@ -580,7 +619,8 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             </div>
 
             <button
-              onClick={() => runPreview(groups, previewFmt, ruleSource, effectiveMirror, customRules)}
+              disabled={needsRepair}
+              onClick={() => setRefresh((value) => value + 1)}
               className="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-xl m-subtle text-xs font-medium hover:opacity-80"
             >
               <Eye className="w-3.5 h-3.5" />
@@ -591,7 +631,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               className="p-4 rounded-2xl text-[11px] font-mono leading-relaxed overflow-auto h-[640px] whitespace-pre-wrap break-all"
               style={{ background: '#1e1917', color: '#f3eae1' }}
             >
-              {previewText || '# 暂无预览内容'}
+              {previewError || preview?.preview || '# 暂无预览内容'}
             </pre>
           </div>
         </div>
