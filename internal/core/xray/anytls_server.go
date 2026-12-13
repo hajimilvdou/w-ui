@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
@@ -388,6 +389,48 @@ func (a *anytlsInbound) acceptLoop() {
 	}
 }
 
+const anyTLSHandshakeTimeout = 15 * time.Second
+
+// --- sing-anytls 只读一次首包。复用它的缓冲区拼齐跨 TLS 记录的头和填充 ---
+type anyTLSHandshakeConn struct {
+	net.Conn
+	ready bool
+}
+
+// Read 首次只交付完整握手帧，认证和后续会话解析仍由 sing-anytls 负责。
+func (c *anyTLSHandshakeConn) Read(p []byte) (int, error) {
+	if c.ready {
+		return c.Conn.Read(p)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	const headerSize = sha256.Size + 2
+	if len(p) < headerSize {
+		return 0, io.ErrShortBuffer
+	}
+	if err := c.SetReadDeadline(time.Now().Add(anyTLSHandshakeTimeout)); err != nil {
+		return 0, err
+	}
+	n, err := io.ReadFull(c.Conn, p[:headerSize])
+	if err != nil {
+		return n, err
+	}
+	size := headerSize + int(binary.BigEndian.Uint16(p[sha256.Size:headerSize]))
+	if size > len(p) {
+		return n, io.ErrShortBuffer
+	}
+	m, err := io.ReadFull(c.Conn, p[headerSize:size])
+	if err != nil {
+		return n + m, err
+	}
+	if err := c.SetReadDeadline(time.Time{}); err != nil {
+		return size, err
+	}
+	c.ready = true
+	return size, nil
+}
+
 func (a *anytlsInbound) serveConn(rawConn net.Conn) {
 	if !a.trackConn(rawConn) {
 		_ = rawConn.Close()
@@ -423,7 +466,7 @@ func (a *anytlsInbound) serveConn(rawConn net.Conn) {
 	}
 
 	tlsConn := tls.Server(rawConn, a.tlsConfig)
-	hsCtx, hsCancel := context.WithTimeout(a.ctx, 15*time.Second)
+	hsCtx, hsCancel := context.WithTimeout(a.ctx, anyTLSHandshakeTimeout)
 	err := tlsConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
@@ -435,7 +478,7 @@ func (a *anytlsInbound) serveConn(rawConn net.Conn) {
 		return
 	}
 	src := M.SocksaddrFromNet(rawConn.RemoteAddr())
-	_ = svc.NewConnection(a.ctx, tlsConn, src, nil)
+	_ = svc.NewConnection(a.ctx, &anyTLSHandshakeConn{Conn: tlsConn}, src, nil)
 }
 
 var errAnyTLSStreamRejected = errors.New("stream rejected")
