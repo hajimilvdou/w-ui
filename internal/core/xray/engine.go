@@ -564,6 +564,11 @@ func (e *Engine) ShouldFlushQuotaEarly() bool {
 	return e.enforcer.ShouldFlushQuotaEarly()
 }
 
+// ShouldFlushQuotaWithPending 同时检查本轮流量和等待主控确认的计费明细。
+func (e *Engine) ShouldFlushQuotaWithPending(pending [][]protocol.UserTrafficDelta) bool {
+	return e.enforcer.ShouldFlushQuotaWithPending(pending)
+}
+
 // ApplyConfigHot applies user/policy/ACL changes in-place without restarting Xray or dropping
 // active connections whenever listener structure and chain outbounds are unchanged.
 // Returns (true, nil) when applied hot, or (false, nil) if a full Reload is required.

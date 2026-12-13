@@ -1088,7 +1088,14 @@ func (r *Runner) captureBilling(nodeID uint) *protocol.TrafficReportPayload {
 }
 
 func (r *Runner) billingLoop(ctx context.Context, nodeID uint) {
-	r.runBillingSchedule(ctx, r.engine.ShouldFlushQuotaEarly, func() {
+	r.runBillingSchedule(ctx, func() bool {
+		pending, err := r.snapStore.pendingQuotaDeltas()
+		if err != nil {
+			log.Printf("[agent] 读取待确认流量失败，本轮仅检查新增用量: %v", err)
+			return r.engine.ShouldFlushQuotaEarly()
+		}
+		return r.engine.ShouldFlushQuotaWithPending(pending)
+	}, func() {
 		r.snapshotBillingToQueue(nodeID)
 		notifyBilling(r.trafficReady)
 	})

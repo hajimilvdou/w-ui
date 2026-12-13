@@ -258,6 +258,11 @@ func (e *PolicyEnforcer) UpdateQuotaBalances(rem, billed map[uint]int64) {
 
 // ShouldFlushQuotaEarly 逐入站检查未上报流量，任一用户达到余额即停止。
 func (e *PolicyEnforcer) ShouldFlushQuotaEarly() bool {
+	return e.ShouldFlushQuotaWithPending(nil)
+}
+
+// ShouldFlushQuotaWithPending 将未确认批次纳入上报预判，不修改主控余额或阻断状态。
+func (e *PolicyEnforcer) ShouldFlushQuotaWithPending(pending [][]protocol.UserTrafficDelta) bool {
 	// --- 与会话接入保持同一锁顺序：用户策略在前，流量跟踪器在后 ---
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -266,10 +271,15 @@ func (e *PolicyEnforcer) ShouldFlushQuotaEarly() bool {
 	}
 	rates := make(billing.Rates)
 	used := make(map[uint]int64)
-	for d := range e.tracker.pendingDeltas {
+	reached := func(d TrafficDelta, queued bool) bool {
+		prev := used[d.UserID]
+		// --- 只为本轮有新增扣量的用户补算旧批次，避免队列本身反复触发上报 ---
+		if queued && prev == 0 {
+			return false
+		}
 		st := e.usersByID[d.UserID]
 		if st == nil || st.quotaRem == 0 {
-			continue
+			return false
 		}
 		rem := st.quotaRem
 		if rem < 0 {
@@ -282,18 +292,34 @@ func (e *PolicyEnforcer) ShouldFlushQuotaEarly() bool {
 				mult = value
 			}
 		}
-		charge, err := rates.Charge(mode, d.UpBytes, d.DownBytes, mult)
+		charge, err := rates.Charge(mode, max(0, d.UpBytes), max(0, d.DownBytes), mult)
 		if err != nil {
 			return true
 		}
 		if charge == 0 {
-			continue
+			return false
 		}
-		prev := used[d.UserID]
 		if charge >= rem-prev {
 			return true
 		}
 		used[d.UserID] = prev + charge
+		return false
+	}
+	for d := range e.tracker.pendingDeltas {
+		if reached(d, false) {
+			return true
+		}
+	}
+	if len(used) == 0 {
+		return false
+	}
+	// --- 主控按批次和入站分别舍入。先计算各笔扣量，再按用户求和 ---
+	for _, batch := range pending {
+		for _, d := range batch {
+			if reached(TrafficDelta(d), true) {
+				return true
+			}
+		}
 	}
 	return false
 }

@@ -333,21 +333,25 @@ func TestReplayBillingAckProgress(t *testing.T) {
 func TestReplayBillingByteBudget(t *testing.T) {
 	const limit = protocol.ControlMessageLimit
 	for _, tc := range []struct {
-		sizes []int
-		want  int
+		sizes     []int
+		want      int
+		canAppend bool
 	}{
-		{nil, 0},
-		{[]int{1, 2, 3, 4, 5}, 4},
-		{[]int{limit - 1, 1, 1}, 2},
-		{[]int{1, limit}, 1},
-		{[]int{limit + 1, 1}, 1},
+		{nil, 0, true},
+		{[]int{1, 2, 3}, 3, true},
+		{[]int{1, 2, 3, 4, 5}, 4, false},
+		{[]int{limit - 1, 1}, 2, false},
+		{[]int{limit - 1, 1, 1}, 2, false},
+		{[]int{1, limit}, 1, false},
+		{[]int{limit + 1}, 1, false},
+		{[]int{limit + 1, 1}, 1, false},
 	} {
 		queue := make([]trafficRecord, len(tc.sizes))
 		for i, n := range tc.sizes {
 			queue[i].size = n
 		}
-		if got := len(replayPrefix(queue)); got != tc.want {
-			t.Errorf("载荷 %v 应发 %d 批，得到 %d", tc.sizes, tc.want, got)
+		if got, room := replayPrefix(queue); len(got) != tc.want || room != tc.canAppend {
+			t.Errorf("载荷 %v 应发 %d 批，可追加=%v，实际 %d 批，可追加=%v", tc.sizes, tc.want, tc.canAppend, len(got), room)
 		}
 	}
 }

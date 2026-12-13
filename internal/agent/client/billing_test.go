@@ -17,6 +17,101 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+func TestBillingQuotaPending(t *testing.T) {
+	store, err := NewSnapshotStore(queueTestDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := core.NewTrafficTracker()
+	enforcer := core.NewPolicyEnforcer(tracker)
+	user := protocol.UserPolicy{UserID: 1, UUID: t.Name(), Enabled: true, QuotaRemainingBytes: 100}
+	enforcer.UpsertUser(user)
+	check := func(want bool) {
+		t.Helper()
+		pending, err := store.pendingQuotaDeltas()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := enforcer.ShouldFlushQuotaWithPending(pending); got != want {
+			t.Fatalf("提前上报=%v，预期 %v", got, want)
+		}
+	}
+	first := protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: "first", Seq: 1,
+		UserDeltas: []protocol.UserTrafficDelta{{UserID: 1, InboundID: 1, DownBytes: 80}}}
+	for range 2 {
+		if err := store.EnqueueTrafficBatch(first); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tracker.Counter(1, 2).AddUp(19)
+	check(false)
+	tracker.CounterFor(1, 2, true).AddDown(1)
+	check(true)
+	check(true)
+	if err := store.AckTrafficBatch(first.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if got := tracker.PendingUserBytes()[1]; got != 20 {
+		t.Fatalf("额度预判改变了当前未结算流量，剩余 %d", got)
+	}
+
+	// --- 每批 50 字节按 0.29 各计 15，合并原始流量后再舍入会漏掉 1 字节 ---
+	user.QuotaRule = &protocol.QuotaRule{Mode: "down_only", Multiplier: 1, Inbounds: map[uint]float64{1: 0.29}}
+	user.QuotaRemainingBytes = 31
+	enforcer.UpsertUser(user)
+	first.UserDeltas[0].DownBytes = 50
+	second := first
+	second.Seq, second.BatchID = 2, "second"
+	for _, batch := range []protocol.TrafficReportPayload{first, second} {
+		if err := store.EnqueueTrafficBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(true)
+	tracker.SnapshotBillingDelta()
+	user.QuotaRemainingBytes = 25
+	enforcer.UpsertUser(user)
+	check(false)
+	tracker.Counter(1, 2).AddUp(100)
+	tracker.Counter(2, 2).AddDown(100)
+	check(false)
+	tracker.Counter(1, 2).AddDown(1)
+	check(true)
+	if err := store.AckTrafficBatch(second.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
+func TestBillingQuotaCheckpoint(t *testing.T) {
+	store, queue := checkpointQueue(t)
+	for i := range queue {
+		queue[i].UserDeltas = slices.Clone(queue[i].UserDeltas)
+		queue[i].UserDeltas[0] = protocol.UserTrafficDelta{UserID: 1, InboundID: 1, UpBytes: queue[i].Seq}
+	}
+	if err := store.writePendingLocked(queue); err != nil {
+		t.Fatal(err)
+	}
+	store = checkRestartedQueue(t, store.dataDir, queue)
+	for i, batch := range queue {
+		pending, err := store.pendingQuotaDeltas()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if left := len(queue) - i; left >= replayWindowSize {
+			if len(pending) != 0 {
+				t.Fatal("窗口已满时不应额外缓存计费明细")
+			}
+		} else if len(pending) != left || pending[0][0].UpBytes != batch.Seq {
+			t.Fatalf("已确认 %d 批，预判明细未随队首推进", i)
+		}
+		if err := store.AckTrafficBatch(batch.BatchID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // --- 虚拟时钟驱动真实流量计数与回执处理，不依赖遥测、网卡或代理实例 ---
 func TestBillingScheduleQuotaAfterReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -226,22 +226,22 @@ func (w *replayWindow) flushPendingTraffic(ctx context.Context, store *SnapshotS
 	w.sendPending(ctx, store, batches, send)
 }
 
-// --- 普通批次合计不超过单帧载荷预算。需要分段的大批次独占窗口 ---
-func replayPrefix(batches []trafficRecord) []trafficRecord {
+// --- 发送与额度预判共用窗口。需要分段的大批次独占窗口，不能追加新批次 ---
+func replayPrefix(batches []trafficRecord) (prefix []trafficRecord, canAppend bool) {
 	batches = batches[:min(len(batches), replayWindowSize)]
 	remaining := protocol.ControlMessageLimit
 	for i, b := range batches {
 		if i > 0 && b.size > remaining {
-			return batches[:i]
+			return batches[:i], false
 		}
 		remaining -= b.size
 	}
-	return batches
+	return batches, len(batches) < replayWindowSize && remaining > 0
 }
 
 func (w *replayWindow) sendPending(ctx context.Context, store *SnapshotStore, batches []trafficRecord, send func(*protocol.Envelope) error) {
 	// --- 回执可合并或乱序，按持久化顺序保留未确认记录，重连不继承旧窗口 ---
-	batches = replayPrefix(batches)
+	batches, _ = replayPrefix(batches)
 	if len(batches) > 0 && w.sent[0].id != batches[0].id {
 		w.retryAt = time.Now().Add(replayRetryDelay)
 	}

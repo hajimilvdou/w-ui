@@ -16,10 +16,11 @@ import (
 	"w-ui/pkg/protocol"
 )
 
-// --- 索引只在内存中保存位置和摘要。磁盘仍是旧版可读的 JSON 数组 ---
+// --- 索引保存位置和摘要，按需缓存一个未满窗口的只读明细。磁盘仍为旧版 JSON 数组 ---
 type trafficIndex struct {
 	info    os.FileInfo
 	records []trafficRecord
+	preview [][]protocol.UserTrafficDelta
 }
 
 const (
@@ -229,6 +230,37 @@ func (s *SnapshotStore) decodeTrafficLocked(r trafficRecord, batch *protocol.Tra
 		return err
 	}
 	return json.Unmarshal(data, batch)
+}
+
+// --- 仅在重放窗口有余量时预估追加批次。缓存属于当前索引，重写后随索引一起失效 ---
+func (s *SnapshotStore) pendingQuotaDeltas() ([][]protocol.UserTrafficDelta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := &s.queue
+	if q.info == nil || len(q.records) == 0 {
+		return nil, nil
+	}
+	queue, err := q.remaining(s.dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if _, room := replayPrefix(queue); !room {
+		return nil, nil
+	}
+	// --- 同一索引只会确认连续前缀，剩余长度唯一确定未确认的后缀 ---
+	if len(q.preview) == len(queue) {
+		return q.preview, nil
+	}
+	preview := make([][]protocol.UserTrafficDelta, len(queue))
+	for i, record := range queue {
+		var batch protocol.TrafficReportPayload
+		if err := s.decodeTrafficLocked(record, &batch); err != nil {
+			return nil, err
+		}
+		preview[i] = batch.UserDeltas
+	}
+	q.preview = preview
+	return preview, nil
 }
 
 func (s *SnapshotStore) replayIndex() ([]trafficRecord, error) {
