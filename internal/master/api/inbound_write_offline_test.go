@@ -1,0 +1,219 @@
+package api
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"gorm.io/gorm"
+
+	"w-ui/internal/master/store"
+)
+
+// --- 仅使用内存数据库，不挂接节点、域名或通知服务 ---
+func offlineInboundRouter(t *testing.T) (*store.Store, func(string, string, string, int)) {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	router := chi.NewRouter()
+	registerAdminInboundRoutes(router, AdminDeps{Store: st})
+	send := func(method, path, body string, want int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(method, "/api/inbounds"+path, strings.NewReader(body)))
+		if rec.Code != want {
+			t.Errorf("%s %s 返回 %d，预期 %d", method, path, rec.Code, want)
+		}
+		if strings.Contains(rec.Body.String(), "test-db-error") {
+			t.Error("接口不应返回数据库内部错误")
+		}
+	}
+	return st, send
+}
+
+func TestOfflineInboundCreateAtomic(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	db := st.DB()
+	node := store.Node{Name: "offline", ConfigVersion: 10}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	payload := func(id uint) string {
+		return fmt.Sprintf(`{"NodeID":%d,"Tag":"item","Name":"item","Protocol":"offline","ListenPort":15000,"TLSMode":"none","Enabled":false}`, id)
+	}
+	check := func(count, version int64) {
+		t.Helper()
+		var got int64
+		if err := db.Model(&store.Inbound{}).Count(&got).Error; err != nil || got != count {
+			t.Errorf("保存的入站记录 %d，预期 %d，错误 %v", got, count, err)
+		}
+		if err := db.First(&node, node.ID).Error; err != nil || node.ConfigVersion != version {
+			t.Errorf("配置版本 %d，预期 %d，错误 %v", node.ConfigVersion, version, err)
+		}
+	}
+	if err := db.Exec("CREATE TRIGGER reject_inbound_version BEFORE UPDATE OF config_version ON nodes BEGIN SELECT RAISE(ABORT, 'test-db-error'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPost, "", payload(node.ID), http.StatusInternalServerError)
+	check(0, 10)
+	if err := db.Exec("DROP TRIGGER reject_inbound_version").Error; err != nil {
+		t.Fatal(err)
+	}
+	// --- SQLite 也可能不报错但实际写入零行 ---
+	for _, step := range []string{"INSERT ON inbounds", "UPDATE OF enabled ON inbounds", "UPDATE OF config_version ON nodes"} {
+		if err := db.Exec("CREATE TRIGGER ignore_write BEFORE " + step + " BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+			t.Fatal(err)
+		}
+		send(http.MethodPost, "", payload(node.ID), http.StatusInternalServerError)
+		check(0, 10)
+		if err := db.Exec("DROP TRIGGER ignore_write").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(http.MethodPost, "", payload(node.ID+1), http.StatusBadRequest)
+	check(0, 10)
+	send(http.MethodPost, "", payload(node.ID), http.StatusCreated)
+	send(http.MethodPost, "", payload(node.ID), http.StatusBadRequest)
+	check(1, 11)
+	var saved store.Inbound
+	if err := db.First(&saved).Error; err != nil || saved.Enabled {
+		t.Fatalf("未保留显式停用状态 %v", err)
+	}
+}
+
+func TestOfflineInboundEditAtomic(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	db := st.DB()
+	nodes := []store.Node{{Name: "from", ConfigVersion: 5}, {Name: "to", ConfigVersion: 9}}
+	if err := db.Create(&nodes).Error; err != nil {
+		t.Fatal(err)
+	}
+	item := store.Inbound{NodeID: nodes[0].ID, Name: "initial", Tag: "sample", Protocol: "offline", TLSMode: "none", ListenPort: 15000}
+	if err := db.Create(&item).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/%d", item.ID)
+	move := fmt.Sprintf(`{"node_id":%d,"name":"moved"}`, nodes[1].ID)
+	check := func(owner uint, name string, from, to int64) {
+		t.Helper()
+		var got store.Inbound
+		if err := db.First(&got, item.ID).Error; err != nil || got.NodeID != owner || got.Name != name || got.ListenPort != item.ListenPort {
+			t.Errorf("入站内容或归属与预期不符 %v", err)
+		}
+		var versions []int64
+		if err := db.Model(&store.Node{}).Order("id").Pluck("config_version", &versions).Error; err != nil || len(versions) != 2 || versions[0] != from || versions[1] != to {
+			t.Errorf("配置版本 %v，预期 %d/%d，错误 %v", versions, from, to, err)
+		}
+	}
+	if err := db.Exec("CREATE TRIGGER reject_edit BEFORE UPDATE OF config_version ON nodes BEGIN SELECT RAISE(ABORT, 'test-db-error'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, path, move, http.StatusInternalServerError)
+	check(nodes[0].ID, "initial", 5, 9)
+	if err := db.Exec("DROP TRIGGER reject_edit").Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"node_id":9999}`, `{"node_id":0}`, `{"listen_port":65536}`, `{"listen_port":0}`, `{"ListenPort":1.5}`, `{"node_id":null}`} {
+		send(http.MethodPut, path, body, http.StatusBadRequest)
+	}
+	link := store.ChainRoute{Name: "linked", TransitNodeID: nodes[0].ID, TransitInboundID: item.ID}
+	if err := db.Create(&link).Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, path, move, http.StatusConflict)
+	if err := db.Delete(&link).Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, path, `{}`, http.StatusOK)
+	check(nodes[0].ID, "initial", 5, 9)
+	send(http.MethodPut, path, move, http.StatusOK)
+	check(nodes[1].ID, "moved", 6, 10)
+	send(http.MethodPut, path, `{"name":"renamed"}`, http.StatusOK)
+	check(nodes[1].ID, "renamed", 6, 11)
+	if err := db.Migrator().DropTable(&store.Inbound{}); err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodGet, "", "", http.StatusInternalServerError)
+	send(http.MethodPut, path, `{"name":"new"}`, http.StatusInternalServerError)
+}
+
+func TestOfflineInboundStaleEdit(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	node := store.Node{Name: "offline", ConfigVersion: 4}
+	if err := st.DB().Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	entry := store.Inbound{NodeID: node.ID, Tag: "sample", Name: "initial", Protocol: "offline", TLSMode: "none", ListenPort: 15000}
+	if err := st.DB().Create(&entry).Error; err != nil {
+		t.Fatal(err)
+	}
+	// --- 首次读取完成后模拟另一次编辑抢先提交，旧请求应拒绝覆盖 ---
+	updated := false
+	err := st.ReadDB().Callback().Query().After("gorm:query").Register("test:edit_inbound", func(tx *gorm.DB) {
+		if updated || tx.Statement.Table != "inbounds" {
+			return
+		}
+		updated = true
+		tx.AddError(st.DB().Model(&entry).Updates(map[string]any{"name": "newer", "updated_at": entry.UpdatedAt.Add(time.Second)}).Error)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, fmt.Sprintf("/%d", entry.ID), `{"name":"older"}`, http.StatusConflict)
+	if err := st.DB().First(&entry, entry.ID).Error; err != nil || entry.Name != "newer" {
+		t.Fatalf("较新的编辑被覆盖 %v", err)
+	}
+	if err := st.DB().First(&node, node.ID).Error; err != nil || node.ConfigVersion != 4 {
+		t.Fatalf("冲突请求修改了配置版本 %v", err)
+	}
+}
+
+func TestOfflineInboundDeleteRollback(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	db := st.DB()
+	node := store.Node{Name: "offline", ConfigVersion: 7}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	item := store.Inbound{NodeID: node.ID, Tag: "item", Protocol: "offline", TLSMode: "none", ListenPort: 15000}
+	if err := db.Create(&item).Error; err != nil {
+		t.Fatal(err)
+	}
+	link := store.ChainRoute{Name: "linked", TransitNodeID: node.ID, TransitInboundID: item.ID}
+	if err := db.Create(&link).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/%d", item.ID)
+	check := func(want, version int64) {
+		t.Helper()
+		for _, model := range []any{&store.Inbound{}, &store.ChainRoute{}} {
+			var count int64
+			if err := db.Model(model).Count(&count).Error; err != nil || count != want {
+				t.Errorf("%T 删除事务结果 %d，预期 %d，错误 %v", model, count, want, err)
+			}
+		}
+		if err := db.First(&node, node.ID).Error; err != nil || node.ConfigVersion != version {
+			t.Errorf("删除后版本 %d，预期 %d，错误 %v", node.ConfigVersion, version, err)
+		}
+	}
+	for _, table := range []string{"inbounds", "chain_routes"} {
+		if err := db.Exec("CREATE TRIGGER skip_delete BEFORE DELETE ON " + table + " BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+			t.Fatal(err)
+		}
+		send(http.MethodDelete, path, "", http.StatusInternalServerError)
+		check(1, 7)
+		if err := db.Exec("DROP TRIGGER skip_delete").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(http.MethodDelete, path, "", http.StatusOK)
+	send(http.MethodDelete, path, "", http.StatusOK)
+	check(0, 8)
+}

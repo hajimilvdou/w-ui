@@ -218,9 +218,21 @@ func bumpAffectedNodeVersions(tx *gorm.DB, nodeIDs map[uint]struct{}) ([]uint, e
 		return nil, nil
 	}
 	slices.Sort(ids)
-	if err := tx.Model(&store.Node{}).Where("id IN ?", ids).
-		Update("config_version", gorm.Expr("config_version + 1")).Error; err != nil {
-		return nil, err
+	result := tx.Model(&store.Node{}).Where("id IN ?", ids).
+		Update("config_version", gorm.Expr("config_version + 1"))
+	if result.Error != nil {
+		return nil, result.Error
+	}
+	if result.RowsAffected != int64(len(ids)) {
+		// --- 删除旧记录时允许原服务器已不存在，仍在库的服务器必须全部更新 ---
+		var present []uint
+		if err := tx.Model(&store.Node{}).Where("id IN ?", ids).Order("id").Pluck("id", &present).Error; err != nil {
+			return nil, err
+		}
+		if result.RowsAffected != int64(len(present)) {
+			return nil, fmt.Errorf("配置版本仅更新 %d/%d 台服务器", result.RowsAffected, len(present))
+		}
+		return present, nil
 	}
 	return ids, nil
 }
@@ -256,17 +268,27 @@ func syncNodesWithStaticAuthInbounds(ctx context.Context, st *store.Store, h *hu
 	}
 }
 
-// createWithOverrides commits explicit zero-value overrides inside the same transaction as Create
-// so concurrent readers never observe temporary GORM non-zero defaults.
+// --- 单条写入必须实际命中一行，不能将数据库忽略的写入判为成功 ---
+func requireSingleWrite(result *gorm.DB) error {
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return fmt.Errorf("预期写入一条记录，实际写入 %d 条", result.RowsAffected)
+	}
+	return nil
+}
+
+// --- 创建与显式零值覆盖一起提交，避免暂时暴露模型的非零默认值 ---
 func createWithOverrides(db *gorm.DB, model any, overrides map[string]any) error {
 	if len(overrides) == 0 {
-		return db.Create(model).Error
+		return requireSingleWrite(db.Create(model))
 	}
 	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(model).Error; err != nil {
+		if err := requireSingleWrite(tx.Create(model)); err != nil {
 			return err
 		}
-		return tx.Model(model).Updates(overrides).Error
+		return requireSingleWrite(tx.Model(model).Updates(overrides))
 	})
 }
 

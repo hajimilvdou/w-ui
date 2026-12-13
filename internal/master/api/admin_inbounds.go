@@ -25,7 +25,10 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- Inbounds / Proxy Nodes (节点管理) ----
 	pr.Get("/api/inbounds", func(w http.ResponseWriter, r *http.Request) {
 		var inbounds []store.Inbound
-		_ = st.ReadDB().WithContext(r.Context()).Order("sort_order asc, id asc").Find(&inbounds).Error
+		if err := st.ReadDB().WithContext(r.Context()).Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取入站列表失败")
+			return
+		}
 		writeJSON(w, http.StatusOK, inbounds)
 	})
 
@@ -40,6 +43,8 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		inb := payload.Inbound
+		inb.ID = 0
+		inb.CreatedAt, inb.UpdatedAt = time.Time{}, time.Time{}
 		protoLow := strings.ToLower(strings.TrimSpace(inb.Protocol))
 		switch protoLow {
 		case "vless-reality", "vless_reality", "vless-vision":
@@ -102,24 +107,37 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		if !wantEnabled {
 			overrides = map[string]any{"enabled": false}
 		}
-		if err := createWithOverrides(st.DB().WithContext(r.Context()), &inb, overrides); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+		var syncIDs []uint
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := createWithOverrides(tx, &inb, overrides); err != nil {
+				return err
+			}
+			var err error
+			syncIDs, err = bumpInboundVersions(tx, 0, inb.NodeID)
+			return err
+		})
+		if err != nil {
+			writeInboundError(w, err)
 			return
 		}
 		inb.Enabled = wantEnabled
-		bumpNodeVersionAndSync(r.Context(), st, h, inb.NodeID)
+		pushAffectedNodeConfigs(h, syncIDs)
 		auditAdmin(r, st, "inbound.create", inb.Name, fmt.Sprintf("创建节点 id=%d proto=%s port=%d node_id=%d", inb.ID, inb.Protocol, inb.ListenPort, inb.NodeID))
 		writeJSON(w, http.StatusCreated, inb)
 	})
 
 	pr.Put("/api/inbounds/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var existing store.Inbound
-		if err := st.DB().WithContext(r.Context()).First(&existing, id).Error; err != nil {
-			writeErr(w, http.StatusNotFound, "inbound not found")
+		if id == 0 {
+			writeErr(w, http.StatusNotFound, "入站不存在")
 			return
 		}
-		oldNodeID := existing.NodeID
+		var existing store.Inbound
+		if err := st.ReadDB().WithContext(r.Context()).Select("id, node_id, updated_at, tls_mode, sni_or_domain").
+			First(&existing, id).Error; err != nil {
+			writeInboundError(w, err)
+			return
+		}
 		var patch map[string]any
 		if err := readJSON(r, &patch); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
@@ -127,6 +145,14 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		allowCDN, _ := patch["allow_cdn_sni"].(bool)
 		stripProtectedKeys(patch, "allow_cdn_sni", "id", "created_at", "updated_at")
+		if len(patch) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		if err := validateInboundPatch(patch); err != nil {
+			writeInboundError(w, err)
+			return
+		}
 
 		nextTLS := existing.TLSMode
 		if v, ok := patch["tls_mode"].(string); ok && v != "" {
@@ -155,35 +181,47 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		var reloaded store.Inbound
 		var syncIDs []uint
 		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
-			if len(patch) > 0 {
-				if err := tx.Model(&existing).Updates(patch).Error; err != nil {
-					return err
-				}
+			// --- 事务外的检查可能耗时，提交前重新核对归属和最后修改时间 ---
+			var current store.Inbound
+			if err := tx.Select("id, node_id, updated_at").First(&current, id).Error; err != nil {
+				return err
+			}
+			if current.NodeID != existing.NodeID || !current.UpdatedAt.Equal(existing.UpdatedAt) {
+				return errInboundChanged
+			}
+			result := tx.Model(&store.Inbound{}).Where("id = ?", id).Updates(patch)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return errInboundChanged
 			}
 			if err := tx.First(&reloaded, id).Error; err != nil {
 				return err
+			}
+			if current.NodeID != reloaded.NodeID {
+				var links int64
+				if err := tx.Model(&store.ChainRoute{}).Where(inboundChainFilter, id, id).Count(&links).Error; err != nil {
+					return err
+				}
+				if links > 0 {
+					return errInboundLinked
+				}
 			}
 			_, settingsUpdated := patch["settings_json"]
 			_, tlsUpdated := patch["tls_mode"]
 			_, protoUpdated := patch["protocol"]
 			if (sniChanged || settingsUpdated || tlsUpdated || protoUpdated) && hub.EnsureInboundAutoTLS(&reloaded, sniChanged) {
-				if err := tx.Model(&reloaded).Update("settings_json", reloaded.SettingsJSON).Error; err != nil {
+				if err := requireSingleWrite(tx.Model(&reloaded).Update("settings_json", reloaded.SettingsJSON)); err != nil {
 					return err
 				}
 			}
 			var bumpErr error
-			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, map[uint]struct{}{
-				oldNodeID:       {},
-				reloaded.NodeID: {},
-			})
+			syncIDs, bumpErr = bumpInboundVersions(tx, current.NodeID, reloaded.NodeID)
 			return bumpErr
 		})
 		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				writeErr(w, http.StatusNotFound, "inbound not found")
-				return
-			}
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeInboundError(w, err)
 			return
 		}
 		pushAffectedNodeConfigs(h, syncIDs)
@@ -204,15 +242,18 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			if err := tx.Select("id", "node_id", "name", "protocol", "listen_port").First(&entry, id).Error; err != nil {
 				return err
 			}
-			const related = "transit_inbound_id = ? OR landing_inbound_id = ?"
 			var chains []store.ChainRoute
-			if err := tx.Select("transit_node_id", "landing_node_id").Where(related, id, id).Find(&chains).Error; err != nil {
+			if err := tx.Select("transit_node_id", "landing_node_id").Where(inboundChainFilter, id, id).Find(&chains).Error; err != nil {
 				return err
 			}
-			if err := tx.Where(related, id, id).Delete(&store.ChainRoute{}).Error; err != nil {
-				return err
+			deleted := tx.Where(inboundChainFilter, id, id).Delete(&store.ChainRoute{})
+			if deleted.Error != nil {
+				return deleted.Error
 			}
-			if err := tx.Delete(&store.Inbound{}, id).Error; err != nil {
+			if deleted.RowsAffected != int64(len(chains)) {
+				return errors.New("关联路由删除不完整")
+			}
+			if err := requireSingleWrite(tx.Delete(&store.Inbound{}, id)); err != nil {
 				return err
 			}
 			affected := map[uint]struct{}{entry.NodeID: {}}
