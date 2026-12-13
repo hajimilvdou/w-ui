@@ -4,9 +4,51 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"syscall"
 
 	"w-ui/pkg/protocol"
 )
+
+// --- 只对移交时仍被占用的监听重试一次，不重放其他规则或重置控制器策略 ---
+func applyPortBatch(ctx context.Context, desired map[string]protocol.CustomBrutalPort, apply func(string, protocol.CustomBrutalPort) error) error {
+	var failed []int
+	var causes []error
+	for key, cp := range desired {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := apply(key, cp)
+		if errors.Is(err, syscall.EADDRINUSE) && (ctx == nil || ctx.Err() == nil) {
+			err = apply(key, cp)
+		}
+		if err != nil {
+			failed = append(failed, cp.ListenPort)
+			causes = append(causes, err)
+		}
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	// --- 回执限制长度且不含目标地址，错误链保留底层原因供本地判断 ---
+	slices.Sort(failed)
+	return &portFailures{ports: failed, causes: causes}
+}
+
+type portFailures struct {
+	ports  []int
+	causes []error
+}
+
+func (e *portFailures) Error() string {
+	const limit = 8
+	if len(e.ports) > limit {
+		return fmt.Sprintf("自定义 TCP 端口 %v 等共 %d 个启动失败", e.ports[:limit], len(e.ports))
+	}
+	return fmt.Sprintf("自定义 TCP 端口 %v 启动失败", e.ports)
+}
+
+func (e *portFailures) Unwrap() []error { return e.causes }
 
 // --- 只暂存实际运行且必须让位的转发，不恢复此前就未能启动的规则 ---
 func withPortHandoff(ctx context.Context, inbounds []protocol.InboundRuntimeSpec,

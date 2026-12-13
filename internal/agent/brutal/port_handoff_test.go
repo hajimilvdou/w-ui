@@ -3,11 +3,69 @@ package brutal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"strings"
+	"syscall"
 	"testing"
 
 	"w-ui/pkg/protocol"
 )
+
+func TestOfflinePortBatch(t *testing.T) {
+	rules := map[string]protocol.CustomBrutalPort{
+		"ok":     {ListenPort: 15001},
+		"retry":  {ListenPort: 15002},
+		"busy":   {ListenPort: 15003},
+		"denied": {ListenPort: 15004},
+	}
+	denied := errors.New("模拟失败 private.invalid")
+	calls := make(map[string]int)
+	err := applyPortBatch(t.Context(), rules, func(key string, _ protocol.CustomBrutalPort) error {
+		calls[key]++
+		switch key {
+		case "retry":
+			if calls[key] > 1 {
+				return nil
+			}
+			fallthrough
+		case "busy":
+			return fmt.Errorf("模拟监听: %w", syscall.EADDRINUSE)
+		case "denied":
+			return denied
+		}
+		return nil
+	})
+	if !maps.Equal(calls, map[string]int{"retry": 2, "busy": 2, "denied": 1, "ok": 1}) {
+		t.Fatalf("重试范围错误: %v", calls)
+	}
+	if !errors.Is(err, denied) || !errors.Is(err, syscall.EADDRINUSE) ||
+		!strings.Contains(err.Error(), "[15003 15004]") || strings.Contains(err.Error(), "private.invalid") {
+		t.Fatalf("错误汇总不完整或泄露了目标: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	attempts := 0
+	err = applyPortBatch(ctx, rules, func(string, protocol.CustomBrutalPort) error {
+		attempts++
+		cancel()
+		return syscall.EADDRINUSE
+	})
+	if attempts != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("停机后仍重试: %d %v", attempts, err)
+	}
+}
+
+func TestOfflinePortBatchLimit(t *testing.T) {
+	rules := make(map[string]protocol.CustomBrutalPort)
+	for i := range 100 {
+		rules[fmt.Sprint(i)] = protocol.CustomBrutalPort{ListenPort: 15000 + i}
+	}
+	err := applyPortBatch(t.Context(), rules, func(string, protocol.CustomBrutalPort) error { return syscall.EACCES })
+	if !errors.Is(err, syscall.EACCES) || len(err.Error()) > 160 || !strings.Contains(err.Error(), "共 100 个") {
+		t.Fatalf("批量回执长度或失败总数不符: %v", err)
+	}
+}
 
 // --- 只用内存映射模拟实际运行的转发，不创建任何套接字 ---
 func TestOfflinePortRollback(t *testing.T) {

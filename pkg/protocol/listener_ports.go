@@ -18,6 +18,11 @@ func (cp CustomBrutalPort) EffectiveID(index int) string {
 	return fmt.Sprintf("custom-%d-%d", cp.ListenPort, index+1)
 }
 
+// SameListener 判断同一编号的规则能否沿用原监听，仅策略变化时支持热更新。
+func (cp CustomBrutalPort) SameListener(other CustomBrutalPort) bool {
+	return cp.ListenPort == other.ListenPort && cp.TargetAddr == other.TargetAddr && cp.ProxyProtocol == other.ProxyProtocol
+}
+
 // ValidateListenerPorts 在下发、应用、保存和恢复前检查节点将要使用的端口。
 func (cfg *ConfigSyncPayload) ValidateListenerPorts() error {
 	if cfg.MonitorOnly {
@@ -42,6 +47,9 @@ func (cfg *NodeBrutalConfig) ValidateCustomTCPPorts(inbounds []InboundRuntimeSpe
 		}
 		if cp.ListenPort < 1 || cp.ListenPort > 65535 {
 			return fmt.Errorf("%w：第 %d 条规则的监听端口无效", ErrCustomTCPConflict, i+1)
+		}
+		if strings.TrimSpace(cp.TargetAddr) == "" {
+			return fmt.Errorf("%w：第 %d 条规则缺少转发目标", ErrCustomTCPConflict, i+1)
 		}
 		if _, used := ports[cp.ListenPort]; used {
 			return fmt.Errorf("%w：端口 %d 重复", ErrCustomTCPConflict, cp.ListenPort)

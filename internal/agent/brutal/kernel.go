@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,6 +75,14 @@ func (m *Manager) ApplyConfig(ctx context.Context, cfg *protocol.NodeBrutalConfi
 	// --- 端口规则与控制器使用同一份规范化结果 ---
 	normalized := m.controller.Config()
 	return m.customPorts.Sync(ctx, &normalized)
+}
+
+// ActiveCustomPorts 返回已启动的自定义监听，与控制器中待重试的目标配置分开。
+func (m *Manager) ActiveCustomPorts() map[string]protocol.CustomBrutalPort {
+	ports := m.customPorts
+	ports.mu.Lock()
+	defer ports.mu.Unlock()
+	return maps.Clone(ports.specs)
 }
 
 // WithInboundPorts 在内核重启期间串行处理端口移交，失败时只补回暂停的旧规则。

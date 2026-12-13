@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -334,7 +333,7 @@ func (m *CustomPortManager) Sync(ctx context.Context, cfg *protocol.NodeBrutalCo
 	for key := range m.proxies {
 		next, keep := desired[key]
 		prev := m.specs[key]
-		if !keep || prev.ListenPort != next.ListenPort || prev.TargetAddr != next.TargetAddr || prev.ProxyProtocol != next.ProxyProtocol {
+		if !keep || !prev.SameListener(next) {
 			m.removeLocked(key)
 		}
 	}
@@ -349,8 +348,7 @@ func (m *CustomPortManager) removeLocked(key string) {
 
 // --- 正常同步和回滚共用启动逻辑，不触碰本批次之外的转发 ---
 func (m *CustomPortManager) upsertLocked(ctx context.Context, desired map[string]protocol.CustomBrutalPort) error {
-	var firstErr error
-	for key, cp := range desired {
+	return applyPortBatch(ctx, desired, func(key string, cp protocol.CustomBrutalPort) error {
 		name := cp.Name
 		if name == "" {
 			name = fmt.Sprintf("外部端口 :%d", cp.ListenPort)
@@ -365,7 +363,7 @@ func (m *CustomPortManager) upsertLocked(ctx context.Context, desired map[string
 					m.controller.UpdatePortPolicy("custom:"+key, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
 				}
 			}
-			continue
+			return nil
 		}
 		prx, err := StartTransparentProxy(ctx, m.controller, ProxySpec{
 			Key:           "custom:" + key,
@@ -381,16 +379,12 @@ func (m *CustomPortManager) upsertLocked(ctx context.Context, desired map[string
 			ProxyProtocol: cp.ProxyProtocol,
 		})
 		if err != nil {
-			log.Printf("[brutal] 启动自定义端口 %d 失败: %v", cp.ListenPort, err)
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
+			return err
 		}
 		m.proxies[key] = prx
 		m.specs[key] = cp
-	}
-	return firstErr
+		return nil
+	})
 }
 
 // Stop tears down all active custom transparent port wrappers.

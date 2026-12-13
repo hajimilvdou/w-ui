@@ -6,6 +6,17 @@ import (
 	"testing"
 )
 
+func TestCustomTCPEmptyTarget(t *testing.T) {
+	cfg := NodeBrutalConfig{CustomPorts: []CustomBrutalPort{{Enabled: true, ListenPort: 15001, TargetAddr: " "}}}
+	if err := cfg.ValidateCustomTCPPorts(nil); !errors.Is(err, ErrCustomTCPConflict) {
+		t.Fatal("空转发目标不能静默跳过")
+	}
+	cfg.CustomPorts[0].Enabled = false
+	if err := cfg.ValidateCustomTCPPorts(nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCustomTCPPorts(t *testing.T) {
 	custom := CustomBrutalPort{Enabled: true, ListenPort: 15001, TargetAddr: "service.invalid:443"}
 	for _, tc := range []struct {

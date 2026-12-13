@@ -89,11 +89,7 @@ func switchProxyServices(ctx context.Context, cfg *protocol.ConfigSyncPayload,
 	if err := applyCore(ctx, cfg); err != nil {
 		return false, err
 	}
-	portErr := applyPorts(ctx, cfg.BrutalConfig)
-	if errors.Is(portErr, syscall.EADDRINUSE) && ctx.Err() == nil {
-		portErr = applyPorts(ctx, cfg.BrutalConfig)
-	}
-	return true, portErr
+	return true, applyPorts(ctx, cfg.BrutalConfig)
 }
 
 // --- 授权和停用状态优先落盘。两项独立执行，任一失败都要通知主控重试 ---
@@ -104,6 +100,33 @@ func commitAppliedConfig(cfg protocol.ConfigSyncPayload, save func(*protocol.Con
 		err = fmt.Errorf("保存完整代理快照: %w", err)
 	}
 	return errors.Join(err, syncPorts(cfg.Inbounds))
+}
+
+// --- 全量同步、授权增量和额度回执共用此入口。内核缓存的是下发值，离线只能恢复成功的监听 ---
+func (s *SnapshotStore) saveRuntimeConfig(cfg *protocol.ConfigSyncPayload, activePorts func() map[string]protocol.CustomBrutalPort) error {
+	if cfg == nil || cfg.MonitorOnly || s.forceMonitorOnly || cfg.BrutalConfig == nil || len(cfg.BrutalConfig.CustomPorts) == 0 {
+		return s.SaveConfig(cfg)
+	}
+	active := activePorts()
+	snapshot := *cfg
+	rules := cfg.BrutalConfig.Clone()
+	rules.Normalize()
+	kept := rules.CustomPorts[:0]
+	for i, cp := range rules.CustomPorts {
+		// --- 先按原下标补齐旧编号，过滤前面的失败项后仍与运行记录一致 ---
+		cp.ID = cp.EffectiveID(i)
+		if cp.Enabled {
+			running, ok := active[cp.ID]
+			if !ok || !running.Enabled || !running.SameListener(cp) {
+				continue
+			}
+			cp = running
+		}
+		kept = append(kept, cp)
+	}
+	rules.CustomPorts = kept
+	snapshot.BrutalConfig = &rules
+	return s.SaveConfig(&snapshot)
 }
 
 // SaveConfig 原子保存已生效的配置。写入失败时保留旧文件，但禁止离线启动沿用旧权限。

@@ -161,39 +161,76 @@ func TestOfflineSnapshotCustomTCP(t *testing.T) {
 	}
 }
 
-func TestOfflineSnapshotPortHandoff(t *testing.T) {
-	failed := errors.New("模拟重载失败")
-	for _, tc := range []struct {
-		name        string
-		core, retry error
-		calls       int
-	}{
-		{"成功移交", nil, nil, 2},
-		{"持续占用", nil, syscall.EADDRINUSE, 2},
-		{"重载失败", failed, nil, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var calls int
-			core := func(context.Context, *protocol.ConfigSyncPayload) error {
-				if calls != 0 {
-					t.Fatal("内核切换前不应启动新转发")
-				}
-				return tc.core
-			}
-			ports := func(context.Context, *protocol.NodeBrutalConfig) error {
-				calls++
-				if calls == 1 {
-					return &os.SyscallError{Syscall: "bind", Err: syscall.EADDRINUSE}
-				}
-				return tc.retry
-			}
-			cfg := &protocol.ConfigSyncPayload{BrutalConfig: &protocol.NodeBrutalConfig{}}
-			ok, err := switchProxyServices(t.Context(), cfg, core, ports)
-			if calls != tc.calls || ok != (tc.core == nil) || errors.Is(err, failed) != (tc.core != nil) ||
-				errors.Is(err, syscall.EADDRINUSE) != (tc.retry != nil) {
-				t.Fatalf("端口移交结果不符: calls=%d ok=%v err=%v", calls, ok, err)
-			}
-		})
+func TestOfflineSnapshotPartialPorts(t *testing.T) {
+	dir := queueTestDir(t)
+	store := openOfflineStore(t, dir)
+	cfg := protocol.ConfigSyncPayload{
+		Version: 3, NodeID: 2,
+		BlockedUsers: []string{"revoked"},
+		BrutalConfig: &protocol.NodeBrutalConfig{CustomPorts: []protocol.CustomBrutalPort{
+			{ID: "failed", Enabled: true, ListenPort: 15001, TargetAddr: "failed.invalid:443"},
+			{Enabled: true, ListenPort: 15002, TargetAddr: "active.invalid:443"},
+			{ID: "disabled", ListenPort: 15003, TargetAddr: "unused.invalid:443"},
+		}},
+	}
+	// --- 模拟同一批里一条成功、一条持续占用、一条停用，无需真实监听 ---
+	active := make(map[string]protocol.CustomBrutalPort)
+	apply := func(_ context.Context, rules *protocol.NodeBrutalConfig) error {
+		cp := rules.CustomPorts[1]
+		cp.ID = cp.EffectiveID(1)
+		active[cp.ID] = cp
+		return syscall.EADDRINUSE
+	}
+	core := func(context.Context, *protocol.ConfigSyncPayload) error { return nil }
+	ok, err := switchProxyServices(t.Context(), &cfg, core, apply)
+	if !ok || !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("部分失败未报告: %v", err)
+	}
+	save := func(next *protocol.ConfigSyncPayload) error {
+		return store.saveRuntimeConfig(next, func() map[string]protocol.CustomBrutalPort { return active })
+	}
+	if err := commitAppliedConfig(cfg, save, func([]protocol.InboundRuntimeSpec) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check := func(blocked int) {
+		t.Helper()
+		got, err := openOfflineStore(t, dir).loadOfflineConfig()
+		if err != nil || got.Version != 3 || len(got.BlockedUsers) != blocked || got.BrutalConfig == nil {
+			t.Fatalf("已生效的授权未落盘: %v", err)
+		}
+		ports := got.BrutalConfig.CustomPorts
+		if len(ports) != 2 || ports[0].ID != cfg.BrutalConfig.CustomPorts[1].EffectiveID(1) || !ports[0].Enabled || ports[1].Enabled {
+			t.Error("离线快照包含未启动的转发或改变了旧规则编号")
+		}
+		if raw, err := os.ReadFile(filepath.Join(dir, snapshotFileName)); err != nil || bytes.Contains(raw, []byte("failed.invalid")) {
+			t.Errorf("未生效的目标被保存: %v", err)
+		}
+	}
+	check(1)
+	// --- 用户增量和额度回执使用内核缓存的完整配置，不能重新带回失败的端口 ---
+	cfg.BlockedUsers = append(cfg.BlockedUsers, "quota")
+	if err := save(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	if len(cfg.BrutalConfig.CustomPorts) != 3 || cfg.BrutalConfig.CustomPorts[1].ID != "" {
+		t.Fatal("快照裁剪改写了原始配置")
+	}
+	// --- 同编号、不同目标的旧监听不能为本次失败的规则背书 ---
+	stale := cfg.BrutalConfig.CustomPorts[0]
+	stale.TargetAddr = "old.invalid:443"
+	active["failed"] = stale
+	if err := save(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	// --- 下一次完整同步成功后，离线快照才允许恢复这条规则 ---
+	active["failed"] = cfg.BrutalConfig.CustomPorts[0]
+	if err := save(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.loadOfflineConfig(); err != nil || len(got.BrutalConfig.CustomPorts) != 3 || !got.BrutalConfig.CustomPorts[0].Enabled {
+		t.Fatalf("重试成功后未保存恢复的转发: %v", err)
 	}
 }
 
@@ -211,6 +248,7 @@ func TestOfflineSnapshotProxySwitch(t *testing.T) {
 		{"启动或重载失败", false, coreErr, nil, false, "C"},
 		{"启动或重载成功", false, nil, nil, true, "CP"},
 		{"内核成功但端口失败", false, nil, portErr, true, "CP"},
+		{"端口占用不重放整批", false, nil, syscall.EADDRINUSE, true, "CP"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := protocol.ConfigSyncPayload{MonitorOnly: tc.toMonitor, BrutalConfig: &protocol.NodeBrutalConfig{}}
@@ -228,7 +266,8 @@ func TestOfflineSnapshotProxySwitch(t *testing.T) {
 				return tc.ports
 			}
 			applied, err := switchProxyServices(t.Context(), &cfg, core, ports)
-			if applied != tc.applied || order != tc.order || errors.Is(err, coreErr) != (tc.core != nil) || errors.Is(err, portErr) != (tc.ports != nil) {
+			if applied != tc.applied || order != tc.order || errors.Is(err, coreErr) != (tc.core != nil) ||
+				errors.Is(err, portErr) != (tc.ports == portErr) || errors.Is(err, syscall.EADDRINUSE) != (tc.ports == syscall.EADDRINUSE) {
 				t.Fatalf("模式提交=%v 调用顺序=%s 错误=%v", applied, order, err)
 			}
 		})

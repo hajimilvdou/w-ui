@@ -718,7 +718,7 @@ func applyUserDeltaToConfig(snap *protocol.ConfigSyncPayload, delta protocol.Use
 
 // saveAppliedSnapshot 把已应用的配置写入离线快照，并记录是否需要重试。
 func (r *Runner) saveAppliedSnapshot(cfg *protocol.ConfigSyncPayload) error {
-	err := r.snapStore.SaveConfig(cfg)
+	err := r.snapStore.saveRuntimeConfig(cfg, r.brutalMgr.ActiveCustomPorts)
 	r.snapshotDirty = err != nil
 	return err
 }
