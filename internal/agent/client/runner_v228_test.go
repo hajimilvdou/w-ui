@@ -291,7 +291,7 @@ func TestRunnerPortHoppingFollowsAppliedCoreAndRetriesOnFirewallFailure(t *testi
 		t.Fatalf("firewall must NOT be modified when core reload fails: before=%d after=%d", callsAfterV1, callsAfterV2)
 	}
 
-	// 3. Valid core update to p3 with ip6tables failing -> core succeeds, ACK reports error, hadPortHopRules stays true.
+	// --- 内核更新成功但 IPv6 规则失败，回执报告错误，保留清理标记 ---
 	fwMu.Lock()
 	failIP6 = true
 	fwMu.Unlock()

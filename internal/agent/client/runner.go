@@ -73,7 +73,6 @@ type Runner struct {
 	carrierSchedules map[protocol.ProbeTargetSpec]*carrierSchedule
 	lastCarriers     []protocol.CarrierSample
 	lastProxyHash    string
-	hadPortHopRules  bool
 	watchLive        atomic.Bool
 	monitorOnly      atomic.Bool
 	telemetrySec     atomic.Int64
@@ -177,6 +176,10 @@ func (r *Runner) Run(parent context.Context) error {
 	r.commandWorkers.Wait()
 	r.tuner.StopTasks()
 	r.tuner.StopSink()
+	// --- 计费先落盘，防火墙清理失败时保留标记供新进程重试 ---
+	if err := r.syncPortHopping(nil); err != nil {
+		log.Printf("[agent] 停机清理跳跃端口失败: %v", err)
+	}
 	if shutdownErr != nil {
 		return fmt.Errorf("节点停机收尾失败: %w", errors.Join(runErr, shutdownErr))
 	}
@@ -192,6 +195,10 @@ func (r *Runner) Run(parent context.Context) error {
 }
 
 func (r *Runner) run(ctx context.Context) error {
+	// --- 此时尚无活动内核。注册阻塞、身份变更或快照不可用时也要回收遗留规则 ---
+	if err := r.syncPortHopping(nil); err != nil {
+		log.Printf("[agent] 启动清理跳跃端口失败: %v", err)
+	}
 	// --- 先确认身份，再读取任何离线权限和待上报流量。已有本地凭据时无需连接主控 ---
 	creds, err := r.ensureCredentials(ctx)
 	if err != nil {
@@ -1338,18 +1345,8 @@ func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) error {
 			EnableIPv6:  inb.EntryIPMode != protocol.IPModeV4Only,
 		})
 	}
-	r.mu.Lock()
-	r.hadPortHopRules = r.hadPortHopRules || len(rules) > 0
-	shouldSync := r.hadPortHopRules
-	r.mu.Unlock()
-	if !shouldSync {
-		return nil
-	}
-	if _, err := r.fwMgr.Sync(rules); err != nil {
+	if _, err := r.fwMgr.SyncManaged(r.cfg.DataDir, rules); err != nil {
 		return fmt.Errorf("Hy2 跳跃端口规则未生效: %w", err)
 	}
-	r.mu.Lock()
-	r.hadPortHopRules = len(rules) > 0
-	r.mu.Unlock()
 	return nil
 }

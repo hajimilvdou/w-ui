@@ -45,6 +45,31 @@ func TestParsePortRangeAndNftablesScript(t *testing.T) {
 	}
 }
 
+func TestHopFlushFailure(t *testing.T) {
+	failure := errors.New("模拟清空失败")
+	var appended bool
+	mgr := NewManagerWithExec(func(name string) (string, error) {
+		if name == "iptables" {
+			return name, nil
+		}
+		return "", errors.New("不可用")
+	}, func(_ string, _ string, args ...string) (string, error) {
+		for _, arg := range args {
+			switch arg {
+			case "-F":
+				return "", failure
+			case "-A":
+				appended = true
+			}
+		}
+		return "", nil
+	})
+	_, err := mgr.Sync([]HopRule{{StartPort: 20000, EndPort: 20010, ListenPort: 8443}})
+	if !errors.Is(err, failure) || appended {
+		t.Fatalf("清空失败后仍继续追加或遗漏错误: appended=%v err=%v", appended, err)
+	}
+}
+
 func TestSyncPropagatesIP6TablesFailure(t *testing.T) {
 	mgr := NewManagerWithExec(
 		func(file string) (string, error) {
