@@ -133,6 +133,7 @@ func TestOfflineQuotaMeter(t *testing.T) {
 	}
 	for _, shared := range []bool{false, true} {
 		ac := &agentConn{nodeID: node.ID, quotaGroups: shared}
+		h.agents = map[uint]*agentConn{node.ID: ac}
 		frames, err := h.buildCurrentUserDelta(t.Context(), ac, user.ID, user.UUID)
 		if err != nil || len(frames) != 1 || frames[0].Type != protocol.MsgConfigSync {
 			t.Fatalf("未回退到全量配置 %v", err)

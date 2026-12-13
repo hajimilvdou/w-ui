@@ -58,6 +58,8 @@ type agentConn struct {
 	nodeID           uint
 	quotaGroups      bool
 	inboundGroups    bool
+	configParts      bool
+	latestConfigID   string // 受 h.mu 保护，只允许最新配置的回执更新面板。
 	conn             *websocket.Conn
 	done             chan struct{}
 	writeGate        chan struct{}
@@ -120,10 +122,24 @@ func (a *agentConn) sendFramesBuilt(ctx context.Context, build func(context.Cont
 		return errAgentRetired
 	default:
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// --- 普通批次沿用总写入时限，分段配置共用上层推送期限并限制每段等待 ---
+	batchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	write := func(frame *protocol.Envelope) error {
+		select {
+		case <-a.done:
+			return errAgentRetired
+		default:
+		}
+		if frame.Type == protocol.MsgConfigPart {
+			partCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+			defer stop()
+			return wsjson.Write(partCtx, a.conn, frame)
+		}
+		return wsjson.Write(batchCtx, a.conn, frame)
+	}
 	for _, frame := range frames {
-		if err := wsjson.Write(writeCtx, a.conn, frame); err != nil {
+		if err := frame.WriteFrames(a.configParts, write); err != nil {
 			select {
 			case <-a.done:
 				return errAgentRetired
@@ -333,12 +349,13 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 	if err != nil {
 		return nil
 	}
-	wsConn.SetReadLimit(4 << 20) // 4 MiB ceiling for config/telemetry frames
+	wsConn.SetReadLimit(protocol.ControlMessageLimit)
 
 	ac := &agentConn{
 		nodeID:        nodeID,
 		quotaGroups:   r.Header.Get(protocol.HeaderQuotaGroups) == "1",
 		inboundGroups: r.Header.Get(protocol.HeaderInboundGroups) == "1",
+		configParts:   r.Header.Get(protocol.HeaderConfigParts) == "1",
 		conn:          wsConn,
 		done:          make(chan struct{}),
 		writeGate:     make(chan struct{}, 1),
@@ -387,7 +404,10 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		if !errors.Is(err, errAgentRetired) && sessCtx.Err() == nil {
 			log.Printf("[hub] 节点 %d 首次配置下发失败: %v", ac.nodeID, err)
 		}
-		return
+		// --- 配置超限时保留在线会话，允许调整后重新推送并继续接收计费 ---
+		if !errors.Is(err, protocol.ErrConfigTooLarge) {
+			return
+		}
 	}
 	// If any dashboard admin is actively watching, enable high-frequency live speed push.
 	if h.liveWatchers.Load() > 0 {
@@ -656,7 +676,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 			h.mu.Unlock()
 			return errAgentRetired
 		}
-		if ac.awaitingDeltaRepair() && ac.deltaRepairID != env.ID {
+		if ac.latestConfigID != "" && ac.latestConfigID != env.ID {
 			h.mu.Unlock()
 			return nil
 		}
@@ -686,6 +706,9 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 		sendCtx, cancel := context.WithTimeout(ctx, h.agentPushTimeout())
 		defer cancel()
 		if err := h.pushConfigWithID(sendCtx, ac, id); err != nil {
+			if errors.Is(err, protocol.ErrConfigTooLarge) {
+				return nil
+			}
 			// 发送失败交给现有连接重建流程，避免在故障节点上循环补发。
 			return fmt.Errorf("补发完整配置失败: %w", err)
 		}
@@ -870,6 +893,7 @@ func (h *Hub) beginDeltaRepair(ac *agentConn) string {
 		return ""
 	}
 	ac.deltaRepairID = uuid.NewString()
+	ac.latestConfigID = ac.deltaRepairID
 	ac.deltaRepairUntil = time.Now().Add(h.agentPushTimeout())
 	if st := h.liveStates[ac.nodeID]; st != nil {
 		st.LastConfigError = "用户增量更新失败，等待完整配置同步"
@@ -882,8 +906,25 @@ func (h *Hub) pushConfigToAgent(ctx context.Context, ac *agentConn) error {
 }
 
 // --- 首次推送、重同步和增量回退都按当前连接声明的格式编码 ---
-func (ac *agentConn) configFrame(id string, cfg *protocol.ConfigSyncPayload) (*protocol.Envelope, error) {
-	return protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg.ForAgent(ac.quotaGroups, ac.inboundGroups))
+func (h *Hub) configFrame(ac *agentConn, id string, cfg *protocol.ConfigSyncPayload) (*protocol.Envelope, error) {
+	frame, err := protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg.ForAgent(ac.quotaGroups, ac.inboundGroups))
+	if err != nil {
+		return nil, err
+	}
+	err = frame.CheckConfigSize(ac.configParts)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.agents[ac.nodeID] != ac {
+		return nil, errAgentRetired
+	}
+	ac.latestConfigID = id
+	if err != nil {
+		if st := h.liveStates[ac.nodeID]; st != nil {
+			st.LastConfigError = err.Error()
+		}
+		return nil, err
+	}
+	return frame, nil
 }
 
 func (h *Hub) pushConfigWithID(ctx context.Context, ac *agentConn, id string) error {
@@ -896,7 +937,7 @@ func (h *Hub) pushConfigWithID(ctx context.Context, ac *agentConn, id string) er
 			if err != nil {
 				return nil, err
 			}
-			return ac.configFrame(id, cfg)
+			return h.configFrame(ac, id, cfg)
 		})
 	})
 }
@@ -1150,7 +1191,7 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 		if err != nil {
 			return nil, err
 		}
-		frame, err := ac.configFrame(uuid.NewString(), cfg)
+		frame, err := h.configFrame(ac, uuid.NewString(), cfg)
 		if err != nil {
 			return nil, err
 		}

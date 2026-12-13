@@ -234,7 +234,8 @@ func TestBuildNodeConfigPerInboundPlanACLCachingParity(t *testing.T) {
 	for _, quota := range []bool{false, true} {
 		for _, shared := range []bool{false, true} {
 			ac := &agentConn{quotaGroups: quota, inboundGroups: shared}
-			env, err := ac.configFrame("offline", cfg)
+			h := &Hub{agents: map[uint]*agentConn{ac.nodeID: ac}}
+			env, err := h.configFrame(ac, "offline", cfg)
 			if err != nil || bytes.Contains(env.Payload, []byte(`"inbound_user_groups"`)) != shared {
 				t.Fatalf("节点能力与下发格式不一致 %v", err)
 			}

@@ -17,6 +17,35 @@ type controlSession struct {
 	workers sync.WaitGroup
 	writeMu sync.Mutex
 	write   func(context.Context, *protocol.Envelope) error
+	config  protocol.ConfigAssembler
+}
+
+// --- 仅半包设置等待期限，避免连接静默时长期保留未完成的配置 ---
+func (s *controlSession) readContext() (context.Context, context.CancelFunc) {
+	if s.config.Pending() {
+		return context.WithTimeout(s.ctx, 20*time.Second)
+	}
+	return s.ctx, func() {}
+}
+
+// --- 只向配置应用流程交付完整消息，分段传输只产生一次最终回执 ---
+func (s *controlSession) receive(env *protocol.Envelope) *protocol.Envelope {
+	frame, err := s.config.Accept(env)
+	if err != nil {
+		sendConfigAck(env.ID, protocol.ConfigAckPayload{Error: err.Error()}, s.send)
+		return nil
+	}
+	return frame
+}
+
+func sendConfigAck(id string, ack protocol.ConfigAckPayload, send func(*protocol.Envelope) error) {
+	reply, err := protocol.NewEnvelope(protocol.MsgConfigAck, id, ack)
+	if err == nil {
+		err = send(reply)
+	}
+	if err != nil {
+		log.Printf("[agent] 配置回执发送失败: %v", err)
+	}
 }
 
 func newControlSession(parent context.Context, write func(context.Context, *protocol.Envelope) error) *controlSession {

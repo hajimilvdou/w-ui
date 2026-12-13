@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"testing"
@@ -9,6 +10,52 @@ import (
 
 	"w-ui/pkg/protocol"
 )
+
+func TestControlSessionConfigReadDeadline(t *testing.T) {
+	s := newControlSession(t.Context(), nil)
+	defer s.stop()
+	check := func(pending bool) {
+		t.Helper()
+		ctx, cancel := s.readContext()
+		defer cancel()
+		if _, ok := ctx.Deadline(); ok != pending {
+			t.Fatalf("配置等待时限不符 %v", pending)
+		}
+	}
+	check(false)
+	env := &protocol.Envelope{ID: "offline", Type: protocol.MsgConfigSync, Payload: make([]byte, protocol.ControlMessageLimit+1)}
+	err := env.WriteFrames(true, func(part *protocol.Envelope) error {
+		got, err := s.config.Accept(part)
+		if err == nil {
+			check(got == nil)
+		}
+		return err
+	})
+	if err != nil || s.config.Pending() {
+		t.Fatalf("分段传输未结束 %v", err)
+	}
+}
+
+func TestControlSessionConfigFailureAck(t *testing.T) {
+	var replies []*protocol.Envelope
+	s := newControlSession(t.Context(), func(_ context.Context, frame *protocol.Envelope) error {
+		replies = append(replies, frame)
+		return nil
+	})
+	defer s.stop()
+	bad := &protocol.Envelope{Type: protocol.MsgConfigPart, ID: "offline", Payload: json.RawMessage("{}")}
+	if s.receive(bad) != nil || len(replies) != 1 || replies[0].Type != protocol.MsgConfigAck || replies[0].ID != bad.ID {
+		t.Fatal("无效配置段未返回对应失败回执")
+	}
+	var ack protocol.ConfigAckPayload
+	if err := json.Unmarshal(replies[0].Payload, &ack); err != nil || ack.OK || ack.Error == "" {
+		t.Fatal("分段错误未传给主控")
+	}
+	next := &protocol.Envelope{Type: protocol.MsgConfigSync, ID: "next"}
+	if s.receive(next) != next || len(replies) != 1 {
+		t.Fatal("前一条配置异常影响新配置")
+	}
+}
 
 func TestPendingAfterSendPreservesNewerSamples(t *testing.T) {
 	sent := []protocol.CarrierSample{{TargetID: 1}, {TargetID: 2, RTTMs: 12}}

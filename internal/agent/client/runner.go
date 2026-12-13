@@ -386,6 +386,7 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	headers.Set(protocol.HeaderSignature, sig)
 	headers.Set(protocol.HeaderQuotaGroups, "1")
 	headers.Set(protocol.HeaderInboundGroups, "1")
+	headers.Set(protocol.HeaderConfigParts, "1")
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, _, err := websocket.Dial(dialCtx, creds.MasterWS, &websocket.DialOptions{
@@ -395,7 +396,7 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	if err != nil {
 		return err
 	}
-	conn.SetReadLimit(4 << 20)
+	conn.SetReadLimit(protocol.ControlMessageLimit)
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 
 	session := newControlSession(ctx, func(wc context.Context, env *protocol.Envelope) error {
@@ -407,11 +408,16 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	session.workers.Go(func() { replayBilling(session.ctx, r.snapStore, r.trafficReady, session.send) })
 	for {
 		var env protocol.Envelope
-		if err := wsjson.Read(session.ctx, conn, &env); err != nil {
+		readCtx, finish := session.readContext()
+		err := wsjson.Read(readCtx, conn, &env)
+		finish()
+		if err != nil {
 			session.cancel(err)
 			return context.Cause(session.ctx)
 		}
-		r.handleMasterFrame(session.ctx, &env, session.send)
+		if frame := session.receive(&env); frame != nil {
+			r.handleMasterFrame(session.ctx, frame, session.send)
+		}
 	}
 }
 
@@ -439,6 +445,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 	case protocol.MsgConfigSync:
 		var cfg protocol.ConfigSyncPayload
 		if err := json.Unmarshal(env.Payload, &cfg); err != nil {
+			sendConfigAck(env.ID, protocol.ConfigAckPayload{Error: "配置格式错误，已保留原配置"}, send)
 			return
 		}
 		r.collector.SetNICFilter(cfg.NICInterface)
@@ -510,9 +517,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		if err != nil {
 			ack.Error = err.Error()
 		}
-		if reply, merr := protocol.NewEnvelope(protocol.MsgConfigAck, env.ID, ack); merr == nil {
-			_ = send(reply)
-		}
+		sendConfigAck(env.ID, ack, send)
 
 	case protocol.MsgUserDelta:
 		var delta protocol.UserDeltaPayload

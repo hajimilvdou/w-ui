@@ -2,12 +2,83 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
 	"w-ui/pkg/protocol"
 )
+
+func TestOfflineLargeConfigRecovery(t *testing.T) {
+	// --- 300 个各自不同的授权列表，不能用共享分组缩小 ---
+	cfg := &protocol.ConfigSyncPayload{NodeID: 1, Version: 42}
+	for i := 1; i <= 300; i++ {
+		ids := make([]uint, 3000)
+		for j := range ids {
+			ids[j] = uint(i + j)
+		}
+		cfg.Inbounds = append(cfg.Inbounds, protocol.InboundRuntimeSpec{
+			InboundID: uint(i), UserIDs: ids, SettingsJSON: json.RawMessage("{}"),
+		})
+	}
+	h := NewHub(nil)
+	ac := &agentConn{nodeID: 1, quotaGroups: true, inboundGroups: true}
+	st := &NodeLiveState{Online: true}
+	h.agents[1], h.liveStates[1] = ac, st
+	if frame, err := h.configFrame(ac, "old", cfg); !errors.Is(err, protocol.ErrConfigTooLarge) || frame != nil || st.LastConfigError == "" || !st.Online {
+		t.Fatalf("旧节点没有在发送前报告超限 %v", err)
+	}
+	ack := func(id string) {
+		t.Helper()
+		reply, err := protocol.NewEnvelope(protocol.MsgConfigAck, id, protocol.ConfigAckPayload{OK: true, Version: cfg.Version})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.handleCurrentAgentFrame(t.Context(), ac, reply); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ack("earlier")
+	if st.LastConfigError == "" {
+		t.Fatal("旧回执清除了新的超限错误")
+	}
+	ac.configParts = true
+	id := h.beginDeltaRepair(ac)
+	frame, err := h.configFrame(ac, id, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var assembler protocol.ConfigAssembler
+	var restored protocol.ConfigSyncPayload
+	count, applied, largest := 0, 0, 0
+	err = frame.WriteFrames(ac.configParts, func(part *protocol.Envelope) error {
+		count++
+		raw, err := json.Marshal(part)
+		if err != nil {
+			return err
+		}
+		largest = max(largest, len(raw)+1)
+		config, err := assembler.Accept(part)
+		if err != nil || config == nil {
+			return err
+		}
+		if config.ID != id || config.Type != protocol.MsgConfigSync {
+			t.Fatal("配置标识或类型改变")
+		}
+		applied++
+		return json.Unmarshal(config.Payload, &restored)
+	})
+	t.Logf("正文 %d 字节，分为 %d 段，最大消息 %d 字节", len(frame.Payload), count, largest)
+	if err != nil || count < 2 || largest > protocol.ControlMessageLimit || applied != 1 || !reflect.DeepEqual(cfg, &restored) {
+		t.Fatalf("大配置未完整还原 %v", err)
+	}
+	ack(id)
+	if st.LastConfigError != "" || ac.deltaRepairID != "" {
+		t.Fatal("新配置回执未完成增量恢复")
+	}
+}
 
 // --- 只模拟已占用的发送通道，不建立网络连接 ---
 func TestDeltaFailureRequestsBoundedConfigRepair(t *testing.T) {
