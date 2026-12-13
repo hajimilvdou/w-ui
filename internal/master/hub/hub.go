@@ -57,6 +57,7 @@ var errAgentRetired = errors.New("Agent 连接已结束")
 type agentConn struct {
 	nodeID           uint
 	quotaGroups      bool
+	inboundGroups    bool
 	conn             *websocket.Conn
 	done             chan struct{}
 	writeGate        chan struct{}
@@ -335,11 +336,12 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 	wsConn.SetReadLimit(4 << 20) // 4 MiB ceiling for config/telemetry frames
 
 	ac := &agentConn{
-		nodeID:      nodeID,
-		quotaGroups: r.Header.Get(protocol.HeaderQuotaGroups) == "1",
-		conn:        wsConn,
-		done:        make(chan struct{}),
-		writeGate:   make(chan struct{}, 1),
+		nodeID:        nodeID,
+		quotaGroups:   r.Header.Get(protocol.HeaderQuotaGroups) == "1",
+		inboundGroups: r.Header.Get(protocol.HeaderInboundGroups) == "1",
+		conn:          wsConn,
+		done:          make(chan struct{}),
+		writeGate:     make(chan struct{}, 1),
 	}
 	h.registerAgent(ac, node)
 	return ac
@@ -881,10 +883,7 @@ func (h *Hub) pushConfigToAgent(ctx context.Context, ac *agentConn) error {
 
 // --- 首次推送、重同步和增量回退都按当前连接声明的格式编码 ---
 func (ac *agentConn) configFrame(id string, cfg *protocol.ConfigSyncPayload) (*protocol.Envelope, error) {
-	if ac.quotaGroups {
-		return protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg.WithQuotaGroups())
-	}
-	return protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg)
+	return protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg.ForAgent(ac.quotaGroups, ac.inboundGroups))
 }
 
 func (h *Hub) pushConfigWithID(ctx context.Context, ac *agentConn, id string) error {

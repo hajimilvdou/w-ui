@@ -385,6 +385,7 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	headers.Set(protocol.HeaderTimestamp, strconv.FormatInt(now, 10))
 	headers.Set(protocol.HeaderSignature, sig)
 	headers.Set(protocol.HeaderQuotaGroups, "1")
+	headers.Set(protocol.HeaderInboundGroups, "1")
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, _, err := websocket.Dial(dialCtx, creds.MasterWS, &websocket.DialOptions{

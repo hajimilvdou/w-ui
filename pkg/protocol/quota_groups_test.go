@@ -19,10 +19,13 @@ func TestConfigQuotaFrameSize(t *testing.T) {
 		cfg.Users = append(cfg.Users, UserPolicy{UserID: ids[i], UUID: name, Username: name, Enabled: true,
 			QuotaRule: rule, QuotaRemainingBytes: int64(i + 1), QuotaBilledBytes: int64(2*i + 2)})
 	}
-	for id := uint(1); id <= 100; id++ {
-		rule.Inbounds[id] = 0.29
-		cfg.Inbounds = append(cfg.Inbounds, InboundRuntimeSpec{InboundID: id, UserIDs: ids, SettingsJSON: json.RawMessage("{}")})
+	addInbounds := func(total uint) {
+		for id := uint(len(cfg.Inbounds) + 1); id <= total; id++ {
+			rule.Inbounds[id] = 0.29
+			cfg.Inbounds = append(cfg.Inbounds, InboundRuntimeSpec{InboundID: id, UserIDs: ids, SettingsJSON: json.RawMessage("{}")})
+		}
 	}
+	addInbounds(100)
 	frame := func(payload any) (*Envelope, int) {
 		t.Helper()
 		env, err := NewEnvelope(MsgConfigSync, "offline", payload)
@@ -50,6 +53,26 @@ func TestConfigQuotaFrameSize(t *testing.T) {
 	}
 	if cfg.Users[0].QuotaRule != rule || decoded.Users[0].QuotaRule != decoded.Users[count-1].QuotaRule {
 		t.Fatal("规则被改写或未共享")
+	}
+	// --- 两种分组同时启用，比较同一份配置的完整帧 ---
+	compact, size := frame(cfg.ForAgent(true, true))
+	t.Logf("共享规则与入站列表 %d 字节", size)
+	if size >= after/2 {
+		t.Fatal("重复授权列表仍占用过多空间")
+	}
+	var restored ConfigSyncPayload
+	if err := json.Unmarshal(compact.Payload, &restored); err != nil || !reflect.DeepEqual(decoded, restored) {
+		t.Fatalf("入站分组还原后配置变化 %v", err)
+	}
+	addInbounds(300)
+	_, quotaOnly := frame(cfg.ForAgent(true, false))
+	large, both := frame(cfg.ForAgent(true, true))
+	t.Logf("300 入站共享前 %d 字节，共享后 %d 字节", quotaOnly, both)
+	if quotaOnly <= 4<<20 || both >= 4<<20 {
+		t.Fatal("未覆盖仅使用计费分组仍超出读取上限的情况")
+	}
+	if err := json.Unmarshal(large.Payload, &restored); err != nil || !reflect.DeepEqual(cfg, restored) {
+		t.Fatalf("大配置还原失败 %v", err)
 	}
 }
 

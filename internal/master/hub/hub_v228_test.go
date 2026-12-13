@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -200,6 +201,15 @@ func TestBuildNodeConfigPerInboundPlanACLCachingParity(t *testing.T) {
 	st.DB().Create(&u3)
 	st.DB().Create(&u4)
 
+	// --- 同一授权组合应复用列表，但只有实际落地入站可以包含桥接用户 ---
+	for _, src := range []store.Inbound{inbA, inbB} {
+		entry := store.Inbound{NodeID: nLanding.ID, Tag: src.Tag + "-copy", Name: src.Name + "-copy",
+			Protocol: "offline", TLSMode: "none", TagsJSON: src.TagsJSON, ListenPort: src.ListenPort + 10, Enabled: true}
+		if err := st.DB().Create(&entry).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	cfg, err := BuildNodeConfig(ctx, st, nLanding.ID)
 	if err != nil {
 		t.Fatalf("BuildNodeConfig: %v", err)
@@ -217,5 +227,26 @@ func TestBuildNodeConfigPerInboundPlanACLCachingParity(t *testing.T) {
 	}
 	if byTag["inb-c"] == nil || len(byTag["inb-c"]) != 0 {
 		t.Fatalf("expected non-nil empty slice on inb-c, got %#v", byTag["inb-c"])
+	}
+	if !slices.Equal(byTag["inb-a-copy"], byTag["inb-a"]) || !slices.Equal(byTag["inb-b-copy"], []uint{u4.ID}) {
+		t.Fatal("同套餐授权或桥接用户范围错误")
+	}
+	for _, quota := range []bool{false, true} {
+		for _, shared := range []bool{false, true} {
+			ac := &agentConn{quotaGroups: quota, inboundGroups: shared}
+			env, err := ac.configFrame("offline", cfg)
+			if err != nil || bytes.Contains(env.Payload, []byte(`"inbound_user_groups"`)) != shared {
+				t.Fatalf("节点能力与下发格式不一致 %v", err)
+			}
+			var decoded protocol.ConfigSyncPayload
+			if err := json.Unmarshal(env.Payload, &decoded); err != nil || len(decoded.Inbounds) != len(byTag) {
+				t.Fatalf("配置解码失败 %v", err)
+			}
+			for _, inb := range decoded.Inbounds {
+				if inb.UserIDs == nil || !slices.Equal(inb.UserIDs, byTag[inb.Tag]) {
+					t.Fatalf("入站 %s 授权范围变化", inb.Tag)
+				}
+			}
+		}
 	}
 }

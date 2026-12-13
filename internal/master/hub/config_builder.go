@@ -201,28 +201,41 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	// Quota-only blocks keep Enabled=true and inbound credentials intact so PolicyEnforcer drops traffic
 	// immediately and later TrafficAck unblocks without requiring a full ConfigSync or Xray reload.
 	userPolicies := make([]protocol.UserPolicy, 0, len(users)+1)
-	userProxyEnabled := make([]bool, len(users))
-	planACLs := make(map[uint]*store.PlanNodePolicy, 8)
-	quotaRules := make(map[uint]*protocol.QuotaRule, 8)
+	// --- 槽位 0 保留给停用用户。其余槽位只在本次配置构建中有效 ---
+	type planProjection struct {
+		slot    int
+		acl     *store.PlanNodePolicy
+		rule    *protocol.QuotaRule
+		members int
+	}
+	userSlots := make([]int, len(users))
+	plans := make(map[uint]*planProjection, 8)
 	blocked := make([]string, 0)
 	for i := range users {
 		u := &users[i]
 		proxyEnabled := u.ProxyEnabledAt(now)
+		var rule *protocol.QuotaRule
 		if proxyEnabled {
 			// --- 每个套餐只编译一次，损坏的权限仅封停该套餐，不影响其他用户 ---
-			acl, cached := planACLs[u.PlanID]
+			plan, cached := plans[u.PlanID]
 			if !cached {
-				var err error
-				acl, err = u.NodePolicy()
+				acl, err := u.NodePolicy()
 				if err != nil {
 					acl = nil
 				}
-				planACLs[u.PlanID] = acl
-				quotaRules[u.PlanID] = nodeQuotaRule(&u.Plan, acl, node.TrafficMultiplier, inbounds)
+				plan = &planProjection{
+					slot: len(plans) + 1, acl: acl,
+					rule: nodeQuotaRule(&u.Plan, acl, node.TrafficMultiplier, inbounds),
+				}
+				plans[u.PlanID] = plan
 			}
-			proxyEnabled = acl != nil
+			proxyEnabled = plan.acl != nil
+			if proxyEnabled {
+				userSlots[i] = plan.slot
+				plan.members++
+				rule = plan.rule
+			}
 		}
-		userProxyEnabled[i] = proxyEnabled
 		if !proxyEnabled || u.IsBlockedAt(now) {
 			blocked = append(blocked, u.UUID)
 		}
@@ -237,7 +250,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			OverLimitAction: u.Plan.OverLimitAction,
 			Enabled:         proxyEnabled,
 		}
-		setQuotaThreshold(&policy, u, node.TrafficMultiplier, quotaRules[u.PlanID], now)
+		setQuotaThreshold(&policy, u, node.TrafficMultiplier, rule, now)
 		userPolicies = append(userPolicies, policy)
 	}
 	if len(landingBridgeInbs) > 0 {
@@ -255,7 +268,9 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	nodeNameLower := strings.ToLower(node.Name)
 	inbSpecs := make([]protocol.InboundRuntimeSpec, 0, len(inbounds))
 	inbByID := make(map[uint]store.Inbound, len(inbounds))
-	allowedPlans := make(map[uint]bool, len(planACLs))
+	// --- 以完整套餐授权组合复用只读列表，末位单独记录桥接用户 ---
+	mask := make([]byte, len(plans)+2)
+	lists := make(map[string][]uint)
 	for i := range inbounds {
 		if err := ensurePersistedInboundTLS(ctx, st, &inbounds[i]); err != nil {
 			return nil, err
@@ -264,26 +279,32 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		inbByID[inb.ID] = inb
 		inbTagsLower := store.LowerNodeTags(inb.TagsJSON)
 
-		// Non-nil empty slice guarantees JSON `"user_ids":[]` so Agent enforces zero authorized users when empty.
-		clear(allowedPlans)
-		allowedUIDs := make([]uint, 0, len(users)+1)
-		for j := range users {
-			if !userProxyEnabled[j] {
-				continue
-			}
-			planID := users[j].PlanID
-			allowed, cached := allowedPlans[planID]
-			if !cached {
-				acl := planACLs[planID]
-				allowed = acl.AllowsInbound(inb.ID, inbTagsLower, nodeNameLower)
-				allowedPlans[planID] = allowed
-			}
-			if allowed {
-				allowedUIDs = append(allowedUIDs, users[j].ID)
+		clear(mask)
+		members := 0
+		for _, plan := range plans {
+			if plan.acl.AllowsInbound(inb.ID, inbTagsLower, nodeNameLower) {
+				mask[plan.slot] = 1
+				members += plan.members
 			}
 		}
-		if landingBridgeInbs[inb.ID] {
-			allowedUIDs = append(allowedUIDs, 0)
+		bridge := landingBridgeInbs[inb.ID]
+		if bridge {
+			mask[len(mask)-1] = 1
+			members++
+		}
+		allowedUIDs, cached := lists[string(mask)]
+		if !cached {
+			// 空列表必须显式编码为 []，nil 在旧协议中表示允许全部启用用户。
+			allowedUIDs = make([]uint, 0, members)
+			for j, slot := range userSlots {
+				if mask[slot] != 0 {
+					allowedUIDs = append(allowedUIDs, users[j].ID)
+				}
+			}
+			if bridge {
+				allowedUIDs = append(allowedUIDs, 0)
+			}
+			lists[string(mask)] = allowedUIDs
 		}
 
 		entryMode := protocol.IPStackMode(inb.EntryIPMode)

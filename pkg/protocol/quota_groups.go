@@ -15,7 +15,8 @@ type configFields ConfigSyncPayload
 
 type configWire struct {
 	configFields
-	QuotaGroups []*quotaGroup `json:"quota_groups,omitempty"`
+	QuotaGroups   []*quotaGroup `json:"quota_groups,omitempty"`
+	InboundGroups [][]int       `json:"inbound_user_groups,omitempty"`
 }
 
 type quotaGroup struct {
@@ -67,6 +68,9 @@ func (cfg *ConfigSyncPayload) UnmarshalJSON(data []byte) error {
 			}
 			wire.Users[pos-1].QuotaRule = group.Rule
 		}
+	}
+	if err := wire.restoreInboundGroups(); err != nil {
+		return err
 	}
 	*cfg = ConfigSyncPayload(wire.configFields)
 	return nil
