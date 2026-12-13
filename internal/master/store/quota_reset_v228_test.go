@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,11 +10,7 @@ import (
 
 func TestLateCrossUTCDayReplayRespectsQuotaResetUTCDate(t *testing.T) {
 	ctx := context.Background()
-	st, err := Open(filepath.Join(t.TempDir(), "quota_v228.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
+	st := openTestStore(t)
 
 	node := Node{Name: "n1", TrafficMultiplier: 1.0, HasIPv4: true}
 	if err := st.DB().Create(&node).Error; err != nil {
