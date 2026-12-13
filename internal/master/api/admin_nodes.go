@@ -300,6 +300,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			go h.BroadcastProbeRefresh(context.Background())
 		}
 		auditAdmin(r, st, "node.create", node.Name, fmt.Sprintf("新增服务器 id=%d group=%s region=%s", node.ID, node.GroupName, node.RegionCode))
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"node":            node,
 			"install_token":   installTok,
@@ -444,6 +445,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeNodeEditError(w, err)
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"install_token":   tok,
 			"install_command": buildAgentInstallCommand(r, tok, node.MonitorOnly),

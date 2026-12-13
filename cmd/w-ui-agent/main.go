@@ -22,6 +22,7 @@ func main() {
 	dataDir := flag.String("data-dir", "./data-agent", "directory for local offline config snapshot, auth credentials, and sysctl backups")
 	masterURL := flag.String("master", "", "Master WSS endpoint (e.g. wss://panel.example.com/ws/agent)")
 	installToken := flag.String("token", "", "one-time install token from Master for initial registration")
+	bootstrap := flag.Bool("bootstrap-token", false, "read the installer's private token in data-dir until registration succeeds")
 	telemetrySec := flag.Int("telemetry-sec", 2, "hardware telemetry reporting interval in seconds")
 	billingSec := flag.Int("billing-sec", 30, "traffic billing reporting interval in seconds")
 	monitorOnly := flag.Bool("monitor-only", false, "pure lightweight monitoring mode (skips embedded proxy core)")
@@ -37,13 +38,14 @@ func main() {
 	defer stop()
 
 	runner, err := client.NewRunner(client.RunnerConfig{
-		DataDir:      *dataDir,
-		MasterWSURL:  *masterURL,
-		InstallToken: *installToken,
-		AgentVersion: version.Version,
-		TelemetrySec: *telemetrySec,
-		BillingSec:   *billingSec,
-		MonitorOnly:  *monitorOnly,
+		DataDir:        *dataDir,
+		MasterWSURL:    *masterURL,
+		InstallToken:   *installToken,
+		BootstrapToken: *bootstrap,
+		AgentVersion:   version.Version,
+		TelemetrySec:   *telemetrySec,
+		BillingSec:     *billingSec,
+		MonitorOnly:    *monitorOnly,
 	})
 	if err != nil {
 		log.Fatalf("failed to initialize w-ui-agent: %v", err)

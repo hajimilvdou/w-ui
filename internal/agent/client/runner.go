@@ -34,20 +34,19 @@ import (
 	"w-ui/pkg/protocol"
 )
 
-const authFileName = "agent_auth.json"
-
 // RunnerConfig configures an Agent daemon instance (remote or local standalone).
 type RunnerConfig struct {
-	DataDir      string
-	MasterWSURL  string // e.g. wss://panel.example.com/ws/agent or ws://127.0.0.1:12889/ws/agent
-	InstallToken string // Optional one-time token for initial registration
-	NodeID       uint   // Optional pre-provisioned credentials (used by --standalone mode)
-	NodeSecret   string
-	AgentVersion string
-	TelemetrySec int  // Default 2s
-	BillingSec   int  // Default 30s
-	MonitorOnly  bool // Pure lightweight monitoring agent (skips embedded proxy core)
-	Embedded     bool // True when running in-process inside w-ui-master --standalone
+	DataDir        string
+	MasterWSURL    string // 主控 WebSocket 注册及连接地址。
+	InstallToken   string // Optional one-time token for initial registration
+	BootstrapToken bool   // 从安装器私有文件恢复首次注册，成功后清理。
+	NodeID         uint   // Optional pre-provisioned credentials (used by --standalone mode)
+	NodeSecret     string
+	AgentVersion   string
+	TelemetrySec   int  // Default 2s
+	BillingSec     int  // Default 30s
+	MonitorOnly    bool // Pure lightweight monitoring agent (skips embedded proxy core)
+	Embedded       bool // True when running in-process inside w-ui-master --standalone
 }
 
 // Runner runs the full Agent lifecycle: offline snapshot boot, WSS reconnect loop,
@@ -324,37 +323,7 @@ func (r *Runner) ensureCredentials(ctx context.Context) (*AuthCredentials, error
 		}, nil
 	}
 
-	authPath := filepath.Join(r.cfg.DataDir, authFileName)
-	if b, err := os.ReadFile(authPath); err == nil {
-		var saved AuthCredentials
-		if json.Unmarshal(b, &saved) == nil && saved.validIdentity() {
-			return &saved, nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("读取节点凭据: %w", err)
-	}
-
-	if r.cfg.InstallToken == "" || r.cfg.MasterWSURL == "" {
-		return nil, errors.New("missing agent_auth.json and no --token / --master provided")
-	}
-
-	creds, err := r.registerOnce(ctx, r.cfg.MasterWSURL, r.cfg.InstallToken)
-	if err != nil {
-		return nil, err
-	}
-	if !creds.validIdentity() {
-		return nil, errors.New("主控返回的节点凭据不完整")
-	}
-	// --- 先保存一次性注册结果。即使创建数据目录时中断，下次也不接管旧身份的数据 ---
-	creds.ScopedState = true
-	b, err := json.MarshalIndent(creds, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := atomicWriteFile(authPath, b); err != nil {
-		return nil, err
-	}
-	return creds, nil
+	return loadOrRegisterAgent(ctx, r.cfg.DataDir, r.cfg.MasterWSURL, r.cfg.InstallToken, r.cfg.BootstrapToken, r.registerOnce)
 }
 
 func (r *Runner) registerOnce(ctx context.Context, wsURL, installToken string) (*AuthCredentials, error) {

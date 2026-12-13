@@ -216,33 +216,45 @@ func createWithOverrides(db *gorm.DB, model any, overrides map[string]any) error
 	})
 }
 
-func buildAgentInstallCommand(r *http.Request, installToken string, monitorOnly bool) string {
+// --- 安装命令中的参数只作为单个 shell 字符串，不参与变量或命令展开 ---
+func quoteInstallArg(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func agentInstallArgs(r *http.Request, monitorOnly bool) (string, string) {
 	wsScheme, httpScheme := "wss", "https"
 	if !gateway.RequestIsHTTPS(r) {
 		wsScheme, httpScheme = "ws", "http"
 	}
-	wsEndpoint := fmt.Sprintf("%s://%s/ws/agent", wsScheme, r.Host)
-	extra := ""
+	args := "--master " + quoteInstallArg(wsScheme+"://"+r.Host+"/ws/agent")
 	if monitorOnly {
-		extra = " --monitor-only"
+		args += " --monitor-only"
 	}
-	return fmt.Sprintf("curl -fsSL %s://%s/scripts/install-agent.sh | sh -s -- --master %q --token %q%s", httpScheme, r.Host, wsEndpoint, installToken, extra)
+	return quoteInstallArg(httpScheme + "://" + r.Host + "/scripts/install-agent.sh"), args
+}
+
+func buildAgentInstallCommand(r *http.Request, installToken string, monitorOnly bool) string {
+	script, args := agentInstallArgs(r, monitorOnly)
+	return fmt.Sprintf("curl -fsSL %s | WUI_INSTALL_TOKEN=%s sh -s -- %s", script, quoteInstallArg(installToken), args)
 }
 
 func buildAgentDockerCommand(r *http.Request, installToken string, monitorOnly bool) string {
-	wsScheme := "wss"
-	if !gateway.RequestIsHTTPS(r) {
-		wsScheme = "ws"
-	}
-	wsEndpoint := fmt.Sprintf("%s://%s/ws/agent", wsScheme, r.Host)
-	monFlag := ""
-	if monitorOnly {
-		monFlag = " --monitor-only"
-	}
-	return fmt.Sprintf(`docker run -d --name w-ui-agent --restart=always --network=host --pid=host \
+	_, args := agentInstallArgs(r, monitorOnly)
+	// --- 宿主机先写私有文件，容器的参数、环境和重启配置均不保存令牌 ---
+	return fmt.Sprintf(`(set -u
+  umask 077
+  dir=/var/lib/w-ui-agent
+  mkdir -p "$dir" || exit 1
+  file="$dir/w-ui-install.token"
+  test ! -d "$file" || exit 1
+  tmp=$(mktemp "$file.XXXXXXXX") || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  printf '%%s\n' %s > "$tmp" || exit 1
+  mv -f "$tmp" "$file"
+) && docker run -d --name w-ui-agent --restart=always --network=host --pid=host \
   -v /var/lib/w-ui-agent:/data \
   -v /usr/local/bin/w-ui-agent:/usr/local/bin/w-ui-agent:ro \
-  debian:bookworm-slim /usr/local/bin/w-ui-agent --data-dir /data --master %q --token %q%s`, wsEndpoint, installToken, monFlag)
+  debian:bookworm-slim /usr/local/bin/w-ui-agent --data-dir /data %s --bootstrap-token`, quoteInstallArg(installToken), args)
 }
 
 func fetchRemoteSubscription(ctx context.Context, subURL, ua string) (string, error) {

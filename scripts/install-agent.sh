@@ -13,7 +13,9 @@ set -eu
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 MASTER_URL=""
-INSTALL_TOKEN=""
+unset INSTALL_TOKEN
+INSTALL_TOKEN=${WUI_INSTALL_TOKEN:-}
+unset WUI_INSTALL_TOKEN
 BIN_SRC=""
 REPO="${WUI_REPO:-hajimilvdou/w-ui}"
 VERSION="${WUI_VERSION:-latest}"
@@ -85,7 +87,13 @@ if [ "$ARG_COUNT" -eq 0 ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
   printf "主控接入地址 (如 wss://panel.example.com/ws/agent): "
   read -r MASTER_URL
   printf "一次性安装 Token (已注册节点可留空): "
+  tty_mode="$(stty -g)"
+  trap 'stty "$tty_mode"' EXIT
+  stty -echo
   read -r INSTALL_TOKEN || true
+  stty "$tty_mode"
+  trap - EXIT
+  printf '\n'
   printf "仅开启纯探针模式 (--monitor-only)? [y/N]: "
   read -r in_mon || true
   in_mon_l="$(lower_str "${in_mon:-}")"
@@ -112,6 +120,44 @@ if [ -z "$MASTER_URL" ]; then
   echo "ERROR: --master <wss://host/ws/agent> is required." >&2
   exit 1
 fi
+
+# --- 凭据只放在数据目录。服务文件和手动启动提示仅包含开关 ---
+case "$MASTER_URL" in
+  *[!][a-zA-Z0-9:./_~-]*) echo "主控地址包含服务配置不支持的字符" >&2; exit 1 ;;
+esac
+case "$DATA_DIR" in
+  "") echo "节点数据目录不能为空" >&2; exit 1 ;;
+  /*) ;;
+  *) DATA_DIR="$PWD/$DATA_DIR" ;;
+esac
+case "$DATA_DIR" in
+  *[!a-zA-Z0-9./_-]*) echo "数据目录包含服务配置不支持的字符" >&2; exit 1 ;;
+esac
+
+write_install_token() (
+  umask 077
+  path="$DATA_DIR/w-ui-install.token"
+  if [ -d "$path" ]; then
+    echo "安装令牌路径不能是目录" >&2
+    exit 1
+  fi
+  pending="$(mktemp "$path.XXXXXXXX")"
+  trap 'rm -f "$pending"' EXIT
+  printf '%s\n' "$INSTALL_TOKEN" > "$pending"
+  mv -f "$pending" "$path"
+)
+
+install_agent_binary() {
+  candidate="${INSTALL_BIN}.new"
+  chmod 0755 "$candidate"
+  if [ -n "$INSTALL_TOKEN" ] && ! "$candidate" --help 2>&1 | grep -q -- '-bootstrap-token'; then
+    rm -f "$candidate"
+    echo "该节点版本不支持安全注册，请使用与安装脚本配套的节点版本" >&2
+    exit 1
+  fi
+  mv -f "$candidate" "$INSTALL_BIN"
+  restore_selinux "$INSTALL_BIN"
+}
 
 ensure_downloader() {
   if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
@@ -229,14 +275,10 @@ if [ -n "$BIN_SRC" ]; then
       fi
       ;;
   esac
-  chmod +x "${INSTALL_BIN}.new"
-  mv -f "${INSTALL_BIN}.new" "$INSTALL_BIN"
-  restore_selinux "$INSTALL_BIN"
+  install_agent_binary
 elif [ -n "$REPO" ]; then
   fetch_from_github_release "$REPO" "$VERSION"
-  chmod +x "${INSTALL_BIN}.new"
-  mv -f "${INSTALL_BIN}.new" "$INSTALL_BIN"
-  restore_selinux "$INSTALL_BIN"
+  install_agent_binary
 elif [ ! -x "$INSTALL_BIN" ]; then
   echo "ERROR: Binary /usr/local/bin/w-ui-agent not found. Pass --binary <path-or-url> or --repo <owner/repo>." >&2
   exit 1
@@ -244,7 +286,9 @@ fi
 
 EXTRA_ARGS=""
 if [ -n "$INSTALL_TOKEN" ]; then
-  EXTRA_ARGS="${EXTRA_ARGS} --token ${INSTALL_TOKEN}"
+  write_install_token
+  unset INSTALL_TOKEN
+  EXTRA_ARGS=" --bootstrap-token"
 fi
 if [ "$MONITOR_ONLY" = "true" ]; then
   EXTRA_ARGS="${EXTRA_ARGS} --monitor-only"

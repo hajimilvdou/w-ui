@@ -127,7 +127,11 @@ journalctl -u w-ui-master -n 30 --no-pager
 
 ### 4. 部署远程受控节点（Agent）
 
-在主控管理台「服务管理 → 新增服务器」生成一次性安装 Token 后执行：
+在主控管理台「服务管理 → 新增服务器」生成一次性安装令牌。面板复制的命令包含令牌，可能保存在终端历史里。需要避免记录时，可先下载与节点版本配套的 `scripts/install-agent.sh`，再运行 `sudo sh install-agent.sh`，按提示输入令牌，输入时不会回显。
+
+新版安装器和面板生成的 Docker 命令需要配套的节点程序支持 `--bootstrap-token`。首次注册时，节点从数据目录读取仅所有者可读写的 `w-ui-install.token`，保存长期凭据后删除该文件。注册失败时文件会保留以便重试。已有有效凭据的节点继续使用原身份。升级程序本身不会重写旧服务配置。
+
+手动安装仍可使用原有参数。请勿把填入真实令牌的命令发到日志或工单中。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/install-agent.sh \

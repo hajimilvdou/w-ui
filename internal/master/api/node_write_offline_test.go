@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,6 +152,25 @@ func TestOfflineNodeWriteAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	update(edit, http.StatusInternalServerError)
+}
+
+func TestOfflineNodeWriteInstallCommands(t *testing.T) {
+	r := &http.Request{Host: "panel.invalid"}
+	value := t.Name()
+	for _, monitor := range []bool{true, false} {
+		install := buildAgentInstallCommand(r, value, monitor)
+		docker := buildAgentDockerCommand(r, value, monitor)
+		for _, cmd := range []string{install, docker} {
+			if strings.Contains(cmd, "--token ") || strings.Count(cmd, value) != 1 || strings.Contains(cmd, "--monitor-only") != monitor {
+				t.Fatal("安装参数或监控模式不正确")
+			}
+		}
+		_, run, ok := strings.Cut(docker, "docker run")
+		if !ok || strings.Contains(run, value) || !strings.Contains(run, "--bootstrap-token") || !strings.Contains(docker, "umask 077") ||
+			!strings.Contains(install, "WUI_INSTALL_TOKEN="+quoteInstallArg(value)) {
+			t.Fatal("安装凭据没有与常驻命令分离")
+		}
+	}
 }
 
 func TestOfflineNodeWriteInstallToken(t *testing.T) {
