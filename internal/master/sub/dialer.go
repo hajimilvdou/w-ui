@@ -6,13 +6,25 @@ func (n *ProxyNodeIR) requiresDialer() bool {
 	return n.DialerKey != "" || n.DialerProxy != ""
 }
 
+// --- 节点和链路入口按相同条件检查，不能把要求 TLS 的 SOCKS 降级成普通连接 ---
+func (format ClientFormat) supportsNode(n *ProxyNodeIR) bool {
+	switch format {
+	case FormatSurge:
+		return isSurgeSupportedProtocol(n.Protocol)
+	case FormatSingBox, FormatURI:
+		return !n.TLS || !(strings.EqualFold(n.Protocol, "socks") || strings.EqualFold(n.Protocol, "socks5"))
+	default:
+		return true
+	}
+}
+
 // ResolveDialers 原地绑定当前列表中的前置节点，移除依赖缺失、重名不明或成环的链路。
 // 外部来源在应用套餐别名前单独调用一次，筛选授权节点后再次检查完整依赖。
 func ResolveDialers(nodes []ProxyNodeIR) []ProxyNodeIR {
-	return resolveDialers(nodes, nodes, nil)
+	return resolveDialers(nodes, nodes, "")
 }
 
-func resolveDialers(original, out []ProxyNodeIR, supported func(string) bool) []ProxyNodeIR {
+func resolveDialers(original, out []ProxyNodeIR, format ClientFormat) []ProxyNodeIR {
 	hasLinks := false
 	for i := range out {
 		if out[i].requiresDialer() {
@@ -65,7 +77,7 @@ func resolveDialers(original, out []ProxyNodeIR, supported func(string) bool) []
 	for head := 0; head < len(queue); head++ {
 		i := queue[head]
 		ready[i] = true
-		if len(children[i]) == 0 || (supported != nil && !supported(out[i].Protocol)) {
+		if len(children[i]) == 0 || !format.supportsNode(&out[i]) {
 			continue
 		}
 		if endpoints, _ := out[i].ExpandDualStackEntry(); len(endpoints) == 0 {

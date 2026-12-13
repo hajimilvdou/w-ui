@@ -167,6 +167,41 @@ func ParseURILines(raw string, tags []string, excludeNameRegex string) []ProxyNo
 	return out
 }
 
+func subscriptionFlag(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes", "on":
+		return true, true
+	case "false", "0", "no", "off", "":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// --- 单密码协议允许未转义的冒号，URL 拆出的空密码也要保留分隔符 ---
+func uriPassword(user *url.Userinfo) string {
+	if suffix, ok := user.Password(); ok {
+		return user.Username() + ":" + suffix
+	}
+	return user.Username()
+}
+
+// --- SS 和 SOCKS 同时兼容显式账号密码与 Base64 包装的凭据 ---
+func uriCredentials(user *url.Userinfo) (string, string) {
+	account := user.Username()
+	if password, ok := user.Password(); ok {
+		return account, password
+	}
+	if account != "" {
+		if decoded, err := decodeFlexibleBase64(account); err == nil {
+			if name, password, ok := strings.Cut(decoded, ":"); ok {
+				return name, password
+			}
+		}
+	}
+	return account, ""
+}
+
 func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 	// Standard v2rayN Base64-JSON VMess URI: vmess://<base64-json>
 	if strings.HasPrefix(strings.ToLower(uri), "vmess://") {
@@ -178,7 +213,8 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 		return ProxyNodeIR{}, err
 	}
 	scheme := strings.ToLower(u.Scheme)
-	name, _ := url.QueryUnescape(u.Fragment)
+	// Fragment 已由 url.Parse 解码，再按查询参数解码会破坏加号和百分号。
+	name := u.Fragment
 	if strings.TrimSpace(name) == "" {
 		name = fmt.Sprintf("ext-%s-%d", scheme, idx)
 	}
@@ -189,10 +225,6 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 	case "anytls":
 		if port == 0 {
 			port = 443
-		}
-		pwd := u.User.Username()
-		if p, ok := u.User.Password(); ok && p != "" {
-			pwd = pwd + ":" + p
 		}
 		var alpn []string
 		if rawAlpn := strings.TrimSpace(q.Get("alpn")); rawAlpn != "" {
@@ -208,7 +240,7 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 			Protocol:       "anytls",
 			Server:         u.Hostname(),
 			Port:           port,
-			Password:       pwd,
+			Password:       uriPassword(u.User),
 			TLS:            true,
 			SNI:            q.Get("sni"),
 			ALPN:           alpn,
@@ -216,43 +248,41 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 			SkipCertVerify: q.Get("insecure") == "1" || q.Get("allowInsecure") == "1",
 		}, nil
 
-	case "vless":
+	case "vless", "trojan":
 		if port == 0 {
 			port = 443
 		}
 		sec := strings.ToLower(q.Get("security"))
-		netType := strings.ToLower(q.Get("type"))
-		if netType == "" {
-			netType = "tcp"
-		}
-		return ProxyNodeIR{
+		node := ProxyNodeIR{
 			ID:             fmt.Sprintf("ext-%d", idx),
 			Name:           name,
-			Protocol:       "vless",
+			Protocol:       scheme,
 			Server:         u.Hostname(),
 			Port:           port,
-			UUID:           u.User.Username(),
-			Flow:           q.Get("flow"),
-			Network:        netType,
+			Network:        strings.ToLower(firstNonEmpty(q.Get("type"), "tcp")),
 			Path:           q.Get("path"),
 			Host:           q.Get("host"),
 			ServiceName:    q.Get("serviceName"),
-			TLS:            sec == "tls" || sec == "reality",
 			SNI:            q.Get("sni"),
 			Fingerprint:    firstNonEmpty(q.Get("fp"), "chrome"),
 			RealityPubKey:  q.Get("pbk"),
 			RealityShortID: q.Get("sid"),
 			PinSHA256:      q.Get("pcs"),
 			SkipCertVerify: q.Get("allowInsecure") == "1" || q.Get("insecure") == "1",
-		}, nil
+		}
+		if scheme == "trojan" {
+			node.Password = uriPassword(u.User)
+			node.TLS = sec != "none"
+		} else {
+			node.UUID = u.User.Username()
+			node.Flow = q.Get("flow")
+			node.TLS = sec == "tls" || sec == "reality"
+		}
+		return node, nil
 
 	case "hy2", "hysteria2":
 		if port == 0 {
 			port = 443
-		}
-		auth := u.User.Username()
-		if p, ok := u.User.Password(); ok && p != "" {
-			auth = auth + ":" + p
 		}
 		return ProxyNodeIR{
 			ID:             fmt.Sprintf("ext-%d", idx),
@@ -261,7 +291,7 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 			Server:         u.Hostname(),
 			Port:           port,
 			PortHopRange:   q.Get("mport"),
-			Password:       auth,
+			Password:       uriPassword(u.User),
 			Obfs:           q.Get("obfs"),
 			ObfsPassword:   q.Get("obfs-password"),
 			TLS:            true,
@@ -271,16 +301,7 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 		}, nil
 
 	case "ss":
-		// Supports both ss://base64(method:password)@host:port#name and ss://method:password@host:port#name.
-		method := u.User.Username()
-		pass, hasPass := u.User.Password()
-		if !hasPass && method != "" {
-			if decoded, err := decodeFlexibleBase64(method); err == nil {
-				if parts := strings.SplitN(decoded, ":", 2); len(parts) == 2 {
-					method, pass = parts[0], parts[1]
-				}
-			}
-		}
+		method, pass := uriCredentials(u.User)
 		proto := "ss"
 		if strings.HasPrefix(strings.ToLower(method), "2022-") {
 			proto = "ss2022"
@@ -295,52 +316,20 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 			Password: pass,
 		}, nil
 
-	case "trojan":
-		if port == 0 {
-			port = 443
-		}
-		sec := strings.ToLower(q.Get("security"))
-		netType := strings.ToLower(q.Get("type"))
-		if netType == "" {
-			netType = "tcp"
-		}
-		return ProxyNodeIR{
-			ID:             fmt.Sprintf("ext-%d", idx),
-			Name:           name,
-			Protocol:       "trojan",
-			Server:         u.Hostname(),
-			Port:           port,
-			Password:       u.User.Username(),
-			Network:        netType,
-			Path:           q.Get("path"),
-			Host:           q.Get("host"),
-			ServiceName:    q.Get("serviceName"),
-			TLS:            sec != "none",
-			SNI:            q.Get("sni"),
-			Fingerprint:    firstNonEmpty(q.Get("fp"), "chrome"),
-			RealityPubKey:  q.Get("pbk"),
-			RealityShortID: q.Get("sid"),
-			PinSHA256:      q.Get("pcs"),
-			SkipCertVerify: q.Get("allowInsecure") == "1" || q.Get("insecure") == "1",
-		}, nil
-
 	case "socks", "socks5":
 		if port == 0 {
 			port = 1080
 		}
-		user := u.User.Username()
-		pass, hasPass := u.User.Password()
-		if !hasPass && user != "" {
-			if decoded, err := decodeFlexibleBase64(user); err == nil {
-				if parts := strings.SplitN(decoded, ":", 2); len(parts) == 2 {
-					user, pass = parts[0], parts[1]
-				}
-			}
+		tls, ok := subscriptionFlag(q.Get("tls"))
+		if !ok {
+			return ProxyNodeIR{}, fmt.Errorf("SOCKS TLS 参数无效")
 		}
+		user, pass := uriCredentials(u.User)
 		return ProxyNodeIR{
 			ID:       fmt.Sprintf("ext-%d", idx),
 			Name:     name,
 			Protocol: "socks5",
+			TLS:      tls || strings.EqualFold(q.Get("security"), "tls"),
 			Server:   u.Hostname(),
 			Port:     port,
 			Username: user,

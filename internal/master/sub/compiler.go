@@ -209,7 +209,6 @@ func (names *displayNames) expand(node ProxyNodeIR) ([]ProxyNodeIR, bool) {
 }
 
 func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR, displayNames) {
-	var supported func(string) bool
 	used := make(map[string]int, len(nodes)+len(opts.Groups))
 	names := displayNames{used: used}
 	if opts.Format.usesGroups() {
@@ -220,9 +219,6 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 		for _, group := range opts.groupSpecs() {
 			used[opts.Format.label(group.Name)] = 1
 		}
-	}
-	if opts.Format == FormatSurge {
-		supported = isSurgeSupportedProtocol
 	}
 	out := make([]ProxyNodeIR, len(nodes))
 
@@ -242,7 +238,7 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 		out[i] = n
 	}
 
-	return resolveDialers(nodes, out, supported), names
+	return resolveDialers(nodes, out, opts.Format), names
 }
 
 type cachedRegexpEntry struct {

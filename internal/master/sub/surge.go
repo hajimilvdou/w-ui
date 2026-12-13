@@ -57,7 +57,7 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 			continue
 		}
 
-		if !isSurgeSupportedProtocol(node.Protocol) {
+		if !FormatSurge.supportsNode(&node) {
 			continue
 		}
 		endpoints, needFB := names.expand(node)

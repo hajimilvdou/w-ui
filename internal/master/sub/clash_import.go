@@ -91,17 +91,6 @@ func readClashProxies(raw string, add func(ProxyNodeIR)) bool {
 	return true
 }
 
-func clashFlag(raw string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "true", "1", "yes", "on":
-		return true, true
-	case "false", "0", "no", "off", "":
-		return false, true
-	default:
-		return false, false
-	}
-}
-
 func clashMbps(s string) int {
 	text := strings.TrimSpace(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), "mbps"))
 	if value, err := strconv.Atoi(text); err == nil && value > 0 {
@@ -117,9 +106,9 @@ func (p *clashProxy) node(index int) (ProxyNodeIR, bool) {
 	if err != nil || port <= 0 || port > 65535 || server == "" || protocol == "" {
 		return ProxyNodeIR{}, false
 	}
-	tls, validTLS := clashFlag(p.TLS)
-	skip, validSkip := clashFlag(p.SkipVerify)
-	upgrade, validUpgrade := clashFlag(p.WS.Upgrade)
+	tls, validTLS := subscriptionFlag(p.TLS)
+	skip, validSkip := subscriptionFlag(p.SkipVerify)
+	upgrade, validUpgrade := subscriptionFlag(p.WS.Upgrade)
 	if !validTLS || !validSkip || !validUpgrade {
 		return ProxyNodeIR{}, false
 	}

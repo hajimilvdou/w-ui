@@ -14,6 +14,9 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 	logicalNodes := make([]ProxyNodeIR, 0, len(prepared))
 
 	for _, node := range prepared {
+		if !FormatSingBox.supportsNode(&node) {
+			continue
+		}
 		endpoints, needFB := names.expand(node)
 		if len(endpoints) == 0 {
 			continue
