@@ -8,7 +8,8 @@ import (
 	"w-ui/internal/master/store"
 )
 
-func TestOfflineUsageAlertCycles(t *testing.T) {
+func offlineAlertEngine(t *testing.T) *Engine {
+	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -22,7 +23,12 @@ func TestOfflineUsageAlertCycles(t *testing.T) {
 	if err := SaveConfig(ctx, st, cfg); err != nil {
 		t.Fatal(err)
 	}
-	e := NewEngine(st, hub.NewHub(st))
+	return NewEngine(st, hub.NewHub(st))
+}
+
+func TestOfflineUsageAlertCycles(t *testing.T) {
+	e := offlineAlertEngine(t)
+	st, ctx := e.store, t.Context()
 	node := store.Node{Name: "offline", MonthlyQuotaBytes: 100, QuotaResetDay: 12}
 	if err := st.DB().Create(&node).Error; err != nil {
 		t.Fatal(err)

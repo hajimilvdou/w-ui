@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"net/smtp"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -224,9 +223,8 @@ type nodeWatchState struct {
 	offlineStartAt  time.Time
 	breachSince     map[string]time.Time
 	lastMetricAlert map[string]time.Time
-	trafficCycle    string
-	trafficLevel    string
-	expiryDedup     map[string]bool
+	quota           quotaWatch
+	expiry          expiryWatch
 }
 
 // Engine evaluates probe node & subscriber states on a 15-second tick and dispatches multi-channel notifications.
@@ -235,9 +233,10 @@ type Engine struct {
 	hub        *hub.Hub
 	httpClient *http.Client
 
-	mu       sync.Mutex
-	states   map[uint]*nodeWatchState
-	subDedup map[string]bool
+	mu          sync.Mutex
+	states      map[uint]*nodeWatchState
+	subMu       sync.Mutex
+	subscribers map[uint]subscriberWatch
 }
 
 func NewEngine(st *store.Store, h *hub.Hub) *Engine {
@@ -247,8 +246,7 @@ func NewEngine(st *store.Store, h *hub.Hub) *Engine {
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
-		states:   make(map[uint]*nodeWatchState),
-		subDedup: make(map[string]bool),
+		states: make(map[uint]*nodeWatchState),
 	}
 }
 
@@ -305,7 +303,6 @@ func (e *Engine) stateFor(nodeID uint) *nodeWatchState {
 		st = &nodeWatchState{
 			breachSince:     make(map[string]time.Time),
 			lastMetricAlert: make(map[string]time.Time),
-			expiryDedup:     make(map[string]bool),
 		}
 		e.states[nodeID] = st
 	}
@@ -330,7 +327,7 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, jobs chan<- dispat
 	if err != nil && ctx.Err() == nil {
 		log.Printf("[alert] 读取节点或配额失败，跳过不可用的检查: %v", err)
 	}
-	if len(nodes) == 0 || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return
 	}
 
@@ -455,38 +452,18 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, jobs chan<- dispat
 		if ct, available := cycleTraffic[n.ID]; available && n.MonthlyQuotaBytes > 0 {
 			used := ct.Used
 			pct := float64(used) / float64(n.MonthlyQuotaBytes) * 100.0
-			// --- 每个周期只允许升级，校正后回落不补发低级别预警 ---
-			if ws.trafficCycle != ct.CycleStartDate {
-				ws.trafficCycle, ws.trafficLevel = ct.CycleStartDate, ""
-			}
-			type tLevel struct {
-				severity string
-				thresh   float64
-			}
-			levels := []tLevel{
-				{"critical", cfg.Rules.TrafficCritPct},
-				{"warning", cfg.Rules.TrafficWarnPct},
-			}
-			for _, lvDef := range levels {
-				if lvDef.thresh <= 0 || pct < lvDef.thresh {
-					continue
-				}
-				if ws.trafficLevel == "critical" || ws.trafficLevel == lvDef.severity {
-					break
-				}
-				ws.trafficLevel = lvDef.severity
+			if level, threshold := ws.quota.advance(ct.CycleStartDate, pct, cfg.Rules.TrafficWarnPct, cfg.Rules.TrafficCritPct); level != "" {
 				toDispatch = append(toDispatch, Notification{
 					NodeID:   n.ID,
 					NodeName: n.Name,
 					RuleType: "traffic",
-					Severity: lvDef.severity,
+					Severity: level,
 					Metric:   "monthly_traffic",
 					Value:    fmt.Sprintf("%.1f%%", pct),
 					Title:    fmt.Sprintf("[流量预警] %s 本周期配额已用 %.1f%%", n.Name, pct),
-					Message:  fmt.Sprintf("服务器 %s (%s) 本周期流量已消耗 %.2f GB / %.2f GB (%.1f%%)，达到 %.0f%% 告警阈值。", n.Name, n.RegionCode, float64(used)/1073741824.0, float64(n.MonthlyQuotaBytes)/1073741824.0, pct, lvDef.thresh),
+					Message:  fmt.Sprintf("服务器 %s (%s) 本周期流量已消耗 %.2f GB / %.2f GB (%.1f%%)，达到 %.0f%% 告警阈值。", n.Name, n.RegionCode, float64(used)/1073741824.0, float64(n.MonthlyQuotaBytes)/1073741824.0, pct, threshold),
 					Time:     now,
 				})
-				break
 			}
 		}
 
@@ -495,141 +472,39 @@ func (e *Engine) evaluate(ctx context.Context, now time.Time, jobs chan<- dispat
 			val := hub.ComputeNodeAssetValuation(n, nil, now)
 			if val.ExpireDays != nil && *val.ExpireDays >= 0 {
 				daysLeft := *val.ExpireDays
-				warnDays := append([]int(nil), cfg.Rules.ExpiryWarnDays...)
-				sort.Ints(warnDays)
 				expDateKey := val.ExpireDate
 				if expDateKey == "" {
 					expDateKey = n.BillingExpireAt.UTC().Format("2006-01-02")
 				}
-				if len(ws.expiryDedup) > 32 {
-					clear(ws.expiryDedup)
-				}
-				for _, wd := range warnDays {
-					if wd > 0 && daysLeft <= wd {
-						dedupKey := fmt.Sprintf("%s:%d", expDateKey, wd)
-						if !ws.expiryDedup[dedupKey] {
-							ws.expiryDedup[dedupKey] = true
-							sev := "warning"
-							if daysLeft <= 1 {
-								sev = "critical"
-							}
-							toDispatch = append(toDispatch, Notification{
-								NodeID:   n.ID,
-								NodeName: n.Name,
-								RuleType: "expiry",
-								Severity: sev,
-								Metric:   "expiry_days",
-								Value:    fmt.Sprintf("%dd", daysLeft),
-								Title:    fmt.Sprintf("[到期提醒] %s 将在 %d 天后到期", n.Name, daysLeft),
-								Message:  fmt.Sprintf("服务器 %s (%s) 续费到期日为 %s（剩余 %d 天），请留意及时续费以免停机。", n.Name, n.RegionCode, val.ExpireDate, daysLeft),
-								Time:     now,
-							})
-						}
-						break
-					}
+				if sev := ws.expiry.advance(expDateKey, daysLeft, cfg.Rules.ExpiryWarnDays); sev != "" {
+					toDispatch = append(toDispatch, Notification{
+						NodeID:   n.ID,
+						NodeName: n.Name,
+						RuleType: "expiry",
+						Severity: sev,
+						Metric:   "expiry_days",
+						Value:    fmt.Sprintf("%dd", daysLeft),
+						Title:    fmt.Sprintf("[到期提醒] %s 将在 %d 天后到期", n.Name, daysLeft),
+						Message:  fmt.Sprintf("服务器 %s (%s) 续费到期日为 %s（剩余 %d 天），请留意及时续费以免停机。", n.Name, n.RegionCode, val.ExpireDate, daysLeft),
+						Time:     now,
+					})
 				}
 			}
 		}
 	}
-	// Prune watch state for deleted nodes.
-	for nid := range e.states {
-		if _, ok := liveNodeIDs[nid]; !ok {
-			delete(e.states, nid)
+	// --- 读取失败不能当作节点已删除 ---
+	if err == nil {
+		for nid := range e.states {
+			if _, ok := liveNodeIDs[nid]; !ok {
+				delete(e.states, nid)
+			}
 		}
 	}
 	e.mu.Unlock()
 
-	// 5. Subscriber Expiry & Traffic Quota Alerting (U11).
+	// --- 订阅告警独立于节点数量和节点日账 ---
 	if cfg.Rules.SubAlertsEnabled {
-		var users []store.User
-		if err := e.store.ReadDB().WithContext(ctx).Preload("Plan").Where("enabled = ?", true).Find(&users).Error; err == nil && len(users) > 0 {
-			monthKey := now.Format("2006-01")
-			warnDays := append([]int(nil), cfg.Rules.SubExpiryWarnDays...)
-			sort.Ints(warnDays)
-
-			e.mu.Lock()
-			if e.subDedup == nil {
-				e.subDedup = make(map[string]bool)
-			}
-			if len(e.subDedup) > 5000 {
-				clear(e.subDedup)
-			}
-			for _, u := range users {
-				label := u.Username
-				if strings.TrimSpace(u.Nickname) != "" {
-					label = fmt.Sprintf("%s (%s)", u.Username, strings.TrimSpace(u.Nickname))
-				}
-				// 5a. Subscriber Expiry Warning (deduplicated per expiry date + threshold)
-				if u.ExpireAt != nil && len(warnDays) > 0 {
-					rem := u.ExpireAt.UTC().Sub(now)
-					if rem >= 0 {
-						daysLeft := int(rem.Hours() / 24)
-						expKey := u.ExpireAt.UTC().Format("2006-01-02")
-						for _, wd := range warnDays {
-							if wd > 0 && daysLeft <= wd {
-								dk := fmt.Sprintf("sub_exp:%d:%s:%d", u.ID, expKey, wd)
-								if !e.subDedup[dk] {
-									e.subDedup[dk] = true
-									sev := "warning"
-									if daysLeft <= 1 {
-										sev = "critical"
-									}
-									toDispatch = append(toDispatch, Notification{
-										NodeID:   0,
-										NodeName: u.Username,
-										RuleType: "sub_expiry",
-										Severity: sev,
-										Metric:   "sub_expiry_days",
-										Value:    fmt.Sprintf("%dd", daysLeft),
-										Title:    fmt.Sprintf("[订阅到期预警] 用户 %s 将在 %d 天后到期", label, daysLeft),
-										Message:  fmt.Sprintf("订阅用户 %s（套餐：%s）将于 %s 到期（剩余 %d 天）。", label, u.Plan.Name, expKey, daysLeft),
-										Time:     now,
-									})
-								}
-								break
-							}
-						}
-					}
-				}
-				// 5b. Subscriber Traffic Quota Warning
-				limit := u.EffectiveTrafficLimit()
-				if limit > 0 {
-					pct := float64(u.TrafficUsedBytes) / float64(limit) * 100.0
-					type qLevel struct {
-						tag      string
-						severity string
-						thresh   float64
-					}
-					levels := []qLevel{
-						{"crit", "critical", cfg.Rules.SubQuotaCritPct},
-						{"warn", "warning", cfg.Rules.SubQuotaWarnPct},
-					}
-					for _, lvDef := range levels {
-						if lvDef.thresh <= 0 || pct < lvDef.thresh {
-							continue
-						}
-						dk := fmt.Sprintf("sub_quota:%d:%s:%s", u.ID, monthKey, lvDef.tag)
-						if e.subDedup[dk] {
-							break
-						}
-						e.subDedup[dk] = true
-						toDispatch = append(toDispatch, Notification{
-							NodeID:   0,
-							NodeName: u.Username,
-							RuleType: "sub_quota",
-							Severity: lvDef.severity,
-							Metric:   "sub_quota_pct",
-							Value:    fmt.Sprintf("%.1f%%", pct),
-							Title:    fmt.Sprintf("[订阅流量预警] 用户 %s 流量已用 %.1f%%", label, pct),
-							Message:  fmt.Sprintf("订阅用户 %s（套餐：%s）当前周期已用 %.2f GB / %.2f GB (%.1f%%)，达到 %.0f%% 预警阈值。", label, u.Plan.Name, float64(u.TrafficUsedBytes)/1073741824.0, float64(limit)/1073741824.0, pct, lvDef.thresh),
-							Time:     now,
-						})
-						break
-					}
-				}
-			}
-			e.mu.Unlock()
-		}
+		toDispatch = append(toDispatch, e.subscriberAlerts(ctx, now, cfg.Rules)...)
 	}
 
 	// --- 去重已生效，不能丢弃排队中的通知。释放状态锁后再等待队列空位 ---
