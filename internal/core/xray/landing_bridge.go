@@ -44,6 +44,10 @@ func newLandingBridge(parent context.Context, user string) *landingBridge {
 }
 
 func (b *landingBridge) start(ch protocol.ChainOutboundSpec) (*landingBridge, protocol.ChainOutboundSpec, error) {
+	if err := b.ctx.Err(); err != nil {
+		b.Close()
+		return nil, protocol.ChainOutboundSpec{}, err
+	}
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		b.Close()

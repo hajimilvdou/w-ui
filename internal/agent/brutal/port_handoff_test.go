@@ -132,6 +132,32 @@ func TestOfflinePortRollback(t *testing.T) {
 	}
 }
 
+func TestOfflinePortHandoffCancelDuringRelease(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	active := map[string]protocol.CustomBrutalPort{
+		"one": {ListenPort: 15001},
+		"two": {ListenPort: 15002},
+	}
+	next := []protocol.InboundRuntimeSpec{
+		{Protocol: "http", ListenPort: 15001},
+		{Protocol: "http", ListenPort: 15002},
+	}
+	err := withPortHandoff(ctx, next, active, func(key string) {
+		delete(active, key)
+		cancel()
+	}, func() error {
+		t.Fatal("停机后仍尝试重启内核")
+		return nil
+	}, func(map[string]protocol.CustomBrutalPort) error {
+		t.Fatal("停机后不应重新打开旧端口")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || len(active) != 1 || active["two"].ListenPort != 15002 {
+		t.Fatalf("取消后未及时停止移交: %v", err)
+	}
+}
+
 func TestOfflinePortHandoffNoChanges(t *testing.T) {
 	active := map[string]protocol.CustomBrutalPort{"keep": {ListenPort: 15001}}
 	next := []protocol.InboundRuntimeSpec{{Protocol: "ss", ListenPort: 15001, SettingsJSON: []byte(`{"network":"udp"}`)}}

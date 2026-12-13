@@ -217,6 +217,9 @@ func startAnyTLSInbound(parentCtx context.Context, spec protocol.InboundRuntimeS
 		return nil, err
 	}
 	addr := net.JoinHostPort(listenHost, strconv.Itoa(spec.ListenPort))
+	if err := parentCtx.Err(); err != nil {
+		return nil, err
+	}
 	ln, err := net.Listen(network, addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s %s: %w", network, addr, err)

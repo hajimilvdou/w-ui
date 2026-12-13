@@ -105,6 +105,10 @@ func (e *Engine) Start(ctx context.Context, cfg *protocol.ConfigSyncPayload) err
 	var changes policyChanges
 	e.mu.Lock()
 	defer e.finishSwitch(&changes)
+	// --- 已有实例时沿用重载流程，避免覆盖旧实例的取消句柄 ---
+	if e.instance != nil {
+		return e.reloadLocked(ctx, cfg, e.egress, &changes, nil)
+	}
 	return e.startLocked(ctx, cfg, &changes)
 }
 
@@ -138,25 +142,37 @@ func (e *Engine) stopLocked() error {
 	return err
 }
 
-func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayload, changes *policyChanges) error {
+func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayload, changes *policyChanges) (err error) {
 	if cfg == nil {
 		return fmt.Errorf("nil ConfigSyncPayload")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	runCtx, runCancel := context.WithCancel(ctx)
+	// --- 在引擎锁内逐项登记资源。启动失败或节点停机时复用正常停止流程 ---
+	e.runCancel = runCancel
+	defer func() {
+		if err == nil {
+			err = runCtx.Err()
+		}
+		if err != nil {
+			if closeErr := e.stopLocked(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("清理未完成的代理启动: %w", closeErr))
+			}
+		}
+	}()
 
 	// Prepare loopback bridges for any chain whose landing hop uses AnyTLS or Trojan.
 	rewrittenChains, err := e.anytlsMgr.PrepareChainBridges(runCtx, cfg.ChainOutbounds)
 	if err != nil {
-		runCancel()
 		return err
 	}
 	rewrittenChains, err = e.trojanMgr.PrepareChainBridges(runCtx, rewrittenChains)
 	if err != nil {
-		e.anytlsMgr.Stop()
-		runCancel()
 		return err
 	}
 	xrayCfg := *cfg
@@ -165,17 +181,14 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 	// Prepare transparent zero-copy TCP Brutal / Skyline listeners for flagged Xray TCP inbounds.
 	brutalCfg, plannedBrutal, err := e.brutalMgr.PrepareInbounds(&xrayCfg)
 	if err != nil {
-		e.anytlsMgr.Stop()
-		e.trojanMgr.Stop()
-		runCancel()
 		return err
 	}
 
 	compiled, err := CompileConfigWithEgress(brutalCfg, e.egress)
 	if err != nil {
-		e.anytlsMgr.Stop()
-		e.trojanMgr.Stop()
-		runCancel()
+		return err
+	}
+	if err := runCtx.Err(); err != nil {
 		return err
 	}
 
@@ -203,41 +216,29 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 
 	inst, err := xcore.NewWithContext(ctxWithParams, pb)
 	if err != nil {
-		e.anytlsMgr.Stop()
-		e.trojanMgr.Stop()
-		runCancel()
 		return fmt.Errorf("create xray instance: %w", err)
 	}
-
+	e.instance = inst
+	if err := runCtx.Err(); err != nil {
+		return err
+	}
 	if err := inst.Start(); err != nil {
-		_ = inst.Close()
-		e.anytlsMgr.Stop()
-		e.trojanMgr.Stop()
-		runCancel()
 		return fmt.Errorf("start xray instance: %w", err)
 	}
 
 	// Start public transparent TCP Brutal / Skyline listeners forwarding into Xray loopback ports.
 	if err := e.brutalMgr.StartPlanned(runCtx, plannedBrutal); err != nil {
-		_ = inst.Close()
-		e.anytlsMgr.Stop()
-		e.trojanMgr.Stop()
-		runCancel()
 		return err
 	}
 
 	// Start in-process AnyTLS inbounds backed by inst's WuiDispatcher + Freedom/Chain outbounds.
 	if err := e.anytlsMgr.StartInbounds(runCtx, compiled.anyTLSInbounds, cfg.Users, inst); err != nil {
-		e.brutalMgr.Stop()
-		_ = inst.Close()
-		e.anytlsMgr.Stop()
-		e.trojanMgr.Stop()
-		runCancel()
+		return err
+	}
+	if err := runCtx.Err(); err != nil {
 		return err
 	}
 
-	e.instance = inst
-	e.runCancel = runCancel
 	e.lastCfg = cloneProxyConfig(cfg)
 	e.bootID = uuid.NewString()
 	e.inbMeta = make(map[string]protocol.InboundRuntimeSpec, len(cfg.Inbounds))

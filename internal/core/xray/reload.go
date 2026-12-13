@@ -31,6 +31,10 @@ func (e *Engine) ApplyEgressCapabilities(ctx context.Context, next EgressCapabil
 		return nil
 	}
 	e.mu.Lock()
+	if ctx != nil && ctx.Err() != nil {
+		e.mu.Unlock()
+		return ctx.Err()
+	}
 	if e.instance == nil {
 		e.egress = next
 		e.mu.Unlock()
@@ -72,17 +76,20 @@ func (e *Engine) reloadLocked(ctx context.Context, cfg *protocol.ConfigSyncPaylo
 	if cfg == nil {
 		return errors.New("nil ConfigSyncPayload")
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := e.preflightConfig(cfg, next); err != nil {
 		return fmt.Errorf("pre-validate config before reload: %w", err)
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	restart := func() error {
-		return e.restartLocked(cfg, next, func(candidate *protocol.ConfigSyncPayload) error {
+		return e.restartLocked(ctx, cfg, next, func(candidate *protocol.ConfigSyncPayload) error {
 			return e.startLocked(ctx, candidate, changes)
 		})
 	}
@@ -123,17 +130,31 @@ func (e *Engine) preflightConfig(cfg *protocol.ConfigSyncPayload, next EgressCap
 }
 
 // --- 先恢复出口能力再回滚，失败的探测结果不能阻止下次重试 ---
-func (e *Engine) restartLocked(cfg *protocol.ConfigSyncPayload, next EgressCapabilities, start func(*protocol.ConfigSyncPayload) error) error {
+func (e *Engine) restartLocked(ctx context.Context, cfg *protocol.ConfigSyncPayload, next EgressCapabilities, start func(*protocol.ConfigSyncPayload) error) error {
+	// --- 等待端口移交期间可能已取消，此时仍可保留完整的旧实例 ---
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	prev, old := e.lastCfg, e.egress
 	err := e.stopLocked()
-	if err == nil {
+	if err != nil {
+		err = fmt.Errorf("停止旧代理实例: %w", err)
+	} else if ctx.Err() == nil {
 		e.egress = next
 		if err = start(cfg); err == nil {
 			return nil
 		}
 		e.egress = old
-	} else {
-		err = fmt.Errorf("停止旧代理实例: %w", err)
+	}
+	// --- 使用节点生命周期。停机期间不再回滚开端口，同时保留原始失败原因 ---
+	if canceled := ctx.Err(); canceled != nil {
+		if err == nil {
+			return canceled
+		}
+		if errors.Is(err, canceled) {
+			return err
+		}
+		return errors.Join(err, canceled)
 	}
 	if prev != nil {
 		if rbErr := start(prev); rbErr != nil {

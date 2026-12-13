@@ -49,7 +49,7 @@ func TestOfflineConfigSwitchStopDiscardsRollback(t *testing.T) {
 		t.Fatal("未运行时只应更新出口能力")
 	}
 	attempts := 0
-	err = e.restartLocked(&protocol.ConfigSyncPayload{Version: 8}, e.egress, func(*protocol.ConfigSyncPayload) error {
+	err = e.restartLocked(t.Context(), &protocol.ConfigSyncPayload{Version: 8}, e.egress, func(*protocol.ConfigSyncPayload) error {
 		attempts++
 		return errors.New("模拟启动失败")
 	})
@@ -93,7 +93,7 @@ func TestOfflineConfigSwitchRollback(t *testing.T) {
 		e.lastCfg = prev
 		old, v4 := e.egress, EgressCapabilities{HasIPv4: true}
 		attempts := 0
-		err := e.restartLocked(next, v4, func(candidate *protocol.ConfigSyncPayload) error {
+		err := e.restartLocked(t.Context(), next, v4, func(candidate *protocol.ConfigSyncPayload) error {
 			attempts++
 			if attempts == 1 {
 				if candidate != next || e.egress != v4 {
@@ -109,8 +109,90 @@ func TestOfflineConfigSwitchRollback(t *testing.T) {
 		if attempts != 2 || !errors.Is(err, bindErr) || errors.Is(err, rollbackErr) != (second != nil) || e.egress != old {
 			t.Fatalf("回滚结果不符: %v", err)
 		}
-		if err := e.restartLocked(next, v4, func(*protocol.ConfigSyncPayload) error { return nil }); err != nil || e.egress != v4 {
+		if err := e.restartLocked(t.Context(), next, v4, func(*protocol.ConfigSyncPayload) error { return nil }); err != nil || e.egress != v4 {
 			t.Fatal("重试成功后未保存新出口")
+		}
+	}
+}
+
+// --- 用停止回调和模拟启动控制取消时机，不创建内核或监听器 ---
+func TestOfflineConfigSwitchShutdown(t *testing.T) {
+	for _, phase := range []string{"移交期间", "停止期间", "启动失败时"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			e := NewEngine()
+			before := e.egress
+			prev := &protocol.ConfigSyncPayload{Version: 1}
+			next := &protocol.ConfigSyncPayload{Version: 2}
+			e.lastCfg = prev
+			stops, starts := 0, 0
+			e.runCancel = func() {
+				stops++
+				if phase == "停止期间" {
+					cancel()
+				}
+			}
+			if phase == "移交期间" {
+				cancel()
+			}
+			bindErr := errors.New("模拟建连失败")
+			err := e.restartLocked(ctx, next, EgressCapabilities{HasIPv4: true}, func(cfg *protocol.ConfigSyncPayload) error {
+				starts++
+				if cfg != next || phase != "启动失败时" {
+					t.Fatal("停机后仍然尝试启动或回滚")
+				}
+				cancel()
+				return bindErr
+			})
+			if !errors.Is(err, context.Canceled) || e.egress != before ||
+				errors.Is(err, bindErr) != (phase == "启动失败时") {
+				t.Fatalf("取消结果或出口能力不符: %v", err)
+			}
+			if phase == "移交期间" {
+				if stops != 0 || e.lastCfg != prev || e.runCancel == nil {
+					t.Fatal("取消移交时不应销毁旧实例")
+				}
+			} else if stops != 1 || e.lastCfg != nil || e.runCancel != nil || starts > 1 {
+				t.Fatal("停止过程中仍保留旧配置或重复启动")
+			}
+		})
+	}
+}
+
+func TestOfflineConfigSwitchStartCleanup(t *testing.T) {
+	// --- 无效落地配置在解析阶段失败，绝不会进入监听步骤 ---
+	cfg := &protocol.ConfigSyncPayload{ChainOutbounds: []protocol.ChainOutboundSpec{{Protocol: "anytls"}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	e := NewEngine()
+	if err := e.Start(ctx, cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("停机后仍解析启动配置: %v", err)
+	}
+	b := newLandingBridge(t.Context(), t.Name())
+	defer b.Close()
+	e.trojanMgr.bridges = []*landingBridge{b}
+	if err := e.Start(t.Context(), cfg); !errors.Is(err, errLandingSettings) {
+		t.Fatalf("启动错误丢失: %v", err)
+	}
+	if b.ctx.Err() == nil || e.runCancel != nil || e.instance != nil || e.lastCfg != nil {
+		t.Fatal("启动失败后未回收桥接或取消句柄")
+	}
+	// --- 重复调用 Start 也应先完成预检，失败不能覆盖旧实例 ---
+	running := offlineQuotaEngine(&protocol.ConfigSyncPayload{Version: 1})
+	original := running.instance
+	if err := running.Start(t.Context(), cfg); !errors.Is(err, errLandingSettings) || running.instance != original || running.lastCfg.Version != 1 {
+		t.Fatalf("重复启动未保护旧实例: %v", err)
+	}
+}
+
+func TestOfflineConfigSwitchCanceledEgress(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, e := range []*Engine{NewEngine(), offlineQuotaEngine(&protocol.ConfigSyncPayload{})} {
+		before := e.egress
+		if err := e.ApplyEgressCapabilities(ctx, EgressCapabilities{HasIPv4: true}); !errors.Is(err, context.Canceled) || e.egress != before {
+			t.Fatalf("已取消的出口探测改写了节点能力: %v", err)
 		}
 	}
 }

@@ -61,6 +61,9 @@ func startTransparentProxy(parentCtx context.Context, ctrl *Controller, spec Pro
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	if err := parentCtx.Err(); err != nil {
+		return nil, err
+	}
 	if spec.ListenPort <= 0 || spec.ListenPort > 65535 {
 		return nil, fmt.Errorf("invalid listen port %d", spec.ListenPort)
 	}

@@ -78,6 +78,10 @@ func withPortHandoff(ctx context.Context, inbounds []protocol.InboundRuntimeSpec
 		paused[key] = active[key]
 		delete(byPort, inb.ListenPort)
 		release(key)
+		// --- 关闭监听可能耗时，停机时不再让出下一个端口或重新启动内核 ---
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
 	err := restart()
 	if err == nil || len(paused) == 0 || (ctx != nil && ctx.Err() != nil) {
