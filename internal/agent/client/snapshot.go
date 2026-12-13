@@ -22,6 +22,7 @@ import (
 
 const (
 	snapshotFileName        = "snapshot.json"
+	snapshotPendingName     = snapshotFileName + ".pending"
 	pendingTrafficFileName  = "pending_traffic.json"
 	deferredTrafficFileName = pendingTrafficFileName + ".retry"
 	maxPendingBatches       = 240 // ~2 hours of 30s batches protects cheap VPS disks
@@ -31,9 +32,10 @@ const (
 // TrafficReport batches so Agent continues serving proxies & enforcing limits even if
 // Master is temporarily unreachable or blocked.
 type SnapshotStore struct {
-	mu      sync.Mutex
-	dataDir string
-	queue   trafficIndex
+	configMu sync.Mutex // 配置序列化和落盘不占用计费队列锁
+	mu       sync.Mutex
+	dataDir  string
+	queue    trafficIndex
 }
 
 // NewSnapshotStore initializes the local offline-survival storage directory.
@@ -61,24 +63,100 @@ func upsertSnapshotUser(snap *protocol.ConfigSyncPayload, user protocol.UserPoli
 	snap.Users = append(snap.Users, user)
 }
 
-// SaveConfig atomically writes cfg to snapshot.json (temp + fsync + rename).
+// --- 授权和停用状态优先落盘。两项独立执行，任一失败都要通知主控重试 ---
+func commitAppliedConfig(cfg protocol.ConfigSyncPayload, save func(*protocol.ConfigSyncPayload) error, syncPorts func([]protocol.InboundRuntimeSpec) error) error {
+	if cfg.MonitorOnly {
+		// 本地强制纯监控时主控仍可能下发代理凭据，不写入快照，也不保留跳跃端口。
+		cfg.Inbounds, cfg.ChainOutbounds, cfg.Users, cfg.BlockedUsers = nil, nil, nil, nil
+	}
+	err := save(&cfg)
+	if err != nil {
+		err = fmt.Errorf("保存完整代理快照: %w", err)
+	}
+	return errors.Join(err, syncPorts(cfg.Inbounds))
+}
+
+// SaveConfig 原子保存已生效的配置。写入失败时保留旧文件，但禁止离线启动沿用旧权限。
 func (s *SnapshotStore) SaveConfig(cfg *protocol.ConfigSyncPayload) error {
 	if cfg == nil {
 		return errors.New("nil config snapshot")
 	}
-	b, err := json.MarshalIndent(cfg.WithQuotaGroups(), "", "  ")
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	// --- 空标记不含用户数据。进程在编码、写盘或替换期间退出也能识别未完成更新 ---
+	pending := filepath.Join(s.dataDir, snapshotPendingName)
+	if err := s.markConfigPending(pending); err != nil {
+		return fmt.Errorf("无法标记旧快照失效: %w", err)
+	}
+	b, err := json.Marshal(cfg.WithQuotaGroups())
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return atomicWriteFile(filepath.Join(s.dataDir, snapshotFileName), b)
+	if err := atomicWriteFile(filepath.Join(s.dataDir, snapshotFileName), b); err != nil {
+		return err
+	}
+	// --- 先确认新文件名已经持久化，再恢复离线启动资格 ---
+	if err := s.syncConfigDir(); err != nil {
+		return err
+	}
+	if err := os.Remove(pending); err != nil {
+		return fmt.Errorf("清除快照待同步标记: %w", err)
+	}
+	return s.syncConfigDir()
 }
 
-// LoadConfig reads the persisted ConfigSyncPayload on startup (returns os.ErrNotExist if first boot).
+func (s *SnapshotStore) markConfigPending(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		// --- 仅复用上次失败留下的空文件，不跟随链接或覆盖其他内容 ---
+		info, statErr := os.Lstat(path)
+		if statErr != nil {
+			return statErr
+		}
+		if !info.Mode().IsRegular() || info.Size() != 0 {
+			return errors.New("快照待同步标记异常")
+		}
+	} else if err != nil {
+		return err
+	} else if err := f.Close(); err != nil {
+		return err
+	}
+	return s.syncConfigDir()
+}
+
+func (s *SnapshotStore) syncConfigDir() error {
+	if runtime.GOOS == "windows" {
+		return nil // Windows 不支持普通目录句柄 Sync，文件本身已由 atomicWrite 同步。
+	}
+	dir, err := os.Open(s.dataDir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
+var errConfigPending = errors.New("上次配置未完成保存，等待主控重新同步")
+
+// loadOfflineConfig 只允许启动已完成提交的配置。标记不可读时同样等待主控下发。
+func (s *SnapshotStore) loadOfflineConfig() (*protocol.ConfigSyncPayload, error) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	if _, err := os.Lstat(filepath.Join(s.dataDir, snapshotPendingName)); err == nil {
+		return nil, errConfigPending
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return s.readConfigLocked()
+}
+
+// LoadConfig 读取最后一次完整写入的文件，供检查和恢复使用。离线启动使用 loadOfflineConfig。
 func (s *SnapshotStore) LoadConfig() (*protocol.ConfigSyncPayload, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	return s.readConfigLocked()
+}
+
+func (s *SnapshotStore) readConfigLocked() (*protocol.ConfigSyncPayload, error) {
 	b, err := os.ReadFile(filepath.Join(s.dataDir, snapshotFileName))
 	if err != nil {
 		return nil, err

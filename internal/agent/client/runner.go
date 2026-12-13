@@ -203,8 +203,11 @@ func (r *Runner) run(ctx context.Context) error {
 	}
 
 	// 1. Offline survival: immediately start embedded Xray from last known-good snapshot.json (unless monitor-only).
-	if snap, err := r.snapStore.LoadConfig(); err != nil {
+	if snap, err := r.snapStore.loadOfflineConfig(); err != nil {
 		r.collector.SetNICFilter("")
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[agent] 跳过离线配置，等待主控同步: %v", err)
+		}
 	} else {
 		r.collector.SetNICFilter(snap.NICInterface)
 		r.applyTargets(snap.ProbeTargets)
@@ -482,7 +485,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			r.refreshCarriers(ctx)
 		}
 
-		isMonOnly := r.cfg.MonitorOnly || cfg.MonitorOnly
+		cfg.MonitorOnly = r.cfg.MonitorOnly || cfg.MonitorOnly
 
 		var err error
 		if brutalErr := r.brutalMgr.ApplyConfig(r.daemonCtx(), cfg.BrutalConfig); brutalErr != nil {
@@ -491,10 +494,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		}
 		var proxyErr error
 		sameProxyCfg := false
-		hopInbounds := cfg.Inbounds
-		if isMonOnly {
-			// Pure lightweight monitoring node: stop embedded proxy core and clear stale port-hop rules.
-			hopInbounds = nil
+		if cfg.MonitorOnly {
 			proxyErr = r.engine.Stop()
 			r.invalidateProxyConfigHash()
 		} else {
@@ -520,24 +520,16 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 				r.mu.Unlock()
 			}
 		}
-		// --- 停用后即使资源回收报错也没有活动实例，重新启用失败则保留原模式 ---
-		if isMonOnly || proxyErr == nil {
-			r.monitorOnly.Store(isMonOnly)
-		}
-		if proxyErr == nil {
-			err = errors.Join(err, r.syncPortHopping(hopInbounds))
-		} else {
-			err = errors.Join(err, proxyErr)
-		}
-		if err == nil && sameProxyCfg && !r.engine.RememberAppliedConfig(&cfg) {
+		if sameProxyCfg && !r.engine.RememberAppliedConfig(&cfg) {
 			r.invalidateProxyConfigHash()
-			err = errors.New("代理运行状态已改变，需要重新同步配置")
+			proxyErr = errors.New("代理运行状态已改变，需要重新同步配置")
 		}
-		if err == nil {
-			if saveErr := r.saveAppliedSnapshot(&cfg); saveErr != nil {
-				err = fmt.Errorf("保存完整代理快照: %w", saveErr)
-			}
+		// --- 停用后即使资源回收报错也没有活动实例，重新启用失败则保留原模式 ---
+		if cfg.MonitorOnly || proxyErr == nil {
+			r.monitorOnly.Store(cfg.MonitorOnly)
+			err = errors.Join(err, commitAppliedConfig(cfg, r.saveAppliedSnapshot, r.syncPortHopping))
 		}
+		err = errors.Join(err, proxyErr)
 		ack := protocol.ConfigAckPayload{Version: cfg.Version, OK: err == nil}
 		if err != nil {
 			ack.Error = err.Error()
