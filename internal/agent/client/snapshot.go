@@ -31,6 +31,7 @@ const (
 type SnapshotStore struct {
 	mu      sync.Mutex
 	dataDir string
+	queue   trafficIndex
 }
 
 // NewSnapshotStore initializes the local offline-survival storage directory.
@@ -110,12 +111,16 @@ func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	queue, err := s.readPendingLocked()
+	queue, err := s.trafficIndexLocked()
 	if err != nil {
 		return err
 	}
 	if i := trafficBatchIndex(queue, batch.BatchID); i >= 0 {
-		if !reflect.DeepEqual(queue[i], batch) {
+		var stored protocol.TrafficReportPayload
+		if err := s.decodeTrafficLocked(queue[i], &stored); err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(stored, batch) {
 			return errors.New("同一计费批次标识对应不同数据")
 		}
 		return nil
@@ -140,16 +145,12 @@ func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload,
 		}
 		return atomicWriteFile(filepath.Join(s.dataDir, deferredTrafficFileName), data)
 	}
-	return s.writePendingLocked(append(queue, batch))
+	_, err = s.rewriteTrafficLocked(queue, -1, &batch)
+	return err
 }
 
-func trafficBatchIndex(queue []protocol.TrafficReportPayload, id string) int {
-	for i := range queue {
-		if queue[i].BatchID == id {
-			return i
-		}
-	}
-	return -1
+func trafficBatchIndex(queue []trafficRecord, id string) int {
+	return slices.IndexFunc(queue, func(r trafficRecord) bool { return r.id == id })
 }
 
 // --- 重试位占用时只查文件状态，不反复解析整条满队列 ---
@@ -167,11 +168,36 @@ func (s *SnapshotStore) deferredPendingLocked() (bool, error) {
 	return err == nil, err
 }
 
-// PendingTrafficBatches returns a copy of all un-ACKed TrafficReport batches in FIFO order.
+// PendingTrafficBatches 返回独立的批次副本，按入队顺序排列。
 func (s *SnapshotStore) PendingTrafficBatches() ([]protocol.TrafficReportPayload, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	queue, err := s.readPendingLocked()
+	queue, err := s.pendingIndexLocked()
+	if err != nil || queue == nil {
+		return nil, err
+	}
+	batches := make([]protocol.TrafficReportPayload, len(queue))
+	f, err := os.Open(filepath.Join(s.dataDir, pendingTrafficFileName))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var buf []byte
+	for i, r := range queue {
+		buf, err = r.read(f, buf)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(buf, &batches[i]); err != nil {
+			return nil, err
+		}
+	}
+	return batches, nil
+}
+
+// --- 每次提交都会生成独立索引，重放期间可以安全地保留旧索引 ---
+func (s *SnapshotStore) pendingIndexLocked() ([]trafficRecord, error) {
+	queue, err := s.trafficIndexLocked()
 	if err != nil || len(queue) >= maxPendingBatches {
 		return queue, err
 	}
@@ -183,7 +209,7 @@ func (s *SnapshotStore) AckTrafficBatch(batchID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	queue, err := s.readPendingLocked()
+	queue, err := s.trafficIndexLocked()
 	if err != nil {
 		return err
 	}
@@ -196,7 +222,7 @@ func (s *SnapshotStore) AckTrafficBatch(batchID string) error {
 }
 
 // --- 主队列已写入、重试文件尚未清理时崩溃。先核对两份数据，再处理本次回执 ---
-func readDeferredTraffic(path string, queue []protocol.TrafficReportPayload) (*protocol.TrafficReportPayload, error) {
+func (s *SnapshotStore) readDeferredTraffic(path string, queue []trafficRecord) (*protocol.TrafficReportPayload, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -209,7 +235,11 @@ func readDeferredTraffic(path string, queue []protocol.TrafficReportPayload) (*p
 		return nil, errors.New("待恢复的计费批次无效，已保留原文件")
 	}
 	if i := trafficBatchIndex(queue, retry.BatchID); i >= 0 {
-		if !reflect.DeepEqual(queue[i], retry) {
+		var stored protocol.TrafficReportPayload
+		if err := s.decodeTrafficLocked(queue[i], &stored); err != nil {
+			return nil, err
+		}
+		if !reflect.DeepEqual(stored, retry) {
 			return nil, errors.New("计费重试批次与主队列冲突，已保留原文件")
 		}
 		return nil, os.Remove(path)
@@ -218,57 +248,17 @@ func readDeferredTraffic(path string, queue []protocol.TrafficReportPayload) (*p
 }
 
 // --- 确认旧批次和补入重试批次共用一次原子替换。ackIndex 为 -1 表示只做恢复 ---
-func (s *SnapshotStore) commitTrafficLocked(queue []protocol.TrafficReportPayload, ackIndex int) ([]protocol.TrafficReportPayload, error) {
+func (s *SnapshotStore) commitTrafficLocked(queue []trafficRecord, ackIndex int) ([]trafficRecord, error) {
 	path := filepath.Join(s.dataDir, deferredTrafficFileName)
-	retry, err := readDeferredTraffic(path, queue)
-	if err != nil {
-		return nil, err
+	retry, err := s.readDeferredTraffic(path, queue)
+	if err != nil || (ackIndex < 0 && retry == nil) {
+		return queue, err
 	}
-	if ackIndex >= 0 {
-		queue = slices.Delete(queue, ackIndex, ackIndex+1)
-	} else if retry == nil {
-		return queue, nil
+	next, err := s.rewriteTrafficLocked(queue, ackIndex, retry)
+	if err == nil && retry != nil {
+		err = os.Remove(path)
 	}
-	if retry != nil {
-		queue = append(queue, *retry)
-	}
-	if err := s.writePendingLocked(queue); err != nil {
-		return nil, err
-	}
-	if retry != nil {
-		if err := os.Remove(path); err != nil {
-			return nil, err
-		}
-	}
-	return queue, nil
-}
-
-func (s *SnapshotStore) readPendingLocked() ([]protocol.TrafficReportPayload, error) {
-	p := filepath.Join(s.dataDir, pendingTrafficFileName)
-	b, err := os.ReadFile(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var queue []protocol.TrafficReportPayload
-	if err := json.Unmarshal(b, &queue); err != nil {
-		var syntaxErr *json.SyntaxError
-		if !errors.As(err, &syntaxErr) {
-			return nil, fmt.Errorf("计费队列格式不兼容: %w", err)
-		}
-		return s.recoverTruncatedQueueLocked(p, b)
-	}
-	if queue == nil {
-		return nil, errors.New("计费队列必须是 JSON 数组")
-	}
-	for i := range queue {
-		if !hasBatchIdentity(&queue[i]) {
-			return nil, fmt.Errorf("计费队列第 %d 项缺少标识或序号", i+1)
-		}
-	}
-	return queue, nil
+	return next, err
 }
 
 // recoverTruncatedQueueLocked 只恢复截断前完整的批次，避免跳过损坏记录后推进主控计费水位。
@@ -310,16 +300,24 @@ func (s *SnapshotStore) writePendingLocked(queue []protocol.TrafficReportPayload
 	if err != nil {
 		return err
 	}
+	s.queue = trafficIndex{}
 	return atomicWriteFile(filepath.Join(s.dataDir, pendingTrafficFileName), b)
 }
 
 func atomicWriteFile(path string, data []byte) error {
+	return atomicWrite(path, func(f *os.File) error {
+		_, err := f.Write(data)
+		return err
+	})
+}
+
+func atomicWrite(path string, write func(*os.File) error) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
+	if err := write(f); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err

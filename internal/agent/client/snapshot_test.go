@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -95,7 +96,7 @@ func TestSnapshotDeferredTrafficCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending, err = reopened.PendingTrafficBatches()
-	if err != nil || len(pending) != maxPendingBatches-1 || trafficBatchIndex(pending, batch.BatchID) >= 0 {
+	if err != nil || len(pending) != maxPendingBatches-1 || slices.ContainsFunc(pending, func(b protocol.TrafficReportPayload) bool { return b.BatchID == batch.BatchID }) {
 		t.Fatalf("恢复时重复补入: %v", err)
 	}
 }
@@ -282,6 +283,50 @@ func TestSnapshotStorePreservesIncompatibleQueue(t *testing.T) {
 		if got, err := os.ReadFile(path); err != nil || string(got) != data {
 			t.Fatalf("不兼容的队列被修改: %v", err)
 		}
+	}
+}
+
+func TestSnapshotTrafficIndexFileChanges(t *testing.T) {
+	store, err := NewSnapshotStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := protocol.TrafficReportPayload{BatchID: "one", Seq: 1}
+	if err := store.EnqueueTrafficBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	original := store.queue.records[0]
+	path := filepath.Join(store.dataDir, pendingTrafficFileName)
+	changed := []byte(`[{"batch_id":"one","seq":2}]`)
+	if err := os.WriteFile(path, changed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.replayPayload(original); err == nil {
+		t.Fatal("旧索引不应重放同名新数据")
+	}
+	if err := store.EnqueueTrafficBatch(batch); err == nil {
+		t.Fatal("同名不同数据不应判为重复入队")
+	}
+	// --- 模拟外部原地修改，长度相同且时间戳未变 ---
+	modified := bytes.Replace(changed, []byte("2"), []byte("3"), 1)
+	if err := os.WriteFile(path, modified, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store.queue.info, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.replayPayload(store.queue.records[0]); err == nil {
+		t.Fatal("摘要不匹配时不能发送")
+	}
+	if err := store.AckTrafficBatch("one"); err == nil {
+		t.Fatal("摘要不匹配时不能删除批次")
+	}
+	if err := store.EnqueueTrafficBatch(protocol.TrafficReportPayload{BatchID: "two", Seq: 4}); err == nil {
+		t.Fatal("摘要不匹配时不能覆盖原文件")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, modified) {
+		t.Fatalf("原文件未保留: %v", err)
 	}
 }
 

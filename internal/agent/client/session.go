@@ -118,7 +118,10 @@ func replayBilling(ctx context.Context, store *SnapshotStore, ready <-chan struc
 }
 
 func flushPendingTraffic(ctx context.Context, store *SnapshotStore, send func(*protocol.Envelope) error) {
-	batches, err := store.PendingTrafficBatches()
+	if ctx.Err() != nil {
+		return
+	}
+	batches, err := store.replayIndex()
 	if err != nil {
 		log.Printf("[agent] 读取待重放的计费队列失败: %v", err)
 		return
@@ -127,12 +130,19 @@ func flushPendingTraffic(ctx context.Context, store *SnapshotStore, send func(*p
 		if ctx.Err() != nil {
 			return
 		}
-		env, err := protocol.NewEnvelope(protocol.MsgTrafficReport, b.BatchID, b)
+		payload, err := store.replayPayload(b)
 		if err != nil {
 			// --- 不跳过失败批次，否则主控会把较早的序号判为重复 ---
-			log.Printf("[agent] 编码待重放的计费批次失败: %v", err)
+			log.Printf("[agent] 读取待重放的计费批次失败: %v", err)
 			return
 		}
+		if payload == nil {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		env := &protocol.Envelope{Type: protocol.MsgTrafficReport, ID: b.id, Timestamp: time.Now().Unix(), Payload: payload}
 		if err := send(env); err != nil {
 			return
 		}

@@ -1,10 +1,14 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"testing/synctest"
 
@@ -232,6 +236,141 @@ func TestReplayBillingReconnectCoalescesPendingSignal(t *testing.T) {
 			t.Errorf("未正常重试未确认批次: %v", sent)
 		}
 	})
+}
+
+func TestReplayBillingIndexMovesDuringSend(t *testing.T) {
+	store, err := NewSnapshotStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendBatch := func(id string, seq int64) {
+		t.Helper()
+		if err := store.EnqueueTrafficBatch(protocol.TrafficReportPayload{BatchID: id, Seq: seq}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendBatch("first", 1)
+	appendBatch("second", 2)
+	appendBatch("third", 3)
+	var sent []string
+	flushPendingTraffic(t.Context(), store, func(env *protocol.Envelope) error {
+		var batch protocol.TrafficReportPayload
+		if err := json.Unmarshal(env.Payload, &batch); err != nil || batch.BatchID != env.ID {
+			t.Fatalf("批次与信封不一致: %v", err)
+		}
+		sent = append(sent, env.ID)
+		if env.ID == "first" {
+			// --- 乱序回执使第三批连续前移，新入队的第四批留给下轮 ---
+			for _, id := range []string{"second", "first"} {
+				if err := store.AckTrafficBatch(id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			appendBatch("fourth", 4)
+		}
+		return nil
+	})
+	if !slices.Equal(sent, []string{"first", "third"}) {
+		t.Fatalf("重放顺序错误: %v", sent)
+	}
+	reopened, err := NewSnapshotStore(store.dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := reopened.PendingTrafficBatches()
+	if err != nil || len(got) != 2 || got[0].BatchID != "third" || got[1].BatchID != "fourth" {
+		t.Fatalf("重启后批次错误: %+v, %v", got, err)
+	}
+}
+
+func TestReplayBillingIndexLegacyQueue(t *testing.T) {
+	store, err := NewSnapshotStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(store.dataDir, pendingTrafficFileName)
+	data := []byte(`[ {"batch_id":"one","seq":1},
+		{ "batch_id":"two", "seq":2, "extra":true, "proxy_bytes":42 } ]`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AckTrafficBatch("one"); err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	flushPendingTraffic(t.Context(), store, func(env *protocol.Envelope) error {
+		sent++
+		var batch protocol.TrafficReportPayload
+		if err := json.Unmarshal(env.Payload, &batch); err != nil || batch.BatchID != "two" ||
+			batch.ProxyBytes != 42 || bytes.Contains(env.Payload, []byte("extra")) {
+			t.Fatalf("旧批次编码不符合协议: %v", err)
+		}
+		return nil
+	})
+	if sent != 1 {
+		t.Fatalf("重放了 %d 批", sent)
+	}
+}
+
+// --- 模拟积压 32 批，每批 1000 条明细。初始化和首次读取不计入稳态耗时 ---
+func BenchmarkTrafficQueue(b *testing.B) {
+	for _, op := range []string{"duplicate", "rotate", "first", "replay"} {
+		b.Run(op, func(b *testing.B) {
+			s, err := NewSnapshotStore(b.TempDir())
+			if err != nil {
+				b.Fatal(err)
+			}
+			rows := make([]protocol.UserTrafficDelta, 1000)
+			for i := range rows {
+				rows[i] = protocol.UserTrafficDelta{UserID: uint(i + 1), InboundID: 1, UpBytes: 21, DownBytes: 34}
+			}
+			batch := func(i int) protocol.TrafficReportPayload {
+				return protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: strconv.Itoa(i), Seq: int64(i), UserDeltas: rows}
+			}
+			queue := make([]protocol.TrafficReportPayload, 32)
+			for i := range queue {
+				queue[i] = batch(i + 1)
+			}
+			if err := s.writePendingLocked(queue); err != nil {
+				b.Fatal(err)
+			}
+			if err := s.AckTrafficBatch("absent"); err != nil {
+				b.Fatal(err)
+			}
+			n := 0
+			b.ReportAllocs()
+			for b.Loop() {
+				n++
+				switch op {
+				case "duplicate":
+					if err := s.AckTrafficBatch("absent"); err != nil {
+						b.Fatal(err)
+					}
+				case "rotate":
+					if err := s.AckTrafficBatch(strconv.Itoa(n)); err != nil {
+						b.Fatal(err)
+					}
+					if err := s.EnqueueTrafficBatch(batch(n + len(queue))); err != nil {
+						b.Fatal(err)
+					}
+				default:
+					sent := 0
+					ctx, cancel := context.WithCancel(b.Context())
+					flushPendingTraffic(ctx, s, func(env *protocol.Envelope) error {
+						sent++
+						if op == "first" {
+							cancel()
+						}
+						return nil
+					})
+					cancel()
+					if (op == "first" && sent != 1) || (op == "replay" && sent != len(queue)) {
+						b.Fatal(sent)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestReplayBillingStopsBetweenBatches(t *testing.T) {
