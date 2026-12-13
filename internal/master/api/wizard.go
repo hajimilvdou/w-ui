@@ -40,6 +40,36 @@ func registerWizardRoutes(pr interface {
 	pr.Post("/api/users/batch", handleBatchCreateUsers(deps))
 }
 
+// --- 只返回端口，监听参数留在服务端。部署后仅核对指定端口的入站 ---
+func wizardListeners(db *gorm.DB, nodeID uint, port int) (map[string][]int, error) {
+	q := db.Model(&store.Inbound{}).Select("protocol", "listen_port", "settings_json").Where("node_id = ? AND enabled = ?", nodeID, true)
+	if port != 0 {
+		q = q.Where("listen_port = ?", port)
+	}
+	// --- 配置可能内嵌证书，逐条解析，避免在体检时同时保留整批配置 ---
+	rows, err := q.Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ports := map[string][]int{"tcp": {}, "udp": {}}
+	for rows.Next() {
+		var row store.Inbound
+		if err := rows.Scan(&row.Protocol, &row.ListenPort, &row.SettingsJSON); err != nil {
+			return nil, err
+		}
+		spec := inboundPortSpec(&row)
+		tcp, udp := spec.ListenerTransports()
+		if tcp {
+			ports["tcp"] = append(ports["tcp"], spec.ListenPort)
+		}
+		if udp {
+			ports["udp"] = append(ports["udp"], spec.ListenPort)
+		}
+	}
+	return ports, rows.Err()
+}
+
 func handleWizardPreflight(st *store.Store, h *hub.Hub) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -48,7 +78,10 @@ func handleWizardPreflight(st *store.Store, h *hub.Hub) http.HandlerFunc {
 			CheckSNI  *bool `json:"check_sni"`
 			PortCount int   `json:"port_count"`
 		}
-		_ = readJSON(r, &req)
+		if err := readJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "体检参数无效")
+			return
+		}
 		if req.PortCount <= 0 || req.PortCount > 20 {
 			req.PortCount = 10
 		}
@@ -71,8 +104,19 @@ func handleWizardPreflight(st *store.Store, h *hub.Hub) http.HandlerFunc {
 
 		online := h.IsNodeOnline(node.ID)
 
-		var dbPorts []int
-		_ = st.DB().WithContext(ctx).Model(&store.Inbound{}).Where("node_id = ?", node.ID).Pluck("listen_port", &dbPorts).Error
+		listeners, err := wizardListeners(st.ReadDB().WithContext(ctx), node.ID, 0)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取节点端口失败，请稍后重新体检")
+			return
+		}
+		for _, cp := range protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON).CustomPorts {
+			if cp.Enabled {
+				listeners["tcp"] = append(listeners["tcp"], cp.ListenPort)
+			}
+		}
+		dbPorts := append(slices.Clone(listeners["tcp"]), listeners["udp"]...)
+		slices.Sort(dbPorts)
+		dbPorts = slices.Compact(dbPorts)
 
 		var (
 			envRes     checker.EnvCheckResult
@@ -125,24 +169,23 @@ func handleWizardPreflight(st *store.Store, h *hub.Hub) http.HandlerFunc {
 
 		preferredTCP := []int{443, 39443, 39453, 39463, 39473, 39483, 39493, 39503, 20443, 8443, 20543, 20643, 20743, 20843, 20943}
 		preferredUDP := []int{39443, 39543, 20443, 8443, 20643}
-		suggestedTCP := checker.PickFreePortsForEnv(envRes, dbPorts, preferredTCP, req.PortCount, "tcp")
-		suggestedUDP := checker.PickFreePortsForEnv(envRes, dbPorts, preferredUDP, 4, "udp")
-
+		// --- 候选列表可以只请求几个端口，协议映射仍需为每种协议单独分配 ---
 		tcpProtos := []string{"vless", "anytls", "trojan", "vmess", "ss2022", "socks5", "http"}
+		suggestedTCP := checker.PickFreePortsForEnv(envRes, dbPorts, preferredTCP, max(req.PortCount, len(tcpProtos)), "tcp")
+		reserved := append(slices.Clone(dbPorts), suggestedTCP...)
+		suggestedUDP := checker.PickFreePortsForEnv(envRes, reserved, preferredUDP, 1, "udp")
+		if len(suggestedTCP) < len(tcpProtos) || len(suggestedUDP) == 0 {
+			writeErr(w, http.StatusConflict, "可用端口不足，无法为各协议分配独立端口")
+			return
+		}
 		portMap := make(map[string]int, len(tcpProtos)+1)
 		ufwAllowedMap := make(map[string]bool, len(tcpProtos)+1)
 		for i, k := range tcpProtos {
-			p := 24000 + i*10
-			if i < len(suggestedTCP) {
-				p = suggestedTCP[i]
-			}
+			p := suggestedTCP[i]
 			portMap[k] = p
 			ufwAllowedMap[k] = checker.IsPortAllowedByUFW(envRes, p, "tcp")
 		}
-		hy2Port := 20643
-		if len(suggestedUDP) > 0 {
-			hy2Port = suggestedUDP[0]
-		}
+		hy2Port := suggestedUDP[0]
 		portMap["hysteria2"] = hy2Port
 		ufwAllowedMap["hysteria2"] = checker.IsPortAllowedByUFW(envRes, hy2Port, "udp")
 
@@ -172,12 +215,25 @@ func handleWizardPreflight(st *store.Store, h *hub.Hub) http.HandlerFunc {
 			"env":                envRes,
 			"env_checked":        envChecked,
 			"db_used_ports":      dbPorts,
-			"suggested_ports":    suggestedTCP,
+			"db_listeners":       listeners,
+			"suggested_ports":    suggestedTCP[:min(req.PortCount, len(suggestedTCP))],
 			"suggested_port_map": portMap,
 			"ufw_port_allowed":   ufwAllowedMap,
 			"sni_candidates":     sniResults,
 			"recommended_sni":    recommendedSNI,
 		})
+	}
+}
+
+// --- 部署前空闲是候选端口，部署后空闲意味着尚未监听 ---
+func wizardIdlePort(port int, proto string, expected bool) map[string]any {
+	status, message := "pass", fmt.Sprintf("本机端口 %d/%s 空闲，请另行核对云安全组。", port, strings.ToUpper(proto))
+	if expected {
+		status, message = "warn", fmt.Sprintf("节点端口 %d/%s 尚未监听，请核对配置下发和启动状态。", port, strings.ToUpper(proto))
+	}
+	return map[string]any{
+		"passed": !expected, "status": status, "message": message,
+		"detail": map[string]any{"port": port, "protocol": proto, "listening": false, "port_free": !expected},
 	}
 }
 
@@ -192,6 +248,7 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 			ExpectedIP       string `json:"expected_ip"`
 			Port             int    `json:"port"`
 			Protocol         string `json:"protocol"` // tcp | udp
+			ExpectListening  bool   `json:"expect_listening"`
 		}
 		if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Task) == "" {
 			writeErr(w, http.StatusBadRequest, "缺少 task 参数")
@@ -363,6 +420,10 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 				}
 			}
 
+			if proto != "tcp" && proto != "udp" {
+				writeErr(w, http.StatusBadRequest, "端口协议必须为 TCP 或 UDP")
+				return
+			}
 			var node store.Node
 			if req.NodeID > 0 {
 				_ = st.DB().WithContext(ctx).First(&node, req.NodeID).Error
@@ -384,11 +445,14 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 				envOK = true
 			}
 
-			var dbInbCount int64
+			var dbInbCount int
 			if node.ID > 0 {
-				st.DB().WithContext(ctx).Model(&store.Inbound{}).
-					Where("node_id = ? AND listen_port = ? AND enabled = ?", node.ID, req.Port, true).
-					Count(&dbInbCount)
+				listeners, err := wizardListeners(st.ReadDB().WithContext(ctx), node.ID, req.Port)
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, "无法核对节点端口占用情况")
+					return
+				}
+				dbInbCount = len(listeners[proto])
 			}
 
 			if !envOK {
@@ -512,19 +576,7 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 				return
 			}
 
-			// Case 3: Pre-deploy check — port is clean & free on the VPS.
-			protoUpper := strings.ToUpper(proto)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"passed":  true,
-				"status":  "pass",
-				"message": fmt.Sprintf("本机端口 %d/%s 空闲无冲突！若你已在云厂商安全组放行 %s %d，直接点下一步即可开始搭建。", req.Port, protoUpper, protoUpper, req.Port),
-				"detail": map[string]any{
-					"port":      req.Port,
-					"protocol":  proto,
-					"listening": false,
-					"port_free": true,
-				},
-			})
+			writeJSON(w, http.StatusOK, wizardIdlePort(req.Port, proto, req.ExpectListening || dbInbCount > 0))
 
 		case "check_bbr":
 			var node store.Node

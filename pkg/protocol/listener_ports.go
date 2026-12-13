@@ -298,7 +298,13 @@ func (inb *InboundRuntimeSpec) CheckTCPPortAvailable() error {
 	return fmt.Errorf("%w：入站 %q 已使用 TCP 端口 %d", ErrCustomTCPConflict, inb.Tag, inb.ListenPort)
 }
 
-// --- 仅在端口相同时解析配置。TCP 接管会额外创建公开监听，纯 UDP 入站可以复用端口号 ---
+// ListenerTransports 返回配置实际占用的传输协议，供向导和运行时共用。
+func (inb *InboundRuntimeSpec) ListenerTransports() (tcp, udp bool) {
+	tcp, udp, _ = inb.listenerNetworks()
+	return tcp, udp
+}
+
+// --- TCP 接管会额外创建公开监听，纯 UDP 入站可以复用端口号 ---
 func (inb *InboundRuntimeSpec) listenerNetworks() (tcp, udp bool, listen string) {
 	var opt struct {
 		Listen  string `json:"listen"`

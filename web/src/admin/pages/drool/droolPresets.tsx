@@ -47,6 +47,7 @@ export interface PreflightResp {
   }
   env_checked: boolean
   db_used_ports: number[]
+  db_listeners?: { tcp: number[]; udp: number[] }
   suggested_ports: number[]
   suggested_port_map: Record<string, number>
   ufw_port_allowed?: Record<string, boolean>

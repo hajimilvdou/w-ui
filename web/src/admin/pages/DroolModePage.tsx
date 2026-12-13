@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -34,6 +34,7 @@ import {
 import { apiFetch, copyToClipboard, downloadBlob, formatBytes } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { type BatchReply, confirmedUsers, createdID, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
+import { checkWizardPorts, portAllowed, transports, wizardEndpoints, wizardPorts, WizardRequest } from './drool/wizardPorts'
 import { DroolCatIcon } from '@shared/CatArt'
 import { CatgirlGuide, CatgirlMood } from '@shared/CatgirlGuide'
 import { QrCodeBox } from '@shared/QrCodeBox'
@@ -64,6 +65,17 @@ import {
   randomAlphaNum,
   WizardStage,
 } from './drool/droolPresets'
+
+async function readPreflight(nodeId: number, checkSni: boolean) {
+  const result = await apiFetch<PreflightResp>('./api/wizard/preflight', {
+    method: 'POST',
+    body: JSON.stringify({ node_id: nodeId, check_sni: checkSni, port_count: 10 }),
+  })
+  if (result?.node?.id !== nodeId || !result.env || !result.suggested_port_map) {
+    throw new Error('体检回执与当前服务器不匹配，请重新体检')
+  }
+  return result
+}
 
 export const DroolModePage: React.FC<{
   notify: ToastFn
@@ -104,7 +116,17 @@ export const DroolModePage: React.FC<{
     const online = cachedNodes.find((n) => n.online)
     return onlineProxy?.id || anyProxy?.id || online?.id || cachedNodes[0]?.id || 0
   })
-  const [preflight, setPreflight] = useState<PreflightResp | null>(null)
+  // --- 端口复核只刷新环境，重新体检才更新推荐值和域名候选 ---
+  const [recommendations, setRecommendations] = useState<PreflightResp | null>(null)
+  const [portSnapshot, setPortSnapshot] = useState<PreflightResp | null>(null)
+  const preflight = useMemo(() => {
+    if (!portSnapshot || !recommendations) return portSnapshot ?? recommendations
+    return {
+      ...portSnapshot,
+      sni_candidates: recommendations.sni_candidates,
+      recommended_sni: recommendations.recommended_sni,
+    }
+  }, [portSnapshot, recommendations])
   const [preflighting, setPreflighting] = useState(false)
   const [tuningBBR, setTuningBBR] = useState(false)
   const [showNewVpsBox, setShowNewVpsBox] = useState(false)
@@ -126,8 +148,9 @@ export const DroolModePage: React.FC<{
   // Stage 2: Build (Protocols + Optional Enhancements)
   const [selectedProtos, setSelectedProtos] = useState<ProtoKey[]>(['vless'])
   const [showMoreProtos, setShowMoreProtos] = useState(false)
-  const [portOverrides, setPortOverrides] = useState<Record<string, number>>({})
-  const [realitySni, setRealitySni] = useState('aws.amazon.com')
+  const [portOverrides, setPortOverrides] = useState<Partial<Record<ProtoKey, string>>>({})
+  const [sniOverride, setRealitySni] = useState<string>()
+  const realitySni = sniOverride ?? (preflight?.recommended_sni || 'aws.amazon.com')
   const [hy2UseObfs, setHy2UseObfs] = useState(true)
   const [hy2ObfsPwd, setHy2ObfsPwd] = useState(() => randomAlphaNum(14))
   const [hy2PortHop, setHy2PortHop] = useState('')
@@ -179,10 +202,11 @@ export const DroolModePage: React.FC<{
   const confirm = useConfirm()
   const resumeRef = useRef<(() => Promise<void>) | null>(null)
 
-  const editedPortsRef = useRef<Set<string>>(new Set())
-  const sniEditedRef = useRef(false)
+  const nodeRef = useRef(selectedNodeId)
   const lastPreflightNodeRef = useRef(0)
-  const preflightSeqRef = useRef(0)
+  const [tuningRequest] = useState(() => new WizardRequest())
+  const [preflightRequest] = useState(() => new WizardRequest())
+  const [gateRequest] = useState(() => new WizardRequest())
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -234,63 +258,52 @@ export const DroolModePage: React.FC<{
   }, [loadInventory])
 
   const runPreflight = useCallback(
-    async (nodeId: number, checkSni = true, forceReset = false) => {
-      if (!nodeId) return
-      const seq = ++preflightSeqRef.current
+    async (nodeId: number, checkSni = true) => {
+      if (!nodeId || nodeId !== nodeRef.current || !mountedRef.current) return
+      gateRequest.invalidate()
+      setCheckingGate('')
+      const current = preflightRequest.begin()
       setPreflighting(true)
+      setFirewallCheck(null)
       try {
-        const res = await apiFetch<PreflightResp>('./api/wizard/preflight', {
-          method: 'POST',
-          body: JSON.stringify({ node_id: nodeId, check_sni: checkSni, port_count: 10 }),
-        })
-        if (seq !== preflightSeqRef.current || !mountedRef.current) return
-        setPreflight(res)
+        const res = await readPreflight(nodeId, checkSni)
+        if (!current()) return
+        setPortSnapshot(null)
+        setRecommendations(prev => !checkSni && prev?.node.id === nodeId
+          ? { ...res, sni_candidates: prev.sni_candidates, recommended_sni: prev.recommended_sni }
+          : res)
         lastPreflightNodeRef.current = nodeId
-        if (res.recommended_sni && (forceReset || !sniEditedRef.current)) {
-          setRealitySni(res.recommended_sni)
-        }
-        if (res.suggested_port_map) {
-          setPortOverrides((prev) => {
-            const next: Record<string, number> = { ...res.suggested_port_map }
-            // Preserve CF HTTPS port preference when CF mode is active and port is free.
-            if (enableCFCDN) {
-              const busy = new Set([...(res.env?.listening_tcp || []), ...(res.db_used_ports || [])])
-              const freeCF = CF_HTTPS_PORTS.find((p) => !busy.has(p))
-              if (freeCF) next.vmess = freeCF
-            }
-            if (!forceReset) {
-              editedPortsRef.current.forEach((k) => {
-                if (prev[k] && prev[k] > 0) next[k] = prev[k]
-              })
-            }
-            return next
-          })
-        }
       } catch (err: any) {
-        if (seq === preflightSeqRef.current && mountedRef.current) {
-          notify('环境体检失败: ' + err.message, 'err')
-        }
+        if (current()) notify('环境体检失败: ' + err.message, 'err')
       } finally {
-        if (seq === preflightSeqRef.current && mountedRef.current) {
-          setPreflighting(false)
-        }
+        if (current()) setPreflighting(false)
       }
     },
-    [notify, enableCFCDN],
+    [notify, preflightRequest, gateRequest],
   )
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior })
   }, [stage])
 
-  // Reset user port/SNI overrides and clear self-chain target only when target server changes
-  useEffect(() => {
-    if (lastPreflightNodeRef.current && lastPreflightNodeRef.current !== selectedNodeId) {
-      editedPortsRef.current.clear()
-      sniEditedRef.current = false
+  // --- 节点切换立即隔离旧数据，包括 A 到 B 又切回 A 的情况 ---
+  useLayoutEffect(() => {
+    nodeRef.current = selectedNodeId
+    lastPreflightNodeRef.current = 0
+    setPortSnapshot(null)
+    setRecommendations(null)
+    setPreflighting(false)
+    setPortOverrides({})
+    setRealitySni(undefined)
+    setHy2PortHop('')
+    setTuningBBR(false)
+    setVpsOnlineCheck(null)
+    setChainTargetNodeId(prev => prev === selectedNodeId ? 0 : prev)
+    return () => {
+      preflightRequest.invalidate()
+      tuningRequest.invalidate()
     }
-    setChainTargetNodeId((prev) => (prev === selectedNodeId ? 0 : prev))
-  }, [selectedNodeId])
+  }, [selectedNodeId, preflightRequest, tuningRequest])
 
   useEffect(() => {
     if (stage >= 1 && stage < 4 && selectedNodeId > 0 && lastPreflightNodeRef.current !== selectedNodeId) {
@@ -304,24 +317,20 @@ export const DroolModePage: React.FC<{
     [nodes, selectedNodeId],
   )
 
-  const getPortForProto = useCallback(
-    (p: ProtoKey): number => {
-      if (portOverrides[p] && portOverrides[p] > 0) return portOverrides[p]
-      if (preflight?.suggested_port_map?.[p]) return preflight.suggested_port_map[p]
-      const defaults: Record<ProtoKey, number> = {
-        vless: 20443,
-        anytls: 20543,
-        hysteria2: 20643,
-        trojan: 20743,
-        vmess: 8443,
-        ss2022: 20843,
-        socks5: 20943,
-        http: 21043,
-      }
-      return defaults[p]
-    },
-    [portOverrides, preflight],
-  )
+  const ports = useMemo(() => wizardPorts(
+    selectedProtos, recommendations, portOverrides, enableCFCDN ? CF_HTTPS_PORTS : [],
+  ), [selectedProtos, recommendations, portOverrides, enableCFCDN])
+  const portKey = selectedProtos.map(p => p + '=' + ports[p]).join(',')
+  useLayoutEffect(() => {
+    setFirewallCheck(null)
+  }, [selectedNodeId, portKey, hy2PortHop, enableFirewallGate])
+  useLayoutEffect(() => {
+    setDnsCheck(null)
+  }, [selectedNodeId, cfDomain, enableCFCDN])
+  useLayoutEffect(() => {
+    setCheckingGate('')
+    return () => gateRequest.invalidate()
+  }, [gateRequest, selectedNodeId, portKey, hy2PortHop, cfDomain, enableCFCDN, enableFirewallGate, pendingVps, stage])
 
   const activeFirewallLabel = useMemo(() => {
     const b = (preflight?.env?.firewall_backend || '').toLowerCase()
@@ -336,30 +345,20 @@ export const DroolModePage: React.FC<{
     preflight?.env?.firewall_active || preflight?.env?.ufw_active || preflight?.env?.firewalld_active,
   )
 
-  const isProtoPortAllowedByUFW = useCallback(
-    (p: ProtoKey): boolean => {
-      const env = preflight?.env
-      if (!env) return true
-      const port = getPortForProto(p)
-      if (env.ufw_active) {
-        const ranges = p === 'hysteria2' ? env.ufw_allowed_udp : env.ufw_allowed_tcp
-        if (!ranges || ranges.length === 0) return false
-        return ranges.some((r) => port >= r.start && port <= r.end)
-      }
-      if (env.firewalld_active) {
-        const ranges = p === 'hysteria2' ? env.firewalld_allowed_udp : env.firewalld_allowed_tcp
-        if (!ranges || ranges.length === 0) return false
-        return ranges.some((r) => port >= r.start && port <= r.end)
-      }
-      return true
-    },
-    [preflight, getPortForProto],
-  )
+  // --- 一键操作只处理原有主端口，双协议的附加 UDP 端口另行提示 ---
+  const blockedPrimary = selectedProtos.filter(p => preflight?.env_checked &&
+    !portAllowed(preflight.env, ports[p], transports(p)[0]))
+  const canOpenPrimary = !!preflight?.env.is_root && !!(preflight.env.ufw_active || preflight.env.firewalld_active)
 
   const applyPreset = (id: PresetID) => {
     resumeRef.current = null
-    editedPortsRef.current.clear()
-    sniEditedRef.current = false
+    preflightRequest.invalidate()
+    lastPreflightNodeRef.current = 0
+    setPortSnapshot(null)
+    setRecommendations(null)
+    setPortOverrides({})
+    setRealitySni(undefined)
+    setHy2PortHop('')
     setHoveredPreset(null)
     setPreset(id)
     setFirewallCheck(null)
@@ -525,6 +524,10 @@ export const DroolModePage: React.FC<{
     setStage(1)
   }
 
+  const editPort = (key: ProtoKey, value: string) => {
+    setPortOverrides(prev => ({ ...prev, [key]: value }))
+  }
+
   const toggleProto = (p: ProtoKey) => {
     setSelectedProtos((prev) => {
       const next = prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]
@@ -538,6 +541,7 @@ export const DroolModePage: React.FC<{
   // Trigger Agent TCPFit proxy-role BDP + BBR + initcwnd=32 tuning directly from Stage 1
   const runBBRTune = async () => {
     if (!selectedNodeId) return
+    const current = tuningRequest.begin()
     setTuningBBR(true)
     try {
       const res = await apiFetch(`./api/nodes/${selectedNodeId}/cmd`, {
@@ -547,6 +551,7 @@ export const DroolModePage: React.FC<{
           payload: { role: 'proxy', rtt_ms: 150, enable_initcwnd: true },
         }),
       })
+      if (!current()) return
       if (res?.ok) {
         notify('已按 TCPFit 代理模型一键应用 31 项 BDP 内核调优（BBR + FQ + initcwnd=32）！')
         await runPreflight(selectedNodeId, false)
@@ -554,9 +559,9 @@ export const DroolModePage: React.FC<{
         notify(res?.error || 'TCPFit 调优需要 root 权限或受限内核，可忽略继续', 'err')
       }
     } catch (err: any) {
-      notify('调优请求失败: ' + err.message, 'err')
+      if (current()) notify('调优请求失败: ' + err.message, 'err')
     } finally {
-      setTuningBBR(false)
+      if (current()) setTuningBBR(false)
     }
   }
 
@@ -589,99 +594,79 @@ export const DroolModePage: React.FC<{
     }
   }
 
-  const checkPendingVpsOnline = async () => {
+  // --- 只有当前输入对应的请求能更新结果或结束忙碌状态 ---
+  const runGate = async (kind: string, work: (current: () => boolean) => Promise<void>) => {
+    if (checkingGate || preflighting) return
+    const current = gateRequest.begin()
+    setCheckingGate(kind)
+    try {
+      await work(current)
+    } catch (err: any) {
+      if (current()) notify(err.message || '检查失败，请重试', 'err')
+    } finally {
+      if (current()) setCheckingGate('')
+    }
+  }
+
+  const checkPendingVpsOnline = () => runGate('vps', async current => {
     if (!pendingVps) return
-    setCheckingGate('vps')
-    try {
-      const res = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
-        method: 'POST',
-        body: JSON.stringify({ task: 'check_agent_online', node_id: pendingVps.id }),
-      })
-      setVpsOnlineCheck(res)
-      if (res.passed) {
-        notify('新 VPS 已上线！')
-        await loadInventory()
-        setSelectedNodeId(pendingVps.id)
-      }
-    } catch (err: any) {
-      notify(err.message, 'err')
-    } finally {
-      setCheckingGate('')
+    setVpsOnlineCheck(null)
+    const res = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
+      method: 'POST',
+      body: JSON.stringify({ task: 'check_agent_online', node_id: pendingVps.id }),
+    })
+    if (!current()) return
+    setVpsOnlineCheck(res)
+    if (res.passed) {
+      await loadInventory()
+      if (!current()) return
+      notify('新 VPS 已上线！')
+      setSelectedNodeId(pendingVps.id)
     }
+  })
+
+  const refreshPortCheck = async (current: () => boolean) => {
+    const snapshot = await readPreflight(selectedNodeId, false)
+    if (!current()) return
+    setPortSnapshot(snapshot)
+    setFirewallCheck(checkWizardPorts(snapshot, selectedProtos, ports, hy2PortHop))
   }
 
-  const checkFirewallGate = async () => {
-    if (!selectedNodeId) return
-    setCheckingGate('firewall')
-    const primaryProto: ProtoKey = selectedProtos.includes('hysteria2')
-      ? 'hysteria2'
-      : selectedProtos[0] || 'vless'
-    const targetPort = getPortForProto(primaryProto)
-    try {
-      const res = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
-        method: 'POST',
-        body: JSON.stringify({
-          task: 'check_port',
-          node_id: selectedNodeId,
-          port: targetPort,
-          protocol: primaryProto === 'hysteria2' ? 'udp' : 'tcp',
-        }),
-      })
-      setFirewallCheck(res)
-    } catch (err: any) {
-      notify(err.message, 'err')
-    } finally {
-      setCheckingGate('')
-    }
-  }
+  const checkFirewallGate = () => runGate('firewall', async current => {
+    setFirewallCheck(null)
+    wizardEndpoints(selectedProtos, ports, hy2PortHop, null)
+    await refreshPortCheck(current)
+  })
 
-  const openLocalUFWPorts = async () => {
-    if (!selectedNodeId) return
-    setCheckingGate('ufw_open')
-    try {
-      for (const p of selectedProtos) {
-        const port = getPortForProto(p)
-        const protocol = p === 'hysteria2' ? 'udp' : 'tcp'
-        const res = await apiFetch(`./api/nodes/${selectedNodeId}/cmd`, {
-          method: 'POST',
-          body: JSON.stringify({
-            action: 'open_firewall_port',
-            payload: { port, protocol },
-          }),
-        })
-        if (!res?.ok) {
-          throw new Error(res?.error || `放行 ${port}/${protocol} 失败`)
-        }
-      }
-      notify('已一键放行本机 UFW 防火墙端口！正在复核检查...')
-      await runPreflight(selectedNodeId, false)
-      await checkFirewallGate()
-    } catch (err: any) {
-      notify('自动放行本机防火墙失败: ' + err.message, 'err')
-    } finally {
-      setCheckingGate('')
-    }
-  }
-
-  const checkCFDNSGate = async () => {
-    setCheckingGate('dns')
-    try {
-      const res = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
+  const openLocalUFWPorts = () => runGate('ufw_open', async current => {
+    setFirewallCheck(null)
+    wizardEndpoints(selectedProtos, ports, hy2PortHop, preflight)
+    for (const p of blockedPrimary) {
+      if (!current()) return
+      const port = ports[p]
+      const protocol = transports(p)[0]
+      const res = await apiFetch(`./api/nodes/${selectedNodeId}/cmd`, {
         method: 'POST',
-        body: JSON.stringify({
-          task: 'check_dns',
-          node_id: selectedNodeId,
-          domain: cfDomain.trim(),
-          expect_cloudflare: true,
-        }),
+        body: JSON.stringify({ action: 'open_firewall_port', payload: { port, protocol } }),
       })
-      setDnsCheck(res)
-    } catch (err: any) {
-      notify(err.message, 'err')
-    } finally {
-      setCheckingGate('')
+      if (!res?.ok) throw new Error(res?.error || `放行 ${port}/${protocol} 失败`)
     }
-  }
+    if (current()) await refreshPortCheck(current)
+  })
+
+  const checkCFDNSGate = () => runGate('dns', async current => {
+    setDnsCheck(null)
+    const res = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
+      method: 'POST',
+      body: JSON.stringify({
+        task: 'check_dns',
+        node_id: selectedNodeId,
+        domain: cfDomain.trim(),
+        expect_cloudflare: true,
+      }),
+    })
+    if (current()) setDnsCheck(res)
+  })
 
   const copyText = async (txt: string, label = '已复制到剪贴板') => {
     const ok = await copyToClipboard(txt)
@@ -691,6 +676,7 @@ export const DroolModePage: React.FC<{
   // ---- Stage 4: Step-by-Step Orchestrator with Single-Step Retry ----
   const reviewQuota = () => {
     try {
+      wizardEndpoints(selectedProtos, ports, hy2PortHop, preflight)
       wizardQuota(enableNodeQuota, nodeQuotaGB, nodeResetDay)
       setStage(3)
     } catch (err: any) {
@@ -962,7 +948,7 @@ export const DroolModePage: React.FC<{
   }
 
   const startPipeline = async () => {
-    if (resumeRef.current) return
+    if (resumeRef.current || preflighting || checkingGate) return
     if (!selectedNode || selectedNode.monitor_only) {
       notify('请选择可部署代理的服务器，纯监控节点不能用于搭建', 'err')
       return
@@ -988,6 +974,7 @@ export const DroolModePage: React.FC<{
     let quota: ReturnType<typeof wizardQuota>
     let distribution: ReturnType<typeof wizardDistribution>
     try {
+      wizardEndpoints(selectedProtos, ports, hy2PortHop, preflight)
       quota = wizardQuota(enableNodeQuota, nodeQuotaGB, nodeResetDay)
       distribution = wizardDistribution(trafficGB, speedMbps, userMode === 'batch', batchCount)
     } catch (err: any) {
@@ -1022,13 +1009,10 @@ export const DroolModePage: React.FC<{
           return `已设置 ${nodeQuotaGB} GB 月流量配额`
         } else if (st.id === 'create_inbounds') {
           const alreadyProtos = new Set(memo.createdInbounds.map((x) => x.Protocol.toLowerCase()))
-          const usedPorts = new Set<number>(memo.createdInbounds.map((x) => x.ListenPort))
           for (const p of selectedProtos) {
             const matchKey = p === 'ss2022' && !ssMethod.startsWith('2022-') ? 'ss' : p
             if (alreadyProtos.has(matchKey)) continue
-            let port = getPortForProto(p)
-            while (usedPorts.has(port)) port += 10
-            usedPorts.add(port)
+            const port = ports[p]
             const payload = await buildInboundPayload(selectedNodeId, p, port, memo.planTag)
             const created = await apiFetch<InboundModel>('./api/inbounds', {
               method: 'POST',
@@ -1083,7 +1067,9 @@ export const DroolModePage: React.FC<{
                     method: 'POST',
                     body: JSON.stringify({ node_id: chainTargetNodeId, check_sni: false, port_count: 4 }),
                   })
-                  const landPort = landPre?.suggested_port_map?.trojan || 22443
+                  if (landPre?.node?.id !== chainTargetNodeId) throw new Error('落地服务器体检结果不匹配')
+                  const landPort = landPre.suggested_port_map?.trojan
+                  if (!Number.isInteger(landPort) || landPort < 1 || landPort > 65535) throw new Error('落地服务器没有可用的端口建议')
                   const landNodeName = nodes.find((n) => n.id === chainTargetNodeId)?.name || '落地机'
                   const createdLand = await apiFetch<InboundModel>('./api/inbounds', {
                     method: 'POST',
@@ -1243,10 +1229,13 @@ export const DroolModePage: React.FC<{
                   task: 'check_port',
                   node_id: selectedNodeId,
                   port: firstInb.ListenPort,
+                  expect_listening: true,
                   protocol: firstInb.Protocol.toLowerCase() === 'hysteria2' ? 'udp' : 'tcp',
                 }),
               })
-              setPostPortCheck(pChk)
+              setPostPortCheck(pChk?.detail?.port_free
+                ? { status: 'warn', passed: false, message: '端口仍然空闲，请核对配置是否已经生效。' }
+                : pChk)
             } catch {
               setPostPortCheck({ status: 'warn', passed: false, message: '未能获取端口检查结果，请在节点管理中核对。' })
             }
@@ -1438,8 +1427,8 @@ export const DroolModePage: React.FC<{
       }
       return {
         mood: 'drool',
-        title: `机器「${selectedNode?.name || '本机'}」体检满分，可以冲啦！`,
-        message: `我已经自动避开了被占用的系统端口${preflight?.env?.port_443_in_use ? '（检测到 443 已被占用，已自动换用空闲高位端口）' : ''}，并选出了最快的非 CF 安全伪装域名 ${realitySni}。`,
+        title: `已收到「${selectedNode?.name || '本机'}」的环境信息`,
+        message: '请核对推荐端口和手动设置的端口，提交前会再次检查配置是否冲突。',
         subtext: '纯新手可以直接点「按默认最优配置一键直出」，想微调协议或人数就点「下一步」。',
       }
     }
@@ -2070,7 +2059,7 @@ export const DroolModePage: React.FC<{
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        disabled={checkingGate === 'vps'}
+                        disabled={!!checkingGate || preflighting || creatingVps}
                         onClick={checkPendingVpsOnline}
                         className="px-3.5 py-1.5 rounded-xl m-cocoa font-semibold inline-flex items-center gap-1.5"
                       >
@@ -2106,7 +2095,7 @@ export const DroolModePage: React.FC<{
               </div>
               <button
                 type="button"
-                disabled={preflighting || !selectedNodeId}
+                disabled={!!checkingGate || preflighting || !selectedNodeId}
                 onClick={() => runPreflight(selectedNodeId, true)}
                 className="inline-flex items-center gap-1 px-3 py-1 rounded-full m-subtle text-[11px] font-medium hover:opacity-80"
               >
@@ -2198,18 +2187,19 @@ export const DroolModePage: React.FC<{
 
                 {/* Free Ports + UFW Aware Status */}
                 <div className="p-3 rounded-xl m-subtle space-y-1.5">
-                  <div className="text-[11px] m-muted">自动防冲突空闲端口</div>
+                  <div className="text-[11px] m-muted">当前选用的端口</div>
                   <div className="font-mono font-semibold">
-                    {selectedProtos.map((p) => `${p.toUpperCase()}:${getPortForProto(p)}`).join(' · ')}
+                    {selectedProtos.map((p) => `${p.toUpperCase()}:${ports[p] || '未填写'}`).join(' · ')}
                   </div>
-                  {isFirewallActive &&
-                  selectedProtos.some((p) => !isProtoPortAllowedByUFW(p)) ? (
+                  {!preflight.env_checked ? (
+                    <div className="text-[11px] m-muted">未收到目标节点的环境信息，端口占用情况尚未核实。</div>
+                  ) : isFirewallActive && blockedPrimary.length > 0 ? (
                     <div className="space-y-1">
                       <div className="text-[11px] text-amber-600 font-medium">本机 {activeFirewallLabel} 防火墙尚未放行该端口</div>
-                      {preflight.env.is_root && (
+                      {canOpenPrimary && (
                         <button
                           type="button"
-                          disabled={checkingGate === 'ufw_open'}
+                          disabled={!!checkingGate || preflighting || !selectedNodeId}
                           onClick={openLocalUFWPorts}
                           data-open-ufw="true"
                           className="px-2.5 py-1 rounded-lg m-cocoa text-[10px] font-semibold inline-flex items-center gap-1"
@@ -2219,19 +2209,17 @@ export const DroolModePage: React.FC<{
                           ) : (
                             <ShieldCheck className="w-3 h-3" />
                           )}
-                          一键放行本机 {activeFirewallLabel} 端口
+                          一键放行本机 {activeFirewallLabel} 主端口
                         </button>
                       )}
                     </div>
                   ) : isFirewallActive ? (
                     <div className="text-[11px]" style={{ color: 'var(--m-teal)' }}>
-                      已优选 {activeFirewallLabel} 已放行区间端口，免配本机防火墙直通
+                      已核对主端口的 {activeFirewallLabel} 放行规则
                     </div>
                   ) : (
                     <div className="text-[11px] m-muted">
-                      {preflight.env.port_443_in_use
-                        ? '检测到 443 已被占用，已自动避让防冲突'
-                        : '已避开系统及现有入站端口'}
+                      手动修改端口后请重新核对占用情况。
                     </div>
                   )}
                 </div>
@@ -2305,9 +2293,9 @@ export const DroolModePage: React.FC<{
                 style={{ background: 'var(--m-amber-soft)', borderColor: 'var(--m-amber)' }}
               >
                 <div className="font-bold flex items-center justify-between gap-2">
-                  <span>检查门 A：云厂商安全组 / 本机防火墙放行</span>
+                  <span>检查节点监听端口与本机防火墙</span>
                   {firewallCheck?.passed && (
-                    <span className="px-2 py-0.5 rounded-full m-teal-pill text-[10px]">已通过检查</span>
+                    <span className="px-2 py-0.5 rounded-full m-teal-pill text-[10px]">监听端口检查通过</span>
                   )}
                 </div>
                 <ol className="list-decimal pl-5 space-y-1 leading-relaxed m-0">
@@ -2316,22 +2304,22 @@ export const DroolModePage: React.FC<{
                     添加入站放行规则：
                     {selectedProtos.map((p) => (
                       <code key={p} className="mx-1 px-1.5 py-0.5 rounded bg-black/10 font-mono font-bold">
-                        {p === 'hysteria2' ? 'UDP' : 'TCP'} {getPortForProto(p)}
+                        {transports(p).join('/').toUpperCase()} {ports[p] || '未填写'}
                       </code>
                     ))}
-                    {hy2PortHop.trim() && (
+                    {selectedProtos.includes('hysteria2') && hy2PortHop.trim() && (
                       <code className="mx-1 px-1.5 py-0.5 rounded bg-black/10 font-mono font-bold">
                         UDP {hy2PortHop.trim()} (端口跳跃)
                       </code>
                     )}
                     ，来源填 <code className="font-mono">0.0.0.0/0</code>（双栈可同时放行 <code className="font-mono">::/0</code>）。
                   </li>
-                  <li>放行完成后回到这里点下面按钮，小喵立刻帮你核对本机 {activeFirewallLabel}（支持 UFW / firewalld / nftables / iptables）与端口占用状态！</li>
+                  <li>点击检查后会核对所选协议的监听端口。云安全组和跳跃范围请另行确认。</li>
                 </ol>
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    disabled={checkingGate === 'firewall'}
+                    disabled={!!checkingGate || preflighting || !selectedNodeId}
                     onClick={checkFirewallGate}
                     data-check-gate="firewall"
                     className="px-4 py-1.5 rounded-xl m-cocoa font-semibold inline-flex items-center gap-1.5"
@@ -2343,14 +2331,10 @@ export const DroolModePage: React.FC<{
                     )}
                     我放行好了，点此检查
                   </button>
-                  {(firewallCheck?.detail?.needs_firewall_open ||
-                    firewallCheck?.detail?.needs_ufw_open ||
-                    (isFirewallActive &&
-                      selectedProtos.some((p) => !isProtoPortAllowedByUFW(p)))) &&
-                    preflight?.env?.is_root && (
+                  {blockedPrimary.length > 0 && canOpenPrimary && (
                       <button
                         type="button"
-                        disabled={checkingGate === 'ufw_open'}
+                        disabled={!!checkingGate || preflighting || !selectedNodeId}
                         onClick={openLocalUFWPorts}
                         data-gate-open-ufw="true"
                         className="skin-btn-rose px-3.5 py-1.5 rounded-xl font-semibold inline-flex items-center gap-1.5 cursor-pointer"
@@ -2360,7 +2344,7 @@ export const DroolModePage: React.FC<{
                         ) : (
                           <Zap className="w-3.5 h-3.5" />
                         )}
-                        一键放行本机 {activeFirewallLabel} 端口
+                        一键放行本机 {activeFirewallLabel} 主端口
                       </button>
                     )}
                   {firewallCheck && (
@@ -2407,7 +2391,6 @@ export const DroolModePage: React.FC<{
                     value={cfDomain}
                     onChange={(e) => {
                       setCfDomain(e.target.value)
-                      setDnsCheck(null)
                     }}
                     data-cf-domain-input="true"
                   />
@@ -2419,7 +2402,7 @@ export const DroolModePage: React.FC<{
                   />
                   <button
                     type="button"
-                    disabled={checkingGate === 'dns'}
+                    disabled={!!checkingGate || preflighting || !selectedNodeId}
                     onClick={checkCFDNSGate}
                     data-check-gate="dns"
                     className="sm:col-span-3 px-3.5 py-2 rounded-xl m-cocoa font-semibold inline-flex items-center justify-center gap-1.5"
@@ -2462,6 +2445,7 @@ export const DroolModePage: React.FC<{
               {(preset === 'quick_vless' || preset === 'anytls_modern') && selectedNodeId > 0 && (
                 <button
                   type="button"
+                  disabled={preflighting || !!checkingGate}
                   onClick={startPipeline}
                   data-quick-launch="true"
                   className="skin-btn-rose px-5 py-2.5 rounded-xl text-xs font-bold shadow-sm inline-flex items-center gap-1.5 hover:opacity-90 cursor-pointer"
@@ -2541,11 +2525,9 @@ export const DroolModePage: React.FC<{
                           <input
                             type="number"
                             className="m-input w-24 py-1 text-right font-mono"
-                            value={getPortForProto(p.id)}
-                            onChange={(e) => {
-                              editedPortsRef.current.add(p.id)
-                              setPortOverrides((prev) => ({ ...prev, [p.id]: Number(e.target.value) }))
-                            }}
+                            min={1} max={65535}
+                            value={portOverrides[p.id] ?? ports[p.id]}
+                            onChange={(e) => editPort(p.id, e.target.value)}
                           />
                         </div>
 
@@ -2556,10 +2538,7 @@ export const DroolModePage: React.FC<{
                               <input
                                 className="m-input w-40 py-1 font-mono"
                                 value={realitySni}
-                                onChange={(e) => {
-                                  sniEditedRef.current = true
-                                  setRealitySni(e.target.value)
-                                }}
+                                onChange={(e) => setRealitySni(e.target.value)}
                               />
                             </div>
                             {preflight?.sni_candidates && preflight.sni_candidates.length > 0 && (
@@ -2571,10 +2550,7 @@ export const DroolModePage: React.FC<{
                                     <button
                                       key={c.domain}
                                       type="button"
-                                      onClick={() => {
-                                        sniEditedRef.current = true
-                                        setRealitySni(c.domain)
-                                      }}
+                                      onClick={() => setRealitySni(c.domain)}
                                       className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${
                                         realitySni === c.domain ? 'm-cocoa' : 'm-card border m-border m-muted'
                                       }`}
@@ -2679,11 +2655,9 @@ export const DroolModePage: React.FC<{
                               <input
                                 type="number"
                                 className="m-input w-24 py-1 text-right font-mono"
-                                value={getPortForProto(p.id)}
-                                onChange={(e) => {
-                                  editedPortsRef.current.add(p.id)
-                                  setPortOverrides((prev) => ({ ...prev, [p.id]: Number(e.target.value) }))
-                                }}
+                                min={1} max={65535}
+                                value={portOverrides[p.id] ?? ports[p.id]}
+                                onChange={(e) => editPort(p.id, e.target.value)}
                               />
                             </div>
                             {p.id === 'ss2022' && (
@@ -2940,7 +2914,7 @@ export const DroolModePage: React.FC<{
             </button>
             <button
               type="button"
-              disabled={selectedProtos.length === 0}
+              disabled={!selectedProtos.length || preflighting || !!checkingGate}
               onClick={reviewQuota}
               data-next-stage="3"
               className="px-5 py-2.5 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50"
@@ -3267,6 +3241,7 @@ export const DroolModePage: React.FC<{
             </button>
             <button
               type="button"
+              disabled={preflighting || !!checkingGate}
               onClick={startPipeline}
               data-start-build="true"
               className="skin-btn-rose px-6 py-2.5 rounded-xl text-xs font-bold shadow-md inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
