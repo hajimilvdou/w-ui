@@ -23,6 +23,9 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 		{"groups_spec_json", "groups", `{}`},
 		{"GroupsSpecJSON", "groups", `[null]`},
 		{"GroupsSpecJSON", "groups", `[{"name":"same"},{"name":"same"}]`},
+		{"GroupsSpecJSON", "groups", `[{"name":"one","proxies":["two"]},{"name":"two","proxies":["one"]}]`},
+		{"GroupsSpecJSON", "groups", `[{"name":"self","proxies":["self"]}]`},
+		{"GroupsSpecJSON", "groups", `[{"name":"DIRECT"}]`},
 		{"GroupsSpecJSON", "groups", `[{"name":"one","filter":"["}]`},
 		{"groups_spec_json", "groups", `[{"name":"one","exclude_filter":"("}]`},
 		{"GroupsSpecJSON", "groups", `[{"name":"one","include_type":"["}]`},
@@ -79,5 +82,32 @@ func TestOfflineTemplateContentRead(t *testing.T) {
 		if resp := f.pull("clash"); resp.Code != 200 {
 			t.Fatal("repaired template not applied")
 		}
+	}
+}
+
+func TestOfflineTemplateEmptyRegions(t *testing.T) {
+	f := newSubscriptionFixture(t)
+	var tpl store.SubTemplate
+	if err := f.st.DB().Where("is_builtin = ? AND rule_source = ?", true, "blackmatrix7").First(&tpl).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.DB().Model(&f.plan).Update("default_template_id", tpl.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	// --- 套餐只有一个非地区节点，内置模板应继续使用节点选择组 ---
+	resp := f.pull("clash")
+	const want = `name: "AI 服务专用"
+    type: select
+    proxies:
+      - "节点选择"`
+	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), want) || strings.Contains(resp.Body.String(), "美国节点") {
+		t.Fatal("地区组为空时仍优先选择了无效成员")
+	}
+	if err := f.st.DB().Model(&f.inbound).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	resp = f.pull("singbox")
+	if resp.Code != http.StatusServiceUnavailable || resp.Header().Get("Subscription-Userinfo") != "" || strings.Contains(resp.Body.String(), "direct") {
+		t.Fatalf("空主策略组下发了直连配置，状态码 %d", resp.Code)
 	}
 }

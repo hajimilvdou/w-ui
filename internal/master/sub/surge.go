@@ -57,6 +57,9 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 			continue
 		}
 
+		if !isSurgeSupportedProtocol(node.Protocol) {
+			continue
+		}
 		endpoints, needFB := names.expand(node)
 		if needFB {
 			members := make([]string, 0, len(endpoints))
@@ -83,12 +86,18 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		}
 	}
 
-	groups := opts.Groups
+	compiled, err := names.compileGroups(opts, emittedLogical)
+	if err != nil {
+		return nil, err
+	}
+	groups := compiled.groups
 
 	b.WriteString("\n[Proxy Group]\n")
 	for _, g := range groups {
-		gName := sanitizeSurgeName(g.Name)
-		matched := matchGroupNodes(g, emittedLogical)
+		if len(g.Proxies) == 0 {
+			continue
+		}
+		gName := g.Name
 		gType := strings.ToLower(strings.TrimSpace(g.Type))
 		switch gType {
 		case "url-test", "fallback", "load-balance", "select":
@@ -96,27 +105,7 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 			gType = "select"
 		}
 
-		seen := make(map[string]bool)
-		members := make([]string, 0, len(g.Proxies)+len(matched))
-		addMember := func(m string) {
-			m = sanitizeSurgeName(m)
-			if m == "" || seen[m] {
-				return
-			}
-			seen[m] = true
-			members = append(members, m)
-		}
-		for _, fixed := range g.Proxies {
-			addMember(fixed)
-		}
-		for _, m := range matched {
-			addMember(m.Name)
-		}
-		if len(members) == 0 {
-			members = append(members, "DIRECT")
-		}
-
-		line := fmt.Sprintf("%s = %s, %s", gName, gType, strings.Join(members, ", "))
+		line := fmt.Sprintf("%s = %s, %s", gName, gType, strings.Join(g.Proxies, ", "))
 		if gType != "select" {
 			testURL := firstNonEmpty(g.URL, "https://cp.cloudflare.com/generate_204")
 			interval := g.Interval
@@ -140,12 +129,12 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 			fb.GroupName, strings.Join(fb.Members, ", ")))
 	}
 
-	primaryGroup := sanitizeSurgeName(groups[0].Name)
+	primaryGroup := groups[0].Name
 	b.WriteString("\n[Rule]\n")
 	quicEmitted := opts.DisableBlockQUIC
 	for _, rs := range surgeRuleSets() {
 		u := buildMirrorURL(opts.CDNMirror, rs.Owner, rs.Repo, rs.Branch, rs.Path)
-		target := sanitizeSurgeName(resolveRoleTarget(rs.Role, "", groups))
+		target := compiled.target(rs.Role, "")
 		if rs.NoResolve {
 			b.WriteString(fmt.Sprintf("RULE-SET,%s,%s,no-resolve\n", u, target))
 		} else {

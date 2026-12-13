@@ -34,8 +34,6 @@ func writeMbpsQuotedLine(b *bytes.Buffer, prefix string, mbps int) {
 }
 
 func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
-	groups := opts.Groups
-	primaryGroup := groups[0].Name
 	hardened := !opts.DisableHardenedSecurity
 	blockQUIC := !opts.DisableBlockQUIC
 
@@ -162,9 +160,17 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		}
 	}
 
+	compiled, err := names.compileGroups(opts, logicalNodes)
+	if err != nil {
+		return nil, err
+	}
+	groups := compiled.groups
+	primaryGroup := groups[0].Name
 	b.WriteString("\nproxy-groups:\n")
 	for _, g := range groups {
-		matched := matchGroupNodes(g, logicalNodes)
+		if len(g.Proxies) == 0 {
+			continue
+		}
 		writeQuotedLine(&b, "  - name: ", g.Name)
 		gType := strings.TrimSpace(g.Type)
 		if gType == "" {
@@ -184,32 +190,8 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 			}
 		}
 		b.WriteString("    proxies:\n")
-		seen := make(map[string]struct{}, len(g.Proxies)+len(matched))
-		emitted := 0
-		for _, fixed := range g.Proxies {
-			if fixed == "" {
-				continue
-			}
-			if _, dup := seen[fixed]; dup {
-				continue
-			}
-			seen[fixed] = struct{}{}
-			writeQuotedLine(&b, "      - ", fixed)
-			emitted++
-		}
-		for _, m := range matched {
-			if m.Name == "" {
-				continue
-			}
-			if _, dup := seen[m.Name]; dup {
-				continue
-			}
-			seen[m.Name] = struct{}{}
-			writeQuotedLine(&b, "      - ", m.Name)
-			emitted++
-		}
-		if emitted == 0 {
-			b.WriteString("      - DIRECT\n")
+		for _, member := range g.Proxies {
+			writeQuotedLine(&b, "      - ", member)
 		}
 	}
 
@@ -273,7 +255,7 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		b.WriteString("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n")
 	}
 	for _, rp := range providers {
-		target := resolveRoleTarget(rp.Role, rp.CustomDest, groups)
+		target := compiled.target(rp.Role, rp.CustomDest)
 		b.WriteString("  - RULE-SET,")
 		b.WriteString(safeClashRuleScalar(rp.Key))
 		b.WriteByte(',')

@@ -125,6 +125,10 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	release()
 
 	ct, body, err := sub.Render(nodes, opts)
+	if errors.Is(err, sub.ErrNoGroupMembers) {
+		http.Error(w, "subscription temporarily unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		http.Error(w, "render subscription failed", http.StatusInternalServerError)
 		return

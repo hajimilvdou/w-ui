@@ -120,16 +120,18 @@ func (format ClientFormat) usesGroups() bool {
 	return format == FormatClash || format == FormatSingBox || format == FormatSurge
 }
 
-// Render compiles unified ProxyNodeIR items + visual GroupSpecs into deterministic Clash/Mihomo YAML,
-// Surge .conf, sing-box JSON, or Base64 share URI output.
-func Render(nodes []ProxyNodeIR, opts RenderOptions) (contentType string, body []byte, err error) {
-	// --- 默认策略组与模板策略组同样参与名称分配 ---
-	if opts.Format.usesGroups() && len(opts.Groups) == 0 {
-		opts.Groups = []GroupSpec{
+func (opts RenderOptions) groupSpecs() []GroupSpec {
+	if len(opts.Groups) == 0 {
+		return []GroupSpec{
 			{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"自动选择", "DIRECT"}},
 			{Name: "自动选择", Type: "url-test", IncludeAll: true, URL: "https://cp.cloudflare.com/generate_204", Interval: 300, Tolerance: 50},
 		}
 	}
+	return opts.Groups
+}
+
+// Render 将统一节点和策略组编译为对应客户端的订阅内容。
+func Render(nodes []ProxyNodeIR, opts RenderOptions) (contentType string, body []byte, err error) {
 	switch opts.Format {
 	case FormatClash:
 		out, err := renderClashYAML(nodes, opts)
@@ -163,9 +165,14 @@ func displayNodeName(n ProxyNodeIR, appendMult bool) string {
 }
 
 // --- 单次渲染共享同一张名称表，优先保留策略组，其次是逻辑节点，最后是双栈端点 ---
-type displayNames map[string]int
+type displayNames struct {
+	used      map[string]int
+	sources   map[string]string
+	endpoints []string
+}
 
-func (used displayNames) claim(name string) string {
+func (names displayNames) claim(name string) string {
+	used := names.used
 	final := name
 	if count := used[name]; count > 0 {
 		for k := count + 1; ; k++ {
@@ -180,11 +187,12 @@ func (used displayNames) claim(name string) string {
 	return final
 }
 
-func (used displayNames) expand(node ProxyNodeIR) ([]ProxyNodeIR, bool) {
+func (names *displayNames) expand(node ProxyNodeIR) ([]ProxyNodeIR, bool) {
 	endpoints, fallback := node.ExpandDualStackEntry()
 	if fallback {
 		for i := range endpoints {
-			endpoints[i].Name = used.claim(endpoints[i].Name)
+			endpoints[i].Name = names.claim(endpoints[i].Name)
+			names.endpoints = append(names.endpoints, endpoints[i].Name)
 		}
 	}
 	return endpoints, fallback
@@ -192,18 +200,15 @@ func (used displayNames) expand(node ProxyNodeIR) ([]ProxyNodeIR, bool) {
 
 func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR, displayNames) {
 	var supported func(string) bool
-	used := make(displayNames, len(nodes)+len(opts.Groups))
+	used := make(map[string]int, len(nodes)+len(opts.Groups))
+	names := displayNames{used: used}
 	if opts.Format.usesGroups() {
 		used["DIRECT"], used["REJECT"] = 1, 1
 		if opts.Format == FormatSingBox {
 			used["direct"] = 1
 		}
-		for _, group := range opts.Groups {
-			name := group.Name
-			if opts.Format == FormatSurge {
-				name = sanitizeSurgeName(name)
-			}
-			used[name] = 1
+		for _, group := range opts.groupSpecs() {
+			used[opts.Format.label(group.Name)] = 1
 		}
 	}
 	if opts.Format == FormatSurge {
@@ -213,18 +218,21 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 
 	for i, raw := range nodes {
 		n := raw
-		cand := displayNodeName(raw, opts.AppendMultLabel)
-		if opts.Format == FormatSurge {
-			cand = sanitizeSurgeName(cand)
-		}
+		cand := opts.Format.label(displayNodeName(raw, opts.AppendMultLabel))
 		if cand == "" {
 			cand = fmt.Sprintf("node-%d", i+1)
 		}
-		n.Name = used.claim(cand)
+		n.Name = names.claim(cand)
+		if opts.AppendMultLabel && raw.Multiplier > 0 && raw.Multiplier != 1 && opts.Format.usesGroups() {
+			if names.sources == nil {
+				names.sources = make(map[string]string)
+			}
+			names.sources[n.Name] = opts.Format.label(raw.Name)
+		}
 		out[i] = n
 	}
 
-	return resolveDialers(nodes, out, supported), used
+	return resolveDialers(nodes, out, supported), names
 }
 
 var clashRuleReplacer = strings.NewReplacer("\r", "", "\n", " ")
@@ -286,18 +294,12 @@ func groupPatterns(g GroupSpec) (include, exclude, kind *regexp.Regexp) {
 	return
 }
 
-// ValidateGroups 检查策略组名称和过滤条件，错误只包含位置和字段名。
+// ValidateGroups 检查策略组名称、依赖关系和过滤条件。
 func ValidateGroups(groups []GroupSpec) error {
-	seen := make(map[string]struct{}, len(groups))
+	if _, err := groupOrder(groups, FormatClash); err != nil {
+		return err
+	}
 	for i, group := range groups {
-		name := strings.TrimSpace(group.Name)
-		if name == "" {
-			return fmt.Errorf("第 %d 个策略组缺少名称", i+1)
-		}
-		if _, ok := seen[name]; ok {
-			return fmt.Errorf("第 %d 个策略组的名称重复", i+1)
-		}
-		seen[name] = struct{}{}
 		include, exclude, kind := groupPatterns(group)
 		switch {
 		case include == nil && strings.TrimSpace(group.Filter) != "":
@@ -311,14 +313,14 @@ func ValidateGroups(groups []GroupSpec) error {
 	return nil
 }
 
-func matchGroupNodes(g GroupSpec, nodes []ProxyNodeIR) []ProxyNodeIR {
+func matchGroupNodes(g GroupSpec, nodes []ProxyNodeIR, add func(string)) {
 	if !g.IncludeAll && g.Filter == "" && g.IncludeType == "" && !g.OnlySelfHost && !g.OnlyExternal {
-		return nil
+		return
 	}
 	incRe, excRe, typeRe := groupPatterns(g)
 
-	out := make([]ProxyNodeIR, 0, len(nodes))
-	for _, n := range nodes {
+	for i := range nodes {
+		n := &nodes[i]
 		if g.OnlySelfHost && n.IsExternal {
 			continue
 		}
@@ -334,9 +336,8 @@ func matchGroupNodes(g GroupSpec, nodes []ProxyNodeIR) []ProxyNodeIR {
 		if excRe != nil && excRe.MatchString(n.Name) {
 			continue
 		}
-		out = append(out, n)
+		add(n.Name)
 	}
-	return out
 }
 
 func firstSlice(s []string) string {

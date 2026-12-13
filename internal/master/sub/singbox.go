@@ -40,36 +40,18 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 		}
 	}
 
-	groups := opts.Groups
+	compiled, err := names.compileGroups(opts, logicalNodes)
+	if err != nil {
+		return nil, err
+	}
+	groups := compiled.groups
 
 	groupOutbounds := make([]map[string]any, 0, len(groups))
 	for _, g := range groups {
-		matched := matchGroupNodes(g, logicalNodes)
-		seen := make(map[string]bool, len(g.Proxies)+len(matched))
-		members := make([]string, 0, len(g.Proxies)+len(matched))
-		addMember := func(tag string) {
-			if tag == "" || seen[tag] {
-				return
-			}
-			seen[tag] = true
-			members = append(members, tag)
+		if len(g.Proxies) == 0 {
+			continue
 		}
-		for _, fixed := range g.Proxies {
-			if strings.EqualFold(fixed, "DIRECT") {
-				addMember("direct")
-			} else if strings.EqualFold(fixed, "REJECT") {
-				// sing-box 1.11+ removed legacy "block" outbound; reject is handled as a route action.
-				continue
-			} else {
-				addMember(fixed)
-			}
-		}
-		for _, m := range matched {
-			addMember(m.Name)
-		}
-		if len(members) == 0 {
-			addMember("direct")
-		}
+		members := g.Proxies
 		if g.Type == "url-test" {
 			intervalStr := "5m"
 			if g.Interval > 0 {
@@ -146,7 +128,7 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 			"download_detour": primaryGroup,
 			"update_interval": "1d",
 		})
-		dest := resolveRoleTarget(rs.Role, "", groups)
+		dest := compiled.target(rs.Role, "")
 		appendSingBoxRoute(rs.Tag, dest)
 	}
 	for i, cr := range opts.CustomRules {
@@ -175,7 +157,7 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 			"download_detour": primaryGroup,
 			"update_interval": "1d",
 		})
-		dest := firstNonEmpty(strings.TrimSpace(cr.TargetGroup), primaryGroup)
+		dest := compiled.target("custom", cr.TargetGroup)
 		appendSingBoxRoute(name, dest)
 	}
 

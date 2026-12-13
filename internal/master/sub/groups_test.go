@@ -1,0 +1,144 @@
+package sub
+
+import (
+	"encoding/json"
+	"errors"
+	"net"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestGroupDependencies(t *testing.T) {
+	// --- 内置精细模板可能优先引用没有地区匹配的组，继续选择下一个可用成员 ---
+	groups := []GroupSpec{
+		{Name: "main", Proxies: []string{"missing", "region", "active", "active", "DIRECT"}},
+		{Name: "region", Proxies: []string{"empty"}},
+		{Name: "active", Proxies: []string{"entry"}, IncludeAll: true},
+		{Name: "empty", Filter: "never"},
+	}
+	nodes := []ProxyNodeIR{{Name: "entry", Server: "entry.invalid", Protocol: "http", Port: 80, Multiplier: 2}}
+	for _, format := range []ClientFormat{FormatClash, FormatSingBox, FormatSurge} {
+		_, body, err := Render(nodes, RenderOptions{Format: format, Groups: groups, AppendMultLabel: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		output := string(body)
+		if strings.Contains(output, "missing") || strings.Contains(output, "region") {
+			t.Errorf("%s 仍引用无效成员或空组", format)
+		}
+		switch format {
+		case FormatClash:
+			if !strings.Contains(output, "      - \"active\"\n      - \"DIRECT\"") || !strings.Contains(output, "      - \"entry [×2]\"") || strings.Contains(output, "      - \"entry\"") {
+				t.Error("Clash 固定成员顺序或倍率名称错误")
+			}
+		case FormatSurge:
+			if !strings.Contains(output, "main = select, active, DIRECT\n") || !strings.Contains(output, "active = select, entry [×2]\n") {
+				t.Error("Surge 策略组成员错误")
+			}
+		case FormatSingBox:
+			var cfg struct {
+				Outbounds []struct {
+					Tag       string
+					Default   string
+					Outbounds []string
+				}
+			}
+			if err := json.Unmarshal(body, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Outbounds) < 2 || cfg.Outbounds[0].Tag != "main" || cfg.Outbounds[0].Default != "active" || !slices.Equal(cfg.Outbounds[0].Outbounds, []string{"active", "direct"}) || !slices.Equal(cfg.Outbounds[1].Outbounds, []string{"entry [×2]"}) {
+				t.Error("sing-box 选中了空策略组或丢失显式直连")
+			}
+		}
+	}
+	if groups[0].Proxies[0] != "missing" || groups[2].Proxies[0] != "entry" {
+		t.Fatal("渲染污染了模板")
+	}
+}
+
+func TestGroupUnusableMembers(t *testing.T) {
+	groups := []GroupSpec{{Name: "main", Proxies: []string{"unsupported", "removed"}}}
+	nodes := []ProxyNodeIR{{Name: "unsupported", Protocol: "vless", Server: "vless.invalid", Port: 80}}
+	_, body, err := Render(nodes, RenderOptions{Format: FormatSurge, Groups: groups})
+	if err != nil || !strings.Contains(string(body), "main = select, REJECT\n") {
+		t.Error("Surge 仍引用不支持的节点或隐式直连")
+	}
+	_, body, err = Render(nil, RenderOptions{Format: FormatClash})
+	if err != nil || !strings.Contains(string(body), "      - \"REJECT\"") {
+		t.Error("空订阅不应自动启用直连")
+	}
+	for _, fixed := range []string{"removed", "REJECT"} {
+		_, body, err = Render(nil, RenderOptions{Format: FormatSingBox, Groups: []GroupSpec{{Name: "main", Proxies: []string{fixed}}}})
+		if err == nil || len(body) != 0 {
+			t.Error("sing-box 不应把不可用的唯一出口变成 direct")
+		}
+	}
+	if _, body, err = Render(nil, RenderOptions{Format: FormatSingBox}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
+		t.Fatal("空的默认 sing-box 订阅不应自动直连")
+	}
+	if _, body, err = Render(nil, RenderOptions{Format: FormatSingBox, Groups: []GroupSpec{{Name: "main", Proxies: []string{"DIRECT"}}}}); err != nil || !strings.Contains(string(body), `"default": "direct"`) {
+		t.Fatal("未保留手动选择的直连策略")
+	}
+}
+
+func TestGroupInvalidReferences(t *testing.T) {
+	for _, groups := range [][]GroupSpec{
+		{{Name: "main", Proxies: []string{"main"}}},
+		{{Name: "main", Proxies: []string{"child"}}, {Name: "child", Proxies: []string{"main"}, IncludeAll: true}},
+		{{Name: "A,B"}, {Name: "A B"}},
+		{{Name: "DIRECT"}},
+	} {
+		if _, body, err := Render(nil, RenderOptions{Format: FormatSurge, Groups: groups}); err == nil || len(body) != 0 {
+			t.Error("Surge 未阻止重名或循环组")
+		}
+	}
+}
+
+func TestGroupRuleTargets(t *testing.T) {
+	// --- 空策略组不能再作为规则目标，保留可用的双栈端点和唯一原名 ---
+	opts := RenderOptions{Format: FormatSingBox, AppendMultLabel: true, Groups: []GroupSpec{
+		{Name: "main", Proxies: []string{"edge [IPv6]", "absent", "unused"}},
+		{Name: "AI", Filter: "not-present"},
+	}}
+	nodes := []ProxyNodeIR{
+		{Name: "edge", ServerIPv4: net.IPv4(192, 0, 2, 10).String(), ServerIPv6: "2001:db8::10"},
+		{Name: "unique", Server: "unique.invalid", Multiplier: 2},
+		{Name: "same", Server: "first.invalid", Multiplier: 2},
+		{Name: "same", Server: "second.invalid", Multiplier: 3},
+	}
+	prepared, names := prepareDisplayNodes(nodes, opts)
+	for _, node := range prepared {
+		names.expand(node)
+	}
+	compiled, err := names.compileGroups(opts, prepared)
+	if err != nil || !slices.Equal(compiled.groups[0].Proxies, []string{"edge [IPv6]"}) {
+		t.Fatalf("双栈端点选择失败 %v", err)
+	}
+	if compiled.target("ai", "") != "REJECT" {
+		t.Error("失效的内置规则目标应拒绝连接")
+	}
+	for dest, want := range map[string]string{
+		"AI": "REJECT", "absent": "REJECT", "same": "REJECT", "unique": "unique [×2]",
+		"main": "main", "DIRECT": "direct", "": "main",
+	} {
+		if got := compiled.target("custom", dest); got != want {
+			t.Errorf("目标 %q 解析为 %q，预期 %q", dest, got, want)
+		}
+	}
+}
+
+func TestGroupRoleBoundaries(t *testing.T) {
+	for role, names := range map[string][]string{
+		"ai":        {"AI专用", "OpenAI", "ChatGPT", "服务-ai"},
+		"telegram":  {"TG专用", "电报", "Telegram"},
+		"streaming": {"流媒体", "YouTube"},
+	} {
+		for _, name := range names {
+			groups := []GroupSpec{{Name: "main"}, {Name: "outgoing"}, {Name: name}}
+			if got := resolveRoleTarget(role, "", groups); got != name {
+				t.Errorf("%s 匹配到 %q，预期 %q", role, got, name)
+			}
+		}
+	}
+}

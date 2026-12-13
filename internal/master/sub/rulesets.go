@@ -2,6 +2,7 @@ package sub
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -121,42 +122,36 @@ func buildMirrorURL(mirror, owner, repo, branch, filePath string) string {
 	}
 }
 
+// --- 短缩写不能命中其他英文单词内部，例如 main 中的 ai；中文可紧贴缩写 ---
+var roleGroups = map[string]*regexp.Regexp{
+	"ai":        regexp.MustCompile(`(?i)(^|[^a-z])ai($|[^a-z])|openai|gpt|claude|gemini`),
+	"streaming": regexp.MustCompile(`(?i)流媒体|media|netflix|youtube|视频`),
+	"telegram":  regexp.MustCompile(`(?i)telegram|电报|(^|[^a-z])tg($|[^a-z])`),
+}
+
 func resolveRoleTarget(role, customDest string, groups []GroupSpec) string {
 	primary := "节点选择"
 	if len(groups) > 0 && strings.TrimSpace(groups[0].Name) != "" {
 		primary = groups[0].Name
 	}
-	findGroup := func(keywords ...string) string {
-		for _, g := range groups {
-			low := strings.ToLower(g.Name)
-			for _, kw := range keywords {
-				if strings.Contains(low, kw) {
-					return g.Name
-				}
-			}
-		}
-		return primary
-	}
-
 	switch role {
 	case "reject":
 		return "REJECT"
 	case "direct":
 		return "DIRECT"
-	case "ai":
-		return findGroup("ai", "openai", "gpt", "claude", "gemini")
-	case "streaming":
-		return findGroup("流媒体", "media", "netflix", "youtube", "视频")
-	case "telegram":
-		return findGroup("telegram", "电报", "tg")
 	case "custom":
 		if strings.TrimSpace(customDest) != "" {
 			return strings.TrimSpace(customDest)
 		}
-		return primary
-	default:
-		return primary
 	}
+	if pattern := roleGroups[role]; pattern != nil {
+		for _, g := range groups {
+			if pattern.MatchString(g.Name) {
+				return g.Name
+			}
+		}
+	}
+	return primary
 }
 
 func clashProvidersForSource(source string, custom []CustomRuleProvider) []clashRuleProviderSpec {
