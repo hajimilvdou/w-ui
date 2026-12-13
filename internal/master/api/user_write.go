@@ -120,8 +120,30 @@ func writeCurrentUser(tx *gorm.DB, user store.User, patch map[string]any) error 
 	return requireSingleWrite(tx.Model(&store.User{}).Where("id = ? AND uuid = ?", user.ID, user.UUID).Updates(patch))
 }
 
+var errRenewalChanged = errors.New("用户启用状态或有效期已变化，本次操作未执行，请刷新核对")
+
+// --- 新面板按用户核对确认时的状态，旧客户端未传快照时仍按原规则续期 ---
+type renewalSnapshot map[uint]struct {
+	Enabled  *bool      `json:"enabled"`
+	ExpireAt *time.Time `json:"expire_at"`
+}
+
+func (expected renewalSnapshot) check(u *store.User) error {
+	if expected == nil {
+		return nil
+	}
+	prev, ok := expected[u.ID]
+	if !ok || prev.Enabled == nil || *prev.Enabled != u.Enabled || (prev.ExpireAt == nil) != (u.ExpireAt == nil) {
+		return errRenewalChanged
+	}
+	if prev.ExpireAt != nil && !prev.ExpireAt.Equal(*u.ExpireAt) {
+		return errRenewalChanged
+	}
+	return nil
+}
+
 // --- 重复选择只处理一次。各分块共用同一事务和续期基准时间 ---
-func saveUserBatch(db *gorm.DB, ids []uint, action string, days int, planID uint) (int, error) {
+func saveUserBatch(db *gorm.DB, ids []uint, action string, days int, planID uint, expected renewalSnapshot) (int, error) {
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	_, err := saveUserChange(db, func(tx *gorm.DB) error {
@@ -132,7 +154,7 @@ func saveUserBatch(db *gorm.DB, ids []uint, action string, days int, planID uint
 		}
 		now := time.Now().UTC()
 		for batch := range slices.Chunk(ids, 500) {
-			if err := applyUserBatch(tx, batch, action, days, planID, now); err != nil {
+			if err := applyUserBatch(tx, batch, action, days, planID, now, expected); err != nil {
 				return err
 			}
 		}
@@ -144,13 +166,13 @@ func saveUserBatch(db *gorm.DB, ids []uint, action string, days int, planID uint
 	return len(ids), nil
 }
 
-func applyUserBatch(tx *gorm.DB, ids []uint, action string, days int, planID uint, now time.Time) error {
+func applyUserBatch(tx *gorm.DB, ids []uint, action string, days int, planID uint, now time.Time, expected renewalSnapshot) error {
 	// --- 先核对选择范围，区分用户已删除与数据库忽略写入 ---
 	var count int64
 	var current []store.User
 	query := tx.Model(&store.User{}).Where("id IN ?", ids)
-	if action == "renew_days" {
-		if err := query.Select("id", "expire_at").Find(&current).Error; err != nil {
+	if action == "renew_days" || (action == "never_expire" && expected != nil) {
+		if err := query.Select("id", "enabled", "expire_at").Find(&current).Error; err != nil {
 			return err
 		}
 		count = int64(len(current))
@@ -159,6 +181,11 @@ func applyUserBatch(tx *gorm.DB, ids []uint, action string, days int, planID uin
 	}
 	if count != int64(len(ids)) {
 		return gorm.ErrRecordNotFound
+	}
+	for i := range current {
+		if err := expected.check(&current[i]); err != nil {
+			return err
+		}
 	}
 	users := tx.Model(&store.User{}).Where("id IN ?", ids)
 	var result *gorm.DB

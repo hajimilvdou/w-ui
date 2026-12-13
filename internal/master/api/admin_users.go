@@ -244,7 +244,8 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Post("/api/users/{id}/renew", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var req struct {
-			Days int `json:"days"`
+			Days     int             `json:"days"`
+			Expected renewalSnapshot `json:"expected_renewals"`
 		}
 		if err := readJSON(r, &req); err != nil || req.Days <= 0 {
 			writeErr(w, http.StatusBadRequest, "days must be > 0")
@@ -256,8 +257,15 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			if err := tx.Preload("Plan").First(&u, id).Error; err != nil {
 				return err
 			}
+			if err := req.Expected.check(&u); err != nil {
+				return err
+			}
 			return renewUserExpiry(tx, &u, time.Now().UTC(), req.Days)
 		})
+		if errors.Is(err, errRenewalChanged) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, store.ErrInvalidExpiry) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -360,10 +368,11 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Post("/api/users/batch-action", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var req struct {
-			UserIDs []uint `json:"user_ids"`
-			Action  string `json:"action"` // renew_days | never_expire | set_plan | enable | disable | delete
-			Days    int    `json:"days"`
-			PlanID  uint   `json:"plan_id"`
+			UserIDs  []uint          `json:"user_ids"`
+			Action   string          `json:"action"`
+			Days     int             `json:"days"`
+			PlanID   uint            `json:"plan_id"`
+			Expected renewalSnapshot `json:"expected_renewals"`
 		}
 		if err := readJSON(r, &req); err != nil || len(req.UserIDs) == 0 {
 			writeErr(w, http.StatusBadRequest, "请至少选择一个用户")
@@ -387,7 +396,11 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		affected, err := saveUserBatch(st.DB().WithContext(ctx), req.UserIDs, action, req.Days, req.PlanID)
+		affected, err := saveUserBatch(st.DB().WithContext(ctx), req.UserIDs, action, req.Days, req.PlanID, req.Expected)
+		if errors.Is(err, errRenewalChanged) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "所选用户已发生变更，整批未执行，请刷新后重试")
 			return

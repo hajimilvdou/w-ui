@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   CalendarPlus,
   CheckSquare,
@@ -11,18 +11,22 @@ import {
   Search,
   Trash2,
   UserPlus,
-  X,
 } from 'lucide-react'
 import { apiFetch, copyToClipboard, formatBytes, formatShortDate, formatSpeed } from '@shared/format'
-import { BatchUserActionResponse } from '@shared/apiTypes'
+import { prepareUserAction, userSelection, type UserAction } from './userActions'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { Modal } from '@shared/Modal'
 import { TableSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { SkinMeterBar } from '@shared/StatusBlocks'
-import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
+import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, ToastFn, UserSummary } from '../types'
 import { changedFields, planLimitDraft, userLimitFields } from './planLimits'
+
+function cachedList<T>(url: string): T[] | undefined {
+  const rows = readSwrCache<T[]>(url)
+  return Array.isArray(rows) ? rows : undefined
+}
 
 function formatLimitSpeed(kbps: number): string {
   if (!kbps || kbps <= 0) return '不限'
@@ -32,146 +36,107 @@ function formatLimitSpeed(kbps: number): string {
 
 export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
-  const [users, setUsers] = useState<UserSummary[]>(() => readSwrCache<UserSummary[]>('./api/users') || [])
-  const [plans, setPlans] = useState<PlanModel[]>(() => readSwrCache<PlanModel[]>('./api/plans') || [])
-  const [loaded, setLoaded] = useState<boolean>(() => hasSwrCache('./api/users'))
+  const [users, setUsers] = useState<UserSummary[]>(() => cachedList<UserSummary>('./api/users') ?? [])
+  const [plans, setPlans] = useState<PlanModel[]>(() => cachedList<PlanModel>('./api/plans') ?? [])
+  const [loaded, setLoaded] = useState(() => !!cachedList('./api/users'))
   const [search, setSearch] = useState('')
   const [view, setView] = useState<'full' | 'renew'>('full')
-  const [selectedIds, setSelectedIds] = useState<number[]>([])
-  const [batchPlanId, setBatchPlanId] = useState<number>(() => {
-    const cached = readSwrCache<PlanModel[]>('./api/plans')
-    return cached && cached.length > 0 ? cached[0].ID : 0
-  })
+  const [selectedIds, setSelectedIds] = useState(() => new Set<number>())
+  const [batchPlanId, setBatchPlanId] = useState<number | null>(null)
+  const [loadError, setLoadError] = useState(false)
+  const loadSequence = useRef(0)
+  const mounted = useRef(true)
+  const writing = useRef(false)
   const [batchBusy, setBatchBusy] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [editingUser, setEditingUser] = useState<UserSummary | null>(null)
   const [createdInfo, setCreatedInfo] = useState<{ username: string; password: string; subUrl: string } | null>(null)
   const [uriModal, setUriModal] = useState<{ username: string; base64: string; count: number } | null>(null)
 
-  const load = async () => {
+  const load = async (fresh = true) => {
+    if (fresh) clearSwrCache(['./api/users'])
+    if (!mounted.current) return
+    const sequence = ++loadSequence.current
     try {
-      const [us, ps] = await Promise.all([
+      const [list, catalog] = await Promise.all([
         fetchSwr<UserSummary[]>('./api/users'),
         fetchSwr<PlanModel[]>('./api/plans'),
       ])
-      const list = us || []
-      setUsers(list)
-      setPlans(ps || [])
-      setSelectedIds((prev) => prev.filter((id) => list.some((u) => u.id === id)))
-      if (ps && ps.length > 0 && batchPlanId === 0) {
-        setBatchPlanId(ps[0].ID)
+      if (!mounted.current || sequence !== loadSequence.current) return
+      if (!Array.isArray(list) || !Array.isArray(catalog)) {
+        clearSwrCache(['./api/users', './api/plans'])
+        throw new Error('用户或套餐列表格式无效')
       }
-    } catch (err: any) {
-      if (err?.name === 'AbortError') return
-      notify(err.message, 'err')
-    } finally {
+      setUsers(list)
+      setPlans(catalog)
+      const current = new Set(list.map(u => u.id))
+      setSelectedIds(prev => new Set([...prev].filter(id => current.has(id))))
+      setLoadError(false)
       setLoaded(true)
+    } catch (err: any) {
+      if (!mounted.current || sequence !== loadSequence.current) return
+      setLoadError(true)
+      if (err?.name !== 'AbortError') notify(err.message, 'err')
     }
   }
 
   useEffect(() => {
-    load()
+    mounted.current = true
+    void load(false)
+    return () => { mounted.current = false }
   }, [])
 
   const filtered = useMemo(() => {
-    return users.filter((u) => {
-      if (!search.trim()) return true
-      const q = search.toLowerCase()
-      return (
-        u.username.toLowerCase().includes(q) ||
-        u.nickname.toLowerCase().includes(q) ||
-        u.plan_name.toLowerCase().includes(q) ||
-        u.remark.toLowerCase().includes(q)
-      )
-    })
+    const q = search.trim().toLowerCase()
+    if (!q) return users
+    return users.filter(u => [u.username, u.nickname, u.plan_name, u.remark].some(value => value.toLowerCase().includes(q)))
   }, [users, search])
 
-  const allFilteredSelected =
-    filtered.length > 0 && filtered.every((u) => selectedIds.includes(u.id))
+  const { selected, visible, hidden } = useMemo(() => userSelection(users, filtered, selectedIds), [users, filtered, selectedIds])
+  const allFilteredSelected = filtered.length > 0 && visible.length === filtered.length
+  const batchPlan = batchPlanId === null ? plans[0] : plans.find(p => p.ID === batchPlanId)
 
-  const toggleSelectAll = () => {
-    if (allFilteredSelected) {
-      const filteredSet = new Set(filtered.map((u) => u.id))
-      setSelectedIds((prev) => prev.filter((id) => !filteredSet.has(id)))
-    } else {
-      const merged = new Set([...selectedIds, ...filtered.map((u) => u.id)])
-      setSelectedIds(Array.from(merged))
-    }
+  const toggleSelected = (rows: UserSummary[], checked: boolean) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      for (const row of rows) {
+        if (checked) next.add(row.id)
+        else next.delete(row.id)
+      }
+      return next
+    })
   }
 
-  const toggleSelectOne = (id: number) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
-  }
-
-  const runBatchAction = async (
-    action: 'renew_days' | 'never_expire' | 'set_plan' | 'enable' | 'disable' | 'delete',
-    opts?: { days?: number; plan_id?: number }
-  ) => {
-    if (selectedIds.length === 0) return
-    if (action === 'delete') {
-      const ok = await confirm({
-        title: `批量删除 ${selectedIds.length} 名用户`,
-        message: `确认永久删除已选中的 ${selectedIds.length} 名用户？将同步从所有运行节点剔除，不可撤销。`,
-        confirmLabel: '确认批量删除',
-        danger: true,
-      })
-      if (!ok) return
-    } else if (action === 'disable') {
-      const ok = await confirm({
-        title: `批量停用 ${selectedIds.length} 名用户`,
-        message: `确认停用已选中的 ${selectedIds.length} 名用户并立即断开其在线连接？`,
-        confirmLabel: '确认停用',
-      })
-      if (!ok) return
-    }
-
+  const runAction = async (input: UserAction, single?: UserSummary) => {
+    if (writing.current || loadError) return
+    writing.current = true
     setBatchBusy(true)
     try {
-      const res = await apiFetch<BatchUserActionResponse>('./api/users/batch-action', {
-        method: 'POST',
-        body: JSON.stringify({
-          user_ids: selectedIds,
-          action,
-          days: opts?.days || 0,
-          plan_id: opts?.plan_id || 0,
-        }),
-      })
-      const cnt = res?.affected ?? selectedIds.length
-      const labelMap: Record<string, string> = {
-        renew_days: `已批量为 ${cnt} 名用户续期 +${opts?.days} 天`,
-        never_expire: `已批量将 ${cnt} 名用户设为永久有效`,
-        set_plan: `已批量切换 ${cnt} 名用户的套餐`,
-        enable: `已批量启用 ${cnt} 名用户`,
-        disable: `已批量停用 ${cnt} 名用户`,
-        delete: `已批量删除 ${cnt} 名用户`,
+      const request = prepareUserAction(input, single ? [single] : selected, single ? 0 : hidden)
+      if (request.prompt && !(await confirm(request.prompt))) return
+      if (!mounted.current) return
+      try {
+        await request.submit()
+        notify(`已${request.label}`)
+        if (input.action === 'delete') toggleSelected(selected, false)
+      } finally {
+        // --- 回包丢失也可能已经写入，请求结束后重新读取，禁止自动重试续期 ---
+        await load()
       }
-      notify(labelMap[action] || `批量操作已完成 (${cnt})`)
-      if (action === 'delete') setSelectedIds([])
-      await load()
     } catch (err: any) {
-      notify(err.message || '批量操作失败', 'err')
+      if (mounted.current) notify(err.message || '用户操作失败', 'err')
     } finally {
-      setBatchBusy(false)
+      writing.current = false
+      if (mounted.current) setBatchBusy(false)
     }
   }
+
+  const renew = (user: UserSummary, days: number) => runAction({ action: 'renew_days', days, single: true }, user)
 
   const copy = async (txt: string, label: string) => {
     const ok = await copyToClipboard(txt)
     if (ok) notify(`已复制${label}`)
     else notify('复制失败，请手动选中复制', 'err')
-  }
-
-  const renew = async (u: UserSummary, days: number) => {
-    try {
-      await apiFetch(`./api/users/${u.id}/renew`, {
-        method: 'POST',
-        body: JSON.stringify({ days }),
-      })
-      notify(`已为「${u.username}」续期 ${days} 天`)
-      load()
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
   }
 
   const resetTraffic = async (u: UserSummary) => {
@@ -305,19 +270,41 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         </button>
       </div>
 
-      {/* U4: Floating Batch Action Bar */}
-      {selectedIds.length > 0 && (
+      {loadError && (
+        <div role="alert" className="m-card p-4 flex items-center justify-between gap-3 text-xs">
+          {loaded ? '用户列表刷新失败，续期和批量操作前请重新加载。' : '用户或套餐列表加载失败。'}
+          <button type="button" onClick={() => void load()} className="m-subtle px-3 py-1 rounded cursor-pointer">
+            重新加载
+          </button>
+        </div>
+      )}
+
+      {selected.length > 0 && (
         <div
           data-users-batch-bar="true"
           className="m-card p-3.5 flex flex-wrap items-center justify-between gap-3 border"
           style={{ borderColor: 'var(--m-rose)' }}
         >
-          <div className="flex items-center gap-2 text-xs font-semibold">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
             <CheckSquare className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
-            <span>已选中 {selectedIds.length} 名用户</span>
+            <span>已选中 {selected.length} 名用户</span>
+            {hidden > 0 && (
+              <>
+                <span style={{ color: 'var(--m-danger)' }}>其中 {hidden} 人不在当前搜索结果中</span>
+                <button
+                  type="button"
+                  disabled={batchBusy}
+                  onClick={() => setSelectedIds(new Set(visible.map(u => u.id)))}
+                  className="px-2 py-0.5 rounded-full m-subtle cursor-pointer"
+                >
+                  只保留当前结果中的勾选
+                </button>
+              </>
+            )}
             <button
               type="button"
-              onClick={() => setSelectedIds([])}
+              disabled={batchBusy}
+              onClick={() => setSelectedIds(new Set())}
               className="px-2 py-0.5 rounded-full m-subtle m-muted text-[11px] hover:opacity-80 cursor-pointer"
             >
               取消选择
@@ -327,8 +314,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             <button
               type="button"
               data-batch-action="renew_30"
-              disabled={batchBusy}
-              onClick={() => runBatchAction('renew_days', { days: 30 })}
+              disabled={batchBusy || loadError}
+              onClick={() => runAction({ action: 'renew_days', days: 30 })}
               className="px-3 py-1.5 rounded-xl m-rose-pill font-medium hover:opacity-85 cursor-pointer disabled:opacity-45"
             >
               批量续期 +30天
@@ -336,8 +323,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             <button
               type="button"
               data-batch-action="renew_90"
-              disabled={batchBusy}
-              onClick={() => runBatchAction('renew_days', { days: 90 })}
+              disabled={batchBusy || loadError}
+              onClick={() => runAction({ action: 'renew_days', days: 90 })}
               className="px-3 py-1.5 rounded-xl m-subtle border m-border font-medium hover:opacity-85 cursor-pointer disabled:opacity-45"
             >
               +90天
@@ -345,8 +332,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             <button
               type="button"
               data-batch-action="never_expire"
-              disabled={batchBusy}
-              onClick={() => runBatchAction('never_expire')}
+              disabled={batchBusy || loadError}
+              onClick={() => runAction({ action: 'never_expire' })}
               className="px-3 py-1.5 rounded-xl m-subtle border m-border font-medium hover:opacity-85 cursor-pointer disabled:opacity-45"
             >
               设为永久
@@ -354,7 +341,9 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             {plans.length > 0 && (
               <div className="inline-flex items-center gap-1.5">
                 <SkinSelect
-                  value={batchPlanId || plans[0]?.ID || 0}
+                  value={batchPlan?.ID ?? 0}
+                  disabled={batchBusy || loadError}
+                  placeholder="请重新选择套餐"
                   onChange={(v) => setBatchPlanId(Number(v))}
                   options={plans.map((p) => ({ value: p.ID, label: p.Name }))}
                   className="w-36"
@@ -363,8 +352,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 <button
                   type="button"
                   data-batch-action="set_plan"
-                  disabled={batchBusy || !(batchPlanId || plans[0]?.ID)}
-                  onClick={() => runBatchAction('set_plan', { plan_id: batchPlanId || plans[0]?.ID })}
+                  disabled={batchBusy || loadError || !batchPlan}
+                  onClick={() => batchPlan && runAction({ action: 'set_plan', plan: batchPlan })}
                   className="px-3 py-1.5 rounded-xl m-cocoa font-medium cursor-pointer disabled:opacity-45"
                 >
                   切套餐
@@ -374,8 +363,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             <button
               type="button"
               data-batch-action="enable"
-              disabled={batchBusy}
-              onClick={() => runBatchAction('enable')}
+              disabled={batchBusy || loadError}
+              onClick={() => runAction({ action: 'enable' })}
               className="px-3 py-1.5 rounded-xl m-teal-pill font-medium cursor-pointer disabled:opacity-45"
             >
               批量启用
@@ -383,8 +372,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             <button
               type="button"
               data-batch-action="disable"
-              disabled={batchBusy}
-              onClick={() => runBatchAction('disable')}
+              disabled={batchBusy || loadError}
+              onClick={() => runAction({ action: 'disable' })}
               className="px-3 py-1.5 rounded-xl m-subtle border m-border font-medium cursor-pointer disabled:opacity-45"
             >
               批量停用
@@ -392,8 +381,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             <button
               type="button"
               data-batch-action="delete"
-              disabled={batchBusy}
-              onClick={() => runBatchAction('delete')}
+              disabled={batchBusy || loadError}
+              onClick={() => runAction({ action: 'delete' })}
               className="px-3 py-1.5 rounded-xl bg-red-600 text-white font-medium hover:bg-red-700 cursor-pointer disabled:opacity-45"
             >
               批量删除
@@ -403,15 +392,15 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       )}
 
       <div className="m-card p-5 overflow-x-auto">
-        {!loaded && users.length === 0 ? (
-          <TableSkeleton rows={5} cols={6} bare />
+        {!loaded ? (
+          !loadError && <TableSkeleton rows={5} cols={6} bare />
         ) : filtered.length === 0 ? (
           <div className="py-12 text-center space-y-2">
-            <div className="text-sm font-medium">暂无代理用户</div>
-            <div className="text-xs m-muted">请先在「套餐管理」创建套餐，然后点击「新增好友用户」发放订阅</div>
+            <div className="text-sm font-medium">{users.length ? '没有符合搜索条件的用户' : '暂无代理用户'}</div>
+            {!users.length && <div className="text-xs m-muted">请先在「套餐管理」创建套餐，然后点击「新增好友用户」发放订阅</div>}
           </div>
         ) : (
-          <table className="w-full text-xs text-left">
+          <table inert={batchBusy} className="w-full text-xs text-left">
             <thead>
               <tr className="m-muted border-b m-border">
                 <th className="py-2 pr-2 w-8">
@@ -420,7 +409,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     aria-label="全选用户"
                     data-users-select-all="true"
                     checked={allFilteredSelected}
-                    onChange={toggleSelectAll}
+                    disabled={batchBusy}
+                    onChange={() => toggleSelected(filtered, !allFilteredSelected)}
                   />
                 </th>
                 <th className="py-2 pr-3">用户 / 备注</th>
@@ -445,7 +435,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               {filtered.map((u) => {
                 const pct =
                   u.traffic_limit_bytes > 0 ? Math.min(100, (u.traffic_used_bytes / u.traffic_limit_bytes) * 100) : 0
-                const checked = selectedIds.includes(u.id)
+                const checked = selectedIds.has(u.id)
                 return (
                   <tr key={u.id} data-user-row={u.username}>
                     <td className="py-3 pr-2">
@@ -454,7 +444,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         aria-label={`选择用户 ${u.username}`}
                         data-user-select={u.id}
                         checked={checked}
-                        onChange={() => toggleSelectOne(u.id)}
+                        disabled={batchBusy}
+                        onChange={() => toggleSelected([u], !checked)}
                       />
                     </td>
                     <td className="py-3 pr-3">
@@ -539,6 +530,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                               <Link2 className="w-3.5 h-3.5" />
                             </button>
                             <button
+                              disabled={batchBusy || loadError}
                               onClick={() => renew(u, 30)}
                               title="续期 30 天"
                               className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer"
@@ -576,6 +568,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                           {[30, 60, 90, 365].map((d) => (
                             <button
                               key={d}
+                              disabled={batchBusy || loadError}
                               onClick={() => renew(u, d)}
                               className="px-2.5 py-1 rounded-lg m-rose-pill font-medium hover:opacity-85 cursor-pointer"
                             >

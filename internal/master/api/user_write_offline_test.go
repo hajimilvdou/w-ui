@@ -92,6 +92,68 @@ func TestOfflineUserWriteVersions(t *testing.T) {
 	}
 }
 
+func TestOfflineRenewalSnapshot(t *testing.T) {
+	st, send := offlinePlanRouter(t)
+	db := st.DB()
+	plan := store.Plan{Name: "current"}
+	if err := db.Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	// --- 第 501 人状态变化时，前 500 人已写入的续期也必须回滚 ---
+	expiry := time.Now().UTC().AddDate(0, 0, 10)
+	users := make([]store.User, 501)
+	for i := range users {
+		name := fmt.Sprintf("member-%d", i)
+		users[i] = store.User{Username: name, UUID: name, SubToken: name, PlanID: plan.ID, Enabled: true, ExpireAt: &expiry}
+	}
+	if err := db.CreateInBatches(&users, 100).Error; err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]uint, len(users))
+	expected := make(map[uint]any)
+	for i, u := range users {
+		ids[i] = u.ID
+		expected[u.ID] = map[string]any{"enabled": true, "expire_at": expiry}
+	}
+	last := users[len(users)-1].ID
+	if err := db.Model(&store.User{}).Where("id = ?", last).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	post := func(path, action string, status int) {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"action": action, "user_ids": ids, "days": 30, "expected_renewals": expected})
+		if err != nil {
+			t.Fatal(err)
+		}
+		send(http.MethodPost, path, string(body), status)
+	}
+	const batch = "users/batch-action"
+	post(batch, "renew_days", http.StatusConflict)
+	post(batch, "never_expire", http.StatusConflict)
+	var first store.User
+	if err := db.First(&first, ids[0]).Error; err != nil || first.ExpireAt == nil || !first.ExpireAt.Equal(expiry) {
+		t.Fatalf("跨分块回滚失败 %v", err)
+	}
+	ids = []uint{first.ID, last}
+	delete(expected, last)
+	post(batch, "renew_days", http.StatusConflict)
+	expected[last] = map[string]any{"enabled": false, "expire_at": expiry}
+	post(batch, "never_expire", http.StatusOK)
+	post(batch, "renew_days", http.StatusConflict)
+
+	// --- 已确认的永久转限期可以执行一次，重复提交相同快照不能再加天数 ---
+	path := fmt.Sprintf("users/%d/renew", last)
+	post(path, "", http.StatusConflict)
+	expected = map[uint]any{last: map[string]any{"enabled": true, "expire_at": nil}}
+	post(path, "", http.StatusOK)
+	post(path, "", http.StatusConflict)
+	var renewed store.User
+	if err := db.First(&renewed, last).Error; err != nil || renewed.ExpireAt == nil || !renewed.Enabled ||
+		renewed.ExpireAt.After(time.Now().UTC().AddDate(0, 0, 30)) {
+		t.Fatalf("重复续期或用户未启用 %v", err)
+	}
+}
+
 func TestOfflineUserWriteBatchRollback(t *testing.T) {
 	for _, action := range []string{"enable", "disable", "never_expire", "renew_days", "delete", "set_plan"} {
 		t.Run(action, func(t *testing.T) {
