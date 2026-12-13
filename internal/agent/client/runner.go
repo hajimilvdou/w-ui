@@ -529,21 +529,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			return
 		}
 		r.invalidateProxyConfigHash()
-		var opErr error
-		switch delta.Action {
-		case protocol.UserDeltaUpsert:
-			opErr = r.engine.AddUser(delta.InboundTags, delta.User)
-		case protocol.UserDeltaRemove:
-			opErr = r.engine.RemoveUserByUUID(delta.InboundTags, delta.User.UserID, delta.User.UUID)
-		case protocol.UserDeltaBlock:
-			if delta.QuotaOnly {
-				r.engine.BlockQuotaUser(delta.User.UUID)
-			} else {
-				opErr = r.engine.RemoveUserByUUID(delta.InboundTags, delta.User.UserID, delta.User.UUID)
-			}
-		default:
-			opErr = errors.New("不支持的用户增量操作")
-		}
+		opErr := r.engine.ApplyUserDelta(delta)
 		if opErr == nil {
 			opErr = r.persistUserDeltaToSnapshot(delta)
 		}

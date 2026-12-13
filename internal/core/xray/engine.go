@@ -300,8 +300,40 @@ func (e *Engine) targetHandlerTagsLocked(baseTag string) []string {
 
 // AddUser 增量更新入站用户，单纯的策略调整无需重建入站账号。
 func (e *Engine) AddUser(inboundTags []string, u protocol.UserPolicy) error {
+	return e.ApplyUserDelta(protocol.UserDeltaPayload{Action: protocol.UserDeltaUpsert, InboundTags: inboundTags, User: u})
+}
+
+// ApplyUserDelta 在同一把引擎锁内核对归属和应用增量，冲突时交给主控补发完整配置。
+func (e *Engine) ApplyUserDelta(delta protocol.UserDeltaPayload) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	u := delta.User
+	// --- 按 ID 移除的旧接口可以省略 UUID，其余操作必须指向同一用户 ---
+	if u.UserID == 0 || (u.UUID == "" && delta.Action != protocol.UserDeltaRemove) {
+		return errors.New("增量缺少用户标识")
+	}
+	if u.UUID != "" {
+		if err := e.enforcer.CheckUserIdentity(u.UserID, u.UUID); err != nil {
+			return err
+		}
+	}
+	switch delta.Action {
+	case protocol.UserDeltaUpsert:
+		return e.addUserLocked(delta.InboundTags, u)
+	case protocol.UserDeltaBlock:
+		if delta.QuotaOnly {
+			e.BlockQuotaUser(u.UUID)
+			return nil
+		}
+		fallthrough
+	case protocol.UserDeltaRemove:
+		return e.removeUserLocked(delta.InboundTags, u.UserID, u.UUID)
+	default:
+		return errors.New("不支持的用户增量操作")
+	}
+}
+
+func (e *Engine) addUserLocked(inboundTags []string, u protocol.UserPolicy) error {
 	// --- 禁用立即生效，启用则等所有入站处理成功 ---
 	if !u.Enabled {
 		e.enforcer.UpsertUser(u)
@@ -441,8 +473,13 @@ func (e *Engine) RemoveUser(inboundTags []string, userID uint) error {
 // When inboundTags is non-empty, ONLY sessions on those specific inbounds are terminated so active
 // connections on other plan-allowed inbounds remain completely uninterrupted.
 func (e *Engine) RemoveUserByUUID(inboundTags []string, userID uint, fallbackUUID string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	return e.ApplyUserDelta(protocol.UserDeltaPayload{
+		Action: protocol.UserDeltaRemove, InboundTags: inboundTags,
+		User: protocol.UserPolicy{UserID: userID, UUID: strings.TrimSpace(fallbackUUID)},
+	})
+}
+
+func (e *Engine) removeUserLocked(inboundTags []string, userID uint, fallbackUUID string) error {
 	var userUUID string
 	if len(inboundTags) == 0 {
 		userUUID = e.enforcer.RemoveUser(userID)
@@ -456,7 +493,7 @@ func (e *Engine) RemoveUserByUUID(inboundTags []string, userID uint, fallbackUUI
 		userUUID = e.enforcer.KickUserInbounds(userID, inboundIDs)
 	}
 	if userUUID == "" {
-		userUUID = strings.TrimSpace(fallbackUUID)
+		userUUID = fallbackUUID
 	}
 	if userUUID == "" {
 		return nil

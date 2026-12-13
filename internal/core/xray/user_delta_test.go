@@ -45,6 +45,49 @@ func TestDeltaPolicyOnlyAndRepeatedRemoval(t *testing.T) {
 	}
 }
 
+func TestDeltaIdentityConflict(t *testing.T) {
+	// --- 只使用内存中的策略和会话。任何需要接触入站的更新都应在此之前返回 ---
+	e := NewEngine()
+	user := protocol.UserPolicy{UserID: 1, UUID: "current", Enabled: true}
+	if err := e.AddUser(nil, user); err != nil {
+		t.Fatal(err)
+	}
+	h, err := e.enforcer.AcquireSession(user.UUID, 1, "", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	for _, delta := range []protocol.UserDeltaPayload{
+		{Action: protocol.UserDeltaUpsert, User: protocol.UserPolicy{UserID: 2, UUID: user.UUID, Enabled: true}},
+		{Action: protocol.UserDeltaUpsert, User: protocol.UserPolicy{UserID: 1, UUID: "old"}},
+		{Action: protocol.UserDeltaRemove, User: protocol.UserPolicy{UserID: 1, UUID: "old"}},
+		{Action: protocol.UserDeltaRemove, User: protocol.UserPolicy{UserID: 2, UUID: user.UUID}, InboundTags: []string{"a"}},
+		{Action: protocol.UserDeltaBlock, User: protocol.UserPolicy{UserID: 1, UUID: "old"}},
+		{Action: protocol.UserDeltaBlock, QuotaOnly: true, User: protocol.UserPolicy{UserID: 2, UUID: user.UUID}},
+		{Action: protocol.UserDeltaUpsert, User: protocol.UserPolicy{UserID: 1}},
+	} {
+		if err := e.ApplyUserDelta(delta); err == nil {
+			t.Fatalf("未拒绝冲突的 %s 消息", delta.Action)
+		}
+		if h.Err() != nil || e.IsUserBlocked(user.UUID) || e.aclNeedsReload {
+			t.Fatalf("冲突的 %s 消息改变了运行状态", delta.Action)
+		}
+	}
+	if err := e.ApplyUserDelta(protocol.UserDeltaPayload{Action: protocol.UserDeltaBlock, QuotaOnly: true, User: user}); err != nil || h.Err() == nil || !e.IsUserBlocked(user.UUID) {
+		t.Fatalf("匹配的额度阻断没有生效: %v", err)
+	}
+	if err := e.AddUser(nil, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.RemoveUser(nil, user.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if leftover, err := e.enforcer.AcquireSession(user.UUID, 1, "", false, nil); err == nil {
+		leftover.Release()
+		t.Fatal("按 ID 移除失败")
+	}
+}
+
 func TestDeltaLegacyListsStayIndependent(t *testing.T) {
 	e := NewEngine()
 	e.instance = &xcore.Instance{}

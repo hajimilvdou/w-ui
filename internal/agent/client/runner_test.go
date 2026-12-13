@@ -8,8 +8,43 @@ import (
 	"testing"
 	"time"
 
+	"w-ui/internal/core/xray"
 	"w-ui/pkg/protocol"
 )
+
+func TestUserDeltaIdentityAck(t *testing.T) {
+	// --- 仅走消息分发和内存策略，不创建监听器或离线快照 ---
+	r := &Runner{engine: xray.NewEngine(), lastProxyHash: "previous"}
+	r.monitorOnly.Store(true)
+	user := protocol.UserPolicy{UserID: 1, UUID: "current", Enabled: true}
+	if err := r.engine.AddUser(nil, user); err != nil {
+		t.Fatal(err)
+	}
+	for _, uid := range []uint{2, 1} {
+		delta := protocol.UserDeltaPayload{
+			Action: protocol.UserDeltaBlock, QuotaOnly: true,
+			User: protocol.UserPolicy{UserID: uid, UUID: user.UUID},
+		}
+		env, err := protocol.NewEnvelope(protocol.MsgUserDelta, t.Name(), delta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ack protocol.UserDeltaAckPayload
+		r.handleMasterFrame(t.Context(), env, func(reply *protocol.Envelope) error {
+			if reply.Type != protocol.MsgUserDeltaAck || reply.ID != env.ID {
+				t.Fatal("增量回执与请求不匹配")
+			}
+			if err := json.Unmarshal(reply.Payload, &ack); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		})
+		matches := uid == user.UserID
+		if ack.UserID != uid || ack.OK != matches || (ack.Error == "") != matches || r.engine.IsUserBlocked(user.UUID) != matches || r.lastProxyHash != "" {
+			t.Fatalf("用户 %d 的回执与策略状态不一致: %+v", uid, ack)
+		}
+	}
+}
 
 func allocFreeLoopbackPort(t *testing.T) int {
 	t.Helper()

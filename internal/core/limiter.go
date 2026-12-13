@@ -243,16 +243,12 @@ func (e *PolicyEnforcer) UpdateQuotaBalances(rem, billed map[uint]int64) {
 			if st.policy.UUID != "" {
 				e.blockedUUIDs[st.policy.UUID] = struct{}{}
 			}
-			for sh := range st.sessions {
-				toClose = append(toClose, sh)
-			}
+			toClose = st.appendSessionsLocked(toClose)
 		}
 		st.mu.Unlock()
 	}
 	e.mu.Unlock()
-	for _, sh := range toClose {
-		sh.Close()
-	}
+	closeSessions(toClose)
 }
 
 // ShouldFlushQuotaEarly reports whether any quota-limited user has pending unbilled traffic
@@ -297,80 +293,57 @@ func (e *PolicyEnforcer) ShouldFlushQuotaEarly() bool {
 	return false
 }
 
-// SyncUsers replaces or updates user policies and disconnects anyone disabled or newly blocked.
+// SyncUsers 应用完整用户策略，关闭已移除、停用、被阻断或更换标识的会话。
 func (e *PolicyEnforcer) SyncUsers(users []protocol.UserPolicy, blockedUUIDs []string) {
 	var toClose []*SessionHandle
-
 	e.mu.Lock()
 	e.blockedUUIDs = make(map[string]struct{}, len(blockedUUIDs))
 	for _, id := range blockedUUIDs {
 		e.blockedUUIDs[id] = struct{}{}
 	}
-
 	seen := make(map[uint]struct{}, len(users))
 	for _, u := range users {
 		seen[u.UserID] = struct{}{}
-		st, ok := e.usersByID[u.UserID]
-		prevKbps := 0
-		uuidChanged := false
-		if !ok {
-			st = &userState{
-				sessions:   make(map[*SessionHandle]struct{}),
-				ipActive:   make(map[string]int),
-				ipLastSeen: make(map[string]time.Time),
-			}
-			e.usersByID[u.UserID] = st
-		}
-		st.mu.Lock()
-		if ok {
-			prevKbps = st.policy.SpeedLimitKbps
-			if st.policy.UUID != "" && st.policy.UUID != u.UUID {
-				delete(e.userIDByUUID, st.policy.UUID)
-				uuidChanged = true
-			}
-		}
-		e.userIDByUUID[u.UUID] = u.UserID
-		st.policy = u
-		st.setQuota(u.QuotaRemainingBytes, u.QuotaBilledBytes)
-		st.applySpeedLimit(prevKbps, u.SpeedLimitKbps, !ok)
-
-		_, isBlocked := e.blockedUUIDs[u.UUID]
-		if !u.Enabled || isBlocked || uuidChanged {
-			for sh := range st.sessions {
-				toClose = append(toClose, sh)
-			}
-		}
-		st.mu.Unlock()
+		toClose = e.applyUserLocked(u, toClose)
 	}
-
-	// Disconnect users removed from authoritative set.
 	for uid, st := range e.usersByID {
 		if _, keep := seen[uid]; !keep {
-			st.mu.Lock()
-			for sh := range st.sessions {
-				toClose = append(toClose, sh)
-			}
-			oldUUID := st.policy.UUID
-			st.mu.Unlock()
-			delete(e.userIDByUUID, oldUUID)
-			delete(e.usersByID, uid)
+			toClose = e.removeUserLocked(uid, st, toClose)
 		}
 	}
 	e.mu.Unlock()
-
-	for _, sh := range toClose {
-		sh.Close()
-	}
+	closeSessions(toClose)
 }
 
-// UpsertUser hot-updates a single user's speed/connection/IP policy without disrupting other users.
+// CheckUserIdentity 检查增量中的 ID 和 UUID 是否与现有归属冲突。新用户可以尚未登记。
+func (e *PolicyEnforcer) CheckUserIdentity(uid uint, uuid string) error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	owner, known := e.userIDByUUID[uuid]
+	st := e.usersByID[uid]
+	if (known && owner != uid) || (st != nil && st.policy.UUID != uuid) {
+		return errors.New("用户标识发生变更，需要完整同步")
+	}
+	return nil
+}
+
+// UpsertUser 应用单用户策略，保留其他用户的阻断状态。
 func (e *PolicyEnforcer) UpsertUser(u protocol.UserPolicy) {
-	var toClose []*SessionHandle
 	e.mu.Lock()
-	st, ok := e.usersByID[u.UserID]
-	prevKbps := 0
-	uuidChanged := false
-	if !ok {
+	if u.Enabled {
+		delete(e.blockedUUIDs, u.UUID)
+	} else {
+		e.blockedUUIDs[u.UUID] = struct{}{}
+	}
+	toClose := e.applyUserLocked(u, nil)
+	e.mu.Unlock()
+	closeSessions(toClose)
+}
+
+// --- 完整同步与增量更新共用策略写入，调用方持有 e.mu 写锁 ---
+func (e *PolicyEnforcer) applyUserLocked(u protocol.UserPolicy, toClose []*SessionHandle) []*SessionHandle {
+	st, exists := e.usersByID[u.UserID]
+	if !exists {
 		st = &userState{
 			sessions:   make(map[*SessionHandle]struct{}),
 			ipActive:   make(map[string]int),
@@ -379,58 +352,61 @@ func (e *PolicyEnforcer) UpsertUser(u protocol.UserPolicy) {
 		e.usersByID[u.UserID] = st
 	}
 	st.mu.Lock()
-	if ok {
-		prevKbps = st.policy.SpeedLimitKbps
-		if st.policy.UUID != "" && st.policy.UUID != u.UUID {
-			delete(e.userIDByUUID, st.policy.UUID)
-			uuidChanged = true
-		}
+	defer st.mu.Unlock()
+	changed := exists && st.policy.UUID != u.UUID
+	if changed {
+		e.unlinkUUIDLocked(u.UserID, st.policy.UUID)
 	}
 	e.userIDByUUID[u.UUID] = u.UserID
+	st.applySpeedLimit(st.policy.SpeedLimitKbps, u.SpeedLimitKbps, !exists)
 	st.policy = u
 	st.setQuota(u.QuotaRemainingBytes, u.QuotaBilledBytes)
-	st.applySpeedLimit(prevKbps, u.SpeedLimitKbps, !ok)
-	if u.Enabled {
-		delete(e.blockedUUIDs, u.UUID)
-		if uuidChanged {
-			for sh := range st.sessions {
-				toClose = append(toClose, sh)
-			}
-		}
-	} else {
-		e.blockedUUIDs[u.UUID] = struct{}{}
-		for sh := range st.sessions {
-			toClose = append(toClose, sh)
-		}
+	if _, blocked := e.blockedUUIDs[u.UUID]; !u.Enabled || blocked || changed {
+		toClose = st.appendSessionsLocked(toClose)
 	}
-	st.mu.Unlock()
-	e.mu.Unlock()
+	return toClose
+}
 
-	for _, sh := range toClose {
-		sh.Close()
+// --- 同一批内 UUID 可能已经转给另一个用户，只允许原归属者解除映射 ---
+func (e *PolicyEnforcer) unlinkUUIDLocked(uid uint, uuid string) {
+	if e.userIDByUUID[uuid] == uid {
+		delete(e.userIDByUUID, uuid)
 	}
 }
 
-// RemoveUser removes a user by ID and immediately terminates all of their active sessions.
+// RemoveUser 移除用户并在解锁后关闭其会话。
 func (e *PolicyEnforcer) RemoveUser(userID uint) (uuid string) {
 	var toClose []*SessionHandle
 	e.mu.Lock()
 	if st, ok := e.usersByID[userID]; ok {
-		st.mu.Lock()
 		uuid = st.policy.UUID
-		for sh := range st.sessions {
-			toClose = append(toClose, sh)
-		}
-		st.mu.Unlock()
-		delete(e.userIDByUUID, uuid)
-		delete(e.usersByID, userID)
+		toClose = e.removeUserLocked(userID, st, nil)
 	}
 	e.mu.Unlock()
+	closeSessions(toClose)
+	return uuid
+}
 
-	for _, sh := range toClose {
+func (e *PolicyEnforcer) removeUserLocked(uid uint, st *userState, toClose []*SessionHandle) []*SessionHandle {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	e.unlinkUUIDLocked(uid, st.policy.UUID)
+	delete(e.usersByID, uid)
+	return st.appendSessionsLocked(toClose)
+}
+
+func (st *userState) appendSessionsLocked(dst []*SessionHandle) []*SessionHandle {
+	for sh := range st.sessions {
+		dst = append(dst, sh)
+	}
+	return dst
+}
+
+// --- Close 会重新获取用户锁并执行回调，必须在两层锁都释放后调用 ---
+func closeSessions(sessions []*SessionHandle) {
+	for _, sh := range sessions {
 		sh.Close()
 	}
-	return uuid
 }
 
 // KickUserInbounds terminates only a user's active sessions belonging to inboundIDs,
@@ -453,9 +429,7 @@ func (e *PolicyEnforcer) KickUserInbounds(userID uint, inboundIDs map[uint]struc
 	}
 	e.mu.RUnlock()
 
-	for _, sh := range toClose {
-		sh.Close()
-	}
+	closeSessions(toClose)
 	return uuid
 }
 
@@ -472,17 +446,13 @@ func (e *PolicyEnforcer) BlockQuotaUser(userUUID string) {
 		if st, exists := e.usersByID[uid]; exists && st != nil {
 			st.mu.Lock()
 			st.setQuota(-1, 0)
-			for sh := range st.sessions {
-				toClose = append(toClose, sh)
-			}
+			toClose = st.appendSessionsLocked(toClose)
 			st.mu.Unlock()
 		}
 	}
 	e.mu.Unlock()
 
-	for _, sh := range toClose {
-		sh.Close()
-	}
+	closeSessions(toClose)
 }
 
 // SetBlockedUUIDs updates the authoritative blocked_clients fallback set and immediately kicks active sessions.
@@ -495,18 +465,14 @@ func (e *PolicyEnforcer) SetBlockedUUIDs(blockedUUIDs []string) {
 		if uid, ok := e.userIDByUUID[uuid]; ok {
 			if st, exists := e.usersByID[uid]; exists {
 				st.mu.Lock()
-				for sh := range st.sessions {
-					toClose = append(toClose, sh)
-				}
+				toClose = st.appendSessionsLocked(toClose)
 				st.mu.Unlock()
 			}
 		}
 	}
 	e.mu.Unlock()
 
-	for _, sh := range toClose {
-		sh.Close()
-	}
+	closeSessions(toClose)
 }
 
 // IsBlockedUUID reports whether uuid is currently in the authoritative fallback blocklist.
