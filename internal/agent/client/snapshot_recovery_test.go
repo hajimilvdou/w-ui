@@ -159,6 +159,26 @@ func TestOfflineSnapshotCustomTCP(t *testing.T) {
 	if saved, err := store.loadOfflineConfig(); err != nil || saved.Version != 1 {
 		t.Fatalf("冲突导致原快照失效: %v", err)
 	}
+
+	// --- 旧版本可能保存过循环规则，既不能覆盖正常快照，也不能离线启动 ---
+	cfg.Inbounds = nil
+	cfg.BrutalConfig.CustomPorts[0].TargetAddr = "[::1]:15001"
+	if err := store.SaveConfig(&cfg); !errors.Is(err, protocol.ErrCustomTCPConflict) {
+		t.Fatalf("未阻止写入循环规则: %v", err)
+	}
+	if saved, err := store.loadOfflineConfig(); err != nil || saved.Version != 1 {
+		t.Fatalf("循环规则破坏正常快照: %v", err)
+	}
+	legacy, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store.dataDir, snapshotFileName), legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := store.loadOfflineConfig(); saved != nil || !errors.Is(err, protocol.ErrCustomTCPConflict) {
+		t.Fatalf("离线恢复未拒绝循环规则: %v", err)
+	}
 }
 
 func TestOfflineSnapshotPartialPorts(t *testing.T) {

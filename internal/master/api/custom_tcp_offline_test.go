@@ -74,9 +74,10 @@ func TestOfflineCustomTCPBatch(t *testing.T) {
 	if err := db.First(&before, node.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []string{"service.invalid:0", "service.invalid:65536", "user@entry:80"} {
+	for _, target := range []string{"service.invalid:0", "service.invalid:65536", "user@entry:80", "localhost:15002"} {
 		post(fmt.Sprintf(`{"config":{"custom_ports":[{"enabled":true,"listen_port":15002,"target_addr":%q}]}}`, target), http.StatusBadRequest)
 	}
+	post(`{"config":{"custom_ports":[{"enabled":true,"listen_port":15002,"target_addr":"[::1]:15003"},{"enabled":true,"listen_port":15003,"target_addr":"localhost:15002"}]}}`, http.StatusBadRequest)
 	post(`{"config":{"custom_ports":[{"enabled":false,"listen_port":15001,"target_addr":"entry:0"}]}}`, http.StatusBadRequest)
 	post(`{"toggle_all_tcp":true}`, http.StatusBadRequest)
 	var saved store.Inbound

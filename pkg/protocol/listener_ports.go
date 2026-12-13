@@ -29,55 +29,76 @@ func (cp CustomBrutalPort) SameListener(other CustomBrutalPort) bool {
 
 // ValidTCPForwardTarget 仅检查转发目标格式，不在面板或节点上解析域名。
 func ValidTCPForwardTarget(target string) bool {
+	_, ok := parseTCPForwardTarget(target)
+	return ok
+}
+
+// --- 校验时顺便提取明确指向本机的端口，其他目标返回零，不做 DNS 查询 ---
+func parseTCPForwardTarget(target string) (localPort int, ok bool) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil || host == "" {
-		return false
+		return 0, false
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || n == 0 {
-		return false
+		return 0, false
 	}
 
 	// --- IPv6 需要方括号，保留链路本地地址的接口名 ---
-	if target[0] == '[' {
-		ip, err := netip.ParseAddr(host)
-		return err == nil && ip.Is6() && !strings.ContainsAny(ip.Zone(), " /\\@%\x00\t\r\n")
-	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Is4()
+		if ip.Is6() != (target[0] == '[') || strings.ContainsAny(ip.Zone(), " /\\@%\x00\t\r\n") {
+			return 0, false
+		}
+		ip = ip.WithZone("").Unmap()
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return int(n), true
+		}
+		return 0, true
+	}
+	if target[0] == '[' {
+		return 0, false
 	}
 
 	// --- 支持单标签主机名、内部服务名和带根点的完整域名 ---
 	host = strings.TrimSuffix(host, ".")
+	if strings.EqualFold(host, "localhost") {
+		return int(n), true
+	}
 	if len(host) > 253 {
-		return false
+		return 0, false
 	}
 	named := false
 	for label := range strings.SplitSeq(host, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
+			return 0, false
 		}
 		for _, r := range label {
 			switch {
 			case unicode.IsLetter(r) || r == '_' || r == '-':
 				named = true
 			case r < '0' || r > '9':
-				return false
+				return 0, false
 			}
 		}
 	}
-	return named
+	return 0, named
 }
 
 // ValidateEndpoint 检查单条规则的监听和目标地址，index 从零开始。
 func (cp CustomBrutalPort) ValidateEndpoint(index int) error {
+	_, err := cp.localTargetPort(index)
+	return err
+}
+
+func (cp CustomBrutalPort) localTargetPort(index int) (int, error) {
 	if cp.ListenPort < 1 || cp.ListenPort > 65535 {
-		return fmt.Errorf("%w：第 %d 条规则的监听端口必须在 1 到 65535 之间", ErrCustomTCPConflict, index+1)
+		return 0, fmt.Errorf("%w：第 %d 条规则的监听端口必须在 1 到 65535 之间", ErrCustomTCPConflict, index+1)
 	}
-	if !ValidTCPForwardTarget(cp.TargetAddr) {
-		return fmt.Errorf("%w：第 %d 条规则需要有效主机和 1 到 65535 的数字端口", ErrCustomTCPConflict, index+1)
+	next, ok := parseTCPForwardTarget(cp.TargetAddr)
+	if !ok {
+		return 0, fmt.Errorf("%w：第 %d 条规则需要有效主机和 1 到 65535 的数字端口", ErrCustomTCPConflict, index+1)
 	}
-	return nil
+	return next, nil
 }
 
 // ValidateListenerPorts 在下发、应用、保存和恢复前检查节点将要使用的端口。
@@ -96,13 +117,15 @@ func (cfg *NodeBrutalConfig) ValidateCustomTCPPorts(inbounds []InboundRuntimeSpe
 	if cfg == nil || len(cfg.CustomPorts) == 0 {
 		return nil
 	}
-	ports := make(map[int]struct{}, len(cfg.CustomPorts))
+	type hop struct{ next, visitedFrom int }
+	ports := make(map[int]hop, len(cfg.CustomPorts))
 	ids := make(map[string]int, len(cfg.CustomPorts))
 	for i, cp := range cfg.CustomPorts {
 		if !cp.Enabled {
 			continue
 		}
-		if err := cp.ValidateEndpoint(i); err != nil {
+		next, err := cp.localTargetPort(i)
+		if err != nil {
 			return err
 		}
 		if _, used := ports[cp.ListenPort]; used {
@@ -112,8 +135,27 @@ func (cfg *NodeBrutalConfig) ValidateCustomTCPPorts(inbounds []InboundRuntimeSpe
 		if prev, used := ids[id]; used {
 			return fmt.Errorf("%w：第 %d 和第 %d 条规则编号相同", ErrCustomTCPConflict, prev, i+1)
 		}
-		ports[cp.ListenPort] = struct{}{}
+		ports[cp.ListenPort] = hop{next: next}
 		ids[id] = i + 1
+	}
+
+	// --- 每条规则只有一个出口。同一路径再次到达才是循环，汇入已查过的路径直接结束 ---
+	for _, cp := range cfg.CustomPorts {
+		if !cp.Enabled {
+			continue
+		}
+		for port := cp.ListenPort; port != 0; {
+			h := ports[port]
+			if h.visitedFrom == cp.ListenPort {
+				return fmt.Errorf("%w：端口 %d 存在本机转发循环", ErrCustomTCPConflict, port)
+			}
+			if h.next == 0 || h.visitedFrom != 0 {
+				break
+			}
+			h.visitedFrom = cp.ListenPort
+			ports[port] = h
+			port = h.next
+		}
 	}
 	for i := range inbounds {
 		inb := &inbounds[i]

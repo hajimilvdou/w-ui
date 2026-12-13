@@ -2,6 +2,8 @@ package protocol
 
 import (
 	"errors"
+	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -36,6 +38,65 @@ func TestCustomTCPTarget(t *testing.T) {
 		if !errors.Is(err, ErrCustomTCPConflict) || strings.Contains(err.Error(), target) {
 			t.Errorf("无效目标 %q 未被拒绝或被回显: %v", target, err)
 		}
+	}
+}
+
+func TestCustomTCPLocalLoop(t *testing.T) {
+	loopback := netip.AddrFrom4([4]byte{127, 0, 0, 2})
+	rule := func(port int, target string) CustomBrutalPort {
+		return CustomBrutalPort{Enabled: true, ListenPort: port, TargetAddr: target}
+	}
+	for _, target := range []string{
+		"LocalHost.:015001", "[::1]:15001", "[::]:15001", "[::1%lo]:15001",
+		loopback.String() + ":15001", netip.AddrPortFrom(netip.AddrFrom16(loopback.As16()), 15001).String(),
+		netip.IPv4Unspecified().String() + ":15001",
+	} {
+		cfg := NodeBrutalConfig{CustomPorts: []CustomBrutalPort{rule(15001, target)}}
+		err := cfg.ValidateCustomTCPPorts(nil)
+		if !errors.Is(err, ErrCustomTCPConflict) || !strings.Contains(err.Error(), "循环") || strings.Contains(err.Error(), target) {
+			t.Errorf("自连接未被拒绝或目标被回显: %q %v", target, err)
+		}
+	}
+
+	// --- 两个入口汇入同一条链，只有最后一跳指回链中时才构成循环 ---
+	rules := []CustomBrutalPort{
+		rule(15001, "localhost:15003"), rule(15002, "[::1]:15003"),
+		rule(15003, "localhost:15004"), rule(15004, "[::1]:15005"),
+		rule(15005, "localhost:15003"),
+	}
+	cfg := ConfigSyncPayload{BrutalConfig: &NodeBrutalConfig{CustomPorts: rules}}
+	if err := cfg.ValidateListenerPorts(); !errors.Is(err, ErrCustomTCPConflict) {
+		t.Fatal("未拦截链中循环")
+	}
+	cfg.MonitorOnly = true
+	if err := cfg.ValidateListenerPorts(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.MonitorOnly = false
+	rules[4].Enabled = false
+	if err := cfg.ValidateListenerPorts(); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"localhost:443", "service.invalid:15003", "[2001:db8::1]:15005"} {
+		rules[4] = rule(15005, target)
+		if err := cfg.ValidateListenerPorts(); err != nil {
+			t.Fatalf("误拒绝正常转发 %q: %v", target, err)
+		}
+	}
+}
+
+func TestCustomTCPLongChain(t *testing.T) {
+	rules := make([]CustomBrutalPort, 10000)
+	for i := range rules {
+		rules[i] = CustomBrutalPort{Enabled: true, ListenPort: i + 1, TargetAddr: "localhost:" + strconv.Itoa(i+2)}
+	}
+	cfg := NodeBrutalConfig{CustomPorts: rules}
+	if err := cfg.ValidateCustomTCPPorts(nil); err != nil {
+		t.Fatal(err)
+	}
+	rules[len(rules)-1].TargetAddr = "localhost:1"
+	if err := cfg.ValidateCustomTCPPorts(nil); !errors.Is(err, ErrCustomTCPConflict) {
+		t.Fatal("长链闭环未被拒绝")
 	}
 }
 

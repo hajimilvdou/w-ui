@@ -50,6 +50,12 @@ func TestOfflineCustomTCPConfig(t *testing.T) {
 		t.Fatalf("主控未拦截 TCP 冲突: %v", err)
 	}
 	cfg.Inbounds[0].Protocol = "hysteria2"
+	port := &cfg.BrutalConfig.CustomPorts[0]
+	port.TargetAddr = "localhost:15001"
+	if frame, err := h.configFrame(ac, "cycle", cfg); frame != nil || !errors.Is(err, protocol.ErrCustomTCPConflict) || st.LastConfigError != err.Error() {
+		t.Fatalf("主控未拦截本机转发循环: %v", err)
+	}
+	port.TargetAddr = "service.invalid:15001"
 	if frame, err := h.configFrame(ac, "fixed", cfg); err != nil || frame == nil {
 		t.Fatalf("修复后仍无法下发: %v", err)
 	}
