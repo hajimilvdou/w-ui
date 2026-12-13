@@ -41,7 +41,7 @@ type TransparentProxy struct {
 	listener   net.Listener
 	ctx        context.Context
 	cancel     context.CancelFunc
-	dialer     net.Dialer
+	routes     *forwardRoutes
 
 	mu     sync.Mutex
 	conns  map[net.Conn]struct{}
@@ -50,6 +50,14 @@ type TransparentProxy struct {
 
 // StartTransparentProxy binds the public TCP listener and starts its accept loop.
 func StartTransparentProxy(parentCtx context.Context, ctrl *Controller, spec ProxySpec) (*TransparentProxy, error) {
+	var routes *forwardRoutes
+	if spec.Kind == "custom" {
+		routes = &forwardRoutes{}
+	}
+	return startTransparentProxy(parentCtx, ctrl, spec, routes)
+}
+
+func startTransparentProxy(parentCtx context.Context, ctrl *Controller, spec ProxySpec, routes *forwardRoutes) (*TransparentProxy, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -87,7 +95,7 @@ func StartTransparentProxy(parentCtx context.Context, ctrl *Controller, spec Pro
 		listener:   ln,
 		ctx:        ctx,
 		cancel:     cancel,
-		dialer:     net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second},
+		routes:     routes,
 		conns:      make(map[net.Conn]struct{}),
 	}
 	p.spec.Store(&specCopy)
@@ -243,11 +251,18 @@ func (p *TransparentProxy) handleConn(clientConn net.Conn) {
 		defer detach()
 	}
 
-	backendConn, err := p.dialer.DialContext(p.ctx, "tcp", spec.TargetAddr)
+	// --- 每次拨号独立跟踪候选地址，保留标准库的双栈回退和超时机制 ---
+	dialer := net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	var attempt *forwardAttempt
+	if p.routes != nil {
+		attempt = p.routes.guard(&dialer, clientConn.LocalAddr())
+		defer attempt.retain(nil)
+	}
+	backendConn, err := dialer.DialContext(p.ctx, "tcp", spec.TargetAddr)
 	if err != nil {
 		return
 	}
-	if !p.trackConn(backendConn) {
+	if (attempt != nil && !attempt.retain(backendConn.RemoteAddr())) || !p.trackConn(backendConn) {
 		_ = backendConn.Close()
 		return
 	}
@@ -276,6 +291,7 @@ func (p *TransparentProxy) handleConn(clientConn net.Conn) {
 // CustomPortManager manages standalone transparent Brutal/Skyline wrappers for external TCP ports.
 type CustomPortManager struct {
 	mu         sync.Mutex
+	routes     forwardRoutes
 	controller *Controller
 	proxies    map[string]*TransparentProxy
 	specs      map[string]protocol.CustomBrutalPort
@@ -347,7 +363,7 @@ func (m *CustomPortManager) upsertLocked(ctx context.Context, desired map[string
 			}
 			return nil
 		}
-		prx, err := StartTransparentProxy(ctx, m.controller, ProxySpec{
+		prx, err := startTransparentProxy(ctx, m.controller, ProxySpec{
 			Key:           "custom:" + key,
 			Kind:          "custom",
 			Name:          name,
@@ -359,7 +375,7 @@ func (m *CustomPortManager) upsertLocked(ctx context.Context, desired map[string
 			RateMbps:      cp.RateMbps,
 			CwndGain:      cp.CwndGain,
 			ProxyProtocol: cp.ProxyProtocol,
-		})
+		}, &m.routes)
 		if err != nil {
 			return err
 		}
