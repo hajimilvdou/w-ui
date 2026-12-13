@@ -194,6 +194,10 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "节点名称不能为空")
 			return
 		}
+		if req.MonthlyQuotaBytes < 0 || req.BillingAmount < 0 {
+			writeErr(w, http.StatusBadRequest, "月流量额度和价格不能为负数")
+			return
+		}
 		billingExpireAt, err := parseNodeExpiry(req.BillingExpireAt)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())

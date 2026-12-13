@@ -154,6 +154,41 @@ func TestOfflineNodeWriteAtomic(t *testing.T) {
 	update(edit, http.StatusInternalServerError)
 }
 
+func TestOfflineNodeBillingPartialUpdate(t *testing.T) {
+	st, send := offlineNodeRouter(t, "nodes")
+	for _, body := range []string{
+		`{"name":"negative-quota","monthly_quota_bytes":-1}`,
+		`{"name":"negative-price","billing_amount":-1}`,
+	} {
+		if code := send(http.MethodPost, "", body); code != http.StatusBadRequest {
+			t.Fatalf("创建无效计费节点返回 %d", code)
+		}
+	}
+	// --- 价格单独保存时，保留字节级校正和原始到期时刻 ---
+	expiry := time.Date(2035, 1, 2, 13, 45, 0, 0, time.UTC)
+	node := store.Node{Name: "partial", MonthlyQuotaBytes: 268435457, TrafficOffsetRx: -13,
+		TrafficOffsetTx: 27, BillingExpireAt: &expiry, BillingAutoRenew: true}
+	if err := st.DB().Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprint(node.ID)
+	if code := send(http.MethodPut, id, `{"billing_amount":12.5}`); code != http.StatusOK {
+		t.Fatalf("修改价格返回 %d", code)
+	}
+	if code := send(http.MethodPut, id, `{"billing_amount":-1,"monthly_quota_bytes":0}`); code != http.StatusBadRequest {
+		t.Fatalf("负价格返回 %d", code)
+	}
+	var got store.Node
+	if err := st.DB().First(&got, node.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.BillingAmount != 12.5 || got.MonthlyQuotaBytes != node.MonthlyQuotaBytes ||
+		got.TrafficOffsetRx != -13 || got.TrafficOffsetTx != 27 || !got.BillingAutoRenew ||
+		got.BillingExpireAt == nil || !got.BillingExpireAt.Equal(expiry) {
+		t.Fatal("局部保存改变了其他计费字段")
+	}
+}
+
 func TestOfflineNodeWriteInstallCommands(t *testing.T) {
 	r := &http.Request{Host: "panel.invalid"}
 	value := t.Name()

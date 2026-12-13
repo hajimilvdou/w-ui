@@ -1,4 +1,4 @@
-const BYTES_PER_GB = 1024 ** 3
+export const BYTES_PER_GB = 1024 ** 3
 const KBPS_PER_MBPS = 1000
 
 /** 保留小数及输入框的空值，只有明确填写 0 才表示不限。 */
@@ -9,11 +9,12 @@ export function planLimitDraft(bytes: number | null, kbps: number | null) {
   }
 }
 
-function toBaseUnit(text: string, scale: number, label: string) {
+/** 额度不能为负，流量校正允许负值。非零输入不能悄悄舍入成零。 */
+export function toBaseUnit(text: string, scale: number, label: string, signed = false) {
   const value = Number(text)
-  const units = Math.round(value * scale)
-  if (!text.trim() || value < 0 || !Number.isSafeInteger(units) || (units === 0 && !/^0+(\.0*)?$/.test(text))) {
-    throw new Error(`${label}无效，请填写 0 或可换算为正整数的数值`)
+  const units = Math.sign(value) * Math.round(Math.abs(value) * scale)
+  if (!text.trim() || (!signed && value < 0) || !Number.isSafeInteger(units) || (units === 0 && !/^0+(\.0*)?$/.test(text))) {
+    throw new Error(`${label}无效，请填写 0 或可换算为${signed ? '非零' : '正'}整数的数值`)
   }
   return units
 }

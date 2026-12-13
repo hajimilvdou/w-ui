@@ -14,12 +14,12 @@ import {
 import { apiFetch, formatBytes } from '@shared/format'
 import { SkinSelect } from '@shared/SkinSelect'
 import { RegionFlag } from '@shared/Flags'
-import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
+import { fetchSwr, hasSwrCache, readSwrCache, writeSwrCache } from '@shared/swrCache'
 import type { NodeSummary, ToastFn } from '../types'
 import { assetSettings } from './settings/settingsDraft'
+import { editedRates, editNodeBilling, nodeBillingDraft, nodeBillingFields, previewNodeValuationCNY, remainingNodeEdits, type NodeDraft } from './nodeBilling'
 
-const GIB = 1073741824
-const TIB = 1024 * GIB
+export { previewNodeValuationCNY }
 
 export const DEFAULT_FX_RATES: Record<string, number> = {
   CNY: 1.0,
@@ -127,69 +127,6 @@ export function calcModeShortLabel(mode?: string): string {
   }
 }
 
-function cycleMonthsDays(cycle: string): { months: number; days: number } {
-  switch ((cycle || '').toLowerCase()) {
-    case 'quarterly':
-      return { months: 3, days: 91.25 }
-    case 'semiannual':
-      return { months: 6, days: 182.5 }
-    case 'yearly':
-      return { months: 12, days: 365 }
-    case 'biennial':
-      return { months: 24, days: 730 }
-    case 'triennial':
-      return { months: 36, days: 1095 }
-    case 'onetime':
-    case 'free':
-      return { months: 0, days: 0 }
-    default:
-      return { months: 1, days: 30 }
-  }
-}
-
-export function previewNodeValuationCNY(
-  currency: string,
-  amount: number,
-  cycle: string,
-  expireDate: string,
-  autoRenew: boolean,
-  fxRates: Record<string, number>,
-): { monthlyCNY: number; yearlyCNY: number; remainingCNY: number; daysLeft: number | null } {
-  const c = (cycle || 'monthly').toLowerCase()
-  const rate = fxRates[(currency || 'USD').toUpperCase()] || 1
-  const priceCNY = Math.max(0, (Number(amount) || 0) * rate)
-
-  if (c === 'onetime') {
-    return { monthlyCNY: 0, yearlyCNY: 0, remainingCNY: priceCNY, daysLeft: null }
-  }
-
-  const { months, days } = cycleMonthsDays(c)
-  const monthlyCNY = c === 'free' ? 0 : months > 0 ? priceCNY / months : priceCNY
-  const yearlyCNY = c === 'free' ? 0 : monthlyCNY * 12
-
-  let remainingCNY = 0
-  let daysLeft: number | null = null
-  if (expireDate && expireDate.trim() !== '') {
-    const parsed = new Date(expireDate.includes('T') ? expireDate : `${expireDate}T00:00:00Z`)
-    if (!Number.isNaN(parsed.getTime())) {
-      const now = new Date()
-      let eff = new Date(parsed.getTime())
-      if (autoRenew && months > 0) {
-        for (let i = 0; i < 120 && eff.getTime() <= now.getTime(); i++) {
-          eff.setUTCMonth(eff.getUTCMonth() + months)
-        }
-      }
-      const diffHours = (eff.getTime() - now.getTime()) / 3600000
-      daysLeft = Math.max(0, Math.ceil(diffHours / 24))
-      if (c !== 'free' && diffHours > 0 && days > 0 && priceCNY > 0) {
-        const ratio = Math.min(1, diffHours / 24 / days)
-        remainingCNY = priceCNY * ratio
-      }
-    }
-  }
-  return { monthlyCNY, yearlyCNY, remainingCNY, daysLeft }
-}
-
 function parseFXRates(raw?: string): Record<string, number> {
   const merged: Record<string, number> = { ...DEFAULT_FX_RATES }
   if (!raw) return merged
@@ -210,39 +147,9 @@ function parseFXRates(raw?: string): Record<string, number> {
   return merged
 }
 
-interface NodeDraft {
-  quotaValue: string
-  quotaUnit: 'GB' | 'TB'
-  calcMode: string
-  resetDay: number
-  nic: string
-  offsetRxGB: string
-  offsetTxGB: string
-  currency: string
-  amount: string
-  cycle: string
-  expireDate: string
-  autoRenew: boolean
-}
-
-function nodeToDraft(n: NodeSummary): NodeDraft {
-  const qBytes = n.monthly_quota_bytes || 0
-  const useTB = qBytes >= TIB && qBytes % TIB === 0
-  const quotaVal = qBytes <= 0 ? '0' : useTB ? String(qBytes / TIB) : String(Math.round((qBytes / GIB) * 100) / 100)
-  return {
-    quotaValue: quotaVal,
-    quotaUnit: useTB ? 'TB' : 'GB',
-    calcMode: n.traffic_calc_mode || 'both',
-    resetDay: n.quota_reset_day >= 1 && n.quota_reset_day <= 28 ? n.quota_reset_day : 1,
-    nic: n.nic_interface || '',
-    offsetRxGB: String(Math.round(((n.traffic_offset_rx || 0) / GIB) * 100) / 100),
-    offsetTxGB: String(Math.round(((n.traffic_offset_tx || 0) / GIB) * 100) / 100),
-    currency: (n.billing_currency || 'USD').toUpperCase(),
-    amount: String(n.billing_amount ?? 0),
-    cycle: (n.billing_cycle || 'monthly').toLowerCase(),
-    expireDate: n.billing_expire_at ? n.billing_expire_at.slice(0, 10) : '',
-    autoRenew: !!n.billing_auto_renew,
-  }
+interface NodeEditor {
+  expandedId: number | null
+  drafts: Record<number, Partial<NodeDraft>>
 }
 
 interface Props {
@@ -255,36 +162,32 @@ interface Props {
 
 const FX_EDIT_KEYS = ['USD', 'EUR', 'GBP', 'HKD', 'JPY', 'TWD', 'SGD', 'AUD', 'CAD'] as const
 
+function fxValues(rates: Record<string, number>): Record<string, string> {
+  return Object.fromEntries(FX_EDIT_KEYS.map(code => [code, String(rates[code])]))
+}
+
 export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, saveSettings, saving, notify }) => {
   const [nodes, setNodes] = useState<NodeSummary[]>(() => readSwrCache<NodeSummary[]>('./api/nodes') || [])
   const [loadingNodes, setLoadingNodes] = useState<boolean>(() => !hasSwrCache('./api/nodes'))
-  const [expandedId, setExpandedId] = useState<number | null>(null)
-  const [drafts, setDrafts] = useState<Record<number, NodeDraft>>({})
+  const [{ expandedId, drafts }, setEditor] = useState<NodeEditor>({ expandedId: null, drafts: {} })
   const [savingNodeId, setSavingNodeId] = useState<number | null>(null)
+  const writing = useRef(false)
   const lastSerializedFxRef = useRef<string>(settings.fx_rates_json || '')
-  const [fxInputs, setFxInputs] = useState<Record<string, string>>(() => {
-    const parsed = parseFXRates(settings.fx_rates_json)
-    const out: Record<string, string> = {}
-    for (const k of FX_EDIT_KEYS) out[k] = String(parsed[k] ?? DEFAULT_FX_RATES[k])
-    return out
-  })
+  const [fxInputs, setFxInputs] = useState(() => fxValues(parseFXRates(settings.fx_rates_json)))
 
   useEffect(() => {
     const incoming = settings.fx_rates_json || ''
     if (incoming === lastSerializedFxRef.current) return
     lastSerializedFxRef.current = incoming
-    const parsed = parseFXRates(incoming)
-    const out: Record<string, string> = {}
-    for (const k of FX_EDIT_KEYS) out[k] = String(parsed[k] ?? DEFAULT_FX_RATES[k])
-    setFxInputs(out)
+    setFxInputs(fxValues(parseFXRates(incoming)))
   }, [settings.fx_rates_json])
 
-  const loadNodes = useCallback(async (clearDrafts = false) => {
+  const loadNodes = useCallback(async () => {
     setLoadingNodes(true)
     try {
       const list = await fetchSwr<NodeSummary[]>('./api/nodes')
-      setNodes(Array.isArray(list) ? list : [])
-      if (clearDrafts) setDrafts({})
+      if (!Array.isArray(list)) throw new Error('服务器列表格式无效')
+      setNodes(readSwrCache<NodeSummary[]>('./api/nodes') ?? list)
     } catch (e: any) {
       if (e?.name === 'AbortError') return
       notify(e.message || '加载服务器流量与价值列表失败', 'err')
@@ -297,15 +200,9 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
     loadNodes()
   }, [loadNodes])
 
-  const liveFxRates = useMemo(() => {
-    const out: Record<string, number> = { ...DEFAULT_FX_RATES }
-    for (const k of FX_EDIT_KEYS) {
-      const num = Number(fxInputs[k])
-      if (Number.isFinite(num) && num > 0) out[k] = num
-    }
-    out.CNY = 1.0
-    return out
-  }, [fxInputs])
+  const savedRates = useMemo(() => parseFXRates(settings.fx_rates_json), [settings.fx_rates_json])
+  const draftRates = useMemo(() => editedRates(savedRates, fxInputs), [savedRates, fxInputs])
+  const liveFxRates = draftRates ?? savedRates
 
   const assetCurrency = (settings.probe_asset_currency || 'CNY').toUpperCase()
   const assetSym = currencySymbol(assetCurrency)
@@ -316,22 +213,26 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
     [assetDivisor],
   )
 
+  // --- 汇总和节点详情共用同一时刻的估值，不重复计算续费周期 ---
+  const rows = useMemo(() => {
+    const now = new Date()
+    return nodes.map(n => {
+      const d = { ...nodeBillingDraft(n, true), ...drafts[n.id] }
+      const expiry = drafts[n.id]?.expireDate ?? n.billing_expire_at ?? ''
+      const previewVal = previewNodeValuationCNY(d.currency, Number(d.amount), d.cycle, expiry, d.autoRenew, liveFxRates, now)
+      return { n, d, previewVal }
+    })
+  }, [nodes, drafts, liveFxRates])
+
   const fleetTotals = useMemo(() => {
     let monthlyCNY = 0
     let yearlyCNY = 0
     let remainingCNY = 0
     let pricedCount = 0
     let quotaCount = 0
-    for (const n of nodes) {
+    for (const { n, d, previewVal: v } of rows) {
       if ((n.monthly_quota_bytes || 0) > 0) quotaCount++
-      const d = drafts[n.id]
-      const cur = d ? d.currency : n.billing_currency || 'USD'
-      const amt = d ? Number(d.amount) || 0 : n.billing_amount || 0
-      const cyc = d ? d.cycle : n.billing_cycle || 'monthly'
-      const exp = d ? d.expireDate : n.billing_expire_at ? n.billing_expire_at.slice(0, 10) : ''
-      const ar = d ? d.autoRenew : !!n.billing_auto_renew
-      if (amt > 0 && cyc !== 'free') pricedCount++
-      const v = previewNodeValuationCNY(cur, amt, cyc, exp, ar, liveFxRates)
+      if (Number(d.amount) > 0 && d.cycle !== 'free') pricedCount++
       monthlyCNY += v.monthlyCNY
       yearlyCNY += v.yearlyCNY
       remainingCNY += v.remainingCNY
@@ -343,25 +244,20 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
       pricedCount,
       quotaCount,
     }
-  }, [nodes, drafts, liveFxRates, convertCNY])
+  }, [rows, convertCNY])
 
   const updateFxInput = (code: string, raw: string) => {
     const nextInputs = { ...fxInputs, [code]: raw }
     setFxInputs(nextInputs)
-    const nextObj: Record<string, number> = { CNY: 1.0 }
-    for (const k of FX_EDIT_KEYS) {
-      const n = Number(nextInputs[k])
-      nextObj[k] = Number.isFinite(n) && n > 0 ? n : DEFAULT_FX_RATES[k]
-    }
+    const nextObj = editedRates(savedRates, nextInputs)
+    if (!nextObj) return
     const serialized = JSON.stringify(nextObj)
     lastSerializedFxRef.current = serialized
     setVal('fx_rates_json', serialized)
   }
 
   const resetDefaultFx = () => {
-    const out: Record<string, string> = {}
-    for (const k of FX_EDIT_KEYS) out[k] = String(DEFAULT_FX_RATES[k])
-    setFxInputs(out)
+    setFxInputs(fxValues(DEFAULT_FX_RATES))
     const serialized = JSON.stringify(DEFAULT_FX_RATES)
     lastSerializedFxRef.current = serialized
     setVal('fx_rates_json', serialized)
@@ -369,79 +265,64 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
   }
 
   const toggleExpand = (n: NodeSummary) => {
-    if (expandedId === n.id) {
-      setExpandedId(null)
-      return
-    }
-    setDrafts((prev) => ({
-      ...prev,
-      [n.id]: prev[n.id] || nodeToDraft(n),
-    }))
-    setExpandedId(n.id)
+    setEditor(prev => ({ ...prev, expandedId: prev.expandedId === n.id ? null : n.id }))
   }
 
-  const patchDraft = (nodeId: number, patch: Partial<NodeDraft>) => {
-    setDrafts((prev) => {
-      const base = prev[nodeId]
-      if (!base) return prev
-      return { ...prev, [nodeId]: { ...base, ...patch } }
+  const patchDraft = (node: NodeSummary, patch: Partial<NodeDraft>) => {
+    const initial = nodeBillingDraft(node, true)
+    const saving = savingNodeId === node.id
+    setEditor(prev => ({
+      ...prev,
+      drafts: { ...prev.drafts, [node.id]: editNodeBilling(initial, prev.drafts[node.id] ?? {}, patch, saving) },
+    }))
+  }
+
+  // --- 仅收起刚保存且没有后续输入的节点，不打断正在编辑的其他节点 ---
+  const finishDraft = (id: number, sent?: Partial<NodeDraft>) => {
+    setEditor(prev => {
+      const next = { ...prev.drafts }
+      const remaining = sent ? remainingNodeEdits(next[id] ?? {}, sent) : {}
+      if (Object.keys(remaining).length) return { ...prev, drafts: { ...next, [id]: remaining } }
+      delete next[id]
+      return { drafts: next, expandedId: prev.expandedId === id ? null : prev.expandedId }
     })
   }
 
-  const toggleNodePublic = async (n: NodeSummary) => {
-    try {
-      await apiFetch(`./api/nodes/${n.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ public_visible: !n.public_visible }),
-      })
-      notify(n.public_visible ? `已将「${n.name}」从公共探针隐藏` : `已在公共探针恢复展示「${n.name}」`)
-      await loadNodes()
-    } catch (e: any) {
-      notify(e.message || '切换展示状态失败', 'err')
-    }
-  }
-
-  const saveNodeTrafficValue = async (n: NodeSummary) => {
-    const d = drafts[n.id]
-    if (!d) return
+  const saveNode = async (n: NodeSummary, visibilityOnly = false) => {
+    if (writing.current) return
+    const sent = drafts[n.id] ?? {}
+    const initial = nodeBillingDraft(n, true)
+    writing.current = true
     setSavingNodeId(n.id)
     try {
-      const qNum = Math.max(0, Number(d.quotaValue) || 0)
-      const quotaBytes = Math.round(qNum * (d.quotaUnit === 'TB' ? TIB : GIB))
-      const rxOffBytes = Math.round((Number(d.offsetRxGB) || 0) * GIB)
-      const txOffBytes = Math.round((Number(d.offsetTxGB) || 0) * GIB)
-      const resetDay = Math.min(28, Math.max(1, Math.round(Number(d.resetDay) || 1)))
-      const amount = Math.max(0, Number(d.amount) || 0)
-      const expirePayload =
-        d.cycle === 'onetime' || !d.expireDate.trim() ? null : `${d.expireDate.trim()}T00:00:00Z`
-
-      await apiFetch(`./api/nodes/${n.id}`, {
+      const fields = visibilityOnly
+        ? { public_visible: !n.public_visible }
+        : nodeBillingFields({ ...initial, ...sent }, initial)
+      if (!Object.keys(fields).length) {
+        notify('当前节点没有待保存的修改')
+        return
+      }
+      const reply = await apiFetch<{ ok: boolean }>(`./api/nodes/${n.id}`, {
         method: 'PUT',
-        body: JSON.stringify({
-          monthly_quota_bytes: quotaBytes,
-          traffic_calc_mode: d.calcMode,
-          quota_reset_day: resetDay,
-          nic_interface: d.nic.trim(),
-          traffic_offset_rx: rxOffBytes,
-          traffic_offset_tx: txOffBytes,
-          billing_currency: d.currency,
-          billing_amount: amount,
-          billing_cycle: d.cycle,
-          billing_expire_at: expirePayload,
-          billing_auto_renew: d.cycle === 'onetime' ? false : d.autoRenew,
-        }),
+        body: JSON.stringify(fields),
       })
-      notify(`「${n.name}」流量配额与服务器价值已保存并同步至公共探针`)
-      setExpandedId(null)
-      setDrafts((prev) => {
-        const next = { ...prev }
-        delete next[n.id]
-        return next
-      })
+      if (reply?.ok !== true) throw new Error('未收到服务器保存确认，请刷新核对')
+
+      // --- 先替换旧缓存，再读取重算后的统计，避免复用保存前的查询 ---
+      const latest = readSwrCache<NodeSummary[]>('./api/nodes') ?? nodes
+      const updated = latest.map(row => row.id === n.id ? { ...row, ...fields } : row)
+      setNodes(writeSwrCache('./api/nodes', updated))
+      if (visibilityOnly) {
+        notify(n.public_visible ? `已将「${n.name}」从公共探针隐藏` : `已在公共探针恢复展示「${n.name}」`)
+      } else {
+        finishDraft(n.id, sent)
+        notify(`「${n.name}」本次提交的流量与价值设置已保存`)
+      }
       await loadNodes()
     } catch (e: any) {
-      notify(e.message || '保存节点流量与价值失败', 'err')
+      notify(e.message || '保存服务器设置失败', 'err')
     } finally {
+      writing.current = false
       setSavingNodeId(null)
     }
   }
@@ -554,8 +435,8 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                 </label>
                 <input
                   type="number"
-                  step="0.001"
-                  min="0.0001"
+                  step="any"
+                  min="0"
                   data-fx-input={code}
                   className="m-input w-full font-mono text-xs py-1.5 px-2.5"
                   value={fxInputs[code] ?? ''}
@@ -569,7 +450,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || !draftRates}
             data-save-asset-fx-btn="true"
             onClick={() => saveSettings(assetSettings)}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-cocoa font-medium cursor-pointer disabled:opacity-60"
@@ -577,6 +458,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
             <Save className="w-3.5 h-3.5" />
             <span>保存价值与汇率设置</span>
           </button>
+          {!draftRates && <span role="alert">汇率必须大于 0，当前预览使用上一次有效输入。</span>}
           {settings.probe_show_billing !== 'true' && (
             <span className="text-[11.5px] m-muted">
               如需公开资产与价值徽章，请在上方勾选「公开显示 VPS 续费价格与资产概览」，再保存探针全局设置。
@@ -615,20 +497,11 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
           </div>
         ) : (
           <div className="space-y-3">
-            {nodes.map((n) => {
+            {rows.map(({ n, d, previewVal }) => {
               const isOpen = expandedId === n.id
-              const d = drafts[n.id] || nodeToDraft(n)
               const usedBytes = n.monthly_used_bytes || 0
               const quotaBytes = n.monthly_quota_bytes || 0
               const pct = quotaBytes > 0 ? Math.min(100, (usedBytes / quotaBytes) * 100) : 0
-              const previewVal = previewNodeValuationCNY(
-                d.currency,
-                Number(d.amount) || 0,
-                d.cycle,
-                d.expireDate,
-                d.autoRenew,
-                liveFxRates,
-              )
               const remConv = convertCNY(previewVal.remainingCNY)
               const monthlyConv = convertCNY(previewVal.monthlyCNY)
               const yearlyConv = convertCNY(previewVal.yearlyCNY)
@@ -707,7 +580,8 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
 
                       <button
                         type="button"
-                        onClick={() => toggleNodePublic(n)}
+                        disabled={savingNodeId !== null}
+                        onClick={() => saveNode(n, true)}
                         title={n.public_visible ? '点击在公共探针隐藏' : '点击在公共探针显示'}
                         className="p-1.5 rounded-xl border m-border m-muted hover:opacity-80 cursor-pointer"
                       >
@@ -754,12 +628,12 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                                   data-tv-quota-val={n.id}
                                   className="m-input flex-1 font-mono"
                                   value={d.quotaValue}
-                                  onChange={(e) => patchDraft(n.id, { quotaValue: e.target.value })}
+                                  onChange={(e) => patchDraft(n, { quotaValue: e.target.value })}
                                 />
                                 <div className="w-20 shrink-0">
                                   <SkinSelect
                                     value={d.quotaUnit}
-                                    onChange={(v) => patchDraft(n.id, { quotaUnit: v as 'GB' | 'TB' })}
+                                    onChange={(v) => patchDraft(n, { quotaUnit: v as 'GB' | 'TB' })}
                                     options={[
                                       { value: 'GB', label: 'GB' },
                                       { value: 'TB', label: 'TB' },
@@ -775,7 +649,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                               <label className="block text-[11.5px] m-muted mb-1">月流量计算类型</label>
                               <SkinSelect
                                 value={d.calcMode}
-                                onChange={(v) => patchDraft(n.id, { calcMode: v })}
+                                onChange={(v) => patchDraft(n, { calcMode: v })}
                                 options={TRAFFIC_CALC_OPTIONS}
                                 className="w-full"
                                 testId={`tv-calc-mode-${n.id}`}
@@ -791,7 +665,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                                 data-tv-reset-day={n.id}
                                 className="m-input w-full font-mono"
                                 value={d.resetDay}
-                                onChange={(e) => patchDraft(n.id, { resetDay: Number(e.target.value) })}
+                                onChange={(e) => patchDraft(n, { resetDay: e.target.value })}
                               />
                             </div>
 
@@ -801,7 +675,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                                 className="m-input w-full font-mono"
                                 placeholder="如 eth0 或 eth0,ens3"
                                 value={d.nic}
-                                onChange={(e) => patchDraft(n.id, { nic: e.target.value })}
+                                onChange={(e) => patchDraft(n, { nic: e.target.value })}
                               />
                             </div>
 
@@ -813,7 +687,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                                 data-tv-offset-rx={n.id}
                                 className="m-input w-full font-mono"
                                 value={d.offsetRxGB}
-                                onChange={(e) => patchDraft(n.id, { offsetRxGB: e.target.value })}
+                                onChange={(e) => patchDraft(n, { offsetRxGB: e.target.value })}
                               />
                             </div>
 
@@ -825,7 +699,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                                 data-tv-offset-tx={n.id}
                                 className="m-input w-full font-mono"
                                 value={d.offsetTxGB}
-                                onChange={(e) => patchDraft(n.id, { offsetTxGB: e.target.value })}
+                                onChange={(e) => patchDraft(n, { offsetTxGB: e.target.value })}
                               />
                             </div>
                           </div>
@@ -856,7 +730,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                               <label className="block text-[11.5px] m-muted mb-1">计费币种</label>
                               <SkinSelect
                                 value={d.currency}
-                                onChange={(v) => patchDraft(n.id, { currency: v })}
+                                onChange={(v) => patchDraft(n, { currency: v })}
                                 options={CURRENCY_OPTIONS}
                                 className="w-full"
                                 testId={`tv-currency-${n.id}`}
@@ -872,7 +746,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                                 data-tv-amount={n.id}
                                 className="m-input w-full font-mono"
                                 value={d.amount}
-                                onChange={(e) => patchDraft(n.id, { amount: e.target.value })}
+                                onChange={(e) => patchDraft(n, { amount: e.target.value })}
                               />
                             </div>
 
@@ -880,7 +754,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                               <label className="block text-[11.5px] m-muted mb-1">计费周期</label>
                               <SkinSelect
                                 value={d.cycle}
-                                onChange={(v) => patchDraft(n.id, { cycle: v })}
+                                onChange={(v) => patchDraft(n, { cycle: v })}
                                 options={BILLING_CYCLE_OPTIONS}
                                 className="w-full"
                                 testId={`tv-cycle-${n.id}`}
@@ -897,7 +771,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                                 data-tv-expire={n.id}
                                 className="m-input w-full disabled:opacity-50"
                                 value={d.cycle === 'onetime' ? '' : d.expireDate}
-                                onChange={(e) => patchDraft(n.id, { expireDate: e.target.value })}
+                                onChange={(e) => patchDraft(n, { expireDate: e.target.value })}
                               />
                             </div>
                           </div>
@@ -908,7 +782,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                               disabled={d.cycle === 'onetime'}
                               data-tv-autorenew={n.id}
                               checked={d.cycle === 'onetime' ? false : d.autoRenew}
-                              onChange={(e) => patchDraft(n.id, { autoRenew: e.target.checked })}
+                              onChange={(e) => patchDraft(n, { autoRenew: e.target.checked })}
                             />
                             <span>自动续费（到期日过后自动按周期顺延剩余天数与剩余价值）</span>
                           </label>
@@ -933,23 +807,17 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                       <div className="flex items-center justify-end gap-2">
                         <button
                           type="button"
-                          onClick={() => {
-                            setExpandedId(null)
-                            setDrafts((prev) => {
-                              const next = { ...prev }
-                              delete next[n.id]
-                              return next
-                            })
-                          }}
+                          disabled={savingNodeId === n.id}
+                          onClick={() => finishDraft(n.id)}
                           className="px-3.5 py-1.5 rounded-xl m-subtle border m-border text-xs cursor-pointer"
                         >
                           取消
                         </button>
                         <button
                           type="button"
-                          disabled={savingNodeId === n.id}
+                          disabled={savingNodeId !== null}
                           data-save-node-tv-btn={n.id}
-                          onClick={() => saveNodeTrafficValue(n)}
+                          onClick={() => saveNode(n)}
                           className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer disabled:opacity-60"
                         >
                           <Save className="w-3.5 h-3.5" />

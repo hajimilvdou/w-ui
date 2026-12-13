@@ -3,6 +3,8 @@ import { Plus, Trash2, X } from 'lucide-react'
 import { apiFetch } from '@shared/format'
 import { SkinSelect } from '@shared/SkinSelect'
 import { NodeSummary, ToastFn } from '../../types'
+import { billingNumber, nodeBillingDraft, nodeBillingFields, type NodeDraft } from '../nodeBilling'
+import { changedFields } from '../planLimits'
 
 interface CustomTargetRow {
   target_id?: number
@@ -37,7 +39,7 @@ export const ServerFormModal: React.FC<{
     }
   })()
 
-  const initialCustomTargets = ((): CustomTargetRow[] => {
+  const [initialCustomTargets] = useState((): CustomTargetRow[] => {
     try {
       const raw = existing?.custom_targets_json?.trim()
       if (!raw) return []
@@ -59,7 +61,7 @@ export const ServerFormModal: React.FC<{
     } catch {
       return []
     }
-  })()
+  })
 
   const [name, setName] = useState(existing?.name || '')
   const [groupName, setGroupName] = useState(existing?.group_name || 'Default')
@@ -69,23 +71,16 @@ export const ServerFormModal: React.FC<{
   const [publicHost, setPublicHost] = useState(existing?.public_host || '')
   const [ipv4, setIpv4] = useState(existing?.public_ipv4 || '')
   const [ipv6, setIpv6] = useState(existing?.public_ipv6 || '')
-  const [mult, setMult] = useState(existing?.traffic_multiplier ?? 1.0)
-  const [quotaGB, setQuotaGB] = useState(existing ? Math.round((existing.monthly_quota_bytes || 0) / 1073741824) : 1000)
-  const [calcMode, setCalcMode] = useState(existing?.traffic_calc_mode || 'both')
-  const [offsetRxGB, setOffsetRxGB] = useState(existing ? Number(((existing.traffic_offset_rx || 0) / 1073741824).toFixed(2)) : 0)
-  const [offsetTxGB, setOffsetTxGB] = useState(existing ? Number(((existing.traffic_offset_tx || 0) / 1073741824).toFixed(2)) : 0)
-  const [nicInterface, setNicInterface] = useState(existing?.nic_interface || '')
+  const [mult, setMult] = useState(String(existing?.traffic_multiplier ?? 1))
+  const [initialBilling] = useState(() => nodeBillingDraft(existing))
+  const [billing, setBilling] = useState(initialBilling)
+  const patchBilling = (patch: Partial<NodeDraft>) => setBilling(prev => ({ ...prev, ...patch }))
+  const { quotaValue, calcMode, offsetRxGB, offsetTxGB, nic, currency, amount, cycle, expireDate, autoRenew, resetDay } = billing
   const [telemetrySec, setTelemetrySec] = useState(String(existing?.telemetry_sec || 0))
   const [reportSec, setReportSec] = useState(String(existing?.report_sec || 0))
   const [pingMode, setPingMode] = useState(existing?.ping_mode || '')
   const [customTargets, setCustomTargets] = useState<CustomTargetRow[]>(initialCustomTargets)
   const [tagsText, setTagsText] = useState(initialTags)
-  const [resetDay, setResetDay] = useState(existing?.quota_reset_day || 1)
-  const [currency, setCurrency] = useState(existing?.billing_currency || 'USD')
-  const [amount, setAmount] = useState(existing?.billing_amount || 0)
-  const [cycle, setCycle] = useState(existing?.billing_cycle || 'monthly')
-  const [expireDate, setExpireDate] = useState(existing?.billing_expire_at ? existing.billing_expire_at.slice(0, 10) : '')
-  const [autoRenew, setAutoRenew] = useState(!!existing?.billing_auto_renew)
   const [pubVisible, setPubVisible] = useState(existing ? existing.public_visible : true)
   const [saving, setSaving] = useState(false)
 
@@ -95,16 +90,17 @@ export const ServerFormModal: React.FC<{
       notify('请输入服务器名称', 'err')
       return
     }
-    let expireISO: string | null = null
-    if (cycle !== 'onetime' && expireDate.trim()) {
-      const parsedDate = new Date(expireDate.trim())
-      if (Number.isNaN(parsedDate.getTime())) {
-        notify('到期日期格式无效，请重新选择', 'err')
-        return
+    if (saving) return
+    let billingFields: Partial<NodeSummary>
+    try {
+      billingFields = nodeBillingFields(billing, existing ? initialBilling : undefined)
+      if (!existing || mult !== String(existing.traffic_multiplier ?? 1)) {
+        billingFields.traffic_multiplier = billingNumber(mult, '计费倍率')
       }
-      expireISO = parsedDate.toISOString()
+    } catch (err: any) {
+      notify(err.message, 'err')
+      return
     }
-    setSaving(true)
     const parsedTags = tagsText
       .split(/[,，]+/)
       .map((s) => s.trim())
@@ -118,29 +114,17 @@ export const ServerFormModal: React.FC<{
         ...(Number.isInteger(t.interval_sec) && (t.interval_sec as number) > 0 ? { interval_sec: t.interval_sec } : {}),
       }))
       .filter((t) => t.name && t.host_port)
-    const parsedMult = Number(mult)
-    const payload: Record<string, any> = {
+    const payload: Record<string, unknown> = {
       name: name.trim(),
       group_name: groupName.trim() || 'Default',
       region_code: region,
       remark: remark.trim(),
       monitor_only: monitorOnly,
-      nic_interface: nicInterface.trim(),
+      ...billingFields,
       telemetry_sec: Number(telemetrySec) || 0,
       report_sec: Number(reportSec) || 0,
       ping_mode: pingMode,
       custom_targets_json: validCustom.length > 0 ? JSON.stringify(validCustom) : '',
-      traffic_multiplier: Number.isFinite(parsedMult) && parsedMult >= 0 ? parsedMult : 1.0,
-      monthly_quota_bytes: quotaGB > 0 ? Math.round(quotaGB * 1073741824) : 0,
-      traffic_calc_mode: calcMode,
-      traffic_offset_rx: Math.round((Number(offsetRxGB) || 0) * 1073741824),
-      traffic_offset_tx: Math.round((Number(offsetTxGB) || 0) * 1073741824),
-      quota_reset_day: Number(resetDay) || 1,
-      billing_currency: currency,
-      billing_amount: Number(amount) || 0,
-      billing_cycle: cycle,
-      billing_expire_at: expireISO,
-      billing_auto_renew: cycle === 'onetime' ? false : autoRenew,
       tags_json: JSON.stringify(parsedTags),
       public_visible: pubVisible,
     }
@@ -157,12 +141,26 @@ export const ServerFormModal: React.FC<{
         payload.has_ipv6 = ipv6.trim() !== ''
       }
     }
+    setSaving(true)
     try {
       if (existing) {
-        await apiFetch(`./api/nodes/${existing.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
+        // --- 保留原始标签和线路 JSON，避免只改价格也触发线路重写 ---
+        if (customTargets === initialCustomTargets) delete payload.custom_targets_json
+        if (tagsText === initialTags) delete payload.tags_json
+        const fields = changedFields(payload, {
+          ...existing,
+          group_name: existing.group_name || 'Default',
+          region_code: existing.region_code || 'AUTO',
         })
+        if (!Object.keys(fields).length) {
+          notify('当前服务器没有待保存的修改')
+          return
+        }
+        const reply = await apiFetch<{ ok: boolean }>(`./api/nodes/${existing.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(fields),
+        })
+        if (reply?.ok !== true) throw new Error('未收到服务器保存确认，请刷新核对')
         notify('服务器与探针配置已更新并热同步')
         onSaved()
       } else {
@@ -182,6 +180,7 @@ export const ServerFormModal: React.FC<{
   return (
     <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4">
       <form
+        inert={saving}
         onSubmit={submit}
         data-server-form="true"
         className="m-card w-full max-w-3xl p-6 space-y-5 text-[13px] max-h-[90vh] overflow-y-auto no-scrollbar"
@@ -271,7 +270,7 @@ export const ServerFormModal: React.FC<{
               <label className="block m-muted mb-1">币种</label>
               <SkinSelect
                 value={currency}
-                onChange={setCurrency}
+                onChange={(currency) => patchBilling({ currency })}
                 options={[
                   { value: 'USD', label: '$ 美元 (USD)' },
                   { value: 'CNY', label: '¥ 人民币 (CNY)' },
@@ -290,13 +289,13 @@ export const ServerFormModal: React.FC<{
             </div>
             <div>
               <label className="block m-muted mb-1">价格</label>
-              <input type="number" step="0.01" className="m-input w-full font-mono" value={amount} onChange={(e) => setAmount(Number(e.target.value))} />
+              <input type="number" step="any" min={0} className="m-input w-full font-mono" value={amount} onChange={(e) => patchBilling({ amount: e.target.value })} />
             </div>
             <div>
               <label className="block m-muted mb-1">计费周期</label>
               <SkinSelect
                 value={cycle}
-                onChange={setCycle}
+                onChange={(cycle) => patchBilling({ cycle })}
                 options={[
                   { value: 'monthly', label: '月付' },
                   { value: 'quarterly', label: '季付' },
@@ -318,18 +317,18 @@ export const ServerFormModal: React.FC<{
                 disabled={cycle === 'onetime'}
                 className="m-input w-full disabled:opacity-50"
                 value={cycle === 'onetime' ? '' : expireDate}
-                onChange={(e) => setExpireDate(e.target.value)}
+                onChange={(e) => patchBilling({ expireDate: e.target.value })}
               />
             </div>
             <div>
               <label className="block m-muted mb-1">流量限制 (GB, 0=不限)</label>
-              <input type="number" className="m-input w-full font-mono" value={quotaGB} onChange={(e) => setQuotaGB(Number(e.target.value))} />
+              <input type="number" step="any" min={0} className="m-input w-full font-mono" value={quotaValue} onChange={(e) => patchBilling({ quotaValue: e.target.value })} />
             </div>
             <div>
               <label className="block m-muted mb-1">月流量计算类型</label>
               <SkinSelect
                 value={calcMode}
-                onChange={setCalcMode}
+                onChange={(calcMode) => patchBilling({ calcMode })}
                 options={[
                   { value: 'both', label: '上行 + 下行' },
                   { value: 'up_only', label: '仅上行 (出站)' },
@@ -342,11 +341,11 @@ export const ServerFormModal: React.FC<{
             </div>
             <div>
               <label className="block m-muted mb-1">流量重置日 (1-28)</label>
-              <input type="number" min={1} max={28} className="m-input w-full font-mono" value={resetDay} onChange={(e) => setResetDay(Number(e.target.value))} />
+              <input type="number" min={1} max={28} className="m-input w-full font-mono" value={resetDay} onChange={(e) => patchBilling({ resetDay: e.target.value })} />
             </div>
             <div>
               <label className="block m-muted mb-1">计费倍率</label>
-              <input type="number" step="0.1" className="m-input w-full font-mono" value={mult} onChange={(e) => setMult(Number(e.target.value))} />
+              <input type="number" step="any" min={0} className="m-input w-full font-mono" value={mult} onChange={(e) => setMult(e.target.value)} />
             </div>
           </div>
 
@@ -355,7 +354,7 @@ export const ServerFormModal: React.FC<{
               type="checkbox"
               disabled={cycle === 'onetime'}
               checked={cycle === 'onetime' ? false : autoRenew}
-              onChange={(e) => setAutoRenew(e.target.checked)}
+              onChange={(e) => patchBilling({ autoRenew: e.target.checked })}
             />
             <span>自动续费（到期后自动顺延周期天数与剩余价值）</span>
           </label>
@@ -430,15 +429,15 @@ export const ServerFormModal: React.FC<{
             </div>
             <div>
               <label className="block m-muted mb-1">统计网卡 (留空聚合)</label>
-              <input className="m-input w-full font-mono" value={nicInterface} onChange={(e) => setNicInterface(e.target.value)} placeholder="eth0" />
+              <input className="m-input w-full font-mono" value={nic} onChange={(e) => patchBilling({ nic: e.target.value })} placeholder="eth0" />
             </div>
             <div className="col-span-1 sm:col-span-2">
               <label className="block m-muted mb-1">下行流量校正偏移 (GB)</label>
-              <input type="number" step="0.1" className="m-input w-full font-mono" value={offsetRxGB} onChange={(e) => setOffsetRxGB(Number(e.target.value))} />
+              <input type="number" step="any" className="m-input w-full font-mono" value={offsetRxGB} onChange={(e) => patchBilling({ offsetRxGB: e.target.value })} />
             </div>
             <div className="col-span-1 sm:col-span-2">
               <label className="block m-muted mb-1">上行流量校正偏移 (GB)</label>
-              <input type="number" step="0.1" className="m-input w-full font-mono" value={offsetTxGB} onChange={(e) => setOffsetTxGB(Number(e.target.value))} />
+              <input type="number" step="any" className="m-input w-full font-mono" value={offsetTxGB} onChange={(e) => patchBilling({ offsetTxGB: e.target.value })} />
             </div>
           </div>
         </div>
