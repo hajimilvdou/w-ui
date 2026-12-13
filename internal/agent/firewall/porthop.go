@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"w-ui/pkg/protocol"
 )
 
 // HopRule redirects a UDP port range [StartPort..EndPort] to a local Hysteria2 ListenPort.
@@ -21,23 +23,7 @@ type HopRule struct {
 
 // ParsePortRange parses "20000-29999" into validated start/end UDP ports.
 func ParsePortRange(spec string) (int, int, error) {
-	spec = strings.TrimSpace(spec)
-	parts := strings.Split(spec, "-")
-	if len(parts) != 2 {
-		return 0, 0, fmt.Errorf("invalid port range %q (expected start-end)", spec)
-	}
-	start, err := strconv.Atoi(strings.TrimSpace(parts[0]))
-	if err != nil {
-		return 0, 0, fmt.Errorf("invalid start port: %w", err)
-	}
-	end, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if err != nil {
-		return 0, 0, fmt.Errorf("invalid end port: %w", err)
-	}
-	if start < 1 || end > 65535 || start >= end {
-		return 0, 0, fmt.Errorf("port range out of bounds: %d-%d", start, end)
-	}
-	return start, end, nil
+	return protocol.ParsePortHopRange(spec)
 }
 
 // BuildNftablesScript renders a self-contained, atomic nftables script inside a dedicated

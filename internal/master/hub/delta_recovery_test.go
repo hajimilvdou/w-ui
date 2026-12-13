@@ -11,6 +11,24 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+func TestOfflinePortHopConfig(t *testing.T) {
+	h := NewHub(nil)
+	ac := &agentConn{nodeID: 1}
+	st := &NodeLiveState{Online: true}
+	h.agents[1], h.liveStates[1] = ac, st
+	cfg := &protocol.ConfigSyncPayload{NodeID: 1, Inbounds: []protocol.InboundRuntimeSpec{
+		{Tag: "legacy", Protocol: "hysteria2", ListenPort: 8443, PortHopRange: "9-1"},
+	}}
+	frame, err := h.configFrame(ac, "bad", cfg)
+	if frame != nil || !errors.Is(err, protocol.ErrPortHopRange) || st.LastConfigError == "" || ac.latestConfigID != "bad" {
+		t.Fatalf("未拦截或记录旧配置错误: %v", err)
+	}
+	cfg.Inbounds[0].PortHopRange = ""
+	if frame, err := h.configFrame(ac, "fixed", cfg); err != nil || frame == nil || frame.ID != "fixed" {
+		t.Fatalf("未恢复配置下发: %v", err)
+	}
+}
+
 func TestOfflineLargeConfigRecovery(t *testing.T) {
 	// --- 300 个各自不同的授权列表，不能用共享分组缩小 ---
 	cfg := &protocol.ConfigSyncPayload{NodeID: 1, Version: 42}

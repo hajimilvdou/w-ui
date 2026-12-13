@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"w-ui/pkg/protocol"
@@ -202,6 +203,56 @@ func TestOfflineSnapshotLocalMonitorOnly(t *testing.T) {
 	var live protocol.ConfigSyncPayload
 	if err := next.decodeNodeConfig(data, &live); err != nil || live.MonitorOnly || live.BrutalConfig == nil || len(live.Inbounds) != 1 {
 		t.Fatalf("未恢复普通节点配置: %v", err)
+	}
+}
+
+func TestOfflineSnapshotPortHop(t *testing.T) {
+	dir := queueTestDir(t)
+	store := openOfflineStore(t, dir)
+	cfg := protocol.ConfigSyncPayload{
+		Version: 1, NodeID: 3,
+		Inbounds: []protocol.InboundRuntimeSpec{
+			{Tag: "first", Protocol: "hysteria2", ListenPort: 8443, PortHopRange: "20000-21000"},
+			{Tag: "second", Protocol: "hysteria", ListenPort: 8444, PortHopRange: "22000-23000"},
+		},
+	}
+	if err := store.SaveConfig(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, snapshotFileName)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Version++
+	cfg.Inbounds[1].PortHopRange = "23000-22000"
+	bad, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// --- 在线入口必须在修改运行状态前拒绝整份配置，直接存盘也不能使旧快照失效 ---
+	var live protocol.ConfigSyncPayload
+	if err := store.decodeNodeConfig(bad, &live); err == nil || !strings.Contains(err.Error(), "second") {
+		t.Errorf("未定位错误入站: %v", err)
+	}
+	if err := store.SaveConfig(&cfg); err == nil {
+		t.Error("错误范围覆盖了快照")
+	}
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, before) {
+		t.Errorf("正常快照被改写: %v", err)
+	}
+	if snap, err := store.loadOfflineConfig(); err != nil || snap.Version != 1 {
+		t.Errorf("正常快照无法恢复: %v", err)
+	}
+	if err := os.WriteFile(path, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := store.loadOfflineConfig(); err == nil || snap != nil {
+		t.Error("旧版错误快照仍能用于离线启动")
+	}
+	store.forceMonitorOnly = true
+	if snap, err := store.loadOfflineConfig(); err != nil || !snap.MonitorOnly || len(snap.Inbounds) != 0 {
+		t.Fatalf("已排除的代理规则影响了纯监控: %v", err)
 	}
 }
 

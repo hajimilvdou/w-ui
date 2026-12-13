@@ -992,11 +992,16 @@ func (h *Hub) pushConfigToAgent(ctx context.Context, ac *agentConn) error {
 
 // --- 首次推送、重同步和增量回退都按当前连接声明的格式编码 ---
 func (h *Hub) configFrame(ac *agentConn, id string, cfg *protocol.ConfigSyncPayload) (*protocol.Envelope, error) {
-	frame, err := protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg.ForAgent(ac.quotaGroups, ac.inboundGroups))
-	if err != nil {
-		return nil, err
+	// --- 下发前检查历史数据，防止旧节点把无效范围写入离线快照 ---
+	var frame *protocol.Envelope
+	err := cfg.ValidatePortHopping()
+	if err == nil {
+		frame, err = protocol.NewEnvelope(protocol.MsgConfigSync, id, cfg.ForAgent(ac.quotaGroups, ac.inboundGroups))
+		if err != nil {
+			return nil, err
+		}
+		err = frame.CheckConfigSize(ac.configParts)
 	}
-	err = frame.CheckConfigSize(ac.configParts)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.agents[ac.nodeID] != ac {

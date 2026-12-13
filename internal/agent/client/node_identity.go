@@ -46,7 +46,7 @@ func (s *SnapshotStore) decodeNodeConfig(data []byte, cfg *protocol.ConfigSyncPa
 	}
 	// --- 在线下发和离线恢复共用此入口，在任何端口管理器接收配置前过滤 ---
 	applyNodeMode(cfg, s.forceMonitorOnly)
-	return nil
+	return cfg.ValidatePortHopping()
 }
 
 // --- 目录标识不包含明文地址或密钥。内置节点的本地端口可以随主控重启而改变 ---

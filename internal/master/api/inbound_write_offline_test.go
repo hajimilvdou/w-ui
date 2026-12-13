@@ -88,6 +88,61 @@ func TestOfflineInboundCreateAtomic(t *testing.T) {
 	}
 }
 
+func TestOfflineInboundPortHop(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	db := st.DB()
+	node := store.Node{Name: "offline", ConfigVersion: 5}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	create := func(field, spec string, want int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"NodeID":%d,"Protocol":"hysteria2","Tag":"range","ListenPort":8443,"%s":%q}`, node.ID, field, spec)
+		send(http.MethodPost, "", body, want)
+	}
+	create("PortHopRange", "9-1", http.StatusBadRequest)
+	create("port_hop_range", "1-65536", http.StatusBadRequest)
+	for _, fields := range []string{`"PortHopRange":null`, `"port_hop_range":123`, `"port_hop_range":"1-2","PortHopRange":"3-4"`} {
+		send(http.MethodPost, "", fmt.Sprintf(`{"NodeID":%d,"Protocol":"hysteria2","ListenPort":8443,%s}`, node.ID, fields), http.StatusBadRequest)
+	}
+	create("PortHopRange", " 020000 - 20010 ", http.StatusCreated)
+	var item store.Inbound
+	if err := db.First(&item).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/%d", item.ID)
+	check := func(spec string, version int64) {
+		t.Helper()
+		var saved store.Inbound
+		if err := db.First(&saved, item.ID).Error; err != nil || saved.PortHopRange != spec || saved.ListenPort != 8443 {
+			t.Errorf("入站范围=%q 端口=%d 错误=%v", saved.PortHopRange, saved.ListenPort, err)
+		}
+		if err := db.First(&node, node.ID).Error; err != nil || node.ConfigVersion != version {
+			t.Errorf("节点版本=%d，预期 %d，错误=%v", node.ConfigVersion, version, err)
+		}
+	}
+	check("20000-20010", 6)
+	for _, patch := range []string{
+		`{"port_hop_range":"0-9","listen_port":12345}`,
+		`{"PortHopRange":"5-5"}`, `{"port_hop_range":false}`, `{"port_hop_range":null}`,
+		`{"PortHopRange":"1-2","port_hop_range":"3-4"}`,
+	} {
+		send(http.MethodPut, path, patch, http.StatusBadRequest)
+	}
+	check("20000-20010", 6)
+	send(http.MethodPut, path, `{"PortHopRange":" 1 - 65535 "}`, http.StatusOK)
+	check("1-65535", 7)
+	// --- 旧数据即使范围不合法，也要允许停用、清空，然后重新启用 ---
+	if err := db.Model(&item).Update("port_hop_range", "9-1").Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, path, `{"enabled":false}`, http.StatusOK)
+	send(http.MethodPut, path, `{"enabled":true}`, http.StatusBadRequest)
+	check("9-1", 8)
+	send(http.MethodPut, path, `{"port_hop_range":"  ","enabled":true}`, http.StatusOK)
+	check("", 9)
+}
+
 func TestOfflineInboundEditAtomic(t *testing.T) {
 	st, send := offlineInboundRouter(t)
 	db := st.DB()

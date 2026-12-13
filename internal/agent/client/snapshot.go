@@ -112,6 +112,12 @@ func (s *SnapshotStore) SaveConfig(cfg *protocol.ConfigSyncPayload) error {
 	if err := s.checkNode(cfg.NodeID); err != nil {
 		return err
 	}
+	// --- 输入错误不能写入待同步标记，否则会连带废弃上次正常快照 ---
+	snapshot := *cfg
+	applyNodeMode(&snapshot, s.forceMonitorOnly)
+	if err := snapshot.ValidatePortHopping(); err != nil {
+		return err
+	}
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 	// --- 空标记不含用户数据。进程在编码、写盘或替换期间退出也能识别未完成更新 ---
@@ -119,8 +125,6 @@ func (s *SnapshotStore) SaveConfig(cfg *protocol.ConfigSyncPayload) error {
 	if err := s.markConfigPending(pending); err != nil {
 		return fmt.Errorf("无法标记旧快照失效: %w", err)
 	}
-	snapshot := *cfg
-	applyNodeMode(&snapshot, s.forceMonitorOnly)
 	b, err := json.Marshal(snapshot.WithQuotaGroups())
 	if err != nil {
 		return err

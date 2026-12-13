@@ -531,7 +531,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 	case protocol.MsgConfigSync:
 		var cfg protocol.ConfigSyncPayload
 		if err := r.snapStore.decodeNodeConfig(env.Payload, &cfg); err != nil {
-			sendConfigAck(env.ID, protocol.ConfigAckPayload{Error: err.Error()}, send)
+			sendConfigAck(env.ID, protocol.ConfigAckPayload{Version: cfg.Version, Error: err.Error()}, send)
 			return
 		}
 		r.collector.SetNICFilter(cfg.NICInterface)
@@ -1330,12 +1330,12 @@ func (r *Runner) collectCarrierSample(ctx context.Context, target protocol.Probe
 func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) error {
 	var rules []firewall.HopRule
 	for _, inb := range inbounds {
-		if !strings.HasPrefix(strings.ToLower(inb.Protocol), "hysteria") || strings.TrimSpace(inb.PortHopRange) == "" {
-			continue
-		}
-		s, e, err := firewall.ParsePortRange(inb.PortHopRange)
+		s, e, err := inb.PortHopPorts()
 		if err != nil {
-			return fmt.Errorf("入站 %s 的 Hy2 跳跃端口范围 %q 无效: %w", inb.Tag, inb.PortHopRange, err)
+			return err
+		}
+		if s == 0 {
+			continue
 		}
 		rules = append(rules, firewall.HopRule{
 			StartPort:   s,

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -33,14 +34,22 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	pr.Post("/api/inbounds", func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
 			store.Inbound
-			Enabled     *bool `json:"Enabled"`
-			AllowCDNSNI bool  `json:"allow_cdn_sni"`
+			HopCamel    json.RawMessage `json:"PortHopRange"`
+			HopSnake    json.RawMessage `json:"port_hop_range"`
+			Enabled     *bool           `json:"Enabled"`
+			AllowCDNSNI bool            `json:"allow_cdn_sni"`
 		}
 		if err := readJSON(r, &payload); err != nil || payload.NodeID == 0 || payload.ListenPort <= 0 || payload.ListenPort > 65535 {
 			writeErr(w, http.StatusBadRequest, "invalid inbound payload")
 			return
 		}
 		inb := payload.Inbound
+		spec, hopErr := createPortHopRange(payload.HopCamel, payload.HopSnake)
+		if hopErr != nil {
+			writeInboundError(w, hopErr)
+			return
+		}
+		inb.PortHopRange = spec
 		inb.ID = 0
 		inb.CreatedAt, inb.UpdatedAt = time.Time{}, time.Time{}
 		protoLow := strings.ToLower(strings.TrimSpace(inb.Protocol))
@@ -196,6 +205,16 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			}
 			if err := tx.First(&reloaded, id).Error; err != nil {
 				return err
+			}
+			// --- 旧记录可能带有非法范围。允许停用，重新启用前必须修正 ---
+			if reloaded.Enabled {
+				spec := protocol.InboundRuntimeSpec{
+					Tag: reloaded.Tag, Protocol: reloaded.Protocol,
+					ListenPort: reloaded.ListenPort, PortHopRange: reloaded.PortHopRange,
+				}
+				if _, _, err := spec.PortHopPorts(); err != nil {
+					return err
+				}
 			}
 			if current.NodeID != reloaded.NodeID {
 				var links int64
