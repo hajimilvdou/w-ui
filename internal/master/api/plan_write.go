@@ -14,20 +14,29 @@ import (
 	"w-ui/internal/master/store"
 )
 
-// --- 创建和编辑使用相同的字段类型。直接解码整数，避免字节额度经过浮点数 ---
-func readPlanFields(r *http.Request) (store.Plan, []string, error) {
-	p := store.Plan{MonthlyResetEnabled: true}
+// --- 兼容下划线和历史字段名。保留原始整数，区分字段缺省与显式清空 ---
+func readEditFields(r *http.Request) (map[string]json.RawMessage, error) {
 	var raw map[string]json.RawMessage
 	if err := readJSON(r, &raw); err != nil || raw == nil {
-		return p, nil, errors.New("套餐数据格式错误")
+		return nil, errors.New("提交数据格式错误")
 	}
 	values := make(map[string]json.RawMessage, len(raw))
 	for name, value := range raw {
 		key := strings.ToLower(strings.ReplaceAll(name, "_", ""))
 		if _, ok := values[key]; ok {
-			return p, nil, errors.New("套餐字段重复，请检查提交内容")
+			return nil, errors.New("字段重复，请检查提交内容")
 		}
 		values[key] = value
+	}
+	return values, nil
+}
+
+// --- 创建和编辑使用相同的字段类型。直接解码整数，避免字节额度经过浮点数 ---
+func readPlanFields(r *http.Request) (store.Plan, []string, error) {
+	p := store.Plan{MonthlyResetEnabled: true}
+	values, err := readEditFields(r)
+	if err != nil {
+		return p, nil, err
 	}
 	fields := make([]string, 0, len(values))
 	for name, dest := range map[string]any{

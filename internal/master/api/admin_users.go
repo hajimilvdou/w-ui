@@ -31,8 +31,21 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- Users (用户管理) ----
 	pr.Get("/api/users", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.User
-		_ = st.ReadDB().WithContext(r.Context()).Preload("Plan").Order("id asc").Find(&list).Error
-		liveByUser := h.LiveUserTotals()
+		err := st.ReadDB().WithContext(r.Context()).
+			Select("id", "username", "nickname", "remark", "uuid", "sub_token", "plan_id",
+				"traffic_used_bytes", "traffic_limit_override", "speed_limit_override",
+				"expire_at", "enabled", "sub_enabled", "preferred_template_id").
+			Preload("Plan", func(q *gorm.DB) *gorm.DB {
+				return q.Select("id", "name", "traffic_limit_bytes", "speed_limit_kbps", "max_connections", "max_online_ips")
+			}).Order("id asc").Find(&list).Error
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取用户列表失败，请稍后重试")
+			return
+		}
+		var liveByUser map[uint]protocol.UserLiveSpeed
+		if h != nil {
+			liveByUser = h.LiveUserTotals()
+		}
 		userPath := st.GetSetting(r.Context(), store.SettingUserPath, "")
 		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
 
@@ -40,29 +53,31 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		for _, u := range list {
 			live := liveByUser[u.ID]
 			out = append(out, map[string]any{
-				"id":                    u.ID,
-				"username":              u.Username,
-				"nickname":              u.Nickname,
-				"remark":                u.Remark,
-				"uuid":                  u.UUID,
-				"sub_token":             u.SubToken,
-				"sub_url":               subOrigin + "/s/" + u.SubToken,
-				"user_portal_url":       subOrigin + userPath,
-				"plan_id":               u.PlanID,
-				"plan_name":             u.Plan.Name,
-				"traffic_used_bytes":    u.TrafficUsedBytes,
-				"traffic_limit_bytes":   u.EffectiveTrafficLimit(),
-				"speed_limit_kbps":      u.EffectiveSpeedLimitKbps(),
-				"max_connections":       u.Plan.MaxConnections,
-				"max_online_ips":        u.Plan.MaxOnlineIPs,
-				"expire_at":             u.ExpireAt,
-				"enabled":               u.Enabled,
-				"sub_enabled":           u.SubEnabled,
-				"preferred_template_id": u.PreferredTemplateID,
-				"live_up_bps":           live.UpBps,
-				"live_down_bps":         live.DownBps,
-				"active_conns":          live.ActiveConns,
-				"online_ips":            live.OnlineIPs,
+				"id":                     u.ID,
+				"username":               u.Username,
+				"nickname":               u.Nickname,
+				"remark":                 u.Remark,
+				"uuid":                   u.UUID,
+				"sub_token":              u.SubToken,
+				"sub_url":                subOrigin + "/s/" + u.SubToken,
+				"user_portal_url":        subOrigin + userPath,
+				"plan_id":                u.PlanID,
+				"plan_name":              u.Plan.Name,
+				"traffic_used_bytes":     u.TrafficUsedBytes,
+				"traffic_limit_bytes":    u.EffectiveTrafficLimit(),
+				"speed_limit_kbps":       u.EffectiveSpeedLimitKbps(),
+				"traffic_limit_override": u.TrafficLimitOverride,
+				"speed_limit_override":   u.SpeedLimitOverride,
+				"max_connections":        u.Plan.MaxConnections,
+				"max_online_ips":         u.Plan.MaxOnlineIPs,
+				"expire_at":              u.ExpireAt,
+				"enabled":                u.Enabled,
+				"sub_enabled":            u.SubEnabled,
+				"preferred_template_id":  u.PreferredTemplateID,
+				"live_up_bps":            live.UpBps,
+				"live_down_bps":          live.DownBps,
+				"active_conns":           live.ActiveConns,
+				"online_ips":             live.OnlineIPs,
 			})
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -140,12 +155,11 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Put("/api/users/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var patch map[string]any
-		if err := readJSON(r, &patch); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid json")
+		patch, err := readUserPatch(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		stripProtectedKeys(patch, "id", "password_hash", "session_epoch", "quota_reset_utc_date", "quota_reset_utc_at", "uuid", "created_at", "updated_at")
 		if rawPwd, exists := patch["password"]; exists {
 			if plain, ok := rawPwd.(string); ok && plain != "" {
 				if len(plain) < 4 {
@@ -197,12 +211,15 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 			return
 		}
-		nodeIDs, err := saveUserChange(db, func(tx *gorm.DB) error {
+		sync := userPolicyChanged(patch)
+		nodeIDs, err := saveUserEdit(db, sync, func(tx *gorm.DB) error {
 			if err := tx.Select("id", "uuid").First(&u, id).Error; err != nil {
 				return err
 			}
-			if err := validatePlanChange(tx, patch); err != nil {
-				return err
+			if planID, ok := patch["plan_id"].(uint); ok {
+				if err := requirePlan(tx, planID); err != nil {
+					return err
+				}
 			}
 			return writeCurrentUser(tx, u, patch)
 		})
@@ -214,7 +231,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writePlanError(w, err)
 			return
 		}
-		pushCommittedUser(u, nodeIDs)
+		if sync {
+			pushCommittedUser(u, nodeIDs)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 

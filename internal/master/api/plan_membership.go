@@ -58,24 +58,3 @@ func createPlanUsers(db *gorm.DB, id uint, days int, permanent bool, create func
 		return create(tx, plan, expiry)
 	})
 }
-
-// --- 单人编辑兼容两种字段名，统一转成数据库列名后再写入 ---
-func validatePlanChange(tx *gorm.DB, patch map[string]any) error {
-	var id uint
-	for key, raw := range patch {
-		if !strings.EqualFold(strings.ReplaceAll(key, "_", ""), "planid") {
-			continue
-		}
-		value, ok := raw.(float64)
-		if !ok || value <= 0 || value > 1<<53-1 || float64(uint(value)) != value || id != 0 {
-			return errPlanMissing
-		}
-		id = uint(value)
-		delete(patch, key)
-	}
-	if id == 0 {
-		return nil
-	}
-	patch["plan_id"] = id
-	return requirePlan(tx, id)
-}

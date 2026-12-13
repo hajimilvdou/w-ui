@@ -2,8 +2,11 @@ const BYTES_PER_GB = 1024 ** 3
 const KBPS_PER_MBPS = 1000
 
 /** 保留小数及输入框的空值，只有明确填写 0 才表示不限。 */
-export function planLimitDraft(bytes: number, kbps: number) {
-  return { quotaGB: String(bytes / BYTES_PER_GB), speedMbps: String(kbps / KBPS_PER_MBPS) }
+export function planLimitDraft(bytes: number | null, kbps: number | null) {
+  return {
+    quotaGB: bytes == null ? '' : String(bytes / BYTES_PER_GB),
+    speedMbps: kbps == null ? '' : String(kbps / KBPS_PER_MBPS),
+  }
 }
 
 function toBaseUnit(text: string, scale: number, label: string) {
@@ -25,7 +28,19 @@ export function planLimitFields(draft: ReturnType<typeof planLimitDraft>, initia
   }
 }
 
+/** 用户限额清空时显式提交 null，未修改时省略，数字 0 独立表示不限。 */
+export function userLimitFields(draft: ReturnType<typeof planLimitDraft>, initial: ReturnType<typeof planLimitDraft>) {
+  function override(text: string, previous: string, scale: number, label: string) {
+    if (text === previous) return undefined
+    return text === '' ? null : toBaseUnit(text, scale, label)
+  }
+  return {
+    traffic_limit_override: override(draft.quotaGB, initial.quotaGB, BYTES_PER_GB, '流量额度'),
+    speed_limit_override: override(draft.speedMbps, initial.speedMbps, KBPS_PER_MBPS, '限速'),
+  }
+}
+
 /** 只比较可直接提交的标量字段，嵌套配置已在编辑页序列化。 */
-export function changedPlanFields<T extends Record<string, unknown>>(fields: T, initial: T) {
+export function changedFields<T extends Record<string, unknown>>(fields: T, initial: T) {
   return Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== initial[key]))
 }

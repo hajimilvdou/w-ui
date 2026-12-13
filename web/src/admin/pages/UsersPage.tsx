@@ -22,13 +22,11 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { SkinMeterBar } from '@shared/StatusBlocks'
 import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { PlanModel, ToastFn, UserSummary } from '../types'
+import { changedFields, planLimitDraft, userLimitFields } from './planLimits'
 
 function formatLimitSpeed(kbps: number): string {
   if (!kbps || kbps <= 0) return '不限'
-  if (kbps >= 1000) {
-    const mbps = kbps / 1000
-    return `${Number.isInteger(mbps) ? mbps : mbps.toFixed(1)} Mbps`
-  }
+  if (kbps >= 1000) return `${kbps / 1000} Mbps`
   return `${kbps} Kbps`
 }
 
@@ -219,7 +217,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         body: JSON.stringify({ enabled: nextEnabled }),
       })
       notify(
-        nextEnabled ? `已重新启用「${u.username}」` : `已断线并停用「${u.username}」`,
+        nextEnabled ? `已重新启用「${u.username}」` : `已停用「${u.username}」`,
         'ok',
         {
           label: '撤销',
@@ -715,6 +713,9 @@ const EditUserModal: React.FC<{
   const [planId, setPlanId] = useState(user.plan_id)
   const [newPassword, setNewPassword] = useState('')
   const [subEnabled, setSubEnabled] = useState(user.sub_enabled)
+  const initialLimits = planLimitDraft(user.traffic_limit_override, user.speed_limit_override)
+  const [limits, setLimits] = useState(initialLimits)
+  const plan = plans.find((p) => p.ID === planId)
   const [saving, setSaving] = useState(false)
 
   const submit = async (e: React.FormEvent) => {
@@ -725,21 +726,17 @@ const EditUserModal: React.FC<{
       return
     }
     setSaving(true)
-    const patch: Record<string, any> = {
-      nickname: nickname.trim(),
-      remark: remark.trim(),
-      plan_id: Number(planId),
-      sub_enabled: subEnabled,
-    }
-    if (trimmedPwd.length >= 4) {
-      patch.password = trimmedPwd
-    }
     try {
+      const profile = changedFields(
+        { nickname: nickname.trim(), remark: remark.trim(), plan_id: planId, sub_enabled: subEnabled },
+        { nickname: user.nickname.trim(), remark: user.remark.trim(), plan_id: user.plan_id, sub_enabled: user.sub_enabled }
+      )
+      const patch = { ...profile, ...userLimitFields(limits, initialLimits), password: trimmedPwd || undefined }
       await apiFetch(`./api/users/${user.id}`, {
         method: 'PUT',
         body: JSON.stringify(patch),
       })
-      notify('用户信息已更新并实时推送至节点')
+      notify('用户信息已保存')
       onSaved()
     } catch (err: any) {
       notify(err.message, 'err')
@@ -768,6 +765,35 @@ const EditUserModal: React.FC<{
               />
             </div>
           </div>
+          <fieldset>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="min-w-0">
+                <span className="block m-muted mb-1">个人流量额度 (GB)</span>
+                <input
+                  className="m-input w-full font-mono"
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={limits.quotaGB}
+                  onChange={(e) => setLimits({ ...limits, quotaGB: e.target.value })}
+                  placeholder={plan ? (plan.TrafficLimitBytes ? formatBytes(plan.TrafficLimitBytes) : '不限') : '继承套餐'}
+                />
+              </label>
+              <label className="min-w-0">
+                <span className="block m-muted mb-1">个人限速 (Mbps)</span>
+                <input
+                  className="m-input w-full font-mono"
+                  type="number"
+                  min={0}
+                  step="0.001"
+                  value={limits.speedMbps}
+                  onChange={(e) => setLimits({ ...limits, speedMbps: e.target.value })}
+                  placeholder={plan ? formatLimitSpeed(plan.SpeedLimitKbps) : '继承套餐'}
+                />
+              </label>
+            </div>
+            <p className="mt-1.5 text-xs m-muted">留空继承所选套餐，填 0 表示不限。切换套餐会保留个人设置。</p>
+          </fieldset>
           <div>
             <label className="block m-muted mb-1">重置门户密码 (留空不修改，至少 4 位)</label>
             <input

@@ -149,6 +149,8 @@ export interface UserSummary {
   traffic_used_bytes: number
   traffic_limit_bytes: number
   speed_limit_kbps: number
+  traffic_limit_override: number | null
+  speed_limit_override: number | null
   max_connections: number
   max_online_ips: number
   expire_at: string | null

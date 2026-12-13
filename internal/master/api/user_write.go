@@ -1,9 +1,12 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -11,11 +14,82 @@ import (
 	"w-ui/internal/master/store"
 )
 
+// --- 只接收可编辑列。用户限额为 null 时继承套餐，显式零值表示不限 ---
+func readUserPatch(r *http.Request) (map[string]any, error) {
+	fields, err := readEditFields(r)
+	if err != nil {
+		return nil, err
+	}
+	patch := make(map[string]any)
+	for _, column := range strings.Fields(`
+		username nickname remark password sub_token plan_id preferred_template_id
+		traffic_used_bytes traffic_limit_override speed_limit_override custom_reset_day
+		expire_at enabled sub_enabled
+	`) {
+		raw, ok := fields[strings.ReplaceAll(column, "_", "")]
+		if !ok {
+			continue
+		}
+		invalid := fmt.Errorf("用户字段 %s 的值无效", column)
+		if string(raw) == "null" {
+			switch column {
+			case "traffic_limit_override", "speed_limit_override", "expire_at":
+				patch[column] = nil
+				continue
+			default:
+				return nil, invalid
+			}
+		}
+		switch column {
+		case "plan_id", "preferred_template_id":
+			var value uint
+			if json.Unmarshal(raw, &value) != nil || (column == "plan_id" && value == 0) {
+				return nil, invalid
+			}
+			patch[column] = value
+		case "traffic_used_bytes", "traffic_limit_override", "speed_limit_override", "custom_reset_day":
+			var value int64
+			if json.Unmarshal(raw, &value) != nil || value < 0 || (column == "custom_reset_day" && value > 31) {
+				return nil, invalid
+			}
+			patch[column] = value
+		case "enabled", "sub_enabled":
+			var value bool
+			if json.Unmarshal(raw, &value) != nil {
+				return nil, invalid
+			}
+			patch[column] = value
+		default:
+			var value string
+			if json.Unmarshal(raw, &value) != nil || (column == "username" && strings.TrimSpace(value) == "") {
+				return nil, invalid
+			}
+			patch[column] = value
+		}
+	}
+	return patch, nil
+}
+
+// --- 昵称、备注等门户资料不参与节点配置 ---
+func userPolicyChanged(patch map[string]any) bool {
+	for key := range patch {
+		switch key {
+		case "username", "enabled", "expire_at", "plan_id", "traffic_used_bytes", "traffic_limit_override", "speed_limit_override":
+			return true
+		}
+	}
+	return false
+}
+
 // --- 用户资料和静态认证节点的版本一起提交，网络通知由调用方在提交后发出 ---
 func saveUserChange(db *gorm.DB, change func(*gorm.DB) error) ([]uint, error) {
+	return saveUserEdit(db, true, change)
+}
+
+func saveUserEdit(db *gorm.DB, sync bool, change func(*gorm.DB) error) ([]uint, error) {
 	var ids []uint
 	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := change(tx); err != nil {
+		if err := change(tx); err != nil || !sync {
 			return err
 		}
 		var err error

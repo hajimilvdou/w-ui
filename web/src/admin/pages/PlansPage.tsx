@@ -17,7 +17,7 @@ import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { ChainRouteModel, PlanModel, SubTemplateModel, ToastFn } from '../types'
-import { changedPlanFields, planLimitDraft, planLimitFields } from './planLimits'
+import { changedFields, planLimitDraft, planLimitFields } from './planLimits'
 
 interface CatalogNodeItem {
   key: string
@@ -680,7 +680,7 @@ const PlanEditorModal: React.FC<{
     try {
       const fields = planFields(draft)
       const payload = {
-        ...(plan ? changedPlanFields(fields, planFields(initialDraft)) : fields),
+        ...(plan ? changedFields(fields, planFields(initialDraft)) : fields),
         ...planLimitFields(draft, plan ? initialDraft : undefined),
       }
       await apiFetch(plan ? `./api/plans/${plan.ID}` : './api/plans', {

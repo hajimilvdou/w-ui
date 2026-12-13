@@ -45,6 +45,8 @@ func TestOfflineUserWriteVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	send(http.MethodPut, path, "{}", 200)
+	send(http.MethodPut, path, `{"remark":"saved","session_epoch":7,"quota_reset_utc_date":"2099-01-01"}`, 200)
+	send(http.MethodPut, path, `{"remark":"reverted","traffic_limit_override":0,"speed_limit_override":256}`, 500)
 	send(http.MethodPost, "users", fmt.Sprintf(`{"username":"new","plan_id":%d}`, plan.ID), 500)
 	send(http.MethodPost, "users/batch", fmt.Sprintf(`{"count":2,"plan_id":%d}`, plan.ID), 500)
 	var count int64
@@ -59,6 +61,12 @@ func TestOfflineUserWriteVersions(t *testing.T) {
 	var current store.User
 	if err := db.First(&current, user.ID).Error; err != nil || !current.Enabled || current.ExpireAt != nil || current.TrafficUsedBytes != 55 {
 		t.Fatalf("user changed despite failed version: %v", err)
+	}
+	if current.Remark != "saved" || current.SessionEpoch != user.SessionEpoch || current.QuotaResetUTCDate != "" {
+		t.Fatal("profile change lost or protected fields modified")
+	}
+	if current.TrafficLimitOverride != nil || current.SpeedLimitOverride != nil {
+		t.Fatal("overrides committed despite failed version")
 	}
 	if err := db.Exec("DROP TRIGGER skip_version").Error; err != nil {
 		t.Fatal(err)
