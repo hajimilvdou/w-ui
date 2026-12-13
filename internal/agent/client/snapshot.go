@@ -1,13 +1,10 @@
 package client
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"maps"
 	"os"
@@ -481,52 +478,6 @@ func (s *SnapshotStore) commitTrafficLocked(queue []trafficRecord, ackIndex int)
 		err = os.Remove(path)
 	}
 	return next, err
-}
-
-// recoverTruncatedQueueLocked 只恢复截断前完整的批次，避免跳过损坏记录后推进主控计费水位。
-func (s *SnapshotStore) recoverTruncatedQueueLocked(path string, data []byte) ([]protocol.TrafficReportPayload, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if token, err := dec.Token(); err != nil || token != json.Delim('[') {
-		return nil, errors.New("计费队列缺少数组起始标记，已保留原文件")
-	}
-	queue := make([]protocol.TrafficReportPayload, 0)
-	for {
-		var batch protocol.TrafficReportPayload
-		err := dec.Decode(&batch)
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("计费队列中段损坏，已保留原文件: %w", err)
-		}
-		if err := s.checkNode(batch.NodeID); err != nil {
-			return nil, err
-		}
-		if !hasReplayIdentity(&batch) {
-			return nil, errors.New("计费批次标识不完整，已保留原文件")
-		}
-		queue = append(queue, batch)
-	}
-
-	// --- 先备份再原子替换。同一份损坏数据重试时复用备份名 ---
-	backup := fmt.Sprintf("%s.corrupt-%x", path, sha256.Sum256(data))
-	if err := atomicWriteFile(backup, data); err != nil {
-		return nil, fmt.Errorf("备份截断的计费队列: %w", err)
-	}
-	if err := s.writePendingLocked(queue); err != nil {
-		return nil, fmt.Errorf("写回恢复的计费队列: %w", err)
-	}
-	log.Printf("[agent] 计费队列被截断，已恢复 %d 个完整批次，原件备份为 %s", len(queue), filepath.Base(backup))
-	return queue, nil
-}
-
-func (s *SnapshotStore) writePendingLocked(queue []protocol.TrafficReportPayload) error {
-	b, err := json.Marshal(queue)
-	if err != nil {
-		return err
-	}
-	s.queue = trafficIndex{}
-	return atomicWriteFile(filepath.Join(s.dataDir, pendingTrafficFileName), b)
 }
 
 func atomicWriteFile(path string, data []byte) error {

@@ -3,8 +3,10 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +19,16 @@ import (
 	"w-ui/internal/testutil"
 	"w-ui/pkg/protocol"
 )
+
+// --- 仅用于生成完整的离线队列测试数据 ---
+func (s *SnapshotStore) writePendingLocked(queue []protocol.TrafficReportPayload) error {
+	b, err := json.Marshal(queue)
+	if err != nil {
+		return err
+	}
+	s.queue = trafficIndex{}
+	return atomicWriteFile(filepath.Join(s.dataDir, pendingTrafficFileName), b)
+}
 
 func queueTestDir(t *testing.T) string {
 	t.Helper()
@@ -271,6 +283,106 @@ func TestSnapshotStoreRecoversCompleteBatchesBeforeTruncation(t *testing.T) {
 	}
 }
 
+func TestSnapshotTruncatedCheckpoint(t *testing.T) {
+	store, queue := checkpointQueue(t)
+	path := filepath.Join(store.dataDir, pendingTrafficFileName)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// --- 旧版额外字段参与进度摘要。修复尾部时必须保留每条完整记录的原始字节 ---
+	raw = bytes.Replace(raw, []byte(`[{`), []byte(`[{"legacy":true, `), 1)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AckTrafficBatch(queue[0].BatchID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, int64(len(raw)-1)); err != nil {
+		t.Fatal(err)
+	}
+	restarted := openOfflineStore(t, store.dataDir)
+	index, err := restarted.replayIndex()
+	if err != nil || len(index) != len(queue)-1 || index[0].id != queue[1].BatchID {
+		t.Fatalf("恢复后已确认的队首重新进入重放队列，剩余 %d 批: %v", len(index), err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("修复改写了完整的历史批次: %v", err)
+	}
+}
+
+func TestSnapshotTruncatedRecoveryGuards(t *testing.T) {
+	dir := queueTestDir(t)
+	store := openOfflineStore(t, dir)
+	path := filepath.Join(dir, pendingTrafficFileName)
+	raw := []byte(`[{"node_id":1,"xray_boot_id":"offline","batch_id":"first","seq":1},`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want []byte) {
+		t.Helper()
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("恢复中止时主文件被改写: %v", err)
+		}
+	}
+	backup := fmt.Sprintf("%s.corrupt-%x", pendingTrafficFileName, sha256.Sum256(raw))
+	restore := blockQueueWrites(t, dir, backup)
+	if _, err := store.replayIndex(); err == nil {
+		t.Fatal("备份失败后仍发布了索引")
+	}
+	check(raw)
+	restore()
+
+	// --- 扫描后另一个写入者已完成队列替换，不能按旧边界截掉新数据 ---
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.scanTrafficQueue(path)
+	if err == nil || len(records) != 1 {
+		t.Fatalf("缺少截断前的完整记录: %v", err)
+	}
+	next := append(bytes.Clone(raw), `{"node_id":1,"xray_boot_id":"offline","batch_id":"next","seq":2}]`...)
+	if err := atomicWriteFile(path, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.recoverTruncatedQueueLocked(path, info, records); err == nil {
+		t.Fatal("队列已被替换却未中止恢复")
+	}
+	check(next)
+}
+
+func BenchmarkTruncatedTrafficRecovery(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, pendingTrafficFileName)
+	rows := make([]protocol.UserTrafficDelta, 2048)
+	queue := make([]protocol.TrafficReportPayload, 48)
+	for i := range queue {
+		queue[i] = protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: strconv.Itoa(i + 1), Seq: int64(i + 1), UserDeltas: rows}
+	}
+	raw, err := json.Marshal(queue)
+	if err != nil {
+		b.Fatal(err)
+	}
+	raw = raw[:len(raw)-1]
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			b.Fatal(err)
+		}
+		store, err := NewSnapshotStore(dir)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+		if got, err := store.replayIndex(); err != nil || len(got) != len(queue) {
+			b.Fatalf("恢复了 %d 批: %v", len(got), err)
+		}
+	}
+}
+
 func TestSnapshotStorePreservesIncompatibleQueue(t *testing.T) {
 	dir := queueTestDir(t)
 	st, err := NewSnapshotStore(dir)
@@ -280,6 +392,7 @@ func TestSnapshotStorePreservesIncompatibleQueue(t *testing.T) {
 	path := filepath.Join(dir, pendingTrafficFileName)
 	for _, data := range []string{
 		`[{"seq":"unknown"}]`, "null", "[null]", `{"batches":[]}`,
+		`[{"batch_id":"older","seq":1},`,
 		`[{"node_id":1,"xray_boot_id":"boot","batch_id":"a","seq":1},!,{}]`,
 	} {
 		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {

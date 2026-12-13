@@ -116,6 +116,10 @@ func encodeTraffic(batch *protocol.TrafficReportPayload) (encodedTraffic, error)
 	return encodedTraffic{record: newTrafficRecord(batch, 0, data), data: data}, nil
 }
 
+func sameTrafficFile(old, current os.FileInfo) bool {
+	return old != nil && old.Size() == current.Size() && old.ModTime().Equal(current.ModTime()) && os.SameFile(old, current)
+}
+
 func (s *SnapshotStore) trafficIndexLocked() ([]trafficRecord, error) {
 	path := filepath.Join(s.dataDir, pendingTrafficFileName)
 	info, err := os.Stat(path)
@@ -126,31 +130,77 @@ func (s *SnapshotStore) trafficIndexLocked() ([]trafficRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	if old := s.queue.info; old != nil && old.Size() == info.Size() && old.ModTime().Equal(info.ModTime()) && os.SameFile(old, info) {
+	if sameTrafficFile(s.queue.info, info) {
 		return s.queue.remaining(s.dataDir)
 	}
 	s.queue = trafficIndex{}
 	records, err := s.scanTrafficQueue(path)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		// --- 只有截断才尝试恢复。扫描器已经关闭文件，可在 Windows 上原子替换 ---
-		data, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return nil, readErr
-		}
-		if _, err := s.recoverTruncatedQueueLocked(path, data); err != nil {
+		if err := s.recoverTruncatedQueueLocked(path, info, records); err != nil {
 			return nil, err
 		}
-		info, err = os.Stat(path)
-		if err != nil {
-			return nil, err
-		}
-		records, err = s.scanTrafficQueue(path)
+		return s.queue.remaining(s.dataDir)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("读取计费队列: %w", err)
 	}
 	s.queue = trafficIndex{info: info, records: records}
 	return s.queue.remaining(s.dataDir)
+}
+
+// --- 按内容命名原件备份。分块复制并复核摘要，不把整个离线队列载入内存 ---
+func backupTruncatedQueue(path string, info os.FileInfo) (string, error) {
+	src, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, src); err != nil {
+		return "", err
+	}
+	digest := h.Sum(nil)
+	backup := fmt.Sprintf("%s.corrupt-%x", path, digest)
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	h.Reset()
+	err = atomicWrite(backup, func(dst *os.File) error {
+		if _, err := io.Copy(io.MultiWriter(dst, h), src); err != nil {
+			return err
+		}
+		current, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if !sameTrafficFile(info, current) || !bytes.Equal(digest, h.Sum(nil)) {
+			return errors.New("截断队列已变化，停止恢复")
+		}
+		return nil
+	})
+	return backup, err
+}
+
+// --- 仅恢复扫描时已完整校验的记录。原样复制各批次，保留旧字段和确认进度摘要 ---
+func (s *SnapshotStore) recoverTruncatedQueueLocked(path string, info os.FileInfo, records []trafficRecord) error {
+	for _, r := range records {
+		if !r.replayable {
+			return errors.New("计费批次标识不完整，已保留原文件")
+		}
+	}
+	backup, err := backupTruncatedQueue(path, info)
+	if err != nil {
+		return fmt.Errorf("备份截断的计费队列: %w", err)
+	}
+	// --- 扫描和备份的文件均已关闭，Windows 可原子替换。重写时再次核对每批摘要 ---
+	if _, err := s.rewriteTrafficLocked(records, -1, encodedTraffic{}); err != nil {
+		return fmt.Errorf("写回恢复的计费队列: %w", err)
+	}
+	if s.queue.info == nil {
+		return errors.New("恢复后无法读取计费队列信息")
+	}
+	log.Printf("[agent] 计费队列被截断，已恢复 %d 个完整批次，原件备份为 %s", len(records), filepath.Base(backup))
+	return nil
 }
 
 // --- 冷启动先校验整条队列，每次只解析一批，避免跳过损坏项推进计费水位 ---
@@ -168,7 +218,7 @@ func (s *SnapshotStore) scanTrafficQueue(path string) ([]trafficRecord, error) {
 	var raw json.RawMessage
 	for dec.More() {
 		if err := dec.Decode(&raw); err != nil {
-			return nil, err
+			return records, err
 		}
 		var batch protocol.TrafficReportPayload
 		if err := json.Unmarshal(raw, &batch); err != nil {
@@ -190,7 +240,7 @@ func (s *SnapshotStore) scanTrafficQueue(path string) ([]trafficRecord, error) {
 	}
 	end, err := dec.Token()
 	if err != nil {
-		return nil, err
+		return records, err
 	}
 	if end != json.Delim(']') {
 		return nil, errors.New("计费队列缺少结束标记")
