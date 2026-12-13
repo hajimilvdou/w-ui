@@ -1,4 +1,4 @@
-import { apiFetch } from './format'
+import { apiFetch } from './format.ts'
 
 interface CacheEntry<T = any> {
   data: T

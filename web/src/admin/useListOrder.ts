@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { apiFetch } from '@shared/format'
 import { readSwrCache, writeSwrCache } from '@shared/swrCache'
 import type { ToastFn } from './types'
+import { applyListMove } from './listOrder'
 
 /** 服务器和测点共用的相邻移动操作，同一列表只允许一次保存。 */
 export function useListOrder<T>(
   url: string,
   items: T[],
-  setItems: (items: T[]) => void,
+  setItems: Dispatch<SetStateAction<T[]>>,
   getId: (item: T) => number,
   reload: () => Promise<void>,
   notify: ToastFn,
@@ -24,17 +25,18 @@ export function useListOrder<T>(
     const ctrl = new AbortController()
     active.current = ctrl
     setSaving(true)
-    const next = [...items]
-    next[index] = items[dest]
-    next[dest] = items[index]
+    const before = getId(items[Math.min(index, dest)])
+    const after = getId(items[Math.max(index, dest)])
+    const next = applyListMove(items, before, after, getId)
     setItems(next)
     let saved = false
     try {
-      await apiFetch(`${url}/reorder`, {
+      const reply = await apiFetch<{ ok: boolean }>(`${url}/reorder`, {
         method: 'POST',
         signal: ctrl.signal,
         body: JSON.stringify({ ids: next.map(getId), previous_ids: items.map(getId) }),
       })
+      if (reply?.ok !== true) throw new Error('未收到排序保存确认，请刷新核对')
       saved = true
       if (!ctrl.signal.aborted && success) notify(success)
     } catch (err: unknown) {
@@ -45,9 +47,15 @@ export function useListOrder<T>(
       // --- 只替换当前列表的旧读取，避免中断同页其他设置的加载 ---
       if (!ctrl.signal.aborted) {
         const cached = readSwrCache<T[]>(url)
-        const fallback = saved ? next : cached ?? items
-        if (cached) writeSwrCache(url, fallback)
-        setItems(fallback)
+        if (Array.isArray(cached)) {
+          const fallback = saved ? applyListMove(cached, before, after, getId) : cached
+          setItems(writeSwrCache(url, fallback))
+        } else {
+          // --- 缓存已清空时只调整当前两行，失败则撤销之前的交换 ---
+          setItems(rows => saved
+            ? applyListMove(rows, before, after, getId)
+            : applyListMove(rows, after, before, getId))
+        }
         try {
           await reload()
         } catch (err: unknown) {

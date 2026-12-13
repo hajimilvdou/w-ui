@@ -23,7 +23,7 @@ import { useConfirm } from '@shared/ConfirmDialog'
 import { RegionFlag } from '@shared/Flags'
 import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
-import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
+import { cachedServers, loadServers, saveServerChange, serversURL } from './servers/serverList'
 import { NodeSummary, ToastFn } from '../types'
 import { useListOrder } from '../useListOrder'
 import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
@@ -34,8 +34,11 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const mountedRef = useRef(true)
   const abortRef = useRef<AbortController | null>(null)
   const copyTimerRef = useRef<number | null>(null)
-  const [nodes, setNodes] = useState<NodeSummary[]>(() => readSwrCache<NodeSummary[]>('./api/nodes') || [])
-  const [loaded, setLoaded] = useState<boolean>(() => hasSwrCache('./api/nodes'))
+  const [nodes, setNodes] = useState<NodeSummary[]>(() => cachedServers() ?? [])
+  const [loaded, setLoaded] = useState(() => !!cachedServers())
+  const [loadError, setLoadError] = useState(false)
+  const pending = useRef(new Set<number>())
+  const [busy, setBusy] = useState<ReadonlySet<number>>(() => new Set())
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
   const [hideIP, setHideIP] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
@@ -53,22 +56,26 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [copied, setCopied] = useState(false)
 
   const load = async (silent = false) => {
+    // --- 后台轮询不打断慢请求，手动刷新和写入后的刷新仍可替换旧请求 ---
+    if (!mountedRef.current || (silent && abortRef.current)) return
     abortRef.current?.abort()
     const ctrl = new AbortController()
     abortRef.current = ctrl
     try {
-      const data = (await fetchSwr<NodeSummary[]>('./api/nodes', { signal: ctrl.signal })) || []
+      const data = await loadServers(ctrl.signal)
       if (!mountedRef.current || ctrl.signal.aborted) return
       setNodes(data)
+      setLoaded(true)
+      setLoadError(false)
     } catch (err: any) {
-      if (err?.name === 'AbortError' || !mountedRef.current) return
+      if (ctrl.signal.aborted || !mountedRef.current) return
+      setLoadError(true)
+      if (err?.name === 'AbortError') return
       if (!silent) {
         notify(err.message, 'err')
       }
     } finally {
-      if (mountedRef.current && !ctrl.signal.aborted) {
-        setLoaded(true)
-      }
+      if (abortRef.current === ctrl) abortRef.current = null
     }
   }
 
@@ -183,30 +190,32 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   }
 
   const { move: moveNode, saving: savingOrder } = useListOrder(
-    './api/nodes', nodes, setNodes, (node) => node.id, load, notify, '探针节点展示顺序已更新',
+    serversURL, nodes, setNodes, (node) => node.id, load, notify, '探针节点展示顺序已更新',
   )
 
-  const togglePublicVisible = async (n: NodeSummary) => {
+  const changeNode = async (n: NodeSummary, action: 'visibility' | 'delete') => {
+    if (pending.current.has(n.id)) return
+    pending.current.add(n.id)
+    setBusy(new Set(pending.current))
     try {
-      await apiFetch(`./api/nodes/${n.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ public_visible: !n.public_visible }),
-      })
-      notify(n.public_visible ? `已将「${n.name}」从公共探针隐藏` : `已在公共探针显示「${n.name}」`)
-      load()
+      if (action === 'delete' && !(await confirm({
+        title: '删除服务器',
+        message: `确认删除服务器「${n.name}」？关联入站、链式路由、监控和延迟历史也会一起删除。`,
+        confirmLabel: '确认删除', danger: true,
+      }))) return
+      if (!mountedRef.current) return
+      const fields = action === 'delete' ? null : { public_visible: !n.public_visible }
+      const updated = await saveServerChange(n.id, fields)
+      if (!mountedRef.current) return
+      setNodes(updated)
+      if (action === 'delete') notify('服务器已删除')
+      else notify(n.public_visible ? `已将「${n.name}」从公共探针隐藏` : `已在公共探针显示「${n.name}」`)
+      void load()
     } catch (err: any) {
-      notify(err.message, 'err')
-    }
-  }
-
-  const deleteNode = async (n: NodeSummary) => {
-    if (!(await confirm({ title: '删除服务器', message: `确认删除服务器「${n.name}」及其全部入站节点？`, confirmLabel: '确认删除', danger: true }))) return
-    try {
-      await apiFetch(`./api/nodes/${n.id}`, { method: 'DELETE' })
-      notify('服务器已删除')
-      load()
-    } catch (err: any) {
-      notify(err.message, 'err')
+      if (mountedRef.current) notify(err.message, 'err')
+    } finally {
+      pending.current.delete(n.id)
+      if (mountedRef.current) setBusy(new Set(pending.current))
     }
   }
 
@@ -230,7 +239,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               <List className="w-3.5 h-3.5" />
             </button>
           </div>
-          <span className="text-xs m-muted">共 {nodes.length} 台纳管服务器（支持调整公共探针展示顺序）</span>
+          {loaded && <span className="text-xs m-muted">共 {nodes.length} 台纳管服务器（支持调整公共探针展示顺序）</span>}
         </div>
 
         <div className="flex items-center gap-2">
@@ -252,8 +261,16 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         </div>
       </div>
 
-      {!loaded && nodes.length === 0 ? (
-        <CardGridSkeleton count={3} cols={3} />
+      {loadError && (
+        <div role="alert" className="m-card p-4 flex items-center justify-between gap-3 text-xs">
+          {loaded ? '刷新失败，部分服务器信息可能已过期。' : '服务器列表加载失败。'}
+          <button type="button" onClick={() => void load()} className="m-subtle px-3 py-1 rounded cursor-pointer">
+            重新加载
+          </button>
+        </div>
+      )}
+      {!loaded ? (
+        !loadError && <CardGridSkeleton count={3} cols={3} />
       ) : nodes.length === 0 ? (
         <div className="m-card p-12 text-center space-y-2">
           <div className="text-sm font-semibold">尚未纳管任何 VPS 服务器</div>
@@ -306,7 +323,8 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => togglePublicVisible(n)}
+                    disabled={busy.has(n.id)}
+                    onClick={() => changeNode(n, 'visibility')}
                     className="p-1 rounded m-subtle cursor-pointer"
                     title={n.public_visible ? '探针公开展示中（点击隐藏）' : '已从探针隐藏（点击公开）'}
                     style={{ color: n.public_visible ? 'var(--m-teal)' : 'var(--m-muted)' }}
@@ -364,6 +382,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
               <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t m-border">
                 <button
+                  disabled={busy.has(n.id)}
                   onClick={() => setEditingNode(n)}
                   data-edit-server={n.id}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg m-subtle text-[11px] hover:opacity-80 cursor-pointer"
@@ -402,7 +421,8 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   </button>
                 )}
                 <button
-                  onClick={() => deleteNode(n)}
+                  disabled={busy.has(n.id)}
+                  onClick={() => changeNode(n, 'delete')}
                   className="ml-auto p-1 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer"
                   title="删除服务器"
                 >
@@ -474,7 +494,8 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   <td className="py-2.5 pr-3">
                     <button
                       type="button"
-                      onClick={() => togglePublicVisible(n)}
+                      disabled={busy.has(n.id)}
+                      onClick={() => changeNode(n, 'visibility')}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded m-subtle text-[11px] cursor-pointer"
                       style={{ color: n.public_visible ? 'var(--m-teal)' : 'var(--m-muted)' }}
                     >
@@ -483,7 +504,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     </button>
                   </td>
                   <td className="py-2.5 text-right space-x-1">
-                    <button onClick={() => setEditingNode(n)} className="px-2 py-1 rounded m-subtle cursor-pointer">
+                    <button disabled={busy.has(n.id)} onClick={() => setEditingNode(n)} className="px-2 py-1 rounded m-subtle cursor-pointer">
                       编辑
                     </button>
                     <button onClick={() => openTune(n, 'overview')} className="px-2 py-1 rounded m-subtle cursor-pointer">
@@ -492,7 +513,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     <button onClick={() => syncNode(n)} className="px-2 py-1 rounded m-subtle cursor-pointer">
                       同步
                     </button>
-                    <button onClick={() => deleteNode(n)} className="px-2 py-1 rounded text-red-500 cursor-pointer">
+                    <button disabled={busy.has(n.id)} onClick={() => changeNode(n, 'delete')} className="px-2 py-1 rounded text-red-500 cursor-pointer">
                       删除
                     </button>
                   </td>
@@ -512,10 +533,14 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             setAddOpen(false)
             setEditingNode(null)
           }}
-          onSaved={(createdRes) => {
+          onSaved={(result) => {
+            if (!mountedRef.current) return
             setAddOpen(false)
             setEditingNode(null)
-            if (createdRes?.install_command) {
+            if ('update' in result) {
+              setNodes(result.update)
+            } else {
+              const createdRes = result.created
               setInstallTab('linux')
               setInstallModal({
                 name: createdRes.node?.Name || '新服务器',

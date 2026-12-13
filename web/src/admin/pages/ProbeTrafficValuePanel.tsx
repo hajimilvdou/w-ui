@@ -11,10 +11,10 @@ import {
   RotateCcw,
   Save,
 } from 'lucide-react'
-import { apiFetch, formatBytes } from '@shared/format'
+import { formatBytes } from '@shared/format'
 import { SkinSelect } from '@shared/SkinSelect'
 import { RegionFlag } from '@shared/Flags'
-import { fetchSwr, hasSwrCache, readSwrCache, writeSwrCache } from '@shared/swrCache'
+import { cachedServers, loadServers, saveServerChange } from './servers/serverList'
 import type { NodeSummary, ToastFn } from '../types'
 import { assetSettings } from './settings/settingsDraft'
 import { editedRates, editNodeBilling, nodeBillingDraft, nodeBillingFields, previewNodeValuationCNY, remainingNodeEdits, type NodeDraft } from './nodeBilling'
@@ -167,8 +167,8 @@ function fxValues(rates: Record<string, number>): Record<string, string> {
 }
 
 export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, saveSettings, saving, notify }) => {
-  const [nodes, setNodes] = useState<NodeSummary[]>(() => readSwrCache<NodeSummary[]>('./api/nodes') || [])
-  const [loadingNodes, setLoadingNodes] = useState<boolean>(() => !hasSwrCache('./api/nodes'))
+  const [nodes, setNodes] = useState<NodeSummary[]>(() => cachedServers() ?? [])
+  const [loadingNodes, setLoadingNodes] = useState<boolean>(() => !cachedServers())
   const [{ expandedId, drafts }, setEditor] = useState<NodeEditor>({ expandedId: null, drafts: {} })
   const [savingNodeId, setSavingNodeId] = useState<number | null>(null)
   const writing = useRef(false)
@@ -185,9 +185,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
   const loadNodes = useCallback(async () => {
     setLoadingNodes(true)
     try {
-      const list = await fetchSwr<NodeSummary[]>('./api/nodes')
-      if (!Array.isArray(list)) throw new Error('服务器列表格式无效')
-      setNodes(readSwrCache<NodeSummary[]>('./api/nodes') ?? list)
+      setNodes(await loadServers())
     } catch (e: any) {
       if (e?.name === 'AbortError') return
       notify(e.message || '加载服务器流量与价值列表失败', 'err')
@@ -302,16 +300,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
         notify('当前节点没有待保存的修改')
         return
       }
-      const reply = await apiFetch<{ ok: boolean }>(`./api/nodes/${n.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(fields),
-      })
-      if (reply?.ok !== true) throw new Error('未收到服务器保存确认，请刷新核对')
-
-      // --- 先替换旧缓存，再读取重算后的统计，避免复用保存前的查询 ---
-      const latest = readSwrCache<NodeSummary[]>('./api/nodes') ?? nodes
-      const updated = latest.map(row => row.id === n.id ? { ...row, ...fields } : row)
-      setNodes(writeSwrCache('./api/nodes', updated))
+      setNodes(await saveServerChange(n.id, fields))
       if (visibilityOnly) {
         notify(n.public_visible ? `已将「${n.name}」从公共探针隐藏` : `已在公共探针恢复展示「${n.name}」`)
       } else {

@@ -1,11 +1,11 @@
 import React, { useState } from 'react'
 import { Plus, Trash2, X } from 'lucide-react'
-import { apiFetch } from '@shared/format'
 import { SkinSelect } from '@shared/SkinSelect'
 import { NodeSummary, ToastFn } from '../../types'
 import { billingNumber, nodeBillingDraft, nodeBillingFields, type NodeDraft } from '../nodeBilling'
 import { changedFields } from '../planLimits'
 import { customTargetFields, readCustomTargets, type CustomTargetRow } from './customTargets'
+import { createServer, saveServerChange, type CreatedServer } from './serverList'
 
 const CF_DUALSTACK_TEMPLATE: CustomTargetRow[] = [
   { name: '河南电信', host_port: 'ha-ct-dualstack.ip.zstaticcdn.com:443', probe_type: 'tcping' },
@@ -21,7 +21,7 @@ export const ServerFormModal: React.FC<{
   existing: NodeSummary | null
   notify: ToastFn
   onClose: () => void
-  onSaved: (createdRes?: any) => void
+  onSaved: (result: { created: CreatedServer } | { update: (rows: NodeSummary[]) => NodeSummary[] }) => void
 }> = ({ existing, notify, onClose, onSaved }) => {
   const initialTags = (() => {
     try {
@@ -118,19 +118,11 @@ export const ServerFormModal: React.FC<{
           notify('当前服务器没有待保存的修改')
           return
         }
-        const reply = await apiFetch<{ ok: boolean }>(`./api/nodes/${existing.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(fields),
-        })
-        if (reply?.ok !== true) throw new Error('未收到服务器保存确认，请刷新核对')
+        const update = await saveServerChange(existing.id, fields)
         notify('服务器配置已保存')
-        onSaved()
+        onSaved({ update })
       } else {
-        const res = await apiFetch('./api/nodes', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        })
-        onSaved(res)
+        onSaved({ created: await createServer(payload) })
       }
     } catch (err: any) {
       notify(err.message, 'err')
