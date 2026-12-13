@@ -239,9 +239,9 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 		return err
 	}
 
-	e.lastCfg = cloneProxyConfig(cfg)
+	e.lastCfg = cloneRollbackConfig(cfg, nil)
 	e.bootID = uuid.NewString()
-	e.recordInboundsLocked(cfg, plannedBrutal.companionTags)
+	e.recordInboundsLocked(e.lastCfg, plannedBrutal.companionTags)
 	return nil
 }
 
@@ -254,8 +254,10 @@ func (e *Engine) recordInboundsLocked(cfg *protocol.ConfigSyncPayload, companion
 
 	users := indexInboundUsers(cfg.Users)
 	for _, spec := range cfg.Inbounds {
-		e.inbMeta[spec.Tag] = spec
 		e.appliedInboundUsers[spec.Tag] = users.resolve(spec.UserIDs).uuids
+		// --- 元数据只需协议和设置，避免热更新后仍持有启动时的旧名单 ---
+		spec.UserIDs = nil
+		e.inbMeta[spec.Tag] = spec
 	}
 }
 
@@ -541,7 +543,7 @@ func (e *Engine) RememberAppliedConfig(cfg *protocol.ConfigSyncPayload) bool {
 	if cfg == nil || e.instance == nil || e.aclNeedsReload {
 		return false
 	}
-	e.lastCfg = cloneProxyConfig(cfg)
+	e.lastCfg = cloneRollbackConfig(cfg, nil)
 	return true
 }
 
@@ -645,7 +647,7 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 	// 2. Hot-update PolicyEnforcer after all inbound user managers succeed (updates speed limits,
 	//    max_connections, max_online_ips, over_limit_action, quota_remaining_bytes, and kicks blocked users).
 	changes.add(e.enforcer.ApplyInboundConfig(cfg))
-	e.lastCfg = cloneProxyConfig(cfg)
+	e.lastCfg = cloneRollbackConfig(cfg, nil)
 	return true, nil
 }
 
@@ -672,20 +674,33 @@ func (e *Engine) updateRollbackUsersLocked(update func(*protocol.ConfigSyncPaylo
 		}
 	}
 	update(next)
-	e.lastCfg = next
-	return cloneProxyConfig(next)
+	// --- 可写副本直接交给调用方。缓存单独持有只读名单，避免回调保留的引用改写回滚状态 ---
+	e.lastCfg = cloneRollbackConfig(next, e.lastCfg.Inbounds)
+	return next
+}
+
+func cloneRollbackConfig(cfg *protocol.ConfigSyncPayload, previous []protocol.InboundRuntimeSpec) *protocol.ConfigSyncPayload {
+	cp := cloneConfigFields(cfg)
+	cp.Inbounds = protocol.CloneRollbackInbounds(cfg.Inbounds, previous)
+	return cp
 }
 
 func cloneProxyConfig(cfg *protocol.ConfigSyncPayload) *protocol.ConfigSyncPayload {
 	if cfg == nil {
 		return nil
 	}
-	cp := *cfg
+	cp := cloneConfigFields(cfg)
 	cp.Inbounds = slices.Clone(cfg.Inbounds)
 	for i := range cp.Inbounds {
 		cp.Inbounds[i].UserIDs = slices.Clone(cfg.Inbounds[i].UserIDs)
 		cp.Inbounds[i].SettingsJSON = slices.Clone(cfg.Inbounds[i].SettingsJSON)
 	}
+	return cp
+}
+
+// --- 入站名单的复制策略由调用方选定，其余可变字段始终与输入隔离 ---
+func cloneConfigFields(cfg *protocol.ConfigSyncPayload) *protocol.ConfigSyncPayload {
+	cp := *cfg
 	cp.ChainOutbounds = slices.Clone(cfg.ChainOutbounds)
 	for i := range cp.ChainOutbounds {
 		cp.ChainOutbounds[i].SettingsJSON = slices.Clone(cfg.ChainOutbounds[i].SettingsJSON)

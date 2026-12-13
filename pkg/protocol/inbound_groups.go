@@ -14,6 +14,46 @@ type inboundListKey struct {
 	size  int
 }
 
+func listKey(ids []uint) inboundListKey {
+	if len(ids) == 0 {
+		return inboundListKey{}
+	}
+	return inboundListKey{&ids[0], len(ids)}
+}
+
+// CloneRollbackInbounds 为内部回滚缓存复制入站。返回的用户名单只读，不能交给可写回调。
+// 全量配置按原始切片分组，增量更新可传入只读旧缓存，逐一核对名单后复用。
+func CloneRollbackInbounds(src, previous []InboundRuntimeSpec) []InboundRuntimeSpec {
+	out := slices.Clone(src)
+	groups := make(map[inboundListKey][]uint)
+	for i := range out {
+		out[i].SettingsJSON = slices.Clone(src[i].SettingsJSON)
+		ids := src[i].UserIDs
+		if len(ids) == 0 {
+			// --- 保留 nil 全员和显式空名单的区别，释放原切片的底层存储 ---
+			out[i].UserIDs = slices.Clone(ids)
+			continue
+		}
+		key := listKey(ids)
+		if i < len(previous) {
+			old := previous[i].UserIDs
+			if slices.Equal(ids, old) {
+				out[i].UserIDs = old
+				continue
+			}
+			// --- 同一旧组可能只撤销部分入站，不能仅按旧组复用新名单 ---
+			key = listKey(old)
+		}
+		clone := groups[key]
+		if clone == nil || (previous != nil && !slices.Equal(ids, clone)) {
+			clone = slices.Clip(slices.Clone(ids))
+			groups[key] = clone
+		}
+		out[i].UserIDs = clone
+	}
+	return out
+}
+
 // ForAgent 按连接声明的能力独立选择两类分组。离线快照仍保存完整授权列表。
 func (cfg ConfigSyncPayload) ForAgent(shareQuota, shareInbounds bool) configWire {
 	wire := configWire{configFields: configFields(cfg)}
@@ -30,7 +70,7 @@ func (cfg ConfigSyncPayload) ForAgent(shareQuota, shareInbounds bool) configWire
 		if len(ids) == 0 {
 			continue
 		}
-		key := inboundListKey{&ids[0], len(ids)}
+		key := listKey(ids)
 		groups[key] = append(groups[key], i+1)
 	}
 	// --- 按原始入站顺序输出，保证相同配置生成稳定的摘要 ---
@@ -39,7 +79,7 @@ func (cfg ConfigSyncPayload) ForAgent(shareQuota, shareInbounds bool) configWire
 		if len(ids) == 0 {
 			continue
 		}
-		group := groups[inboundListKey{&ids[0], len(ids)}]
+		group := groups[listKey(ids)]
 		if len(group) < 2 || group[0] != i+1 {
 			continue
 		}
