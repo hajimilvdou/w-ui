@@ -201,6 +201,7 @@ func (r *Runner) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("绑定节点本地数据: %w", err)
 	}
+	store.forceMonitorOnly = r.cfg.MonitorOnly
 	r.snapStore = store
 	r.mu.Lock()
 	r.nodeID = creds.NodeID
@@ -233,7 +234,7 @@ func (r *Runner) run(ctx context.Context) error {
 		if err := r.brutalMgr.ApplyConfig(ctx, snap.BrutalConfig); err != nil {
 			log.Printf("[agent] offline brutal custom ports warning: %v", err)
 		}
-		if r.cfg.MonitorOnly || snap.MonitorOnly {
+		if snap.MonitorOnly {
 			r.monitorOnly.Store(true)
 			if hopErr := r.syncPortHopping(nil); hopErr != nil {
 				log.Printf("[agent] offline monitor-only port-hop cleanup warning: %v", hopErr)
@@ -484,6 +485,40 @@ func computeProxyConfigHash(cfg *protocol.ConfigSyncPayload) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// --- 配置相同也要确认内核仍持有该版本，避免错误复用上次的哈希 ---
+func (r *Runner) applyProxyCore(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
+	if cfg.MonitorOnly {
+		err := r.engine.Stop()
+		r.invalidateProxyConfigHash()
+		return err
+	}
+	nextHash := computeProxyConfigHash(cfg)
+	r.mu.RLock()
+	same := nextHash != "" && r.lastProxyHash == nextHash
+	r.mu.RUnlock()
+	if same {
+		if r.engine.RememberAppliedConfig(cfg) {
+			return nil
+		}
+		r.invalidateProxyConfigHash()
+		return errors.New("代理运行状态已改变，需要重新同步配置")
+	}
+
+	// --- 优先热更新用户策略，结构变化才重载内核 ---
+	hot, err := r.engine.ApplyConfigHot(ctx, cfg)
+	if err == nil && !hot {
+		err = r.engine.Reload(ctx, cfg)
+	}
+	if err != nil {
+		r.invalidateProxyConfigHash()
+		return err
+	}
+	r.mu.Lock()
+	r.lastProxyHash = nextHash
+	r.mu.Unlock()
+	return nil
+}
+
 func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, send func(*protocol.Envelope) error) {
 	switch env.Type {
 	case protocol.MsgConfigSync:
@@ -503,51 +538,12 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 			r.refreshCarriers(ctx)
 		}
 
-		cfg.MonitorOnly = r.cfg.MonitorOnly || cfg.MonitorOnly
-
-		var err error
-		if brutalErr := r.brutalMgr.ApplyConfig(r.daemonCtx(), cfg.BrutalConfig); brutalErr != nil {
-			log.Printf("[agent] apply brutal config warning: %v", brutalErr)
-			err = brutalErr
-		}
-		var proxyErr error
-		sameProxyCfg := false
-		if cfg.MonitorOnly {
-			proxyErr = r.engine.Stop()
-			r.invalidateProxyConfigHash()
-		} else {
-			nextHash := computeProxyConfigHash(&cfg)
-			r.mu.RLock()
-			sameProxyCfg = nextHash != "" && r.lastProxyHash == nextHash
-			r.mu.RUnlock()
-			if !sameProxyCfg {
-				// CRITICAL: pass daemon-lifetime context (NOT WSS sessCtx) so Master restarts/disconnects
-				// never tear down active proxy listeners or user connections!
-				// Try zero-downtime hot policy/ACL application first; only Reload on structural changes.
-				var hot bool
-				hot, proxyErr = r.engine.ApplyConfigHot(r.daemonCtx(), &cfg)
-				if proxyErr == nil && !hot {
-					proxyErr = r.engine.Reload(r.daemonCtx(), &cfg)
-				}
-				r.mu.Lock()
-				if proxyErr == nil {
-					r.lastProxyHash = nextHash
-				} else {
-					r.lastProxyHash = ""
-				}
-				r.mu.Unlock()
-			}
-		}
-		if sameProxyCfg && !r.engine.RememberAppliedConfig(&cfg) {
-			r.invalidateProxyConfigHash()
-			proxyErr = errors.New("代理运行状态已改变，需要重新同步配置")
-		}
-		// --- 停用后即使资源回收报错也没有活动实例，重新启用失败则保留原模式 ---
-		if cfg.MonitorOnly || proxyErr == nil {
+		// --- 监听器使用节点生命周期，控制连接重连时继续服务 ---
+		applied, err := switchProxyServices(r.daemonCtx(), &cfg, r.monitorOnly.Load(), r.applyProxyCore, r.brutalMgr.ApplyConfig)
+		if applied {
 			r.monitorOnly.Store(cfg.MonitorOnly)
 			err = errors.Join(err, commitAppliedConfig(cfg, r.saveAppliedSnapshot, r.syncPortHopping))
 		}
-		err = errors.Join(err, proxyErr)
 		ack := protocol.ConfigAckPayload{Version: cfg.Version, OK: err == nil}
 		if err != nil {
 			ack.Error = err.Error()

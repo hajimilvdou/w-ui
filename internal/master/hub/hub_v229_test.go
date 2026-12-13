@@ -207,6 +207,8 @@ func TestO01BuildNodeConfigShortCircuitsMonitorOnlyAndProbeDisabled(t *testing.T
 
 	monitorNode := store.Node{Name: "probe-only-node", Secret: "sec-m", MonitorOnly: true, HasIPv4: true}
 	proxyNode := store.Node{Name: "proxy-node", Secret: "sec-p", MonitorOnly: false, HasIPv4: true}
+	monitorNode.BrutalConfigJSON = `{"enabled":true,"custom_ports":[{"id":"legacy","enabled":true,"listen_port":9090,"target_addr":"service.invalid:8080"}]}`
+	proxyNode.BrutalConfigJSON = monitorNode.BrutalConfigJSON
 	st.DB().Create(&monitorNode)
 	st.DB().Create(&proxyNode)
 	st.DB().Create(&store.Inbound{NodeID: proxyNode.ID, Tag: "inb-p1", Name: "P1", Protocol: "vless", ListenPort: 20443, Enabled: true})
@@ -281,6 +283,12 @@ func TestO01BuildNodeConfigShortCircuitsMonitorOnlyAndProbeDisabled(t *testing.T
 	}
 	if getCount("probe_targets") != 0 {
 		t.Fatalf("probe-disabled proxy node must skip probe_targets, got counts=%v", counts)
+	}
+	if cfg1.BrutalConfig != nil || cfg2.BrutalConfig != nil {
+		t.Error("纯监控节点不应收到自定义转发规则")
+	}
+	if cfg3.BrutalConfig == nil || len(cfg3.BrutalConfig.CustomPorts) != 1 || !cfg3.BrutalConfig.CustomPorts[0].Enabled {
+		t.Error("普通节点应保留自定义转发规则")
 	}
 	if len(cfg3.Inbounds) != 1 || len(cfg3.Users) != 1 {
 		t.Fatalf("expected 1 inbound and 1 user on proxy node, got inbounds=%d users=%d", len(cfg3.Inbounds), len(cfg3.Users))

@@ -2,6 +2,8 @@ package client
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -72,12 +74,34 @@ func TestOfflineSnapshotMonitorOnly(t *testing.T) {
 		ChainOutbounds: []protocol.ChainOutboundSpec{{OutboundTag: "prior"}},
 		Users:          []protocol.UserPolicy{{UserID: 1, UUID: "member", Enabled: true}},
 		BlockedUsers:   []string{"other"},
+		BrutalConfig: &protocol.NodeBrutalConfig{CustomPorts: []protocol.CustomBrutalPort{
+			{ID: "legacy", Enabled: true, ListenPort: 9090, TargetAddr: "service.invalid:8080"},
+		}},
 	}
 	if err := store.SaveConfig(&cfg); err != nil {
 		t.Fatal(err)
 	}
+	if full, err := store.loadOfflineConfig(); err != nil || full.BrutalConfig == nil || len(full.BrutalConfig.CustomPorts) != 1 {
+		t.Fatalf("普通节点丢失自定义端口: %v", err)
+	}
 	cfg.MonitorOnly = true
 	cfg.Version++
+	// --- 模拟旧主控或旧快照携带转发规则，全程只解码，不创建监听器 ---
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, snapshotFileName)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if legacy, err := store.loadOfflineConfig(); err != nil || !legacy.MonitorOnly || legacy.BrutalConfig != nil || len(legacy.Users) != 0 {
+		t.Errorf("旧快照恢复时未过滤代理配置: %v", err)
+	}
+	var live protocol.ConfigSyncPayload
+	if err := store.decodeNodeConfig(data, &live); err != nil || !live.MonitorOnly || live.BrutalConfig != nil || len(live.Users) != 0 {
+		t.Errorf("在线同步时未过滤代理配置: %v", err)
+	}
 	portErr := errors.New("模拟清理失败")
 	syncPorts := func(inbounds []protocol.InboundRuntimeSpec) error {
 		if len(inbounds) != 0 {
@@ -92,13 +116,92 @@ func TestOfflineSnapshotMonitorOnly(t *testing.T) {
 	if err != nil || !got.MonitorOnly || got.Version != 8 || got.NodeID != 3 || got.TelemetrySec != 5 {
 		t.Fatalf("附属服务错误导致停用未落盘: %v", err)
 	}
-	if len(got.Users)+len(got.BlockedUsers)+len(got.ChainOutbounds)+len(got.Inbounds) != 0 || len(cfg.Users) != 1 {
+	if len(got.Users)+len(got.BlockedUsers)+len(got.ChainOutbounds)+len(got.Inbounds) != 0 || got.BrutalConfig != nil || len(cfg.Users) != 1 || cfg.BrutalConfig == nil {
 		t.Fatal("纯监控快照残留代理配置或改写了输入")
+	}
+	if raw, err := os.ReadFile(path); err != nil || bytes.Contains(raw, []byte("service.invalid")) {
+		t.Fatalf("快照文件还保留转发目标: %v", err)
 	}
 	saveErr := errors.New("模拟写入失败")
 	err = commitAppliedConfig(cfg, func(*protocol.ConfigSyncPayload) error { return saveErr }, syncPorts)
 	if !errors.Is(err, saveErr) || !errors.Is(err, portErr) {
 		t.Fatalf("遗漏部分错误: %v", err)
+	}
+}
+
+func TestOfflineSnapshotProxySwitch(t *testing.T) {
+	coreErr := errors.New("模拟内核失败")
+	portErr := errors.New("模拟端口失败")
+	for _, tc := range []struct {
+		name                   string
+		fromMonitor, toMonitor bool
+		core, ports            error
+		applied                bool
+		order                  string
+	}{
+		{"恢复失败", true, false, coreErr, nil, false, "C"},
+		{"恢复成功", true, false, nil, nil, true, "CP"},
+		{"恢复后端口失败", true, false, nil, portErr, true, "CP"},
+		{"停用清理失败", false, true, coreErr, portErr, true, "PC"},
+		{"普通重载失败", false, false, coreErr, nil, false, "PC"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := protocol.ConfigSyncPayload{MonitorOnly: tc.toMonitor, BrutalConfig: &protocol.NodeBrutalConfig{}}
+			applyNodeMode(&cfg, false)
+			var order string
+			core := func(context.Context, *protocol.ConfigSyncPayload) error {
+				order += "C"
+				return tc.core
+			}
+			ports := func(_ context.Context, rules *protocol.NodeBrutalConfig) error {
+				order += "P"
+				if (rules == nil) != tc.toMonitor {
+					t.Error("端口配置与目标模式不一致")
+				}
+				return tc.ports
+			}
+			applied, err := switchProxyServices(t.Context(), &cfg, tc.fromMonitor, core, ports)
+			if applied != tc.applied || order != tc.order || errors.Is(err, coreErr) != (tc.core != nil) || errors.Is(err, portErr) != (tc.ports != nil) {
+				t.Fatalf("模式提交=%v 调用顺序=%s 错误=%v", applied, order, err)
+			}
+		})
+	}
+}
+
+func TestOfflineSnapshotLocalMonitorOnly(t *testing.T) {
+	dir := queueTestDir(t)
+	store := openOfflineStore(t, dir)
+	cfg := protocol.ConfigSyncPayload{
+		Version: 8, NodeID: 3, TelemetrySec: 5, NICInterface: "test-nic",
+		BrutalConfig: &protocol.NodeBrutalConfig{Enabled: true},
+		Inbounds:     []protocol.InboundRuntimeSpec{{InboundID: 1}},
+	}
+	if err := store.SaveConfig(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	store.forceMonitorOnly = true
+	snap, err := store.loadOfflineConfig()
+	if err != nil || !snap.MonitorOnly || snap.BrutalConfig != nil || len(snap.Inbounds) != 0 || snap.NICInterface != cfg.NICInterface {
+		t.Fatalf("本地纯监控未覆盖旧快照或丢失采集设置: %v", err)
+	}
+	if err := store.SaveConfig(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MonitorOnly || cfg.BrutalConfig == nil || len(cfg.Inbounds) != 1 {
+		t.Fatal("保存快照改写了调用方配置")
+	}
+	// --- 关闭本地强制模式后，离线仍遵循上次保存的模式，新同步可恢复普通配置 ---
+	next := openOfflineStore(t, dir)
+	if saved, err := next.loadOfflineConfig(); err != nil || !saved.MonitorOnly || saved.TelemetrySec != cfg.TelemetrySec {
+		t.Fatalf("本地纯监控未落盘: %v", err)
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var live protocol.ConfigSyncPayload
+	if err := next.decodeNodeConfig(data, &live); err != nil || live.MonitorOnly || live.BrutalConfig == nil || len(live.Inbounds) != 1 {
+		t.Fatalf("未恢复普通节点配置: %v", err)
 	}
 }
 

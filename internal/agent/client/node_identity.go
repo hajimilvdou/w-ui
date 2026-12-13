@@ -41,7 +41,12 @@ func (s *SnapshotStore) decodeNodeConfig(data []byte, cfg *protocol.ConfigSyncPa
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return errors.New("配置格式错误，已保留原配置")
 	}
-	return s.checkNode(cfg.NodeID)
+	if err := s.checkNode(cfg.NodeID); err != nil {
+		return err
+	}
+	// --- 在线下发和离线恢复共用此入口，在任何端口管理器接收配置前过滤 ---
+	applyNodeMode(cfg, s.forceMonitorOnly)
+	return nil
 }
 
 // --- 目录标识不包含明文地址或密钥。内置节点的本地端口可以随主控重启而改变 ---

@@ -152,7 +152,6 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		repSec = 10
 	}
 
-	brutalCfg := protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON)
 	cfg := &protocol.ConfigSyncPayload{
 		Version:      node.ConfigVersion,
 		NodeID:       node.ID,
@@ -161,11 +160,11 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		TelemetrySec: telSec,
 		ReportSec:    repSec,
 		ProbeTargets: probeSpecs,
-		BrutalConfig: brutalCfg,
 	}
 	if node.MonitorOnly {
 		return cfg, nil
 	}
+	cfg.BrutalConfig = protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON)
 
 	var inbounds []store.Inbound
 	if err := rdb.Where("node_id = ? AND enabled = ?", nodeID, true).Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {

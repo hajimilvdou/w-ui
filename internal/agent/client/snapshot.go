@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -32,11 +33,12 @@ const (
 // TrafficReport batches so Agent continues serving proxies & enforcing limits even if
 // Master is temporarily unreachable or blocked.
 type SnapshotStore struct {
-	nodeID   uint       // 启动时绑定，之后不可变
-	configMu sync.Mutex // 配置序列化和落盘不占用计费队列锁
-	mu       sync.Mutex
-	dataDir  string
-	queue    trafficIndex
+	forceMonitorOnly bool       // 仅由本地启动参数决定，不缓存主控的动态模式
+	nodeID           uint       // 启动时绑定，之后不可变
+	configMu         sync.Mutex // 配置序列化和落盘不占用计费队列锁
+	mu               sync.Mutex
+	dataDir          string
+	queue            trafficIndex
 }
 
 // NewSnapshotStore initializes the local offline-survival storage directory.
@@ -64,12 +66,37 @@ func upsertSnapshotUser(snap *protocol.ConfigSyncPayload, user protocol.UserPoli
 	snap.Users = append(snap.Users, user)
 }
 
+// --- 旧主控和旧快照可能附带转发规则，纯监控只保留采集配置和节点标识 ---
+func applyNodeMode(cfg *protocol.ConfigSyncPayload, forceMonitorOnly bool) {
+	if !forceMonitorOnly && !cfg.MonitorOnly {
+		return
+	}
+	cfg.MonitorOnly = true
+	cfg.Inbounds, cfg.ChainOutbounds, cfg.Users, cfg.BlockedUsers = nil, nil, nil, nil
+	cfg.BrutalConfig = nil
+}
+
+// --- 返回模式是否已生效。附属服务出错时仍要保存生效的配置，并向主控报错 ---
+func switchProxyServices(ctx context.Context, cfg *protocol.ConfigSyncPayload, wasMonitorOnly bool,
+	applyCore func(context.Context, *protocol.ConfigSyncPayload) error,
+	applyPorts func(context.Context, *protocol.NodeBrutalConfig) error,
+) (bool, error) {
+	if wasMonitorOnly && !cfg.MonitorOnly {
+		// --- 恢复失败时维持纯监控，不能提前开放独立端口 ---
+		if err := applyCore(ctx, cfg); err != nil {
+			return false, err
+		}
+		return true, applyPorts(ctx, cfg.BrutalConfig)
+	}
+	// --- 先释放旧端口供内核复用。纯监控传入空配置，停用后即使清理报错也要落盘 ---
+	portErr := applyPorts(ctx, cfg.BrutalConfig)
+	coreErr := applyCore(ctx, cfg)
+	return cfg.MonitorOnly || coreErr == nil, errors.Join(portErr, coreErr)
+}
+
 // --- 授权和停用状态优先落盘。两项独立执行，任一失败都要通知主控重试 ---
 func commitAppliedConfig(cfg protocol.ConfigSyncPayload, save func(*protocol.ConfigSyncPayload) error, syncPorts func([]protocol.InboundRuntimeSpec) error) error {
-	if cfg.MonitorOnly {
-		// 本地强制纯监控时主控仍可能下发代理凭据，不写入快照，也不保留跳跃端口。
-		cfg.Inbounds, cfg.ChainOutbounds, cfg.Users, cfg.BlockedUsers = nil, nil, nil, nil
-	}
+	applyNodeMode(&cfg, false)
 	err := save(&cfg)
 	if err != nil {
 		err = fmt.Errorf("保存完整代理快照: %w", err)
@@ -92,7 +119,9 @@ func (s *SnapshotStore) SaveConfig(cfg *protocol.ConfigSyncPayload) error {
 	if err := s.markConfigPending(pending); err != nil {
 		return fmt.Errorf("无法标记旧快照失效: %w", err)
 	}
-	b, err := json.Marshal(cfg.WithQuotaGroups())
+	snapshot := *cfg
+	applyNodeMode(&snapshot, s.forceMonitorOnly)
+	b, err := json.Marshal(snapshot.WithQuotaGroups())
 	if err != nil {
 		return err
 	}
