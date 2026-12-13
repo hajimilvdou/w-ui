@@ -89,18 +89,34 @@ func (e *Engine) SetEgressCapabilities(hasIPv4, hasIPv6 bool) bool {
 	return changed
 }
 
+// --- 策略立即生效，断开回调可能重入引擎，需等本次更新和可能的回滚都结束 ---
+type policyChanges []func()
+
+func (p *policyChanges) add(disconnect func()) {
+	*p = append(*p, disconnect)
+}
+
+func (e *Engine) finishPolicyChanges(p *policyChanges) {
+	e.mu.Unlock()
+	for _, disconnect := range *p {
+		disconnect()
+	}
+}
+
 // Start compiles cfg, injects WuiDispatcher via native Xray DI, and starts embedded Xray-core & AnyTLS listeners.
 func (e *Engine) Start(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
+	var changes policyChanges
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.startLocked(ctx, cfg)
+	defer e.finishPolicyChanges(&changes)
+	return e.startLocked(ctx, cfg, &changes)
 }
 
 // Reload gracefully swaps the embedded Xray-core & AnyTLS instances with an updated configuration.
 // It validates the new configuration before tearing down the running instance and attempts rollback on bind error.
 func (e *Engine) Reload(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
+	var changes policyChanges
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.finishPolicyChanges(&changes)
 	if cfg == nil {
 		return fmt.Errorf("nil ConfigSyncPayload")
 	}
@@ -123,9 +139,9 @@ func (e *Engine) Reload(ctx context.Context, cfg *protocol.ConfigSyncPayload) er
 	prevCfg := e.lastCfg
 	e.stopLocked()
 
-	if err := e.startLocked(ctx, cfg); err != nil {
+	if err := e.startLocked(ctx, cfg, &changes); err != nil {
 		if prevCfg != nil {
-			if rbErr := e.startLocked(ctx, prevCfg); rbErr != nil {
+			if rbErr := e.startLocked(ctx, prevCfg, &changes); rbErr != nil {
 				return errors.Join(err, fmt.Errorf("rollback previous config: %w", rbErr))
 			}
 		}
@@ -157,7 +173,7 @@ func (e *Engine) stopLocked() error {
 	return err
 }
 
-func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
+func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayload, changes *policyChanges) error {
 	if cfg == nil {
 		return fmt.Errorf("nil ConfigSyncPayload")
 	}
@@ -199,7 +215,7 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 	}
 
 	// Sync policy enforcer BEFORE accepting traffic so limits and blocked_clients are active immediately.
-	e.enforcer.SyncUsers(cfg.Users, cfg.BlockedUsers)
+	changes.add(e.enforcer.ApplyInboundConfig(cfg))
 
 	// Replace Xray's DefaultDispatcher config with WuiDispatcher so router, dns, and all inbounds
 	// resolve WuiDispatcher natively via core.RequireFeatures.
@@ -305,8 +321,9 @@ func (e *Engine) AddUser(inboundTags []string, u protocol.UserPolicy) error {
 
 // ApplyUserDelta 在同一把引擎锁内核对归属和应用增量，冲突时交给主控补发完整配置。
 func (e *Engine) ApplyUserDelta(delta protocol.UserDeltaPayload) error {
+	var changes policyChanges
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.finishPolicyChanges(&changes)
 	u := delta.User
 	// --- 按 ID 移除的旧接口可以省略 UUID，其余操作必须指向同一用户 ---
 	if u.UserID == 0 || (u.UUID == "" && delta.Action != protocol.UserDeltaRemove) {
@@ -319,30 +336,44 @@ func (e *Engine) ApplyUserDelta(delta protocol.UserDeltaPayload) error {
 	}
 	switch delta.Action {
 	case protocol.UserDeltaUpsert:
-		return e.addUserLocked(delta.InboundTags, u)
+		return e.addUserLocked(delta.InboundTags, u, &changes)
 	case protocol.UserDeltaBlock:
 		if delta.QuotaOnly {
-			e.BlockQuotaUser(u.UUID)
+			changes.add(e.enforcer.ApplyQuotaBlock(u.UUID))
 			return nil
 		}
 		fallthrough
 	case protocol.UserDeltaRemove:
-		return e.removeUserLocked(delta.InboundTags, u.UserID, u.UUID)
+		return e.removeUserLocked(delta.InboundTags, u.UserID, u.UUID, &changes)
 	default:
 		return errors.New("不支持的用户增量操作")
 	}
 }
 
-func (e *Engine) addUserLocked(inboundTags []string, u protocol.UserPolicy) error {
+func (e *Engine) inboundIDsLocked(tags []string) map[uint]struct{} {
+	if len(tags) == 0 {
+		return nil
+	}
+	ids := make(map[uint]struct{}, len(tags))
+	for _, tag := range tags {
+		if spec, ok := e.inbMeta[tag]; ok {
+			ids[spec.InboundID] = struct{}{}
+		}
+	}
+	return ids
+}
+
+func (e *Engine) addUserLocked(inboundTags []string, u protocol.UserPolicy, changes *policyChanges) error {
 	// --- 禁用立即生效，启用则等所有入站处理成功 ---
+	if u.Enabled {
+		if err := e.updateMembershipLocked(inboundTags, u); err != nil {
+			return err
+		}
+	}
+	changes.add(e.enforcer.ApplyInboundUser(u, e.inboundIDsLocked(inboundTags)))
 	if !u.Enabled {
-		e.enforcer.UpsertUser(u)
 		return e.updateMembershipLocked(inboundTags, u)
 	}
-	if err := e.updateMembershipLocked(inboundTags, u); err != nil {
-		return err
-	}
-	e.enforcer.UpsertUser(u)
 	return nil
 }
 
@@ -479,19 +510,9 @@ func (e *Engine) RemoveUserByUUID(inboundTags []string, userID uint, fallbackUUI
 	})
 }
 
-func (e *Engine) removeUserLocked(inboundTags []string, userID uint, fallbackUUID string) error {
-	var userUUID string
-	if len(inboundTags) == 0 {
-		userUUID = e.enforcer.RemoveUser(userID)
-	} else {
-		inboundIDs := make(map[uint]struct{}, len(inboundTags))
-		for _, tag := range inboundTags {
-			if sp, ok := e.inbMeta[tag]; ok && sp.InboundID > 0 {
-				inboundIDs[sp.InboundID] = struct{}{}
-			}
-		}
-		userUUID = e.enforcer.KickUserInbounds(userID, inboundIDs)
-	}
+func (e *Engine) removeUserLocked(inboundTags []string, userID uint, fallbackUUID string, changes *policyChanges) error {
+	userUUID, disconnect := e.enforcer.RevokeUser(userID, e.inboundIDsLocked(inboundTags))
+	changes.add(disconnect)
 	if userUUID == "" {
 		userUUID = fallbackUUID
 	}
@@ -556,8 +577,9 @@ func (e *Engine) ShouldFlushQuotaEarly() bool {
 // active connections whenever listener structure and chain outbounds are unchanged.
 // Returns (true, nil) when applied hot, or (false, nil) if a full Reload is required.
 func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPayload) (bool, error) {
+	var changes policyChanges
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.finishPolicyChanges(&changes)
 
 	if e.instance == nil || e.lastCfg == nil || cfg == nil || e.aclNeedsReload {
 		return false, nil
@@ -647,7 +669,7 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 
 	// 2. Hot-update PolicyEnforcer after all inbound user managers succeed (updates speed limits,
 	//    max_connections, max_online_ips, over_limit_action, quota_remaining_bytes, and kicks blocked users).
-	e.enforcer.SyncUsers(cfg.Users, cfg.BlockedUsers)
+	changes.add(e.enforcer.ApplyInboundConfig(cfg))
 	e.lastCfg = cloneProxyConfig(cfg)
 	return true, nil
 }
@@ -677,12 +699,7 @@ func (e *Engine) UpdateRollbackUsers(update func(*protocol.ConfigSyncPayload)) *
 	for i := range next.Inbounds {
 		if next.Inbounds[i].UserIDs == nil {
 			if legacyIDs == nil {
-				legacyIDs = make([]uint, 0, len(next.Users))
-				for _, user := range next.Users {
-					if user.Enabled {
-						legacyIDs = append(legacyIDs, user.UserID)
-					}
-				}
+				legacyIDs = core.EnabledUserIDs(next.Users)
 			}
 			next.Inbounds[i].UserIDs = slices.Clone(legacyIDs)
 		}
