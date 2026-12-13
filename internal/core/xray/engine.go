@@ -511,70 +511,22 @@ func (e *Engine) SetBlockedUsers(blockedKeys []string) {
 	e.enforcer.SetBlockedUUIDs(blockedKeys)
 }
 
-// ApplyQuotaAck 同步运行中的余额和回滚快照；仅在阻断状态变化或上次落盘失败时请求写盘。
+// ApplyQuotaAck 同步余额和阻断状态，普通正余额变化不重写整份快照。
 func (e *Engine) ApplyQuotaAck(ack *protocol.TrafficAckPayload, force bool) *protocol.ConfigSyncPayload {
-	blockedKeys := ack.BlockedClients
-	e.SetBlockedUsers(blockedKeys)
-	e.enforcer.UpdateQuotaBalances(ack.QuotaRemaining, ack.QuotaBilled)
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.instance == nil || e.lastCfg == nil {
-		return nil
+	cfg := e.lastCfg
+	if e.instance == nil {
+		cfg = nil
 	}
-
-	blockedSet := make(map[string]struct{}, len(blockedKeys))
-	for _, key := range blockedKeys {
-		if key != "" {
-			blockedSet[key] = struct{}{}
-		}
+	changed, disconnect := e.enforcer.ApplyQuotaAck(ack, cfg)
+	var snap *protocol.ConfigSyncPayload
+	if cfg != nil && (force || changed) {
+		snap = cloneProxyConfig(cfg)
 	}
-
-	nextSet := make(map[string]struct{}, len(blockedSet))
-	for key := range blockedSet {
-		nextSet[key] = struct{}{}
-	}
-	quotaChanged := false
-	for i := range e.lastCfg.Users {
-		u := &e.lastCfg.Users[i]
-		if !u.Enabled {
-			if u.UUID != "" {
-				nextSet[u.UUID] = struct{}{}
-			}
-			continue
-		}
-		previous := u.QuotaRemainingBytes
-		u.QuotaRemainingBytes = ack.QuotaRemaining[u.UserID]
-		u.QuotaBilledBytes = ack.QuotaBilled[u.UserID]
-		if _, isBlocked := blockedSet[u.UUID]; isBlocked {
-			u.QuotaRemainingBytes = -1
-			u.QuotaBilledBytes = 0
-		}
-		quotaChanged = quotaChanged || (previous < 0) != (u.QuotaRemainingBytes < 0)
-	}
-
-	nextBlocked := make([]string, 0, len(nextSet))
-	for key := range nextSet {
-		nextBlocked = append(nextBlocked, key)
-	}
-	slices.Sort(nextBlocked)
-
-	prevSet := make(map[string]struct{}, len(e.lastCfg.BlockedUsers))
-	for _, key := range e.lastCfg.BlockedUsers {
-		if key != "" {
-			prevSet[key] = struct{}{}
-		}
-	}
-	prevBlocked := make([]string, 0, len(prevSet))
-	for key := range prevSet {
-		prevBlocked = append(prevBlocked, key)
-	}
-	slices.Sort(prevBlocked)
-
-	if !force && !quotaChanged && slices.Equal(prevBlocked, nextBlocked) {
-		return nil
-	}
-	e.lastCfg.BlockedUsers = nextBlocked
-	return cloneProxyConfig(e.lastCfg)
+	e.mu.Unlock()
+	// --- 断开回调可能立即查询或更新引擎，不得持有引擎锁 ---
+	disconnect()
+	return snap
 }
 
 // RememberAppliedConfig updates the stored rollback/snapshot config when a ConfigSync skipped

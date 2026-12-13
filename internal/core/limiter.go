@@ -221,6 +221,13 @@ func NewPolicyEnforcer(tracker *TrafficTracker) *PolicyEnforcer {
 
 // --- 旧协议继续按原始流量阈值判断。负数始终表示已耗尽 ---
 func (e *PolicyEnforcer) setQuotaLocked(st *userState, raw, billed int64) {
+	// --- 旧快照可能只保存了负余额，恢复时也必须执行阻断 ---
+	if raw < 0 {
+		billed = 0
+		if st.policy.UUID != "" {
+			e.blockedUUIDs[st.policy.UUID] = struct{}{}
+		}
+	}
 	st.policy.QuotaRemainingBytes = raw
 	st.policy.QuotaBilledBytes = billed
 	next := raw
@@ -240,25 +247,10 @@ func (e *PolicyEnforcer) UpdateQuotaRemaining(rem map[uint]int64) {
 	e.UpdateQuotaBalances(rem, nil)
 }
 
-// UpdateQuotaBalances 应用完整回执，缺省条目归零，不改写用户长期启用配置。
+// UpdateQuotaBalances 兼容单独传递余额的调用方，保留已有阻断名单。
 func (e *PolicyEnforcer) UpdateQuotaBalances(rem, billed map[uint]int64) {
-	var toClose []*SessionHandle
 	e.mu.Lock()
-	for uid, st := range e.usersByID {
-		if st == nil {
-			continue
-		}
-		val := rem[uid]
-		st.mu.Lock()
-		e.setQuotaLocked(st, val, billed[uid])
-		if val < 0 {
-			if st.policy.UUID != "" {
-				e.blockedUUIDs[st.policy.UUID] = struct{}{}
-			}
-			toClose = st.appendSessionsLocked(toClose)
-		}
-		st.mu.Unlock()
-	}
+	toClose := e.updateBalancesLocked(&protocol.TrafficAckPayload{QuotaRemaining: rem, QuotaBilled: billed}, nil)
 	e.mu.Unlock()
 	closeSessions(toClose)
 }
@@ -309,10 +301,7 @@ func (e *PolicyEnforcer) ShouldFlushQuotaEarly() bool {
 func (e *PolicyEnforcer) SyncUsers(users []protocol.UserPolicy, blockedUUIDs []string) {
 	var toClose []*SessionHandle
 	e.mu.Lock()
-	e.blockedUUIDs = make(map[string]struct{}, len(blockedUUIDs))
-	for _, id := range blockedUUIDs {
-		e.blockedUUIDs[id] = struct{}{}
-	}
+	e.blockedUUIDs = blockedSet(blockedUUIDs)
 	seen := make(map[uint]struct{}, len(users))
 	for _, u := range users {
 		seen[u.UserID] = struct{}{}
@@ -468,9 +457,8 @@ func (e *PolicyEnforcer) BlockQuotaUser(userUUID string) {
 func (e *PolicyEnforcer) SetBlockedUUIDs(blockedUUIDs []string) {
 	var toClose []*SessionHandle
 	e.mu.Lock()
-	e.blockedUUIDs = make(map[string]struct{}, len(blockedUUIDs))
-	for _, uuid := range blockedUUIDs {
-		e.blockedUUIDs[uuid] = struct{}{}
+	e.blockedUUIDs = blockedSet(blockedUUIDs)
+	for uuid := range e.blockedUUIDs {
 		if uid, ok := e.userIDByUUID[uuid]; ok {
 			if st, exists := e.usersByID[uid]; exists {
 				st.mu.Lock()

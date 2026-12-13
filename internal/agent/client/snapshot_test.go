@@ -7,8 +7,81 @@ import (
 	"path/filepath"
 	"testing"
 
+	"w-ui/internal/core"
 	"w-ui/pkg/protocol"
 )
+
+func TestSnapshotQuotaAckOfflineRecovery(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewSnapshotStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := protocol.UserPolicy{UserID: 1, UUID: t.Name(), Enabled: true, QuotaRule: &protocol.QuotaRule{Multiplier: 2}}
+	cfg := &protocol.ConfigSyncPayload{Users: []protocol.UserPolicy{u}}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(wantBlocked bool) *core.PolicyEnforcer {
+		t.Helper()
+		cfg, err = store.LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := core.NewPolicyEnforcer(core.NewTrafficTracker())
+		e.SyncUsers(cfg.Users, cfg.BlockedUsers)
+		h, err := e.AcquireSession(u.UUID, 1, "", false, nil)
+		if wantBlocked {
+			if err != core.ErrUserBlocked {
+				t.Fatalf("离线恢复丢失阻断: %v", err)
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Release()
+		}
+		return e
+	}
+	e := restore(false)
+	ack := &protocol.TrafficAckPayload{OK: true, QuotaRemaining: map[uint]int64{1: -1}, QuotaBilled: map[uint]int64{1: 24}}
+	changed, disconnect := e.ApplyQuotaAck(ack, cfg)
+	disconnect()
+	if !changed || !e.IsBlockedUUID(u.UUID) {
+		t.Fatal("负余额未生效")
+	}
+	// --- 临时文件位置不可写时，原快照必须仍可读取，重试再提交新状态 ---
+	blocker := filepath.Join(dir, snapshotFileName+".tmp")
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveConfig(cfg); err == nil {
+		t.Fatal("未报告写入失败")
+	}
+	if old, err := store.LoadConfig(); err != nil || old.Users[0].QuotaRemainingBytes != 0 {
+		t.Fatal("写入失败损坏原快照")
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	e = restore(true)
+	ack.QuotaRemaining[1] = 12
+	changed, disconnect = e.ApplyQuotaAck(ack, cfg)
+	disconnect()
+	if !changed || e.IsBlockedUUID(u.UUID) {
+		t.Fatal("恢复正余额后仍被阻断")
+	}
+	if err := store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	restore(false)
+	if cfg.Users[0].QuotaBilledBytes != 24 || cfg.Users[0].QuotaRemainingBytes != 12 {
+		t.Fatal("恢复后两种余额不一致")
+	}
+}
 
 func TestSnapshotStoreRecoversCompleteBatchesBeforeTruncation(t *testing.T) {
 	dir := t.TempDir()
