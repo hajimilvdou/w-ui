@@ -39,6 +39,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		err := st.ReadDB().WithContext(r.Context()).
 			Select("id", "username", "nickname", "remark", "uuid", "sub_token", "plan_id",
 				"traffic_used_bytes", "traffic_limit_override", "speed_limit_override",
+				"quota_reset_utc_date", "quota_reset_utc_at",
 				"expire_at", "enabled", "sub_enabled", "preferred_template_id").
 			Preload("Plan", func(q *gorm.DB) *gorm.DB {
 				return q.Select("id", "name", "traffic_limit_bytes", "speed_limit_kbps", "max_connections", "max_online_ips")
@@ -69,6 +70,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				"plan_id":                u.PlanID,
 				"plan_name":              u.Plan.Name,
 				"traffic_used_bytes":     u.TrafficUsedBytes,
+				"quota_reset_version":    quotaResetVersion(&u),
 				"traffic_limit_bytes":    u.EffectiveTrafficLimit(),
 				"speed_limit_kbps":       u.EffectiveSpeedLimitKbps(),
 				"traffic_limit_override": u.TrafficLimitOverride,
@@ -312,8 +314,11 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		id := parseID(chi.URLParam(r, "id"))
 		var u store.User
 		nodeIDs, err := saveUserChange(st.DB().WithContext(r.Context()), func(tx *gorm.DB) error {
-			if err := tx.Select("id", "uuid").First(&u, id).Error; err != nil {
+			if err := tx.Select("id", "uuid", "quota_reset_utc_date", "quota_reset_utc_at").First(&u, id).Error; err != nil {
 				return err
+			}
+			if match := r.Header.Get("If-Match"); match != "" && match != "*" && match != fmt.Sprintf("%q", quotaResetVersion(&u)) {
+				return errQuotaResetChanged
 			}
 			patch := store.QuotaResetStamp(time.Now().UTC())
 			patch["traffic_used_bytes"] = 0
@@ -321,6 +326,10 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		})
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "用户不存在")
+			return
+		}
+		if errors.Is(err, errQuotaResetChanged) {
+			writeErr(w, http.StatusPreconditionFailed, err.Error())
 			return
 		}
 		if err != nil {

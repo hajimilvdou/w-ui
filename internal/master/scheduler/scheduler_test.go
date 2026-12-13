@@ -92,67 +92,67 @@ func TestResetMonthlyUserTrafficAtomicCommitAndRollback(t *testing.T) {
 
 func TestQuotaResetUTCDateForZeroUsedAndAutoRenew(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "sched_v228.db"))
-	if err != nil {
+	st := openRetentionStore(t, ":memory:")
+	db := st.DB()
+	now := time.Date(2026, 7, 15, 2, 0, 0, 0, time.UTC)
+	expired := now.Add(-time.Hour)
+	monthly := store.Plan{Name: "Monthly", ResetDay: 15, MonthlyResetEnabled: true}
+	auto := store.Plan{Name: "AutoRenew", ExpireAction: "auto_renew", DefaultExpireDays: 30}
+	for _, plan := range []*store.Plan{&monthly, &auto} {
+		if err := db.Create(plan).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// --- 两列的建表默认值均为 true，创建后显式写入 false ---
+	if err := db.Model(&auto).Update("monthly_reset_enabled", false).Error; err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = st.Close() }()
-
-	now := time.Date(2026, 7, 15, 2, 0, 0, 0, time.UTC)
-	today := now.Format(time.DateOnly)
-
-	monthlyPlan := store.Plan{Name: "Monthly", ResetDay: 15, MonthlyResetEnabled: true}
-	autoRenewPlan := store.Plan{Name: "AutoRenew", ExpireAction: "auto_renew", DefaultExpireDays: 30, MonthlyResetEnabled: false}
-	st.DB().Create(&monthlyPlan)
-	st.DB().Create(&autoRenewPlan)
-
-	zeroUsed := store.User{
-		Username:         "zero-used",
-		PasswordHash:     "x",
-		UUID:             "u-zero-1",
-		SubToken:         "tok-zero-1",
-		PlanID:           monthlyPlan.ID,
-		TrafficUsedBytes: 0,
-		Enabled:          true,
-		CreatedAt:        now.AddDate(0, -1, 0),
+	users := []store.User{
+		{Username: "zero-used", PlanID: monthly.ID, CreatedAt: now.AddDate(0, -1, 0)},
+		{Username: "active", PlanID: auto.ID, TrafficUsedBytes: 999, ExpireAt: &expired},
+		{Username: "disabled", PlanID: auto.ID, TrafficUsedBytes: 888, ExpireAt: &expired},
 	}
-	expiredAt := now.Add(-time.Hour)
-	autoUser1 := store.User{
-		Username:         "auto-enforce",
-		PasswordHash:     "x",
-		UUID:             "u-auto-1",
-		SubToken:         "tok-auto-1",
-		PlanID:           autoRenewPlan.ID,
-		TrafficUsedBytes: 999,
-		ExpireAt:         &expiredAt,
-		Enabled:          true,
+	for i := range users {
+		users[i].UUID = users[i].Username
+		users[i].SubToken = users[i].Username
 	}
-	autoUser2 := store.User{
-		Username:         "auto-monthly",
-		PasswordHash:     "x",
-		UUID:             "u-auto-2",
-		SubToken:         "tok-auto-2",
-		PlanID:           autoRenewPlan.ID,
-		TrafficUsedBytes: 888,
-		ExpireAt:         &expiredAt,
-		Enabled:          false, // Skipped by EnforceExpiredUsers, renewed by resetMonthlyUserTraffic
+	if err := db.Create(&users).Error; err != nil {
+		t.Fatal(err)
 	}
-	st.DB().Create(&zeroUsed)
-	st.DB().Create(&autoUser1)
-	st.DB().Create(&autoUser2)
+	disabledID := users[2].ID
+	if err := db.Model(&users[2]).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	read := func(id uint) store.User {
+		t.Helper()
+		var got store.User
+		if err := db.First(&got, id).Error; err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
 
 	sched := New(st, nil)
 	sched.EnforceExpiredUsers(ctx, now)
-	sched.resetMonthlyUserTraffic(ctx, now)
-
-	for _, id := range []uint{zeroUsed.ID, autoUser1.ID, autoUser2.ID} {
-		var got store.User
-		st.DB().First(&got, id)
-		if got.TrafficUsedBytes != 0 {
-			t.Fatalf("user %s: expected traffic_used_bytes=0, got %d", got.Username, got.TrafficUsedBytes)
+	if got := read(disabledID); got.Enabled || got.TrafficUsedBytes != 888 || got.ExpireAt == nil || !got.ExpireAt.Equal(expired) || got.QuotaResetUTCAt != nil {
+		t.Fatal("到期巡检不应处理停用账号")
+	}
+	if got := read(users[1].ID); got.TrafficUsedBytes != 0 || got.QuotaResetUTCAt == nil {
+		t.Fatal("到期巡检未处理启用账号")
+	}
+	if err := sched.resetMonthlyUserTraffic(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, user := range users {
+		got := read(user.ID)
+		if got.TrafficUsedBytes != 0 || got.QuotaResetUTCDate != now.Format(time.DateOnly) || got.QuotaResetUTCAt == nil {
+			t.Fatalf("%s 未正确记录清零周期", got.Username)
 		}
-		if got.QuotaResetUTCDate != today {
-			t.Fatalf("user %s: expected quota_reset_utc_date=%q, got %q", got.Username, today, got.QuotaResetUTCDate)
+		if got.Enabled != (user.ID != disabledID) {
+			t.Fatalf("%s 结算后启用状态变化", got.Username)
+		}
+		if user.PlanID == auto.ID && (got.ExpireAt == nil || !got.ExpireAt.Equal(now.AddDate(0, 0, 30))) {
+			t.Fatalf("%s 未按套餐顺延到期日", got.Username)
 		}
 	}
 }

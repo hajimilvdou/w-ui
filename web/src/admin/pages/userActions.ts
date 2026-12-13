@@ -2,9 +2,10 @@ import { apiFetch } from '../../shared/format.ts'
 import type { BatchUserActionResponse } from '../../shared/apiTypes'
 import type { UserSummary } from '../types'
 
-type Member = Pick<UserSummary, 'id' | 'username' | 'enabled' | 'expire_at'>
+type Member = Pick<UserSummary, 'id' | 'username' | 'enabled' | 'expire_at' | 'quota_reset_version'>
 const validDate = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value))
 export type UserAction =
+  | { action: 'reset_traffic' }
   | { action: 'renew_days'; days: number; single?: boolean }
   | { action: 'set_plan'; plan: { ID: number; Name: string } }
   | { action: 'never_expire' | 'enable' | 'disable' | 'delete' }
@@ -19,7 +20,8 @@ export function userSelection<T extends Member>(users: T[], filtered: T[], ids: 
 /** 确认框与请求共用一次选择快照，避免确认后重新计算对象和续期基准。 */
 export function prepareUserAction(input: UserAction, users: Member[], hidden = 0) {
   const { action } = input
-  const single = action === 'renew_days' && input.single
+  const reset = action === 'reset_traffic'
+  const single = reset || (action === 'renew_days' && input.single)
   const count = users.length
   const ids = users.map(u => u.id)
   if (!count || (single && count !== 1) || new Set(ids).size !== count || ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
@@ -29,7 +31,15 @@ export function prepareUserAction(input: UserAction, users: Member[], hidden = 0
   const notes: string[] = []
   if (hidden) notes.push(`其中 ${hidden} 人不在当前搜索结果中，也会一起操作。`)
   let label: string
+  const version = users[0].quota_reset_version
   switch (action) {
+    case 'reset_traffic':
+      if (typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version)) {
+        throw new Error('无法确认流量周期，请刷新页面后重试')
+      }
+      label = `清空${who}本周期已用流量`
+      notes.push('此操作无法撤销，不会启用已停用的账号或延长有效期。')
+      break
     case 'renew_days':
       label = `为${who}续期 ${input.days} 天`
       break
@@ -65,20 +75,21 @@ export function prepareUserAction(input: UserAction, users: Member[], hidden = 0
   const expected = renewal
     ? Object.fromEntries(users.map(({ id, enabled, expire_at }) => [id, { enabled, expire_at }]))
     : undefined
-  const body = JSON.stringify({
+  const body = reset ? undefined : JSON.stringify({
     ...(!single && { user_ids: ids, action }),
     days: action === 'renew_days' ? input.days : undefined,
     plan_id: action === 'set_plan' ? input.plan.ID : undefined,
     expected_renewals: expected,
   })
   // --- 请求只含 ASCII 字段和数值、日期，大小上限与管理接口 readJSON 一致 ---
-  if (body.length > 2 * 1024 * 1024) throw new Error('选中人数过多，请分批操作')
-  const url = single ? `./api/users/${ids[0]}/renew` : './api/users/batch-action'
-  const prompt = notes.length ? { title: label, message: `确认${label}？${notes.join('')}`, danger: action === 'delete' } : null
+  if (body && body.length > 2 * 1024 * 1024) throw new Error('选中人数过多，请分批操作')
+  const url = single ? `./api/users/${ids[0]}/${reset ? 'reset-traffic' : 'renew'}` : './api/users/batch-action'
+  const prompt = notes.length ? { title: label, message: `确认${label}？${notes.join('')}`, danger: reset || action === 'delete' } : null
 
   const submit = async () => {
-    const reply = await apiFetch<Partial<BatchUserActionResponse> & { expire_at?: string }>(url, { method: 'POST', body })
-    if (reply?.ok !== true || (single ? !validDate(reply.expire_at) : reply.affected !== count)) {
+    const headers = reset ? { 'If-Match': JSON.stringify(version) } : undefined
+    const reply = await apiFetch<Partial<BatchUserActionResponse> & { expire_at?: string }>(url, { method: 'POST', body, headers })
+    if (reply?.ok !== true || (!reset && (single ? !validDate(reply.expire_at) : reply.affected !== count))) {
       throw new Error('操作结果未能确认，请先刷新核对，避免重复操作')
     }
   }

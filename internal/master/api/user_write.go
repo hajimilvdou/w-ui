@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,18 @@ import (
 
 	"w-ui/internal/master/store"
 )
+
+var errQuotaResetChanged = errors.New("流量周期已变化，未清零，请刷新核对")
+
+// --- 仅绑定账号和重置边界，同一周期的正常计费不会使确认失效 ---
+func quotaResetVersion(u *store.User) string {
+	var stamp string
+	if u.QuotaResetUTCAt != nil {
+		stamp = u.QuotaResetUTCAt.UTC().Format(time.RFC3339Nano)
+	}
+	key := fmt.Sprintf("%d:%q:%q:%s", u.ID, u.UUID, u.QuotaResetUTCDate, stamp)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+}
 
 // --- 只接收可编辑列。用户限额为 null 时继承套餐，显式零值表示不限 ---
 func readUserPatch(r *http.Request) (map[string]any, error) {

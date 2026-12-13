@@ -140,22 +140,6 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     else notify('复制失败，请手动选中复制', 'err')
   }
 
-  const resetTraffic = async (u: UserSummary) => {
-    const ok = await confirm({
-      title: '清空已用流量',
-      message: `确认清空「${u.username}」本周期已用流量并立即解封？`,
-      confirmLabel: '确认清空',
-    })
-    if (!ok) return
-    try {
-      await apiFetch(`./api/users/${u.id}/reset-traffic`, { method: 'POST' })
-      notify('已重置用户已用流量')
-      load()
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
-  }
-
   const resetToken = async (u: UserSummary) => {
     const ok = await confirm({
       title: '轮换订阅链接 Token',
@@ -273,7 +257,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
       {loadError && (
         <div role="alert" className="m-card p-4 flex items-center justify-between gap-3 text-xs">
-          {loaded ? '用户列表刷新失败，续期和批量操作前请重新加载。' : '用户或套餐列表加载失败。'}
+          {loaded ? '用户列表刷新失败，续期、清空流量和批量操作前请重新加载。' : '用户或套餐列表加载失败。'}
           <button type="button" onClick={() => void load()} className="m-subtle px-3 py-1 rounded cursor-pointer">
             重新加载
           </button>
@@ -504,7 +488,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                               u.enabled ? 'm-teal-pill' : 'bg-red-500/15 text-red-500'
                             }`}
                           >
-                            {u.enabled ? '正常' : '已停用'}
+                            {u.enabled ? '已启用' : '已停用'}
                           </button>
                         </td>
                         <td className="py-3 text-right">
@@ -539,7 +523,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                               <CalendarPlus className="w-3.5 h-3.5" />
                             </button>
                             <button
-                              onClick={() => resetTraffic(u)}
+                              disabled={batchBusy || loadError}
+                              onClick={() => runAction({ action: 'reset_traffic' }, u)}
                               title="清空已用流量"
                               className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer"
                             >

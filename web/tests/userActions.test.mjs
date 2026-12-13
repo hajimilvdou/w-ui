@@ -6,6 +6,32 @@ const active = { id: 1, username: 'A', enabled: true, expire_at: '2030-01-01T00:
 const permanent = { id: 2, username: 'B', enabled: false, expire_at: null }
 const members = [active, permanent]
 
+test('单人清零固定确认时的周期，冲突时不重试，缺少成功标志时提示核对', async t => {
+  const input = { action: 'reset_traffic' }
+  assert.throws(() => prepareUserAction(input, members), /选择无效/)
+  assert.throws(() => prepareUserAction(input, [active]), /流量周期/)
+  const version = 'a'.repeat(64)
+  const member = { ...permanent, quota_reset_version: version }
+  const request = prepareUserAction(input, [member])
+  assert.equal(request.prompt.danger, true)
+  assert.match(request.prompt.message, /「B」.*不会启用/)
+  member.quota_reset_version = 'b'.repeat(64)
+  let reply = Response.json({ error: '流量周期已变化' }, { status: 412 })
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, './api/users/2/reset-traffic')
+    assert.equal(init.method, 'POST')
+    assert.equal(init.headers['If-Match'], JSON.stringify(version))
+    assert.equal(init.body, undefined)
+    return reply
+  })
+  await assert.rejects(request.submit(), /流量周期已变化/)
+  assert.equal(fetch.mock.callCount(), 1)
+  reply = Response.json({})
+  await assert.rejects(request.submit(), /未能确认/)
+  reply = Response.json({ ok: true })
+  await request.submit()
+})
+
 test('跨搜索操作标清不可见人数，筛选范围可单独保留', () => {
   const selection = userSelection(members, [active], new Set([1, 2, 3]))
   assert.equal(selection.hidden, 1)

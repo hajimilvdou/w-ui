@@ -150,6 +150,7 @@ export interface UserSummary {
   plan_id: number
   plan_name: string
   traffic_used_bytes: number
+  quota_reset_version?: string
   traffic_limit_bytes: number
   speed_limit_kbps: number
   traffic_limit_override: number | null

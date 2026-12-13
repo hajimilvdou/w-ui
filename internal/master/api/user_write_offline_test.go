@@ -4,11 +4,82 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"w-ui/internal/master/store"
 )
+
+// --- 从列表取确认依据，覆盖同日重置、正常计费与重复提交 ---
+func TestOfflineQuotaResetVersion(t *testing.T) {
+	var router chi.Router
+	st, send := offlineAdminRouter(t, func(r chi.Router, deps AdminDeps) {
+		router = r
+		registerAdminUserRoutes(r, deps)
+	})
+	db := st.DB()
+	plan := store.Plan{Name: "monthly"}
+	if err := db.Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	user := store.User{PlanID: plan.ID, Username: "meter", UUID: "meter"}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("users/%d/reset-traffic", user.ID)
+	read := func(want int64) string {
+		t.Helper()
+		var rows []struct {
+			Version string `json:"quota_reset_version"`
+			Used    int64  `json:"traffic_used_bytes"`
+		}
+		rec := send(http.MethodGet, "users", "", http.StatusOK)
+		if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil || len(rows) != 1 || rows[0].Used != want || len(rows[0].Version) != 64 {
+			t.Fatalf("清零前后用户用量或周期错误，期望用量 %d，结果 %v，错误 %v", want, rows, err)
+		}
+		return rows[0].Version
+	}
+	reset := func(version string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/"+path, nil)
+		req.Header.Set("If-Match", fmt.Sprintf("%q", version))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("清零返回 %d，期望 %d", rec.Code, want)
+		}
+	}
+	old := read(0)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, at := range []time.Time{start, start.Add(time.Nanosecond)} {
+		patch := store.QuotaResetStamp(at)
+		patch["traffic_used_bytes"] = 27
+		if err := db.Model(&user).Updates(patch).Error; err != nil {
+			t.Fatal(err)
+		}
+		reset(old, http.StatusPreconditionFailed)
+		old = read(27)
+	}
+	recordUsage := func() {
+		t.Helper()
+		if err := db.Model(&user).Update("traffic_used_bytes", 45).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	recordUsage()
+	reset(old, http.StatusOK)
+	current := read(0)
+	recordUsage()
+	reset(old, http.StatusPreconditionFailed)
+	if read(45) != current {
+		t.Fatal("计费或重复请求改变了流量周期")
+	}
+	send(http.MethodPost, path, "", http.StatusOK)
+	read(0)
+}
 
 // --- 同一节点多个静态认证入站仅更新一次，其他节点继续走原有增量通知 ---
 func TestOfflineUserWriteVersions(t *testing.T) {
