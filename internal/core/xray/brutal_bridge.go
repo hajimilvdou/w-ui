@@ -95,9 +95,13 @@ func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int
 		if err != nil {
 			return nil, nil, fmt.Errorf("brutal inbound %q: %w", spec.Tag, err)
 		}
-		internalPort, err := allocate()
-		if err != nil {
-			return nil, nil, fmt.Errorf("alloc brutal loopback port for %q: %w", spec.Tag, err)
+		// --- 预检只展开 TCP 和 UDP 入站，沿用原端口编译，不申请回环端口 ---
+		internalPort := spec.ListenPort
+		if allocate != nil {
+			internalPort, err = allocate()
+			if err != nil {
+				return nil, nil, fmt.Errorf("alloc brutal loopback port for %q: %w", spec.Tag, err)
+			}
 		}
 
 		// If Shadowsocks/SS2022 serves both TCP and UDP, keep UDP directly on the public port via a companion spec.

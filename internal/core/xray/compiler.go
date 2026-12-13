@@ -175,6 +175,10 @@ func CompileConfigWithEgress(cfg *protocol.ConfigSyncPayload, egress EgressCapab
 	rules := make([]map[string]any, 0, len(cfg.Inbounds)+len(cfg.ChainOutbounds))
 
 	for _, spec := range cfg.Inbounds {
+		// --- 标签同时索引分发策略和监听器，覆盖会让旧监听器失去关闭入口 ---
+		if _, exists := tagMeta[spec.Tag]; exists {
+			return nil, fmt.Errorf("重复的入站标签 %q", spec.Tag)
+		}
 		chain, isChain := chainByInboundTag[spec.Tag]
 		tagMeta[spec.Tag] = inboundMeta{
 			InboundID:   spec.InboundID,

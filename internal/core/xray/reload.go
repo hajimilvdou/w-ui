@@ -75,16 +75,7 @@ func (e *Engine) reloadLocked(ctx context.Context, cfg *protocol.ConfigSyncPaylo
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	// --- 本地桥接地址在启动时才生成，预检时先排除这两类链路 ---
-	preCfg := *cfg
-	preCfg.ChainOutbounds = make([]protocol.ChainOutboundSpec, 0, len(cfg.ChainOutbounds))
-	for _, ch := range cfg.ChainOutbounds {
-		p := strings.ToLower(strings.TrimSpace(ch.Protocol))
-		if p != "anytls" && p != "trojan" {
-			preCfg.ChainOutbounds = append(preCfg.ChainOutbounds, ch)
-		}
-	}
-	if _, err := CompileConfigWithEgress(&preCfg, next); err != nil {
+	if err := e.preflightConfig(cfg, next); err != nil {
 		return fmt.Errorf("pre-validate config before reload: %w", err)
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -99,6 +90,36 @@ func (e *Engine) reloadLocked(ctx context.Context, cfg *protocol.ConfigSyncPaylo
 		return handoff(ctx, cfg.Inbounds, restart)
 	}
 	return restart()
+}
+
+// --- 停旧实例前复用落地解析器。动态桥接地址还不存在，只有原生出站交给 Xray 编译 ---
+func (e *Engine) preflightConfig(cfg *protocol.ConfigSyncPayload, next EgressCapabilities) error {
+	preCfg := *cfg
+	preCfg.ChainOutbounds = make([]protocol.ChainOutboundSpec, 0, len(cfg.ChainOutbounds))
+	for _, ch := range cfg.ChainOutbounds {
+		var err error
+		switch strings.ToLower(strings.TrimSpace(ch.Protocol)) {
+		case "anytls":
+			_, _, err = parseAnyTLSLanding(ch)
+		case "trojan":
+			_, _, err = parseTrojanLanding(ch)
+		default:
+			preCfg.ChainOutbounds = append(preCfg.ChainOutbounds, ch)
+		}
+		if err != nil {
+			return fmt.Errorf("链式出站 %q: %w", ch.OutboundTag, err)
+		}
+	}
+	preview := &preCfg
+	if e.brutalMgr.Controller() != nil {
+		var err error
+		preview, _, err = prepareBrutalInbounds(preview, nil)
+		if err != nil {
+			return err
+		}
+	}
+	_, err := CompileConfigWithEgress(preview, next)
+	return err
 }
 
 // --- 先恢复出口能力再回滚，失败的探测结果不能阻止下次重试 ---
