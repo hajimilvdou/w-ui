@@ -29,6 +29,7 @@ import { apiFetch } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { SkinSelect, SkinSelectOption } from '@shared/SkinSelect'
 import { NodeSummary, ToastFn } from '../types'
+import { shapeFields, swapFields, tuneFields } from './tcpFitInputs'
 
 interface TuningParam {
   key: string
@@ -424,8 +425,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
     try {
       const out = await sendNodeCmd('tune_network', {
         role,
-        bw_mbps: Math.max(10, Number(bwInput) || 1000),
-        rtt_ms: Math.max(1, Number(rttInput) || 150),
+        ...tuneFields(bwInput, rttInput),
         enable_initcwnd: enableInitCWND,
       })
       if (out?.status) setStatus(out.status)
@@ -464,17 +464,13 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
   }
 
   const handleShape = async (off: boolean) => {
-    const rate = Math.max(1, Math.min(40000, Number(shapeRateInput) || 0))
-    if (!off && rate <= 0) {
-      notify('请输入有效的整形速率 (Mbit)', 'err')
-      return
-    }
     setBusy(off ? 'shape_off' : 'shape')
     try {
-      const out = await sendNodeCmd('shape_network', off ? { off: true } : { rate_mbit: rate })
+      const fields = shapeFields(off, shapeRateInput)
+      const out = await sendNodeCmd('shape_network', fields)
       if (out?.status) setStatus(out.status)
       else await refreshStatus(false)
-      notify(out?.output || (off ? '已移除出向整形并恢复纯 FQ' : `已应用 ${rate} Mbit HTB+FQ 出向整形`))
+      notify(out?.output || (off ? '已移除出向整形并恢复纯 FQ' : `已应用 ${fields.rate_mbit} Mbit HTB+FQ 出向整形`))
       onUpdated?.()
     } catch (err: any) {
       notify('整形配置失败: ' + err.message, 'err')
@@ -486,7 +482,7 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
   const handleHardenSwap = async () => {
     setBusy('swap')
     try {
-      const out = await sendNodeCmd('harden_swap', { size_gb: Number(swapGB) || 1 })
+      const out = await sendNodeCmd('harden_swap', swapFields(swapGB))
       if (out?.status) setStatus(out.status)
       else await refreshStatus(false)
       notify(out?.output || '低内存 Swap 加固完成')
@@ -621,10 +617,8 @@ export const TcpFitWorkbenchModal: React.FC<TcpFitWorkbenchProps> = ({
       const out = await sendNodeCmd('tcpfit_archives', {
         op,
         id,
-        name: name || saveLabel.trim(),
-        role,
-        bw_mbps: Number(bwInput) || 1000,
-        rtt_ms: Number(rttInput) || 150,
+        ...(op === 'save' && { name: saveLabel.trim(), role, ...tuneFields(bwInput, rttInput) }),
+        ...(op === 'rename' && { name: name.trim() }),
       })
       if (out?.status) setStatus(out.status)
       else await refreshStatus(false)

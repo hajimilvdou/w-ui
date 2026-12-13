@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -442,12 +443,14 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Post("/api/nodes/{id}/cmd", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
-		var req struct {
-			Action  string          `json:"action"`
-			Payload json.RawMessage `json:"payload"`
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "无法读取维护命令")
+			return
 		}
-		if err := readJSON(r, &req); err != nil || req.Action == "" {
-			writeErr(w, http.StatusBadRequest, "missing action")
+		req, err := protocol.ParseCommandRequest(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		res, err := h.SendCommand(r.Context(), id, req.Action, req.Payload)

@@ -743,6 +743,11 @@ func (r *Runner) applyEgress(ctx context.Context, hasIPv4, hasIPv6 bool) error {
 
 func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) commandResult {
 	res := commandResult{CmdResultPayload: protocol.CmdResultPayload{CmdID: cmd.CmdID}}
+	network, err := cmd.NetworkArgs()
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
 	switch cmd.Action {
 	case "detect_network":
 		st := r.tuner.Detect()
@@ -750,9 +755,9 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		res.OK = true
 		res.Output = b
 	case "tune_network":
-		var opts sysctl.TuneOptions
-		if len(cmd.Payload) > 0 {
-			_ = json.Unmarshal(cmd.Payload, &opts)
+		opts := sysctl.TuneOptions{
+			Role: network.Role, BWMbps: network.BWMbps, RTTMs: network.RTTMs,
+			EnableInitCWND: network.EnableInitCWND, SaveName: network.SaveName,
 		}
 		plan, out, err := r.tuner.Tune(opts)
 		res.OK = err == nil
@@ -762,11 +767,7 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		b, _ := json.Marshal(map[string]any{"plan": plan, "output": out, "status": r.tuner.Detect()})
 		res.Output = b
 	case "rollback_network":
-		var req struct {
-			PurgeSwap bool `json:"purge_swap"`
-		}
-		_ = json.Unmarshal(cmd.Payload, &req)
-		out, err := r.tuner.RollbackWithOptions(req.PurgeSwap)
+		out, err := r.tuner.RollbackWithOptions(network.PurgeSwap)
 		res.OK = err == nil
 		if err != nil {
 			res.Error = err.Error()
@@ -774,17 +775,12 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		b, _ := json.Marshal(map[string]any{"output": out, "status": r.tuner.Detect()})
 		res.Output = b
 	case "shape_network":
-		var req struct {
-			RateMbit int  `json:"rate_mbit"`
-			Off      bool `json:"off"`
-		}
-		_ = json.Unmarshal(cmd.Payload, &req)
 		var out string
 		var err error
-		if req.Off || req.RateMbit <= 0 {
+		if network.Off {
 			out, err = r.tuner.ShapeOff()
 		} else {
-			out, err = r.tuner.Shape(req.RateMbit)
+			out, err = r.tuner.Shape(network.RateMbit)
 		}
 		res.OK = err == nil
 		if err != nil {
@@ -793,11 +789,7 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		b, _ := json.Marshal(map[string]any{"output": out, "status": r.tuner.Detect()})
 		res.Output = b
 	case "harden_swap":
-		var req struct {
-			SizeGB int `json:"size_gb"`
-		}
-		_ = json.Unmarshal(cmd.Payload, &req)
-		out, err := r.tuner.HardenSwap(req.SizeGB)
+		out, err := r.tuner.HardenSwap(network.SizeGB)
 		res.OK = err == nil
 		if err != nil {
 			res.Error = err.Error()
@@ -813,37 +805,28 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		b, _ := json.Marshal(map[string]any{"output": out, "status": r.tuner.Detect()})
 		res.Output = b
 	case "tcpfit_archives":
-		var req struct {
-			Op     string `json:"op"` // list | save | restore | rename | delete
-			ID     string `json:"id"`
-			Name   string `json:"name"`
-			Role   string `json:"role"`
-			BWMbps int    `json:"bw_mbps"`
-			RTTMs  int    `json:"rtt_ms"`
-		}
-		_ = json.Unmarshal(cmd.Payload, &req)
 		var err error
 		var msg string
 		var saved *sysctl.ArchiveSummary
-		switch strings.ToLower(strings.TrimSpace(req.Op)) {
+		switch network.Op {
 		case "save":
-			saved, err = r.tuner.SaveArchive(req.Name, req.Role, req.BWMbps, req.RTTMs)
+			saved, err = r.tuner.SaveArchive(network.Name, network.Role, network.BWMbps, network.RTTMs)
 			if err == nil && saved != nil {
 				msg = fmt.Sprintf("已保存存档 #%s (%s)", saved.ID, saved.Name)
 			}
 		case "restore":
-			msg, err = r.tuner.RestoreArchive(req.ID)
+			msg, err = r.tuner.RestoreArchive(network.ID)
 		case "rename":
-			err = r.tuner.RenameArchive(req.ID, req.Name)
+			err = r.tuner.RenameArchive(network.ID, network.Name)
 			if err == nil {
-				msg = fmt.Sprintf("已重命名存档 #%s -> %s", req.ID, req.Name)
+				msg = fmt.Sprintf("已重命名存档 #%s -> %s", network.ID, network.Name)
 			}
 		case "delete":
-			err = r.tuner.DeleteArchive(req.ID)
+			err = r.tuner.DeleteArchive(network.ID)
 			if err == nil {
-				msg = fmt.Sprintf("已删除存档 #%s", req.ID)
+				msg = fmt.Sprintf("已删除存档 #%s", network.ID)
 			}
-		default:
+		case "list":
 			msg = "ok"
 		}
 		res.OK = err == nil
@@ -1006,21 +989,9 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		res.OK = true
 		res.Output = b
 	case "open_firewall_port":
-		var req struct {
-			Port     int    `json:"port"`
-			Protocol string `json:"protocol"` // tcp | udp
-		}
-		if err := json.Unmarshal(cmd.Payload, &req); err != nil || req.Port < 1 || req.Port > 65535 {
-			res.Error = "invalid port (must be 1..65535)"
-			return res
-		}
-		proto := strings.ToLower(strings.TrimSpace(req.Protocol))
-		if proto != "tcp" && proto != "udp" {
-			proto = "tcp"
-		}
 		env := checker.InspectHostEnv()
-		rule := fmt.Sprintf("%d/%s", req.Port, proto)
-		backend, out, err := checker.OpenFirewallPort(ctx, env, req.Port, proto, nil)
+		rule := fmt.Sprintf("%d/%s", network.Port, network.Protocol)
+		backend, out, err := checker.OpenFirewallPort(ctx, env, network.Port, network.Protocol, nil)
 		if err != nil {
 			res.Error = err.Error()
 			return res
