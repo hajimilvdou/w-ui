@@ -25,14 +25,14 @@ const nativeSinkMagic = "WUITCPFIT1"
 
 // PublicPeer describes a global public iperf3 test server from tcpfit's curated peer list.
 type PublicPeer struct {
-	ID      string  `json:"id"`
-	Region  string  `json:"region"`
-	Label   string  `json:"label"`
-	Host    string  `json:"host"`
-	Port    int     `json:"port"`
-	RTTMs   float64 `json:"rtt_ms"`
-	Online  bool    `json:"online"`
-	Kind    string  `json:"kind"` // iperf3 | wui_node
+	ID     string  `json:"id"`
+	Region string  `json:"region"`
+	Label  string  `json:"label"`
+	Host   string  `json:"host"`
+	Port   int     `json:"port"`
+	RTTMs  float64 `json:"rtt_ms"`
+	Online bool    `json:"online"`
+	Kind   string  `json:"kind"` // iperf3 | wui_node
 }
 
 // DefaultPublicPeers mirrors Kylin010/tcpfit's 18 global public iperf3 peers.
@@ -73,8 +73,8 @@ type BenchResult struct {
 
 // SweepPoint records one candidate rate step during a TCPFit policer inflection sweep.
 type SweepPoint struct {
-	RateMbit    int     `json:"rate_mbit"`    // 0 means unshaped baseline
-	Phase       string  `json:"phase"`        // unshaped | coarse | recheck | fine
+	RateMbit    int     `json:"rate_mbit"` // 0 means unshaped baseline
+	Phase       string  `json:"phase"`     // unshaped | coarse | recheck | fine
 	GoodputMbps float64 `json:"goodput_mbps"`
 	Retrans     int64   `json:"retrans"`
 	LossPct     float64 `json:"loss_pct"`
@@ -85,18 +85,18 @@ type SweepPoint struct {
 
 // TaskRequest configures an async TCPFit measurement/tuning job.
 type TaskRequest struct {
-	Mode         string `json:"mode"`          // probe | sweep | verify | auto
-	PeerKind     string `json:"peer_kind"`     // wui_node | iperf3
-	PeerHost     string `json:"peer_host"`     // target host or IP
-	PeerPort     int    `json:"peer_port"`     // target port (default 5201 for iperf3)
-	PeerToken    string `json:"peer_token"`    // auth token for wui_node native sink
-	PeerLabel    string `json:"peer_label"`    // human-readable peer display name
-	Role         string `json:"role"`          // proxy | mixed | bulk
-	RTTMs        int    `json:"rtt_ms"`        // optional RTT override
-	MaxBWMbps    int    `json:"max_bw_mbps"`   // optional sweep ceiling override
-	DurationSec  int    `json:"duration_sec"`  // per-step duration (default 6s for sweep, 8s for probe/verify)
-	ApplyResult  bool   `json:"apply_result"`  // whether sweep/auto should persist recommended shaper
-	ForceSweep   bool   `json:"force_sweep"`   // in auto mode, always run policer sweep even if unshaped loss is low
+	Mode        string `json:"mode"`         // probe | sweep | verify | auto
+	PeerKind    string `json:"peer_kind"`    // wui_node | iperf3
+	PeerHost    string `json:"peer_host"`    // target host or IP
+	PeerPort    int    `json:"peer_port"`    // target port (default 5201 for iperf3)
+	PeerToken   string `json:"peer_token"`   // auth token for wui_node native sink
+	PeerLabel   string `json:"peer_label"`   // human-readable peer display name
+	Role        string `json:"role"`         // proxy | mixed | bulk
+	RTTMs       int    `json:"rtt_ms"`       // optional RTT override
+	MaxBWMbps   int    `json:"max_bw_mbps"`  // optional sweep ceiling override
+	DurationSec int    `json:"duration_sec"` // per-step duration (default 6s for sweep, 8s for probe/verify)
+	ApplyResult bool   `json:"apply_result"` // whether sweep/auto should persist recommended shaper
+	ForceSweep  bool   `json:"force_sweep"`  // in auto mode, always run policer sweep even if unshaped loss is low
 }
 
 // TaskState holds the real-time live status and final results of an async TCPFit task.
@@ -914,15 +914,24 @@ func (t *Tuner) runTaskWorker(ctx context.Context, req TaskRequest) {
 
 	case "sweep", "auto":
 		committed, err := t.runSweepOrAuto(ctx, req, savedQdisc, iface, rxQ, dur)
+		committedQdisc = committed
 		if err != nil {
 			fail(err)
 			return
 		}
-		committedQdisc = committed
 	}
 }
 
 func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, savedQdisc QdiscSnapshot, iface string, rxQ int, dur int) (bool, error) {
+	// --- 首次自动调优必须在切换临时队列之前留存出厂基线 ---
+	if req.ApplyResult || req.Mode == "auto" {
+		t.opMu.Lock()
+		err := t.ensureFactoryArchive()
+		t.opMu.Unlock()
+		if err != nil {
+			return false, err
+		}
+	}
 	// Step 1: Unshaped baseline probe
 	if !t.dryRunSystem {
 		_ = setPureFQ(iface, rxQ)
@@ -1187,7 +1196,9 @@ func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, savedQdisc 
 			committedQdisc = true
 			t.logTask(fmt.Sprintf("已持久化应用 HTB + FQ 出向整形: %d Mbit", appliedShape))
 		} else if !t.dryRunSystem {
-			_, _ = t.ShapeOff()
+			if _, err := t.ShapeOff(); err != nil {
+				return false, err
+			}
 			committedQdisc = true
 			t.logTask("已确认纯 FQ 无整形模式并移除多余限速规则")
 		}
@@ -1223,10 +1234,12 @@ func (t *Tuner) runSweepOrAuto(ctx context.Context, req TaskRequest, savedQdisc 
 		if appliedShape > 0 {
 			label = fmt.Sprintf("auto-shape-%dM", appliedShape)
 		}
-		if arch, aerr := t.SaveArchive(label, NormalizeRole(req.Role), bwMeasured, rttMeasured); aerr == nil && arch != nil {
-			savedID = arch.ID
-			t.logTask(fmt.Sprintf("已自动保存调优存档 #%s (%s)", arch.ID, arch.Name))
+		arch, err := t.SaveArchive(label, NormalizeRole(req.Role), bwMeasured, rttMeasured)
+		if err != nil {
+			return committedQdisc, fmt.Errorf("调优已应用，自动保存存档失败: %w", err)
 		}
+		savedID = arch.ID
+		t.logTask(fmt.Sprintf("已自动保存调优存档 #%s (%s)", arch.ID, arch.Name))
 	}
 
 	summary := ""

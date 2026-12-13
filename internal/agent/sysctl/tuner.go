@@ -11,7 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
+
+	"w-ui/pkg/sysenv"
 )
 
 const (
@@ -70,10 +71,7 @@ func NewTuner(backupDir string) *Tuner {
 			// Apply our dedicated drop-in directly so unrelated broken sysctl.d files elsewhere on the VPS cannot block W-UI.
 			out, err := exec.Command("sysctl", "-p", defaultDropInPath).CombinedOutput()
 			if err != nil {
-				// Fallback to --system (procps) and then direct /proc/sys writes (BusyBox/minimal Linux).
-				if out2, err2 := exec.Command("sysctl", "--system").CombinedOutput(); err2 == nil {
-					return string(out) + "\n" + string(out2), nil
-				}
+				// --- 只回退到本面板的参数，避免重载系统其他配置 ---
 				out3, err3 := applySysctlDropInDirect(defaultDropInPath)
 				return string(out) + "\n" + out3, err3
 			}
@@ -105,28 +103,25 @@ func (t *Tuner) loadMeta() persistedMeta {
 	return m
 }
 
-func (t *Tuner) saveMeta(m persistedMeta) {
-	if err := os.MkdirAll(t.backupDir, 0o750); err != nil {
-		return
+func (t *Tuner) saveMeta(m persistedMeta) error {
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
 	}
-	if b, err := json.MarshalIndent(m, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(t.backupDir, metaFileName), b, 0o600)
-	}
+	return sysenv.WriteFileAtomic(filepath.Join(t.backupDir, metaFileName), b, 0600)
 }
 
 // Detect inspects current kernel parameters, hardware profile, BDP derivation, archives, and active task without mutating state.
 func (t *Tuner) Detect() Status {
+	t.opMu.Lock()
+	defer t.opMu.Unlock()
 	st := Status{
 		Current: make(map[string]string, len(AllTunedKeys)),
 	}
 	if _, err := os.Stat(t.dropInPath); err == nil {
 		st.Applied = true
 	}
-	if _, err := os.Stat(filepath.Join(t.backupDir, "sysctl.conf.bak")); err == nil {
-		st.BackupExists = true
-	} else if _, err := os.Stat(filepath.Join(t.backupDir, "sysctl_prev.json")); err == nil {
-		st.BackupExists = true
-	} else if _, err := os.Stat(t.archivePath(factoryArchiveID)); err == nil {
+	if _, err := t.factoryBaseline(); err == nil {
 		st.BackupExists = true
 	}
 
@@ -169,7 +164,10 @@ func (t *Tuner) Detect() Status {
 		EnableInitCWND: &enableIC,
 	}, prof.RAMMB, prof.BBRAvailable)
 	st.SkippedKeys = meta.SkippedKeys
-	st.Archives = t.ListArchives()
+	st.Archives = t.listArchives(ArchiveEntry{
+		ArchiveSummary: ArchiveSummary{ShaperRateMbit: prof.ShaperRateMbit, InitCWND: prof.InitCWND},
+		SysctlValues:   st.Current, InitRWND: &prof.InitRWND,
+	})
 	st.ActiveTask = t.GetTaskStatus()
 	return st
 }
@@ -190,29 +188,19 @@ func (t *Tuner) Tune(opts TuneOptions) (DerivedPlan, string, error) {
 		return DerivedPlan{}, "", fmt.Errorf("create backup dir: %w", err)
 	}
 
-	// 1. Preserve original sysctl.conf, sysctl_prev.json, and immutable 0000 factory archive once.
+	// --- 系统主文件只备份，回滚时仅还原面板管理的参数 ---
 	backupPath := filepath.Join(t.backupDir, "sysctl.conf.bak")
 	if _, err := os.Stat(backupPath); errors.Is(err, os.ErrNotExist) {
 		if orig, readErr := os.ReadFile(t.sysctlConf); readErr == nil {
-			if err := os.WriteFile(backupPath, orig, 0o600); err != nil {
+			if err := sysenv.WriteFileAtomic(backupPath, orig, 0o600); err != nil {
 				return DerivedPlan{}, "", fmt.Errorf("backup sysctl.conf: %w", err)
 			}
 		}
 	}
 
-	prevPath := filepath.Join(t.backupDir, "sysctl_prev.json")
-	if _, err := os.Stat(prevPath); errors.Is(err, os.ErrNotExist) && t.readParam != nil {
-		prev := make(map[string]string, len(AllTunedKeys))
-		for _, k := range AllTunedKeys {
-			if v := strings.TrimSpace(t.readParam(k)); v != "" {
-				prev[k] = v
-			}
-		}
-		if b, merr := json.MarshalIndent(prev, "", "  "); merr == nil {
-			_ = os.WriteFile(prevPath, b, 0o600)
-		}
+	if err := t.ensureFactoryArchive(); err != nil {
+		return DerivedPlan{}, "", fmt.Errorf("保存出厂基线失败: %w", err)
 	}
-	_ = t.ensureFactoryArchive()
 
 	// 2. Profile hardware & load tcp_bbr module if available.
 	var prof MachineProfile
@@ -267,37 +255,30 @@ func (t *Tuner) Tune(opts TuneOptions) (DerivedPlan, string, error) {
 	if err := os.MkdirAll(filepath.Dir(t.dropInPath), 0o755); err != nil {
 		return plan, "", fmt.Errorf("ensure sysctl.d dir: %w", err)
 	}
-	tmpDropIn := t.dropInPath + ".tmp"
-	if err := os.WriteFile(tmpDropIn, buf.Bytes(), 0o644); err != nil {
-		return plan, "", fmt.Errorf("write temp drop-in tuning file: %w", err)
+	before, err := t.captureConfig()
+	if err != nil {
+		return plan, "", err
 	}
-	if err := os.Rename(tmpDropIn, t.dropInPath); err != nil {
-		_ = os.Remove(tmpDropIn)
-		return plan, "", fmt.Errorf("commit drop-in tuning file: %w", err)
+	if err := sysenv.WriteFileAtomic(t.dropInPath, buf.Bytes(), 0644); err != nil {
+		return plan, "", fmt.Errorf("保存调优配置失败: %w", err)
 	}
-
 	var out string
-	var err error
 	if t.runApply != nil {
 		out, err = t.runApply()
 		if err != nil {
-			// Try individual sysctl -w fallback for partial container kernels so valid keys still apply.
+			// --- 保留受限容器的逐项回退能力。全部失败时恢复上一次可用配置 ---
+			appliedAny := false
 			if t.writeParam != nil {
-				appliedAny := false
 				for _, p := range plan.Params {
 					if t.writeParam(p.Key, p.Value) == nil {
 						appliedAny = true
 					}
 				}
-				if !appliedAny {
-					_ = os.Remove(t.dropInPath)
-					return plan, out, fmt.Errorf("sysctl reload failed: %w", err)
-				}
-				out += "\n[fallback] applied supported keys individually"
-			} else {
-				_ = os.Remove(t.dropInPath)
-				return plan, out, fmt.Errorf("sysctl reload failed: %w", err)
 			}
+			if !appliedAny {
+				return plan, out, t.undoConfig(before, fmt.Errorf("sysctl reload failed: %w", err))
+			}
+			out += "\n[fallback] applied supported keys individually"
 		}
 	}
 
@@ -324,18 +305,22 @@ func (t *Tuner) Tune(opts TuneOptions) (DerivedPlan, string, error) {
 		}
 	}
 
-	t.saveMeta(persistedMeta{
+	if err := t.saveMeta(persistedMeta{
 		Role:           plan.Role,
 		BWMbps:         plan.BWMbps,
 		RTTMs:          plan.RTTMs,
 		EnableInitCWND: plan.EnableInitCWND,
 		SkippedKeys:    skipped,
-	})
+	}); err != nil {
+		return plan, out, fmt.Errorf("调优已应用，保存调优信息失败: %w", err)
+	}
 
 	if strings.TrimSpace(opts.SaveName) != "" {
-		if arch, aerr := t.SaveArchive(opts.SaveName, plan.Role, plan.BWMbps, plan.RTTMs); aerr == nil && arch != nil {
-			notes = append(notes, fmt.Sprintf("saved archive #%s (%s)", arch.ID, arch.Name))
+		arch, err := t.saveArchiveLocked(opts.SaveName, plan.Role, plan.BWMbps, plan.RTTMs)
+		if err != nil {
+			return plan, out, fmt.Errorf("调优已应用，保存存档失败: %w", err)
 		}
+		notes = append(notes, fmt.Sprintf("saved archive #%s (%s)", arch.ID, arch.Name))
 	}
 
 	if len(notes) > 0 {
@@ -348,8 +333,13 @@ func (t *Tuner) Tune(opts TuneOptions) (DerivedPlan, string, error) {
 func (t *Tuner) Shape(rateMbit int) (string, error) {
 	t.opMu.Lock()
 	defer t.opMu.Unlock()
-	_ = t.ensureFactoryArchive()
+	if err := t.ensureFactoryArchive(); err != nil {
+		return "", err
+	}
+	return t.shapeLocked(rateMbit)
+}
 
+func (t *Tuner) shapeLocked(rateMbit int) (string, error) {
 	iface := detectDefaultIface()
 	if err := applyHTBShaper(iface, rateMbit); err != nil {
 		return "", err
@@ -363,7 +353,13 @@ func (t *Tuner) Shape(rateMbit int) (string, error) {
 func (t *Tuner) ShapeOff() (string, error) {
 	t.opMu.Lock()
 	defer t.opMu.Unlock()
+	if err := t.ensureFactoryArchive(); err != nil {
+		return "", err
+	}
+	return t.shapeOffLocked()
+}
 
+func (t *Tuner) shapeOffLocked() (string, error) {
 	iface := detectDefaultIface()
 	_, rxQ, _ := detectNICDetails(iface)
 	removeQdiscSystemdUnit()
@@ -376,89 +372,6 @@ func (t *Tuner) ShapeOff() (string, error) {
 // Rollback restores the original kernel configuration (0000 factory baseline) without removing Swap.
 func (t *Tuner) Rollback() (string, error) {
 	return t.RollbackWithOptions(false)
-}
-
-// RollbackWithOptions removes W-UI drop-ins, restores backed-up sysctl parameters, clears shaper/initcwnd persistence,
-// and optionally removes W-UI-owned swapfile when purgeSwap is true.
-func (t *Tuner) RollbackWithOptions(purgeSwap bool) (string, error) {
-	t.opMu.Lock()
-	defer t.opMu.Unlock()
-
-	if err := os.Remove(t.dropInPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("remove drop-in tuning file: %w", err)
-	}
-	_ = os.Remove(filepath.Join(t.backupDir, metaFileName))
-
-	backupPath := filepath.Join(t.backupDir, "sysctl.conf.bak")
-	if orig, err := os.ReadFile(backupPath); err == nil {
-		if writeErr := os.WriteFile(t.sysctlConf, orig, 0o644); writeErr != nil {
-			return "", fmt.Errorf("restore sysctl.conf: %w", writeErr)
-		}
-	}
-
-	// Restore live kernel params from 0000 factory archive or legacy sysctl_prev.json
-	if t.writeParam != nil {
-		restored := false
-		if b, err := os.ReadFile(t.archivePath(factoryArchiveID)); err == nil {
-			var arch ArchiveEntry
-			if json.Unmarshal(b, &arch) == nil && len(arch.SysctlValues) > 0 {
-				for _, k := range AllTunedKeys {
-					if v, ok := arch.SysctlValues[k]; ok && v != "" {
-						_ = t.writeParam(k, v)
-					}
-				}
-				restored = true
-			}
-		}
-		if !restored {
-			prevPath := filepath.Join(t.backupDir, "sysctl_prev.json")
-			if b, err := os.ReadFile(prevPath); err == nil {
-				var prev map[string]string
-				if json.Unmarshal(b, &prev) == nil {
-					for _, k := range AllTunedKeys {
-						if v, ok := prev[k]; ok && v != "" {
-							_ = t.writeParam(k, v)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if !t.dryRunSystem {
-		removeQdiscSystemdUnit()
-		removeInitCWND()
-		iface := detectDefaultIface()
-		clearRootQdisc(iface)
-		if purgeSwap {
-			t.purgeOwnedSwap()
-		}
-	}
-
-	var out string
-	var err error
-	if t.runApply != nil {
-		// Note: dropInPath is deleted, so reload system sysctl cleanly
-		if t.dryRunSystem {
-			out, err = t.runApply()
-		} else if _, lpErr := exec.LookPath("sysctl"); lpErr == nil {
-			out, err = runCmdTimeout(10*time.Second, "sysctl", "--system")
-			if err != nil {
-				// BusyBox sysctl (Alpine) does not support `--system`; live keys were already restored via writeParam above.
-				if _, pErr := os.Stat(t.sysctlConf); pErr == nil {
-					out2, _ := runCmdTimeout(10*time.Second, "sysctl", "-p", t.sysctlConf)
-					out = strings.TrimSpace(out2)
-				} else {
-					out = "sysctl parameters restored directly via /proc/sys"
-				}
-				err = nil
-			}
-		}
-		if err != nil {
-			return out, fmt.Errorf("sysctl rollback reload failed: %w", err)
-		}
-	}
-	return out, nil
 }
 
 func readProcSysctl(key string) string {
@@ -502,8 +415,8 @@ func applySysctlDropInDirect(path string) (string, error) {
 			applied++
 		}
 	}
-	if applied == 0 && len(errs) > 0 {
-		return strings.Join(errs, "\n"), errors.New("direct /proc/sys write failed for all keys")
+	if len(errs) > 0 {
+		return strings.Join(errs, "\n"), fmt.Errorf("有 %d 个内核参数写入失败", len(errs))
 	}
 	return fmt.Sprintf("[direct /proc/sys] applied %d keys", applied), nil
 }

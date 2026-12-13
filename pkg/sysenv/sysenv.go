@@ -1,6 +1,7 @@
 package sysenv
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -74,7 +75,15 @@ func CopyFileAtomic(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	return publishFile(in, dst, mode)
+}
 
+// WriteFileAtomic 在目标目录中写完并同步临时文件，再替换旧文件。
+func WriteFileAtomic(dst string, data []byte, mode os.FileMode) error {
+	return publishFile(bytes.NewReader(data), dst, mode)
+}
+
+func publishFile(in io.Reader, dst string, mode os.FileMode) error {
 	out, err := os.CreateTemp(filepath.Dir(dst), ".wui-update-*")
 	if err != nil {
 		return err
