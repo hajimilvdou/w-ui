@@ -116,7 +116,8 @@ type landingSetup struct {
 }
 
 func watchLanding(ctx context.Context, c net.Conn) {
-	if setup, ok := ctx.Value(landingSetupKey{}).(*landingSetup); ok {
+	// --- 新会话优先保留底层 TLS 回调，复用会话仅登记本次申请的流 ---
+	if setup, ok := ctx.Value(landingSetupKey{}).(*landingSetup); ok && setup.stop == nil {
 		setup.abort = sync.OnceFunc(func() { _ = c.Close() })
 		setup.stop = context.AfterFunc(ctx, setup.abort)
 	}

@@ -21,6 +21,7 @@ import (
 
 	singanytls "github.com/anytls/sing-anytls"
 	anytlsPadding "github.com/anytls/sing-anytls/padding"
+	anytlsSession "github.com/anytls/sing-anytls/session"
 	singAuth "github.com/sagernet/sing/common/auth"
 	singLogger "github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -405,22 +406,21 @@ func (c *anyTLSHandshakeConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	const headerSize = sha256.Size + 2
-	if len(p) < headerSize {
+	if len(p) < anyTLSHeaderSize {
 		return 0, io.ErrShortBuffer
 	}
 	if err := c.SetReadDeadline(time.Now().Add(anyTLSHandshakeTimeout)); err != nil {
 		return 0, err
 	}
-	n, err := io.ReadFull(c.Conn, p[:headerSize])
+	n, err := io.ReadFull(c.Conn, p[:anyTLSHeaderSize])
 	if err != nil {
 		return n, err
 	}
-	size := headerSize + int(binary.BigEndian.Uint16(p[sha256.Size:headerSize]))
+	size := anyTLSHeaderSize + int(binary.BigEndian.Uint16(p[sha256.Size:anyTLSHeaderSize]))
 	if size > len(p) {
 		return n, io.ErrShortBuffer
 	}
-	m, err := io.ReadFull(c.Conn, p[headerSize:size])
+	m, err := io.ReadFull(c.Conn, p[anyTLSHeaderSize:size])
 	if err != nil {
 		return n + m, err
 	}
@@ -644,7 +644,7 @@ func parseAnyTLSPaddingScheme(extra map[string]any) []byte {
 
 type anytlsClientBridge struct {
 	listener net.Listener
-	client   *singanytls.Client
+	client   *anytlsSession.Client
 	user     string
 	pass     string
 	ctx      context.Context
@@ -677,18 +677,7 @@ func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboun
 		return nil, protocol.ChainOutboundSpec{}, err
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
-	cli, err := singanytls.NewClient(ctx, singanytls.ClientConfig{
-		Password:                 password,
-		IdleSessionCheckInterval: 30 * time.Second,
-		IdleSessionTimeout:       60 * time.Second,
-		MinIdleSession:           0,
-		Logger:                   singLogger.NOP(),
-		DialOut:                  landing.dial,
-	})
-	if err != nil {
-		cancel()
-		return nil, protocol.ChainOutboundSpec{}, err
-	}
+	cli := newAnyTLSLandingClient(ctx, landing.dial, password)
 
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -891,7 +880,7 @@ func (b *anytlsClientBridge) handleSocks5(c net.Conn) {
 	dest.Port = binary.BigEndian.Uint16(portBuf)
 
 	upConn, err := openLanding(b.ctx, deadline, func(ctx context.Context) (net.Conn, error) {
-		return b.client.CreateProxy(ctx, dest)
+		return openAnyTLSStream(ctx, b.client, dest)
 	})
 	if err != nil {
 		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
