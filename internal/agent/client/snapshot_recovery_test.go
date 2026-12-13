@@ -170,13 +170,13 @@ func TestOfflineSnapshotPortHandoff(t *testing.T) {
 	}{
 		{"成功移交", nil, nil, 2},
 		{"持续占用", nil, syscall.EADDRINUSE, 2},
-		{"重载失败", failed, nil, 1},
+		{"重载失败", failed, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls int
 			core := func(context.Context, *protocol.ConfigSyncPayload) error {
-				if calls != 1 {
-					t.Fatal("内核切换前不应重试")
+				if calls != 0 {
+					t.Fatal("内核切换前不应启动新转发")
 				}
 				return tc.core
 			}
@@ -188,9 +188,9 @@ func TestOfflineSnapshotPortHandoff(t *testing.T) {
 				return tc.retry
 			}
 			cfg := &protocol.ConfigSyncPayload{BrutalConfig: &protocol.NodeBrutalConfig{}}
-			ok, err := switchProxyServices(t.Context(), cfg, false, core, ports)
+			ok, err := switchProxyServices(t.Context(), cfg, core, ports)
 			if calls != tc.calls || ok != (tc.core == nil) || errors.Is(err, failed) != (tc.core != nil) ||
-				errors.Is(err, syscall.EADDRINUSE) != (tc.calls == 1 || tc.retry != nil) {
+				errors.Is(err, syscall.EADDRINUSE) != (tc.retry != nil) {
 				t.Fatalf("端口移交结果不符: calls=%d ok=%v err=%v", calls, ok, err)
 			}
 		})
@@ -201,17 +201,16 @@ func TestOfflineSnapshotProxySwitch(t *testing.T) {
 	coreErr := errors.New("模拟内核失败")
 	portErr := errors.New("模拟端口失败")
 	for _, tc := range []struct {
-		name                   string
-		fromMonitor, toMonitor bool
-		core, ports            error
-		applied                bool
-		order                  string
+		name        string
+		toMonitor   bool
+		core, ports error
+		applied     bool
+		order       string
 	}{
-		{"恢复失败", true, false, coreErr, nil, false, "C"},
-		{"恢复成功", true, false, nil, nil, true, "CP"},
-		{"恢复后端口失败", true, false, nil, portErr, true, "CP"},
-		{"停用清理失败", false, true, coreErr, portErr, true, "PC"},
-		{"普通重载失败", false, false, coreErr, nil, false, "PC"},
+		{"停用清理失败", true, coreErr, portErr, true, "PC"},
+		{"启动或重载失败", false, coreErr, nil, false, "C"},
+		{"启动或重载成功", false, nil, nil, true, "CP"},
+		{"内核成功但端口失败", false, nil, portErr, true, "CP"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := protocol.ConfigSyncPayload{MonitorOnly: tc.toMonitor, BrutalConfig: &protocol.NodeBrutalConfig{}}
@@ -228,7 +227,7 @@ func TestOfflineSnapshotProxySwitch(t *testing.T) {
 				}
 				return tc.ports
 			}
-			applied, err := switchProxyServices(t.Context(), &cfg, tc.fromMonitor, core, ports)
+			applied, err := switchProxyServices(t.Context(), &cfg, core, ports)
 			if applied != tc.applied || order != tc.order || errors.Is(err, coreErr) != (tc.core != nil) || errors.Is(err, portErr) != (tc.ports != nil) {
 				t.Fatalf("模式提交=%v 调用顺序=%s 错误=%v", applied, order, err)
 			}

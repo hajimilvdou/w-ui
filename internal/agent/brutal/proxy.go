@@ -331,17 +331,24 @@ func (m *CustomPortManager) Sync(ctx context.Context, cfg *protocol.NodeBrutalCo
 	}
 
 	// Stop removed or topology-changed proxies.
-	for key, prx := range m.proxies {
+	for key := range m.proxies {
 		next, keep := desired[key]
 		prev := m.specs[key]
 		if !keep || prev.ListenPort != next.ListenPort || prev.TargetAddr != next.TargetAddr || prev.ProxyProtocol != next.ProxyProtocol {
-			prx.Close()
-			delete(m.proxies, key)
-			delete(m.specs, key)
+			m.removeLocked(key)
 		}
 	}
+	return m.upsertLocked(ctx, desired)
+}
 
-	// Start new proxies (and hot-update live policy on unchanged ones).
+func (m *CustomPortManager) removeLocked(key string) {
+	m.proxies[key].Close()
+	delete(m.proxies, key)
+	delete(m.specs, key)
+}
+
+// --- 正常同步和回滚共用启动逻辑，不触碰本批次之外的转发 ---
+func (m *CustomPortManager) upsertLocked(ctx context.Context, desired map[string]protocol.CustomBrutalPort) error {
 	var firstErr error
 	for key, cp := range desired {
 		name := cp.Name
@@ -374,7 +381,7 @@ func (m *CustomPortManager) Sync(ctx context.Context, cfg *protocol.NodeBrutalCo
 			ProxyProtocol: cp.ProxyProtocol,
 		})
 		if err != nil {
-			log.Printf("[brutal] failed to start custom port %s (:%d -> %s): %v", name, cp.ListenPort, cp.TargetAddr, err)
+			log.Printf("[brutal] 启动自定义端口 %d 失败: %v", cp.ListenPort, err)
 			if firstErr == nil {
 				firstErr = err
 			}

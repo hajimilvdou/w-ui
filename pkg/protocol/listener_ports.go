@@ -64,10 +64,15 @@ func (cfg *NodeBrutalConfig) ValidateCustomTCPPorts(inbounds []InboundRuntimeSpe
 	return nil
 }
 
+// UsesTCPListener 判断入站是否需要 TCP 监听，包括额外的 TCP 接管。
+func (inb *InboundRuntimeSpec) UsesTCPListener() bool {
+	tcp, _, _ := inb.listenerNetworks()
+	return tcp
+}
+
 // CheckTCPPortAvailable 判断当前入站的同号端口是否仍可用于自定义 TCP 转发。
 func (inb *InboundRuntimeSpec) CheckTCPPortAvailable() error {
-	tcp, _, _ := inb.listenerNetworks()
-	if !tcp {
+	if !inb.UsesTCPListener() {
 		return nil
 	}
 	return fmt.Errorf("%w：入站 %q 已使用 TCP 端口 %d", ErrCustomTCPConflict, inb.Tag, inb.ListenPort)

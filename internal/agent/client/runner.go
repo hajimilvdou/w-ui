@@ -238,9 +238,6 @@ func (r *Runner) run(ctx context.Context) error {
 		if snap.ReportSec > 0 {
 			r.billingSec.Store(int64(snap.ReportSec))
 		}
-		if err := r.brutalMgr.ApplyConfig(ctx, snap.BrutalConfig); err != nil {
-			log.Printf("[agent] offline brutal custom ports warning: %v", err)
-		}
 		if snap.MonitorOnly {
 			r.monitorOnly.Store(true)
 			if hopErr := r.syncPortHopping(nil); hopErr != nil {
@@ -248,9 +245,13 @@ func (r *Runner) run(ctx context.Context) error {
 			}
 			log.Printf("[agent] loaded monitor-only offline snapshot (version=%d)", snap.Version)
 		} else {
-			if startErr := r.engine.Start(ctx, snap); startErr != nil {
+			started, startErr := switchProxyServices(ctx, snap, r.engine.Start, r.brutalMgr.ApplyConfig)
+			if !started {
 				log.Printf("[agent] offline snapshot boot warning: %v", startErr)
 			} else {
+				if startErr != nil {
+					log.Printf("[agent] offline brutal custom ports warning: %v", startErr)
+				}
 				r.mu.Lock()
 				r.lastProxyHash = computeProxyConfigHash(snap)
 				r.mu.Unlock()
@@ -514,7 +515,7 @@ func (r *Runner) applyProxyCore(ctx context.Context, cfg *protocol.ConfigSyncPay
 	// --- 优先热更新用户策略，结构变化才重载内核 ---
 	hot, err := r.engine.ApplyConfigHot(ctx, cfg)
 	if err == nil && !hot {
-		err = r.engine.Reload(ctx, cfg)
+		err = r.engine.ReloadWithPortHandoff(ctx, cfg, r.brutalMgr.WithInboundPorts)
 	}
 	if err != nil {
 		r.invalidateProxyConfigHash()
@@ -546,7 +547,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		}
 
 		// --- 监听器使用节点生命周期，控制连接重连时继续服务 ---
-		applied, err := switchProxyServices(r.daemonCtx(), &cfg, r.monitorOnly.Load(), r.applyProxyCore, r.brutalMgr.ApplyConfig)
+		applied, err := switchProxyServices(r.daemonCtx(), &cfg, r.applyProxyCore, r.brutalMgr.ApplyConfig)
 		if applied {
 			r.monitorOnly.Store(cfg.MonitorOnly)
 			err = errors.Join(err, commitAppliedConfig(cfg, r.saveAppliedSnapshot, r.syncPortHopping))

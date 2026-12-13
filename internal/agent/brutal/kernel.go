@@ -76,6 +76,16 @@ func (m *Manager) ApplyConfig(ctx context.Context, cfg *protocol.NodeBrutalConfi
 	return m.customPorts.Sync(ctx, &normalized)
 }
 
+// WithInboundPorts 在内核重启期间串行处理端口移交，失败时只补回暂停的旧规则。
+func (m *Manager) WithInboundPorts(ctx context.Context, inbounds []protocol.InboundRuntimeSpec, restart func() error) error {
+	ports := m.customPorts
+	ports.mu.Lock()
+	defer ports.mu.Unlock()
+	return withPortHandoff(ctx, inbounds, ports.specs, ports.removeLocked, restart, func(paused map[string]protocol.CustomBrutalPort) error {
+		return ports.upsertLocked(ctx, paused)
+	})
+}
+
 // Stop shuts down custom port wrappers and the controller ticker.
 func (m *Manager) Stop() {
 	m.customPorts.Stop()

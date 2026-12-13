@@ -58,6 +58,32 @@ func TestOfflineConfigSwitchStopDiscardsRollback(t *testing.T) {
 	}
 }
 
+func TestOfflineConfigSwitchHandoffAfterValidation(t *testing.T) {
+	e := NewEngine()
+	old := &protocol.ConfigSyncPayload{Version: 1}
+	e.lastCfg = old
+	next := &protocol.ConfigSyncPayload{Version: 2, Inbounds: []protocol.InboundRuntimeSpec{
+		{Protocol: "invalid", Tag: "next", ListenPort: 15001, EntryIPMode: protocol.IPModeV4Only},
+	}}
+	// --- 移交回调只记录调用，绝不执行真实重启 ---
+	stop := errors.New("测试在重启前结束")
+	calls := 0
+	handoff := func(_ context.Context, inbounds []protocol.InboundRuntimeSpec, _ func() error) error {
+		calls++
+		if len(inbounds) != 1 || inbounds[0].ListenPort != 15001 {
+			t.Fatal("未传入本次入站")
+		}
+		return stop
+	}
+	if err := e.ReloadWithPortHandoff(t.Context(), next, handoff); err == nil || calls != 0 || e.lastCfg != old {
+		t.Fatalf("预检失败不应暂停旧端口: %v", err)
+	}
+	next.Inbounds[0].Protocol = "anytls"
+	if err := e.ReloadWithPortHandoff(t.Context(), next, handoff); !errors.Is(err, stop) || calls != 1 || e.lastCfg != old {
+		t.Fatalf("内核未按预期执行移交回调: %v", err)
+	}
+}
+
 func TestOfflineConfigSwitchRollback(t *testing.T) {
 	bindErr, rollbackErr := errors.New("模拟启动失败"), errors.New("模拟回滚失败")
 	for _, second := range []error{nil, rollbackErr} {

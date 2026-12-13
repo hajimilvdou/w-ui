@@ -11,10 +11,18 @@ import (
 
 // Reload 先验证新配置，启动失败时恢复切换前的配置和出口能力。
 func (e *Engine) Reload(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
+	return e.ReloadWithPortHandoff(ctx, cfg, nil)
+}
+
+// PortHandoff 在内核预检成功后让出需要的端口，并在重启失败时恢复它们。
+type PortHandoff func(context.Context, []protocol.InboundRuntimeSpec, func() error) error
+
+// ReloadWithPortHandoff 在同一把内核锁内进行预检、端口移交和实例切换。
+func (e *Engine) ReloadWithPortHandoff(ctx context.Context, cfg *protocol.ConfigSyncPayload, handoff PortHandoff) error {
 	var changes policyChanges
 	e.mu.Lock()
 	defer e.finishSwitch(&changes)
-	return e.reloadLocked(ctx, cfg, e.egress, &changes)
+	return e.reloadLocked(ctx, cfg, e.egress, &changes, handoff)
 }
 
 // ApplyEgressCapabilities 按当前生效的配置调整出口。未运行时只记录能力，不启动实例。
@@ -41,7 +49,7 @@ func (e *Engine) ApplyEgressCapabilities(ctx context.Context, next EgressCapabil
 		return nil
 	}
 	// --- 磁盘快照可能尚未写入最近的额度和授权，必须在锁内取当前配置 ---
-	return e.reloadLocked(ctx, e.lastCfg, next, &changes)
+	return e.reloadLocked(ctx, e.lastCfg, next, &changes, nil)
 }
 
 func egressRoutesChanged(cfg *protocol.ConfigSyncPayload, prev, next EgressCapabilities) bool {
@@ -60,7 +68,7 @@ func egressRoutesChanged(cfg *protocol.ConfigSyncPayload, prev, next EgressCapab
 	return false
 }
 
-func (e *Engine) reloadLocked(ctx context.Context, cfg *protocol.ConfigSyncPayload, next EgressCapabilities, changes *policyChanges) error {
+func (e *Engine) reloadLocked(ctx context.Context, cfg *protocol.ConfigSyncPayload, next EgressCapabilities, changes *policyChanges, handoff PortHandoff) error {
 	if cfg == nil {
 		return errors.New("nil ConfigSyncPayload")
 	}
@@ -82,9 +90,15 @@ func (e *Engine) reloadLocked(ctx context.Context, cfg *protocol.ConfigSyncPaylo
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return e.restartLocked(cfg, next, func(candidate *protocol.ConfigSyncPayload) error {
-		return e.startLocked(ctx, candidate, changes)
-	})
+	restart := func() error {
+		return e.restartLocked(cfg, next, func(candidate *protocol.ConfigSyncPayload) error {
+			return e.startLocked(ctx, candidate, changes)
+		})
+	}
+	if handoff != nil {
+		return handoff(ctx, cfg.Inbounds, restart)
+	}
+	return restart()
 }
 
 // --- 先恢复出口能力再回滚，失败的探测结果不能阻止下次重试 ---

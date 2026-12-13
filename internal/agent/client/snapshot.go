@@ -77,25 +77,23 @@ func applyNodeMode(cfg *protocol.ConfigSyncPayload, forceMonitorOnly bool) {
 }
 
 // --- 返回模式是否已生效。附属服务出错时仍要保存生效的配置，并向主控报错 ---
-func switchProxyServices(ctx context.Context, cfg *protocol.ConfigSyncPayload, wasMonitorOnly bool,
+func switchProxyServices(ctx context.Context, cfg *protocol.ConfigSyncPayload,
 	applyCore func(context.Context, *protocol.ConfigSyncPayload) error,
 	applyPorts func(context.Context, *protocol.NodeBrutalConfig) error,
 ) (bool, error) {
-	if wasMonitorOnly && !cfg.MonitorOnly {
-		// --- 恢复失败时维持纯监控，不能提前开放独立端口 ---
-		if err := applyCore(ctx, cfg); err != nil {
-			return false, err
-		}
-		return true, applyPorts(ctx, cfg.BrutalConfig)
+	if cfg.MonitorOnly {
+		// --- 停用必须执行两项清理，即使其中一项报错也不能恢复旧授权 ---
+		return true, errors.Join(applyPorts(ctx, nil), applyCore(ctx, cfg))
 	}
-	// --- 先释放旧端口供内核复用。纯监控传入空配置，停用后即使清理报错也要落盘 ---
+	// --- 内核负责处理必要的端口移交，成功后才发布新转发和控制器策略 ---
+	if err := applyCore(ctx, cfg); err != nil {
+		return false, err
+	}
 	portErr := applyPorts(ctx, cfg.BrutalConfig)
-	coreErr := applyCore(ctx, cfg)
-	// --- 同一次同步可能把旧入站端口移交给转发。仅在内核成功释放旧监听后补试一次 ---
-	if coreErr == nil && !cfg.MonitorOnly && ctx.Err() == nil && errors.Is(portErr, syscall.EADDRINUSE) {
+	if errors.Is(portErr, syscall.EADDRINUSE) && ctx.Err() == nil {
 		portErr = applyPorts(ctx, cfg.BrutalConfig)
 	}
-	return cfg.MonitorOnly || coreErr == nil, errors.Join(portErr, coreErr)
+	return true, portErr
 }
 
 // --- 授权和停用状态优先落盘。两项独立执行，任一失败都要通知主控重试 ---
