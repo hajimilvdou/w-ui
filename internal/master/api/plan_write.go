@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,13 +90,30 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 	return p, fields, nil
 }
 
+var errPlanChanged = errors.New("套餐已被修改，请重新加载后再保存")
+
+// --- 相邻写入可能共享时间戳，修复版本还要包含两个权限字段的原值 ---
+func nodeRepairVersion(p *store.Plan) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%d:%d:%d:%s%s", p.ID, p.UpdatedAt.UnixNano(), len(p.NodeTagsJSON), p.NodeTagsJSON, p.NodeOverridesJSON)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
 // --- 只写明确提交的列，保留零值。资料编辑和空套餐不触发节点全量同步 ---
-func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string) (bool, error) {
+func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string, ifMatch string) (bool, error) {
 	var sync bool
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var existing store.Plan
-		if err := tx.Select("id").First(&existing, id).Error; err != nil {
+		query := tx.Select("id")
+		if ifMatch != "" {
+			query = tx.Select("id", "updated_at", "node_tags_json", "node_overrides_json")
+		}
+		if err := query.First(&existing, id).Error; err != nil {
 			return err
+		}
+		// --- 在同一事务内检查编辑快照，避免旧页面覆盖已修复的权限 ---
+		if ifMatch != "" && ifMatch != "*" && ifMatch != fmt.Sprintf("%q", nodeRepairVersion(&existing)) {
+			return errPlanChanged
 		}
 		if len(fields) == 0 {
 			return nil

@@ -1,4 +1,4 @@
-import type { ChainRouteModel } from '../types'
+import type { ChainRouteModel, PlanModel } from '../types'
 
 export interface CatalogNodeItem {
   key: string
@@ -47,6 +47,40 @@ function explicitSelection(doc: NodeOverridesDoc) {
   return doc.explicit_selection ?? Boolean(doc.selected_keys?.length)
 }
 
+/** 只读取服务端校验过的字段，损坏的自动分配规则从不授权开始修复。 */
+export function planPolicyView(plan: PlanModel | null) {
+  let badTags = plan?.InvalidNodeTags
+  let badOverrides = plan?.InvalidNodeOverrides
+  let tags: string[] = []
+  let original: NodeOverridesDoc = {}
+  // --- 旧缓存可能没有标记，单个套餐的异常不能使整页渲染失败 ---
+  if (plan && !badTags) {
+    try {
+      const parsed = JSON.parse(plan.NodeTagsJSON)
+      if (Array.isArray(parsed) && parsed.every((tag) => typeof tag === 'string')) tags = parsed
+      else badTags = true
+    } catch {
+      badTags = true
+    }
+  }
+  if (plan && !badOverrides) {
+    try {
+      const parsed = JSON.parse(plan.NodeOverridesJSON)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+          (parsed.selected_keys === undefined || Array.isArray(parsed.selected_keys))) original = parsed
+      else badOverrides = true
+    } catch {
+      badOverrides = true
+    }
+  }
+  const issue = badTags && badOverrides ? '节点标签和选择规则' : badTags ? '节点标签' : badOverrides ? '节点选择规则' : ''
+  const replaceSelection = Boolean(issue && !explicitSelection(original))
+  const overrides = replaceSelection
+    ? { explicit_selection: true, selected_keys: [], items: original.items }
+    : original
+  return { tags, overrides, issue, replaceSelection }
+}
+
 function taggedNodes(tags: string[], catalog: CatalogNodeItem[]) {
   if (!tags.length) return catalog
   const allowed = new Set(tags.map((tag) => tag.trim().toLowerCase()))
@@ -78,5 +112,16 @@ export function planNodeFields(draft: ReturnType<typeof planNodeDraft>): NodeOve
     explicit_selection: draft.explicitNodeSelection,
     selected_keys: draft.explicitNodeSelection ? draft.selectedKeys : [],
     items: draft.nodeItems,
+  }
+}
+
+/** 普通编辑不触碰故障字段。确认修复时只补齐必须替换的字段。 */
+export function nodeRepairFields(plan: PlanModel, draft: ReturnType<typeof planNodeDraft>, repairing: boolean) {
+  if (!repairing) return {}
+  if (!plan.NodeRepairVersion) throw new Error('缺少修复版本，请重新加载套餐')
+  const { replaceSelection } = planPolicyView(plan)
+  return {
+    ...(plan.InvalidNodeTags ? { NodeTagsJSON: '[]' } : {}),
+    ...(replaceSelection ? { NodeOverridesJSON: JSON.stringify(planNodeFields({ ...draft, explicitNodeSelection: true })) } : {}),
   }
 }

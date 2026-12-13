@@ -18,8 +18,8 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, SubTemplateModel, ToastFn } from '../types'
 import { changedFields, planLimitDraft, planLimitFields } from './planLimits'
-import { planNodeDraft, planNodeFields, planNodeSummary, validPlanCatalog } from './planNodes'
-import type { CatalogNodeItem, NodeOverrideItem, NodeOverridesDoc, PlanCatalog } from './planNodes'
+import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, validPlanCatalog } from './planNodes'
+import type { CatalogNodeItem, NodeOverrideItem, PlanCatalog } from './planNodes'
 
 interface AutoThrottleRule {
   threshold_mbps: number
@@ -204,8 +204,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           </div>
         ) : (
           plans.map((p) => {
-            const tags = safeParseJSON<string[]>(p.NodeTagsJSON, [])
-            const ov = safeParseJSON<NodeOverridesDoc>(p.NodeOverridesJSON, {})
+            const { tags, overrides, issue } = planPolicyView(p)
             const fq = safeParseJSON<ForwardQuotaSpec>(p.ForwardQuotaJSON, {
               enabled: false,
               max_rules: 0,
@@ -215,7 +214,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               allowed_chain_ids: [],
             })
             const rules = safeParseJSON<AutoThrottleRule[]>(p.AutoThrottleRulesJSON, [])
-            const { explicitNodes, selectedCount } = planNodeSummary(ov, tags, catalogNodes, catalogKeys)
+            const { explicitNodes, selectedCount } = planNodeSummary(overrides, tags, catalogNodes, catalogKeys)
 
             return (
               <div key={p.ID} className="m-card p-5 space-y-3 flex flex-col justify-between">
@@ -286,9 +285,16 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-medium">
-                    节点 {selectedCount} / {catalogNodes.length}
-                  </span>
+                  {issue ? (
+                    <button type="button" disabled={phase !== 'ready'} onClick={() => setEditing(p)}
+                      className="px-2.5 py-1 rounded-lg text-xs m-amber-pill font-medium disabled:opacity-50">
+                      {issue}异常 · 查看修复
+                    </button>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-medium">
+                      节点 {selectedCount} / {catalogNodes.length}
+                    </span>
+                  )}
                   {fq.enabled && (
                     <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill font-medium">
                       转发 {fq.max_rules} 条 · {(fq.allowed_chain_ids || []).length} 链
@@ -376,7 +382,7 @@ interface PlanDraft {
   explicitNodeSelection: boolean
   selectedKeys: string[]
   nodeItems: Record<string, NodeOverrideItem>
-  tagsStr: string
+  repairing: boolean
 }
 
 function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem[]): PlanDraft {
@@ -390,8 +396,7 @@ function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem
     max_conns: 0,
     allowed_chain_ids: [],
   })
-  const ov = safeParseJSON<NodeOverridesDoc>(plan?.NodeOverridesJSON, {})
-  const tags = safeParseJSON<string[]>(plan?.NodeTagsJSON, [])
+  const { overrides, tags } = planPolicyView(plan)
   return {
     name: plan?.Name || '',
     desc: plan?.Description || '',
@@ -417,8 +422,8 @@ function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem
       allowed_chain_ids: Array.isArray(forwardQuota.allowed_chain_ids) ? forwardQuota.allowed_chain_ids : [],
     },
     usePlanNodeNames: Boolean(plan?.UsePlanNodeNames),
-    ...planNodeDraft(ov, tags, catalogNodes),
-    tagsStr: tags.join(', '),
+    ...planNodeDraft(overrides, tags, catalogNodes),
+    repairing: false,
   }
 }
 
@@ -434,7 +439,8 @@ const PlanEditorModal: React.FC<{
   const confirm = useConfirm()
   const [initialDraft] = useState(() => buildInitialDraft(plan, catalogNodes))
   const [draft, setDraft] = useState<PlanDraft>(initialDraft)
-  const [section, setSection] = useState<SectionID>('basic')
+  const { issue, replaceSelection } = useMemo(() => planPolicyView(plan), [plan])
+  const [section, setSection] = useState<SectionID>(issue ? 'nodes' : 'basic')
   const [saving, setSaving] = useState(false)
 
   // Node tab local UI state
@@ -469,6 +475,7 @@ const PlanEditorModal: React.FC<{
         JSON.stringify(draft.autoThrottleRules) !== JSON.stringify(initialDraft.autoThrottleRules),
       forward: JSON.stringify(draft.forwardQuota) !== JSON.stringify(initialDraft.forwardQuota),
       nodes:
+        draft.repairing ||
         draft.usePlanNodeNames !== initialDraft.usePlanNodeNames ||
         draft.explicitNodeSelection !== initialDraft.explicitNodeSelection ||
         JSON.stringify(draft.selectedKeys) !== JSON.stringify(initialDraft.selectedKeys) ||
@@ -549,7 +556,7 @@ const PlanEditorModal: React.FC<{
     {
       id: 'nodes',
       label: '节点',
-      sub: `${availableCount} / ${catalogNodes.length} 个节点`,
+      sub: issue && !draft.repairing ? '权限异常，待修复' : `${availableCount} / ${catalogNodes.length} 个节点`,
     },
   ]
 
@@ -617,10 +624,6 @@ const PlanEditorModal: React.FC<{
 
   // --- 只对比草稿与打开时的快照，目录变化不能改写套餐权限 ---
   const planFields = (draft: PlanDraft) => {
-    const tags = draft.tagsStr
-      .split(/[,，]/)
-      .map((s) => s.trim())
-      .filter(Boolean)
     const cleanClientTpls: Record<string, number> = {}
     Object.entries(draft.clientTemplates).forEach(([k, v]) => {
       if (Number(v) > 0) cleanClientTpls[k] = Number(v)
@@ -643,7 +646,7 @@ const PlanEditorModal: React.FC<{
       UsePlanNodeNames: draft.usePlanNodeNames,
       DefaultTemplateID: Number(draft.defaultTplID) || 0,
       ClientTemplatesJSON: JSON.stringify(cleanClientTpls),
-      NodeTagsJSON: JSON.stringify(tags),
+      NodeTagsJSON: plan?.NodeTagsJSON ?? '[]',
       NodeOverridesJSON: JSON.stringify(planNodeFields(draft)),
     }
   }
@@ -660,12 +663,20 @@ const PlanEditorModal: React.FC<{
       const payload = {
         ...(plan ? changedFields(fields, planFields(initialDraft)) : fields),
         ...planLimitFields(draft, plan ? initialDraft : undefined),
+        ...(plan ? nodeRepairFields(plan, draft, draft.repairing) : {}),
       }
+      if (draft.repairing && !(await confirm({
+        title: '确认修复套餐节点权限？',
+        message: `保存后按手选列表授权，可用节点 ${availableCount} 个${missingCount ? `，另有 ${missingCount} 个暂不可用` : ''}。此改动将影响套餐内所有用户。`,
+        confirmLabel: '确认修复',
+        danger: true,
+      }))) return
       await apiFetch(plan ? `./api/plans/${plan.ID}` : './api/plans', {
         method: plan ? 'PUT' : 'POST',
+        headers: draft.repairing ? { 'If-Match': JSON.stringify(plan?.NodeRepairVersion) } : undefined,
         body: JSON.stringify(payload),
       })
-      notify(plan ? '套餐模板已保存' : '套餐模板创建成功')
+      notify(draft.repairing ? '套餐节点权限已修复' : plan ? '套餐模板已保存' : '套餐模板创建成功')
       onSaved()
     } catch (err: any) {
       notify(err.message, 'err')
@@ -1353,7 +1364,20 @@ const PlanEditorModal: React.FC<{
 
             {/* ==================== 6. NODES PERMISSION & OVERRIDES ==================== */}
             {section === 'nodes' && (
-              <div className="space-y-3.5">
+              <>
+                {issue && (
+                  <div className="m-amber-pill rounded-xl p-3 mb-3 space-y-1.5 text-xs" role="alert">
+                    <div className="font-semibold">{issue}异常，当前套餐无法使用节点。</div>
+                    <p>{replaceSelection ? '请重新选择允许使用的节点。未勾选时不授权任何节点。' : '修复将清空损坏的标签，保留原手选列表及节点设置。'}</p>
+                    {plan?.InvalidNodeOverrides && <p>损坏的选择规则及其中的别名、倍率等设置将被替换。</p>}
+                    {!draft.repairing && (
+                      <button type="button" className="underline font-medium" onClick={() => patch({ repairing: true })}>
+                        开始修复
+                      </button>
+                    )}
+                  </div>
+                )}
+              <fieldset className="space-y-3.5 min-w-0 disabled:opacity-60" disabled={Boolean(issue && !draft.repairing)}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-sm font-bold">节点</div>
                   <div className="flex flex-wrap items-center gap-3">
@@ -1589,7 +1613,8 @@ const PlanEditorModal: React.FC<{
                 <div className="text-[11px] m-muted">
                   选择该套餐可以使用的节点（支持自建与外链混排，排序模式决定订阅下发顺序；独立倍率实时参与计费）。
                 </div>
-              </div>
+              </fieldset>
+              </>
             )}
           </div>
         </div>
@@ -1623,7 +1648,7 @@ const PlanEditorModal: React.FC<{
               onClick={save}
               className="px-5 py-1.5 rounded-xl m-cocoa font-semibold cursor-pointer disabled:opacity-50"
             >
-              {saving ? '保存中...' : '保存'}
+              {saving ? '保存中...' : draft.repairing ? '保存并修复' : '保存'}
             </button>
           </div>
         </div>

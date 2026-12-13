@@ -17,6 +17,13 @@ import (
 	"w-ui/internal/master/sub"
 )
 
+type adminPlanRow struct {
+	store.Plan
+	InvalidNodeTags      bool   `json:",omitempty"`
+	InvalidNodeOverrides bool   `json:",omitempty"`
+	NodeRepairVersion    string `json:",omitempty"`
+}
+
 func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
@@ -29,7 +36,19 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "读取套餐列表失败")
 			return
 		}
-		writeJSON(w, http.StatusOK, list)
+		// --- 分别检查两个独立字段，复用下发端校验，修复时保留未损坏的部分 ---
+		rows := make([]adminPlanRow, len(list))
+		for i, p := range list {
+			tags := store.Plan{ID: p.ID, NodeTagsJSON: p.NodeTagsJSON, NodeOverridesJSON: "{}"}
+			overrides := store.Plan{ID: p.ID, NodeTagsJSON: "[]", NodeOverridesJSON: p.NodeOverridesJSON}
+			_, tagErr := tags.NodePolicy()
+			_, overrideErr := overrides.NodePolicy()
+			rows[i] = adminPlanRow{Plan: p, InvalidNodeTags: tagErr != nil, InvalidNodeOverrides: overrideErr != nil}
+			if tagErr != nil || overrideErr != nil {
+				rows[i].NodeRepairVersion = nodeRepairVersion(&p)
+			}
+		}
+		writeJSON(w, http.StatusOK, rows)
 	})
 	pr.Post("/api/plans", func(w http.ResponseWriter, r *http.Request) {
 		p, fields, err := readPlanFields(r)
@@ -105,7 +124,11 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		sync, err := savePlanEdit(st.DB().WithContext(r.Context()), id, &p, fields)
+		sync, err := savePlanEdit(st.DB().WithContext(r.Context()), id, &p, fields, r.Header.Get("If-Match"))
+		if errors.Is(err, errPlanChanged) {
+			writeErr(w, http.StatusPreconditionFailed, err.Error())
+			return
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "套餐不存在")
 			return

@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
 )
@@ -79,5 +81,75 @@ func TestOfflinePlanPolicySubscription(t *testing.T) {
 	}
 	if _, err := buildUserNodesIR(f.st.ReadDB(), &f.user); err == nil {
 		t.Fatal("缺失关联套餐不应默认全选")
+	}
+}
+
+func TestOfflinePlanPolicyRepair(t *testing.T) {
+	var version string
+	st, send := offlineAdminRouter(t, func(router chi.Router, deps AdminDeps) {
+		router.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if version != "" && r.Method == http.MethodPut {
+					r.Header.Set("If-Match", version)
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+		registerAdminPlanRoutes(router, deps)
+	})
+	const selected = `{"selected_keys":["inb:8"],"items":{"inb:8":{"alias":"keep"}}}`
+	for _, p := range []store.Plan{
+		{Name: "tags", NodeTagsJSON: "broken", NodeOverridesJSON: selected},
+		{Name: "selection", NodeTagsJSON: `["vip"]`, NodeOverridesJSON: `{"explicit_selection":true,"explicit_selection":false}`},
+		{Name: "both", NodeTagsJSON: "null", NodeOverridesJSON: "null"},
+		{Name: "good"},
+	} {
+		if err := st.DB().Create(&p).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	type row struct {
+		store.Plan
+		InvalidNodeTags      bool
+		InvalidNodeOverrides bool
+		NodeRepairVersion    string
+	}
+	list := func() []row {
+		t.Helper()
+		res := send(http.MethodGet, "plans", "", 200)
+		var rows []row
+		if err := json.Unmarshal(res.Body.Bytes(), &rows); err != nil || len(rows) != 4 {
+			t.Fatal("套餐列表读取失败")
+		}
+		return rows
+	}
+	rows := list()
+	for i, r := range rows {
+		if r.InvalidNodeTags != (i == 0 || i == 2) || r.InvalidNodeOverrides != (i == 1 || i == 2) {
+			t.Fatalf("第 %d 个套餐异常标记错误", i+1)
+		}
+	}
+	send(http.MethodPut, "plans/1", `{"Name":"renamed"}`, 200)
+	current := list()[0]
+	if !current.InvalidNodeTags || current.NodeTagsJSON != "broken" || current.NodeOverridesJSON != selected {
+		t.Fatal("普通编辑不应替换受损配置")
+	}
+	if current.NodeRepairVersion == "" || rows[3].NodeRepairVersion != "" {
+		t.Fatal("只应为受损套餐生成修复版本")
+	}
+	quoted, err := json.Marshal(current.NodeRepairVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version = string(quoted)
+	send(http.MethodPut, "plans/1", `{"NodeTagsJSON":"[]"}`, 200)
+	// --- 时间相同也必须识别已完成的修复 ---
+	if err := st.DB().Model(&current.Plan).UpdateColumn("updated_at", current.UpdatedAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, "plans/1", `{"NodeOverridesJSON":"{}"}`, 412)
+	fixed := list()[0]
+	if fixed.InvalidNodeTags || fixed.InvalidNodeOverrides || fixed.NodeOverridesJSON != selected || fixed.Name != "renamed" {
+		t.Fatal("修复后原有选择被覆盖")
 	}
 }

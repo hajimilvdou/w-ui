@@ -133,6 +133,9 @@ export interface PlanModel {
   ClientTemplatesJSON: string
   NodeTagsJSON: string
   NodeOverridesJSON: string
+  InvalidNodeTags?: boolean
+  InvalidNodeOverrides?: boolean
+  NodeRepairVersion?: string
 }
 
 export interface UserSummary {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { changedFields } from '../src/admin/pages/planLimits.ts'
-import { planNodeDraft, planNodeFields, planNodeSummary, validPlanCatalog } from '../src/admin/pages/planNodes.ts'
+import { nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, validPlanCatalog } from '../src/admin/pages/planNodes.ts'
 
 const catalog = [
   { key: 'inb:1', server_name: 'First', tags: [' Blue '] },
@@ -47,4 +47,46 @@ test('显式全不选不能恢复成全选', () => {
   const draft = planNodeDraft({ explicit_selection: true, selected_keys: [] }, [], catalog)
   assert.deepEqual(draft.selectedKeys, [])
   assert.equal(planNodeFields(draft).explicit_selection, true)
+})
+
+test('损坏选择不能被当成全选，普通保存保持原权限字段不变', () => {
+  const plan = {
+    NodeTagsJSON: '["blue"]', NodeOverridesJSON: '{"explicit_selection":true,"explicit_selection":false}',
+    InvalidNodeOverrides: true, NodeRepairVersion: 'revision',
+  }
+  const view = planPolicyView(plan)
+  assert.equal(view.issue, '节点选择规则')
+  const draft = planNodeDraft(view.overrides, view.tags, catalog)
+  assert.deepEqual(draft.selectedKeys, [])
+  assert.deepEqual(nodeRepairFields(plan, draft, false), {})
+  const fixed = nodeRepairFields(plan, { ...draft, selectedKeys: ['inb:4'] }, true)
+  assert.equal('NodeTagsJSON' in fixed, false)
+  assert.deepEqual(JSON.parse(fixed.NodeOverridesJSON), { explicit_selection: true, selected_keys: ['inb:4'], items: {} })
+})
+
+test('只修复标签时保留有效手选列表，自动模式转为手选并保留倍率', () => {
+  const items = { 'inb:1': { multiplier: 1.25 } }
+  const plan = {
+    NodeTagsJSON: 'null', InvalidNodeTags: true, NodeRepairVersion: 'revision',
+    NodeOverridesJSON: JSON.stringify({ selected_keys: ['inb:1', 'inb:9'], items }),
+  }
+  const view = planPolicyView(plan)
+  const draft = planNodeDraft(view.overrides, view.tags, catalog)
+  assert.deepEqual(draft.selectedKeys, ['inb:1', 'inb:9'])
+  assert.deepEqual(nodeRepairFields(plan, draft, true), { NodeTagsJSON: '[]' })
+  const auto = { ...plan, NodeOverridesJSON: JSON.stringify({ items }) }
+  const fresh = planPolicyView(auto)
+  const fields = nodeRepairFields(auto, planNodeDraft(fresh.overrides, fresh.tags, catalog), true)
+  assert.equal(fields.NodeTagsJSON, '[]')
+  assert.deepEqual(JSON.parse(fields.NodeOverridesJSON), { explicit_selection: true, selected_keys: [], items })
+})
+
+test('旧缓存损坏时可显示异常，缺少修复版本禁止覆盖', () => {
+  const plan = { NodeTagsJSON: 'broken', NodeOverridesJSON: '{"selected_keys":1}' }
+  const view = planPolicyView(plan)
+  assert.equal(view.issue, '节点标签和选择规则')
+  const draft = planNodeDraft(view.overrides, view.tags, catalog)
+  assert.deepEqual(draft.selectedKeys, [])
+  assert.throws(() => nodeRepairFields(plan, draft, true), /版本/)
+  assert.deepEqual(planNodeDraft(planPolicyView(null).overrides, [], catalog).selectedKeys, catalog.map((n) => n.key))
 })
