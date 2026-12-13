@@ -1,10 +1,13 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,12 +46,13 @@ type SessionHandle struct {
 	inboundID uint
 	clientIP  string
 	isChain   bool
-	seq       uint64
 	counter   *InboundUserCounter
+
+	// --- 直接串联同一用户的会话，按接入顺序排列，由 state.mu 保护 ---
+	prev, next *SessionHandle
 
 	onClose func()
 	closed  atomic.Bool
-	evicted atomic.Bool
 
 	cleanupMu sync.Mutex
 	done      chan struct{}
@@ -166,15 +170,20 @@ func (h *SessionHandle) Release() {
 	h.finish(false)
 }
 
+type deviceActivity struct {
+	active   int
+	lastSeen time.Time
+}
+
 type userState struct {
 	mu          sync.Mutex // Lock ordering: ALWAYS acquire PolicyEnforcer.mu before userState.mu.
 	policy      protocol.UserPolicy
 	quotaRem    atomic.Int64
 	upLimiter   atomic.Pointer[rate.Limiter]
 	downLimiter atomic.Pointer[rate.Limiter]
-	sessions    map[*SessionHandle]struct{}
-	ipActive    map[string]int       // clientIP -> count of currently open connections
-	ipLastSeen  map[string]time.Time // clientIP -> last activity timestamp (60s window)
+	first, last *SessionHandle
+	connections int
+	devices     map[string]deviceActivity
 	lastPrune   time.Time
 }
 
@@ -187,10 +196,8 @@ func (st *userState) applySpeedLimit(prevKbps, nextKbps int, isNew bool) {
 	st.downLimiter.Store(dn)
 }
 
-// PolicyEnforcer enforces per-user W-UI traffic control policies in-process:
-//   - Over speed limit: smooth shared token-bucket pacing (never drops connections).
-//   - Over max connections / 60s online IP quota: reject new device/connection without kicking existing ones.
-//   - Disabled / expired / over traffic quota (or listed in blocked_clients): immediately disconnect & reject.
+// PolicyEnforcer 执行用户限速、连接与设备上限，以及停用和额度阻断策略。
+// 超限时按套餐配置拒绝新连接、替换最早的会话或仅记录统计。
 type PolicyEnforcer struct {
 	mu           sync.RWMutex
 	usersByID    map[uint]*userState
@@ -198,7 +205,6 @@ type PolicyEnforcer struct {
 	blockedUUIDs map[string]struct{}
 	tracker      *TrafficTracker
 	nowFn        func() time.Time
-	seqGen       atomic.Uint64
 }
 
 // NewPolicyEnforcer creates a PolicyEnforcer wired to the shared TrafficTracker.
@@ -344,11 +350,7 @@ func (e *PolicyEnforcer) UpsertUser(u protocol.UserPolicy) {
 func (e *PolicyEnforcer) applyUserLocked(u protocol.UserPolicy, toClose []*SessionHandle) []*SessionHandle {
 	st, exists := e.usersByID[u.UserID]
 	if !exists {
-		st = &userState{
-			sessions:   make(map[*SessionHandle]struct{}),
-			ipActive:   make(map[string]int),
-			ipLastSeen: make(map[string]time.Time),
-		}
+		st = &userState{devices: make(map[string]deviceActivity)}
 		e.usersByID[u.UserID] = st
 	}
 	st.mu.Lock()
@@ -396,7 +398,7 @@ func (e *PolicyEnforcer) removeUserLocked(uid uint, st *userState, toClose []*Se
 }
 
 func (st *userState) appendSessionsLocked(dst []*SessionHandle) []*SessionHandle {
-	for sh := range st.sessions {
+	for sh := st.first; sh != nil; sh = sh.next {
 		dst = append(dst, sh)
 	}
 	return dst
@@ -420,7 +422,7 @@ func (e *PolicyEnforcer) KickUserInbounds(userID uint, inboundIDs map[uint]struc
 	if st, ok := e.usersByID[userID]; ok && st != nil {
 		st.mu.Lock()
 		uuid = st.policy.UUID
-		for sh := range st.sessions {
+		for sh := st.first; sh != nil; sh = sh.next {
 			if _, match := inboundIDs[sh.inboundID]; match {
 				toClose = append(toClose, sh)
 			}
@@ -487,8 +489,6 @@ func (e *PolicyEnforcer) IsBlockedUUID(uuid string) bool {
 // and registers a SessionHandle whose onClose callback is invoked immediately if the user is kicked.
 func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientAddr string, isChain bool, onClose func()) (*SessionHandle, error) {
 	ip := normalizeIP(clientAddr)
-	now := e.nowFn()
-	var toKick []*SessionHandle
 
 	// Hold e.mu.RLock so concurrent sessions across different users run completely in parallel,
 	// while still preventing concurrent policy mutations (e.mu.Lock) from racing on st.
@@ -515,82 +515,14 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 		return nil, ErrUserBlocked
 	}
 
-	// 1. Lazily prune expired IPs only when needed for IP quota check or periodic map hygiene.
-	action := st.policy.OverLimitAction
-	if action == "" {
-		action = "reject_new"
-	}
-
-	// 2. Check concurrent connection limit.
-	if st.policy.MaxConnections > 0 && len(st.sessions) >= st.policy.MaxConnections {
-		switch action {
-		case "warn_only":
-			// Allow without blocking
-		case "kick_oldest":
-			var oldest *SessionHandle
-			for s := range st.sessions {
-				if oldest == nil || s.seq < oldest.seq {
-					oldest = s
-				}
-			}
-			if oldest != nil {
-				delete(st.sessions, oldest)
-				toKick = append(toKick, oldest)
-			}
-		default: // reject_new
-			st.mu.Unlock()
-			e.mu.RUnlock()
-			return nil, ErrMaxConnectionsExceed
-		}
-	}
-
-	// 3. Check 60-second online device IP limit.
-	if ip != "" && st.policy.MaxOnlineIPs > 0 {
-		_, knownIP := st.ipLastSeen[ip]
-		if !knownIP && len(st.ipLastSeen) >= st.policy.MaxOnlineIPs {
-			pruneExpiredIPs(st, now)
-		}
-		if !knownIP && len(st.ipLastSeen) >= st.policy.MaxOnlineIPs {
-			switch action {
-			case "warn_only":
-				// Allow without blocking
-			case "kick_oldest":
-				// Evict oldest IP so roaming devices (e.g., WiFi -> 5G) seamlessly take over.
-				for len(st.ipLastSeen) >= st.policy.MaxOnlineIPs {
-					var oldestIP string
-					var oldestTime time.Time
-					for candIP, t := range st.ipLastSeen {
-						if oldestIP == "" || t.Before(oldestTime) {
-							oldestIP = candIP
-							oldestTime = t
-						}
-					}
-					if oldestIP == "" {
-						break
-					}
-					delete(st.ipLastSeen, oldestIP)
-					delete(st.ipActive, oldestIP)
-					for s := range st.sessions {
-						if s.clientIP == oldestIP {
-							s.evicted.Store(true)
-							delete(st.sessions, s)
-							toKick = append(toKick, s)
-						}
-					}
-					for _, s := range toKick {
-						if s.clientIP == oldestIP {
-							s.evicted.Store(true)
-						}
-					}
-				}
-			default: // reject_new
-				st.mu.Unlock()
-				e.mu.RUnlock()
-				return nil, ErrMaxOnlineIPsExceed
-			}
-		}
-	} else if len(st.ipLastSeen) > 32 && now.Sub(st.lastPrune) >= IPWindowDuration {
-		pruneExpiredIPs(st, now)
+	now := e.nowFn()
+	// --- 常见的单连接替换复用栈空间 ---
+	var single [1]*SessionHandle
+	toKick, err := st.reserveLocked(ip, now, single[:0])
+	if err != nil {
+		st.mu.Unlock()
+		e.mu.RUnlock()
+		return nil, err
 	}
 
 	// --- 通过全部准入检查后才占用计数器，避免用户缓存长期持有历史入站 ---
@@ -602,22 +534,15 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 		inboundID: inboundID,
 		clientIP:  ip,
 		isChain:   isChain,
-		seq:       e.seqGen.Add(1),
 		counter:   counter,
 		onClose:   onClose,
 	}
 
-	st.sessions[sh] = struct{}{}
-	if ip != "" {
-		st.ipActive[ip]++
-		st.ipLastSeen[ip] = now
-	}
+	st.attachLocked(sh, now)
 	st.mu.Unlock()
 	e.mu.RUnlock()
 
-	for _, old := range toKick {
-		old.Close()
-	}
+	closeSessions(toKick)
 	return sh, nil
 }
 
@@ -645,8 +570,8 @@ func (e *PolicyEnforcer) ActiveSummary() (totalConns int, onlineUsers int, perUs
 	for uid, st := range e.usersByID {
 		st.mu.Lock()
 		pruneExpiredIPs(st, now)
-		c := len(st.sessions)
-		ips := len(st.ipLastSeen)
+		c := st.connections
+		ips := len(st.devices)
 		st.mu.Unlock()
 
 		totalConns += c
@@ -661,24 +586,139 @@ func (e *PolicyEnforcer) ActiveSummary() (totalConns int, onlineUsers int, perUs
 	return totalConns, onlineUsers, perUser
 }
 
-func (e *PolicyEnforcer) releaseSession(sh *SessionHandle) {
-	sh.counter.sessions.Add(-1)
-	now := e.nowFn()
-	st := sh.state
-	if st == nil {
+// --- 先腾出设备名额，其关联会话也会释放连接名额，避免重复踢人 ---
+func (st *userState) reserveLocked(ip string, now time.Time, toKick []*SessionHandle) ([]*SessionHandle, error) {
+	maxConns, maxIPs := st.policy.MaxConnections, st.policy.MaxOnlineIPs
+	action := st.policy.OverLimitAction
+	if action == "warn_only" {
+		maxConns, maxIPs = 0, 0
+	}
+	kick := action == "kick_oldest"
+	if !kick && maxConns > 0 && st.connections >= maxConns {
+		return nil, ErrMaxConnectionsExceed
+	}
+
+	if ip != "" && maxIPs > 0 {
+		excess := st.excessDevicesLocked(ip, maxIPs)
+		if excess > 0 {
+			pruneExpiredIPs(st, now)
+			excess = st.excessDevicesLocked(ip, maxIPs)
+		}
+		if excess > 0 {
+			if kick {
+				toKick = st.evictDevicesLocked(ip, excess, now, toKick)
+			} else if _, known := st.devices[ip]; !known {
+				return nil, ErrMaxOnlineIPsExceed
+			}
+		}
+	} else if len(st.devices) > 32 && now.Sub(st.lastPrune) >= IPWindowDuration {
+		pruneExpiredIPs(st, now)
+	}
+	// 套餐下调后可能需要一次腾出多个名额。
+	for maxConns > 0 && st.connections >= maxConns {
+		oldest := st.first
+		st.detachLocked(oldest, now)
+		toKick = append(toKick, oldest)
+	}
+	return toKick, nil
+}
+
+func (st *userState) excessDevicesLocked(ip string, limit int) int {
+	n := len(st.devices)
+	if _, known := st.devices[ip]; !known {
+		n++
+	}
+	return n - limit
+}
+
+// --- 设备按最近接入或断开时间排序。保留正在接入的设备，批量下调时只扫描一遍会话 ---
+func (st *userState) evictDevicesLocked(incoming string, count int, now time.Time, removed []*SessionHandle) []*SessionHandle {
+	compare := func(a, b string) int {
+		if order := st.devices[a].lastSeen.Compare(st.devices[b].lastSeen); order != 0 {
+			return order
+		}
+		return cmp.Compare(a, b)
+	}
+	if count == 1 {
+		oldest := ""
+		for ip := range st.devices {
+			if ip != incoming && (oldest == "" || compare(ip, oldest) < 0) {
+				oldest = ip
+			}
+		}
+		idle := st.devices[oldest].active == 0
+		delete(st.devices, oldest)
+		if idle {
+			return removed
+		}
+	} else {
+		for _, ip := range slices.SortedFunc(maps.Keys(st.devices), compare) {
+			if ip == incoming {
+				continue
+			}
+			delete(st.devices, ip)
+			count--
+			if count == 0 {
+				break
+			}
+		}
+	}
+	for h := st.first; h != nil; {
+		next := h.next
+		if _, keep := st.devices[h.clientIP]; h.clientIP != "" && !keep {
+			st.detachLocked(h, now)
+			removed = append(removed, h)
+		}
+		h = next
+	}
+	return removed
+}
+
+func (st *userState) attachLocked(h *SessionHandle, now time.Time) {
+	h.prev = st.last
+	if st.last == nil {
+		st.first = h
+	} else {
+		st.last.next = h
+	}
+	st.last = h
+	st.connections++
+	if ip := h.clientIP; ip != "" {
+		device := st.devices[ip]
+		device.active++
+		device.lastSeen = now
+		st.devices[ip] = device
+	}
+}
+
+// --- 在用户锁内同步移除会话及设备引用。稍后执行的 Close 不能再次扣减或恢复旧设备 ---
+func (st *userState) detachLocked(h *SessionHandle, now time.Time) {
+	if h.prev != nil {
+		h.prev.next = h.next
+	} else if st.first == h {
+		st.first = h.next
+	} else {
 		return
 	}
-	st.mu.Lock()
-	delete(st.sessions, sh)
-	if sh.clientIP != "" && !sh.evicted.Load() {
-		if cnt := st.ipActive[sh.clientIP]; cnt <= 1 {
-			delete(st.ipActive, sh.clientIP)
-		} else {
-			st.ipActive[sh.clientIP] = cnt - 1
-		}
-		// Keep IP in the 60s window until IPWindowDuration after last activity.
-		st.ipLastSeen[sh.clientIP] = now
+	if h.next != nil {
+		h.next.prev = h.prev
+	} else {
+		st.last = h.prev
 	}
+	h.prev, h.next = nil, nil
+	st.connections--
+	if device, ok := st.devices[h.clientIP]; ok {
+		device.active--
+		device.lastSeen = now
+		st.devices[h.clientIP] = device
+	}
+}
+
+func (e *PolicyEnforcer) releaseSession(sh *SessionHandle) {
+	sh.counter.sessions.Add(-1)
+	st := sh.state
+	st.mu.Lock()
+	st.detachLocked(sh, e.nowFn())
 	st.mu.Unlock()
 }
 
@@ -754,9 +794,9 @@ func buildRateLimiters(speedLimitKbps int) (*rate.Limiter, *rate.Limiter) {
 
 func pruneExpiredIPs(st *userState, now time.Time) {
 	cutoff := now.Add(-IPWindowDuration)
-	for ip, last := range st.ipLastSeen {
-		if st.ipActive[ip] == 0 && last.Before(cutoff) {
-			delete(st.ipLastSeen, ip)
+	for ip, device := range st.devices {
+		if device.active == 0 && !device.lastSeen.After(cutoff) {
+			delete(st.devices, ip)
 		}
 	}
 	st.lastPrune = now
@@ -766,30 +806,20 @@ func normalizeIP(addr string) string {
 	if addr == "" {
 		return ""
 	}
-	// Zero-allocation fast path for canonical IPv4 "a.b.c.d:port" or bare IPv4.
-	if ap, err := netip.ParseAddrPort(addr); err == nil {
-		a := ap.Addr()
+	// --- Xray 传入裸 IPv4 或不带端口的 [IPv6]，其他调用方也可带端口 ---
+	host := addr
+	if addr[0] == '[' && addr[len(addr)-1] == ']' {
+		host = addr[1 : len(addr)-1]
+	} else if i := strings.IndexByte(addr, ':'); i >= 0 && (addr[0] == '[' || i == strings.LastIndexByte(addr, ':')) {
+		if h, _, err := net.SplitHostPort(addr); err == nil {
+			host = h
+		}
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
 		if a.Is4() {
-			if colon := strings.LastIndexByte(addr, ':'); colon > 0 {
-				return addr[:colon]
-			}
+			return host
 		}
 		return a.Unmap().String()
 	}
-	if a, err := netip.ParseAddr(addr); err == nil {
-		if a.Is4() {
-			return addr
-		}
-		return a.Unmap().String()
-	}
-	if h, _, err := net.SplitHostPort(addr); err == nil {
-		if a, err := netip.ParseAddr(h); err == nil {
-			if a.Is4() {
-				return h
-			}
-			return a.Unmap().String()
-		}
-		return h
-	}
-	return addr
+	return host
 }
