@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"time"
 
 	"gorm.io/gorm"
@@ -14,12 +15,12 @@ type trafficAmounts struct {
 	up, down, billed int64
 }
 
-func (v trafficAmounts) raw() int64 { return v.up + v.down }
+func (v trafficAmounts) raw() int64 { return hub.AdjustTrafficBytes(v.up, v.down) }
 
 func (v *trafficAmounts) add(row store.TrafficDaily) {
-	v.up += row.RawUpBytes
-	v.down += row.RawDownBytes
-	v.billed += row.BilledBytes
+	v.up = hub.AdjustTrafficBytes(v.up, row.RawUpBytes)
+	v.down = hub.AdjustTrafficBytes(v.down, row.RawDownBytes)
+	v.billed = hub.AdjustTrafficBytes(v.billed, row.BilledBytes)
 }
 
 type periodUsage struct {
@@ -37,30 +38,37 @@ func (p *periodUsage) add(id uint, row store.TrafficDaily) {
 	}
 }
 
-func summarizeUsage(users []store.User, rows []store.TrafficDaily, start string) periodUsage {
+func userUsage(users []store.User) periodUsage {
 	p := periodUsage{current: make(map[uint]trafficAmounts, len(users))}
 	for i := range users {
 		p.current[users[i].ID] = trafficAmounts{}
 	}
-	for _, row := range rows {
-		// --- 仪表盘已按区间聚合，用户页还需从 30 天日活数据中截取所选区间 ---
-		if row.StatDate != "" && row.StatDate < start {
-			continue
-		}
-		p.add(row.UserID, row)
-	}
 	return p
 }
 
-func summarizeInbounds(inbounds []store.Inbound, rows []store.TrafficDaily) periodUsage {
+func inboundUsage(inbounds []store.Inbound) periodUsage {
 	p := periodUsage{current: make(map[uint]trafficAmounts, len(inbounds))}
 	for i := range inbounds {
 		p.current[inbounds[i].ID] = trafficAmounts{}
 	}
-	for _, row := range rows {
-		p.add(row.InboundID, row)
-	}
 	return p
+}
+
+// --- 按组读取并立即汇总，事务内只保留当前行。读取中断时整份报表作废 ---
+func scanUsage(tx *gorm.DB, from, to, group, sums string, consume func(), fields ...any) error {
+	rows, err := tx.Model(&store.TrafficDaily{}).Select(group+", "+sums).
+		Where("stat_date BETWEEN ? AND ?", from, to).Group(group).Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(fields...); err != nil {
+			return err
+		}
+		consume()
+	}
+	return rows.Err()
 }
 
 // --- 只读取统计所需字段，用户和套餐必须来自同一份数据库快照 ---
@@ -71,10 +79,18 @@ func readAnalyticsUsers(tx *gorm.DB, users *[]store.User) error {
 		}).Order("id asc").Find(users).Error
 }
 
-// --- 统一各页日账的统计口径 ---
+// --- SQLite 的 SUM 在整数溢出时会终止查询。高低 32 位分开累加，合并时限制显示上限 ---
+// 列名仅来自下方的固定投影。
+func trafficSumSQL(column string) string {
+	return fmt.Sprintf("MIN(9223372036854775807, SUM(%[1]s >> 32) * 4294967296 + SUM(%[1]s & 4294967295)) AS %[1]s", column)
+}
+
+var (
+	rawTrafficSums  = trafficSumSQL("raw_up_bytes") + ", " + trafficSumSQL("raw_down_bytes")
+	userTrafficSums = rawTrafficSums + ", " + trafficSumSQL("billed_bytes")
+)
+
 const (
-	rawTrafficSums    = "SUM(raw_up_bytes) AS raw_up_bytes, SUM(raw_down_bytes) AS raw_down_bytes"
-	userTrafficSums   = rawTrafficSums + ", SUM(billed_bytes) AS billed_bytes"
 	historicalInbound = "已删除入站节点"
 	historicalServer  = "已删除服务器"
 )

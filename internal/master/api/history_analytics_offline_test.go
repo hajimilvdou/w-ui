@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -99,6 +100,146 @@ func TestOfflineDeletedUserLedger(t *testing.T) {
 		if kpi["deleted_user_bytes"] != 150 || kpi["deleted_user_billed_bytes"] != 250 || kpi["period_billed_bytes"] != 263 {
 			t.Errorf("历史及本期账单不符: %+v", kpi)
 		}
+	}
+}
+
+// --- 三个统计入口共用同一批历史日账，验证分组内与分组间的累加边界 ---
+func TestOfflineAnalyticsLargeTotals(t *testing.T) {
+	st, _ := offlinePlanRouter(t)
+	plan := store.Plan{Name: "large", TrafficLimitBytes: math.MaxInt64}
+	inbound := store.Inbound{Name: "entry", Tag: "first", NodeID: 1, Protocol: "vless"}
+	insert := func(row any) {
+		t.Helper()
+		if err := st.DB().Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(&plan)
+	insert(&inbound)
+	second := store.Inbound{Name: "entry2", Tag: "second", NodeID: 1, Protocol: inbound.Protocol}
+	insert(&second)
+	for _, name := range []string{"first", "second"} {
+		insert(&store.User{Username: name, UUID: name, SubToken: name, PlanID: plan.ID, TrafficUsedBytes: math.MaxInt64 - 1})
+	}
+	now := time.Now().UTC()
+	today := now.Format(time.DateOnly)
+	// --- 同日同用户同入站跨服务器，且混入已删除的用户与入站 ---
+	const historicalBytes = 1<<60 + 13
+	insert(&[]store.TrafficDaily{
+		{StatDate: today, UserID: 1, NodeID: 1, InboundID: inbound.ID, RawUpBytes: math.MaxInt64 - 2, BilledBytes: math.MaxInt64 - 1},
+		{StatDate: today, UserID: 1, NodeID: 2, InboundID: inbound.ID, RawUpBytes: 3, BilledBytes: 2},
+		{StatDate: today, UserID: 2, NodeID: 1, InboundID: second.ID, RawDownBytes: 11, BilledBytes: 5},
+		{StatDate: today, UserID: 3, NodeID: 1, InboundID: 99, RawUpBytes: 1<<60 - 1, RawDownBytes: 4, BilledBytes: 7},
+		{StatDate: today, UserID: 3, NodeID: 2, InboundID: 99, RawUpBytes: 10},
+		{StatDate: now.AddDate(0, 0, -10).Format(time.DateOnly), UserID: 3, NodeID: 1, InboundID: 99, RawUpBytes: 100},
+	})
+	a := NewAnalyticsHandler(st, hub.NewHub(st))
+	for _, tc := range []struct {
+		name   string
+		handle http.HandlerFunc
+		want   map[string]int64
+	}{
+		{"dashboard", a.HandleDashboard, map[string]int64{
+			"period_user_bytes": math.MaxInt64, "period_node_bytes": math.MaxInt64,
+			"period_billed_bytes": math.MaxInt64, "deleted_user_bytes": historicalBytes,
+			"deleted_inbound_bytes": historicalBytes, "over_limit_users": 0,
+		}},
+		{"users", a.HandleUsersAnalytics, map[string]int64{
+			"total_billed_bytes": math.MaxInt64, "avg_bytes": math.MaxInt64 - 1,
+			"period_total_bytes": math.MaxInt64, "period_billed_bytes": math.MaxInt64,
+			"deleted_user_bytes": historicalBytes, "today_active": 3, "over_limit": 0, "near_limit": 2,
+		}},
+		{"inbounds", a.HandleNodesAnalytics, map[string]int64{
+			"period_total_bytes": math.MaxInt64, "busiest_bytes": math.MaxInt64,
+			"deleted_inbound_bytes": historicalBytes,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tc.handle(rec, httptest.NewRequest(http.MethodGet, "/?range=week", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("读取日账返回 %d", rec.Code)
+			}
+			var reply struct {
+				KPI   map[string]json.RawMessage
+				Plans []struct {
+					Bytes  int64
+					Period int64 `json:"period_bytes"`
+				} `json:"plan_dist"`
+				Protocols []struct {
+					Protocol string
+					Bytes    int64
+				} `json:"protocol_dist"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "users" && (len(reply.Plans) != 1 || reply.Plans[0].Bytes != math.MaxInt64 || reply.Plans[0].Period != math.MaxInt64) {
+				t.Errorf("套餐合计错误: %+v", reply.Plans)
+			}
+			if tc.name == "inbounds" && (len(reply.Protocols) != 2 || reply.Protocols[0].Protocol != "VLESS" || reply.Protocols[0].Bytes != math.MaxInt64 || reply.Protocols[1].Bytes != historicalBytes) {
+				t.Errorf("协议合计错误: %+v", reply.Protocols)
+			}
+			for key, want := range tc.want {
+				var value int64
+				if err := json.Unmarshal(reply.KPI[key], &value); err != nil || value != want {
+					t.Errorf("%s 得到 %d，期望 %d: %v", key, value, want, err)
+				}
+			}
+		})
+	}
+}
+
+// --- 第二组 ID 损坏时，不能把第一组当成整份报表 ---
+func TestOfflineAnalyticsIncompleteLedger(t *testing.T) {
+	st, _ := offlinePlanRouter(t)
+	today := time.Now().UTC().Format(time.DateOnly)
+	if err := st.DB().Exec("INSERT INTO traffic_dailies (stat_date, user_id, node_id, inbound_id, raw_up_bytes) VALUES (?, 1, 1, 1, 42), (?, 'invalid', 2, 'invalid', 9)", today, today).Error; err != nil {
+		t.Fatal(err)
+	}
+	a := NewAnalyticsHandler(st, hub.NewHub(st))
+	for _, handler := range []http.HandlerFunc{a.HandleDashboard, a.HandleUsersAnalytics, a.HandleNodesAnalytics} {
+		rec := httptest.NewRecorder()
+		handler(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("日账读取不完整，实际返回 %d", rec.Code)
+		}
+	}
+}
+
+// --- 30 天、500 个历史用户、3 个历史入站。仅统计查询与响应构造耗时 ---
+// BenchmarkOfflineUsage 对比不同分组方式的内存和耗时。
+func BenchmarkOfflineUsage(b *testing.B) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+	a := NewAnalyticsHandler(st, hub.NewHub(st))
+	now := time.Now().UTC()
+	for day := 0; day < 30; day++ {
+		rows := make([]store.TrafficDaily, 0, 1500)
+		date := now.AddDate(0, 0, -day).Format(time.DateOnly)
+		for u := uint(1); u <= 500; u++ {
+			for id := uint(1); id <= 3; id++ {
+				rows = append(rows, store.TrafficDaily{UserID: u, InboundID: id, NodeID: id, StatDate: date, RawUpBytes: 1, RawDownBytes: 2, BilledBytes: 3})
+			}
+		}
+		if err := st.DB().CreateInBatches(&rows, 100).Error; err != nil {
+			b.Fatal(err)
+		}
+	}
+	for name, handle := range map[string]http.HandlerFunc{"users": a.HandleUsersAnalytics, "dashboard": a.HandleDashboard, "inbounds": a.HandleNodesAnalytics} {
+		b.Run(name, func(b *testing.B) {
+			req := httptest.NewRequest(http.MethodGet, "/?range=month", nil)
+			for b.Loop() {
+				rec := httptest.NewRecorder()
+				handle(rec, req)
+				if rec.Code != http.StatusOK {
+					b.Fatal(rec.Code)
+				}
+			}
+		})
 	}
 }
 

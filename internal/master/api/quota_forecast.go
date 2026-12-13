@@ -39,7 +39,7 @@ type quotaForecast struct {
 	projected, daysToExhaust, earlyDays float64
 }
 
-// --- 七天的总字节数可能超出 int64，先保留进位，求出日均值后再限制显示范围 ---
+// --- 总字节数可能超出 int64，先保留进位，求出平均值后再限制显示范围 ---
 type byteSum struct{ hi, lo uint64 }
 
 func (s *byteSum) add(n int64) {
@@ -47,11 +47,16 @@ func (s *byteSum) add(n int64) {
 	s.lo, s.hi = lo, s.hi+carry
 }
 
-func (s byteSum) average(days uint64) int64 {
-	if s.hi >= days {
+func (s byteSum) total() int64 { return s.average(1) }
+
+func (s byteSum) average(count uint64) int64 {
+	if count == 0 {
+		return 0
+	}
+	if s.hi >= count {
 		return math.MaxInt64
 	}
-	q, _ := bits.Div64(s.hi, s.lo, days)
+	q, _ := bits.Div64(s.hi, s.lo, count)
 	return int64(min(q, math.MaxInt64))
 }
 

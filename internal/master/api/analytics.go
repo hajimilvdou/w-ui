@@ -67,7 +67,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 	var users []store.User
 	var inbounds []store.Inbound
 	var nodeDaily []store.NodeTrafficDaily
-	var userDaily []store.TrafficDaily
+	var usage, entries periodUsage
 	d30Start := now.AddDate(0, 0, -29).Format(time.DateOnly)
 	err := rdb.Transaction(func(tx *gorm.DB) error {
 		if err := readServerLedger(tx, now, d30Start, "", "", &nodes, &nodeDaily); err != nil {
@@ -79,9 +79,12 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		if err := tx.Select("id, node_id, name, protocol").Order("id asc").Find(&inbounds).Error; err != nil {
 			return err
 		}
-		return tx.Model(&store.TrafficDaily{}).Select("user_id, inbound_id, "+userTrafficSums).
-			Where("stat_date BETWEEN ? AND ?", startDate, endDate).
-			Group("user_id, inbound_id").Scan(&userDaily).Error
+		usage, entries = userUsage(users), inboundUsage(inbounds)
+		var row store.TrafficDaily
+		return scanUsage(tx, startDate, endDate, "user_id, inbound_id", userTrafficSums, func() {
+			usage.add(row.UserID, row)
+			entries.add(row.InboundID, row)
+		}, &row.UserID, &row.InboundID, &row.RawUpBytes, &row.RawDownBytes, &row.BilledBytes)
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "读取流量概览失败")
@@ -145,9 +148,6 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		}
 		dailySeries[i].Avg7Bytes = sum.average(uint64(min(i+1, 7)))
 	}
-
-	usage := summarizeUsage(users, userDaily, startDate)
-	entries := summarizeInbounds(inbounds, userDaily)
 
 	var overLimitUsers, expiringUsers int
 	var alerts []map[string]any
@@ -359,26 +359,28 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 	startDate, endDate := dateWindowForRange(r.URL.Query().Get("range"), now)
 
 	var users []store.User
-	var daily []store.TrafficDaily
+	var usage periodUsage
+	dauCounts := make(map[string]int, 30)
 	d30Start := now.AddDate(0, 0, -29).Format(time.DateOnly)
 	err := a.store.ReadDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := readAnalyticsUsers(tx, &users); err != nil {
 			return err
 		}
-		return tx.Model(&store.TrafficDaily{}).Select("stat_date, user_id, "+userTrafficSums).
-			Where("stat_date BETWEEN ? AND ?", d30Start, endDate).
-			Group("stat_date, user_id").Scan(&daily).Error
+		usage = userUsage(users)
+		var row store.TrafficDaily
+		return scanUsage(tx, d30Start, endDate, "stat_date, user_id", userTrafficSums, func() {
+			// --- 日活固定统计近 30 天，流量只取选定区间 ---
+			if row.RawUpBytes > 0 || row.RawDownBytes > 0 {
+				dauCounts[row.StatDate]++
+			}
+			if row.StatDate >= startDate {
+				usage.add(row.UserID, row)
+			}
+		}, &row.StatDate, &row.UserID, &row.RawUpBytes, &row.RawDownBytes, &row.BilledBytes)
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "读取用户流量统计失败")
 		return
-	}
-	usage := summarizeUsage(users, daily, startDate)
-	dauCounts := make(map[string]int)
-	for _, row := range daily {
-		if row.RawUpBytes > 0 || row.RawDownBytes > 0 {
-			dauCounts[row.StatDate]++
-		}
 	}
 
 	dau30 := make([]map[string]any, 0, 30)
@@ -393,30 +395,33 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 	planCounts := map[string]int{}
 	planUsage := map[string]int64{}
 	planPeriodUsage := map[string]int64{}
-	var totalBilled int64
+	var totalBilled byteSum
 	var overCnt, nearCnt, exp7Cnt, expiredCnt int
 
 	rows := make([]map[string]any, 0, len(users))
 	for _, u := range users {
 		limit := u.EffectiveTrafficLimit()
 		v := usage.current[u.ID]
-		totalBilled += u.TrafficUsedBytes
+		totalBilled.add(u.TrafficUsedBytes)
 		planCounts[u.Plan.Name]++
-		planUsage[u.Plan.Name] += u.TrafficUsedBytes
-		planPeriodUsage[u.Plan.Name] += v.raw()
+		planUsage[u.Plan.Name] = hub.AdjustTrafficBytes(planUsage[u.Plan.Name], u.TrafficUsedBytes)
+		planPeriodUsage[u.Plan.Name] = hub.AdjustTrafficBytes(planPeriodUsage[u.Plan.Name], v.raw())
 
 		if limit > 0 {
-			pct := float64(u.TrafficUsedBytes) / float64(limit) * 100.0
+			// --- 先除后乘，按整数向上取整，避免临界值被浮点数舍入到下一档 ---
+			reached := func(pct int64) bool {
+				return u.TrafficUsedBytes >= limit/100*pct+(limit%100*pct+99)/100
+			}
 			switch {
-			case pct >= 100:
+			case u.TrafficUsedBytes >= limit:
 				buckets["超额"]++
 				overCnt++
-			case pct >= 80:
+			case reached(80):
 				buckets["80-100%"]++
 				nearCnt++
-			case pct >= 50:
+			case reached(50):
 				buckets["50-80%"]++
-			case pct >= 20:
+			case reached(20):
 				buckets["20-50%"]++
 			default:
 				buckets["0-20%"]++
@@ -452,11 +457,6 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 		})
 	}
 
-	var avgBytes int64
-	if len(users) > 0 {
-		avgBytes = totalBilled / int64(len(users))
-	}
-
 	planDist := make([]map[string]any, 0, len(planCounts))
 	for name, cnt := range planCounts {
 		planDist = append(planDist, map[string]any{
@@ -482,8 +482,8 @@ func (a *AnalyticsHandler) HandleUsersAnalytics(w http.ResponseWriter, r *http.R
 		"kpi": map[string]any{
 			"total_users":               len(users),
 			"today_active":              dauCounts[endDate],
-			"avg_bytes":                 avgBytes,
-			"total_billed_bytes":        totalBilled,
+			"avg_bytes":                 totalBilled.average(uint64(len(users))),
+			"total_billed_bytes":        totalBilled.total(),
 			"period_total_bytes":        usage.all.raw(),
 			"period_billed_bytes":       usage.all.billed,
 			"deleted_user_bytes":        usage.historical.raw(),
@@ -508,7 +508,7 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 
 	var nodes []store.Node
 	var inbounds []store.Inbound
-	var daily []store.TrafficDaily
+	var entries periodUsage
 	err := a.store.ReadDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Select("id", "name", "region_code").Find(&nodes).Error; err != nil {
 			return err
@@ -517,8 +517,11 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 			Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
 			return err
 		}
-		return tx.Model(&store.TrafficDaily{}).Select("inbound_id, "+rawTrafficSums).
-			Where("stat_date BETWEEN ? AND ?", startDate, endDate).Group("inbound_id").Scan(&daily).Error
+		entries = inboundUsage(inbounds)
+		var row store.TrafficDaily
+		return scanUsage(tx, startDate, endDate, "inbound_id", rawTrafficSums, func() {
+			entries.add(row.InboundID, row)
+		}, &row.InboundID, &row.RawUpBytes, &row.RawDownBytes)
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "读取入站流量失败")
@@ -528,8 +531,6 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 	for i := range nodes {
 		nodeMap[nodes[i].ID] = &nodes[i]
 	}
-	entries := summarizeInbounds(inbounds, daily)
-
 	protoCount := map[string]int{}
 	protoBytes := map[string]int64{}
 	var busiestName string
@@ -542,7 +543,7 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 		tot := amount.raw()
 		p := strings.ToUpper(inb.Protocol)
 		protoCount[p]++
-		protoBytes[p] += tot
+		protoBytes[p] = hub.AdjustTrafficBytes(protoBytes[p], tot)
 		if tot > 0 {
 			activeInbCount++
 		}
