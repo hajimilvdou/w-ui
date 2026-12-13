@@ -67,6 +67,7 @@ type Runner struct {
 	mu               sync.RWMutex
 	runCtx           context.Context
 	cancelRun        context.CancelCauseFunc
+	commandWorkers   sync.WaitGroup
 	nodeID           uint
 	probeTargets     []protocol.ProbeTargetSpec
 	carrierSchedules map[protocol.ProbeTargetSpec]*carrierSchedule
@@ -171,6 +172,8 @@ func (r *Runner) Run(parent context.Context) error {
 	}, func() error {
 		return r.flushBilling(0, queueShutdown)
 	})
+	// --- 重连时只取消命令，停机时先保存计费，再等待不可中断的操作退出 ---
+	r.commandWorkers.Wait()
 	if shutdownErr != nil {
 		return fmt.Errorf("节点停机收尾失败: %w", errors.Join(runErr, shutdownErr))
 	}
@@ -447,6 +450,13 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 			return context.Cause(session.ctx)
 		}
 		if frame := session.receive(&env); frame != nil {
+			if frame.Type == protocol.MsgCmdExec || frame.Type == protocol.MsgCmdCancel {
+				r.mu.RLock()
+				restart := r.cancelRun
+				r.mu.RUnlock()
+				session.handleCommand(frame, &r.commandWorkers, r.execCommand, restart)
+				continue
+			}
 			r.handleMasterFrame(session.ctx, frame, session.send)
 		}
 	}
@@ -579,19 +589,6 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		if err := r.snapStore.ackTrafficBatch(ack.BatchID, r.trafficReady); err != nil {
 			log.Printf("[agent] 确认计费批次 %s 失败: %v", ack.BatchID, err)
 		}
-
-	case protocol.MsgCmdExec:
-		var cmd protocol.CmdExecPayload
-		if err := json.Unmarshal(env.Payload, &cmd); err != nil {
-			return
-		}
-		r.mu.RLock()
-		cancel := r.cancelRun
-		r.mu.RUnlock()
-		go func() {
-			res := r.execCommand(ctx, cmd)
-			res.deliver(send, cancel)
-		}()
 	}
 }
 
@@ -992,6 +989,10 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		res.Output = b
 	case "probe_dualstack":
 		ds := checker.ProbeDualStackEgress(ctx, 3*time.Second)
+		if err := ctx.Err(); err != nil {
+			res.Error = err.Error()
+			return res
+		}
 		if err := r.applyEgress(r.daemonCtx(), ds.HasIPv4, ds.HasIPv6); err != nil {
 			res.Error = err.Error()
 			return res

@@ -796,7 +796,7 @@ func (h *Hub) handleAgentFrame(ctx context.Context, ac *agentConn, env *protocol
 
 	case protocol.MsgCmdResult:
 		var cr protocol.CmdResultPayload
-		if err := json.Unmarshal(env.Payload, &cr); err != nil {
+		if err := json.Unmarshal(env.Payload, &cr); err != nil || cr.CmdID == "" || (env.ID != "" && env.ID != cr.CmdID) {
 			return nil
 		}
 		h.mu.Lock()
@@ -1328,8 +1328,10 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 	return frames, nil
 }
 
-// SendCommand executes a structured maintenance action on an online Agent and awaits its result.
+// SendCommand 在同一条节点连接上发送维护命令并等待回执，排队时间计入总时限。
 func (h *Hub) SendCommand(ctx context.Context, nodeID uint, action string, payload any) (*protocol.CmdResultPayload, error) {
+	ctx, stop := context.WithTimeoutCause(ctx, protocol.CommandTimeout(action), errors.New("agent command timed out"))
+	defer stop()
 	h.mu.RLock()
 	ac := h.agents[nodeID]
 	h.mu.RUnlock()
@@ -1371,51 +1373,53 @@ func (h *Hub) SendCommand(ctx context.Context, nodeID uint, action string, paylo
 	}
 	h.pendingCmds[cmdID] = pendingAgentCommand{owner: ac, result: resCh}
 	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		delete(h.pendingCmds, cmdID)
-		h.mu.Unlock()
-	}()
 
-	env, err := protocol.NewEnvelope(protocol.MsgCmdExec, cmdID, protocol.CmdExecPayload{
-		CmdID:   cmdID,
-		Action:  action,
-		Payload: raw,
+	err := ac.sendBuilt(ctx, func(sendCtx context.Context) (*protocol.Envelope, error) {
+		// --- 写入前扣除排队时间，避免依赖两端的系统时钟一致 ---
+		deadline, _ := sendCtx.Deadline()
+		remaining := time.Until(deadline).Milliseconds()
+		if remaining < 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return protocol.NewEnvelope(protocol.MsgCmdExec, cmdID, protocol.CmdExecPayload{
+			CmdID: cmdID, Action: action, Payload: raw, TimeoutMS: remaining,
+		})
 	})
-	if err != nil {
-		return nil, err
-	}
-	if err := ac.send(ctx, env); err != nil {
-		return nil, err
-	}
-
-	timeout := 30 * time.Second
-	switch action {
-	case "install_iperf3", "harden_swap":
-		timeout = 180 * time.Second
-	case "self_update":
-		// 预留下载、自检和备份后的回执时间。
-		timeout = 120 * time.Second
-	case "rollback_network", "tune_network", "tcpfit_archives":
-		timeout = 90 * time.Second
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case res := <-resCh:
-		return &res, nil
-	case <-ac.done:
+	notifyCancel := false
+	if err == nil {
 		select {
 		case res := <-resCh:
 			return &res, nil
-		default:
-			return nil, errors.New("Agent 连接已结束，命令结果未知")
+		case <-ac.done:
+			err = errors.New("Agent 连接已结束，命令结果未知")
+		case <-ctx.Done():
+			err = context.Cause(ctx)
+			notifyCancel = true
 		}
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-timer.C:
-		return nil, errors.New("agent command timed out")
+	} else if ctx.Err() != nil {
+		err = context.Cause(ctx)
 	}
+
+	// --- 与回执入队共用锁。已确认的结果优先于同时发生的断线或取消 ---
+	h.mu.Lock()
+	delete(h.pendingCmds, cmdID)
+	h.mu.Unlock()
+	select {
+	case res := <-resCh:
+		return &res, nil
+	default:
+	}
+	if notifyCancel {
+		go ac.cancelCommand(cmdID)
+	}
+	return nil, err
+}
+
+// --- 取消只能发给原连接，通知失败时节点仍有独立时限 ---
+func (a *agentConn) cancelCommand(id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = a.send(ctx, &protocol.Envelope{Type: protocol.MsgCmdCancel, ID: id, Timestamp: time.Now().Unix()})
 }
 
 // AcquireLiveWatcher increments observer count and tells online Agents to stream per-user live speeds.

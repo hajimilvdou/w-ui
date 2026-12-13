@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"slices"
@@ -16,6 +17,8 @@ type controlSession struct {
 	ctx          context.Context
 	cancel       context.CancelCauseFunc
 	workers      sync.WaitGroup
+	commandMu    sync.Mutex
+	commands     map[string]context.CancelFunc
 	writeMu      sync.Mutex
 	write        func(context.Context, *protocol.Envelope) error
 	incoming     protocol.MessageAssembler
@@ -57,6 +60,53 @@ func (agentRestart) Error() string { return "节点更新已就绪" }
 type commandResult struct {
 	protocol.CmdResultPayload
 	restartPath string
+}
+
+// --- 每条连接独立登记命令，旧连接的取消消息不能影响重连后的同名任务 ---
+func (s *controlSession) handleCommand(env *protocol.Envelope, workers *sync.WaitGroup,
+	exec func(context.Context, protocol.CmdExecPayload) commandResult, restart context.CancelCauseFunc) {
+	if env.Type == protocol.MsgCmdCancel {
+		s.commandMu.Lock()
+		cancel := s.commands[env.ID]
+		s.commandMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	var cmd protocol.CmdExecPayload
+	if err := json.Unmarshal(env.Payload, &cmd); err != nil || cmd.CmdID == "" || cmd.Action == "" ||
+		(env.ID != "" && env.ID != cmd.CmdID) || cmd.TimeoutMS < 0 {
+		return
+	}
+	s.commandMu.Lock()
+	if s.commands[cmd.CmdID] != nil {
+		s.commandMu.Unlock()
+		return
+	}
+	if s.commands == nil {
+		s.commands = make(map[string]context.CancelFunc)
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, cmd.Timeout())
+	s.commands[cmd.CmdID] = cancel
+	s.commandMu.Unlock()
+
+	workers.Go(func() {
+		defer func() {
+			cancel()
+			s.commandMu.Lock()
+			delete(s.commands, cmd.CmdID)
+			s.commandMu.Unlock()
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		res := exec(ctx, cmd)
+		// --- 已完成文件替换的更新仍需重启，其他过期结果不再回传 ---
+		if ctx.Err() == nil || res.restartPath != "" {
+			res.deliver(s.send, restart)
+		}
+	})
 }
 
 func (res commandResult) deliver(send func(*protocol.Envelope) error, cancel context.CancelCauseFunc) {

@@ -89,6 +89,11 @@ func performAgentSelfUpdate(ctx context.Context, downloadURL, expectedSHA string
 		_ = os.Remove(newPath)
 		return "", "", err
 	}
+	// --- 替换前仍可取消，替换成功后由主循环负责重启 ---
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(newPath)
+		return "", "", err
+	}
 	if err := os.Rename(newPath, ep); err != nil {
 		_ = os.Remove(newPath)
 		return "", "", err

@@ -18,6 +18,7 @@ const (
 	MsgTrafficAck    MessageType = "traffic.ack"
 	MsgWatchLive     MessageType = "watch.live"
 	MsgCmdExec       MessageType = "cmd.exec"
+	MsgCmdCancel     MessageType = "cmd.cancel" // 仅取消当前连接中与外层 ID 匹配的命令
 	MsgCmdResult     MessageType = "cmd.result"
 )
 
@@ -271,9 +272,33 @@ type WatchLivePayload struct {
 
 // CmdExecPayload requests an Agent maintenance action (no arbitrary shell execution allowed!).
 type CmdExecPayload struct {
-	CmdID   string          `json:"cmd_id"`
-	Action  string          `json:"action"` // tune_network | rollback_network | check_sni | reload
-	Payload json.RawMessage `json:"payload,omitempty"`
+	CmdID     string          `json:"cmd_id"`
+	Action    string          `json:"action"` // tune_network | rollback_network | check_sni | reload
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	TimeoutMS int64           `json:"timeout_ms,omitempty"`
+}
+
+// CommandTimeout 返回维护命令从排队到收到回执的总时限。
+func CommandTimeout(action string) time.Duration {
+	switch action {
+	case "install_iperf3", "harden_swap":
+		return 180 * time.Second
+	case "self_update":
+		return 120 * time.Second
+	case "rollback_network", "tune_network", "tcpfit_archives":
+		return 90 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
+// Timeout 按节点上限截断剩余毫秒数，旧版主控未传时使用完整时限。
+func (p CmdExecPayload) Timeout() time.Duration {
+	limit := CommandTimeout(p.Action)
+	if p.TimeoutMS == 0 {
+		return limit
+	}
+	return time.Duration(max(0, min(p.TimeoutMS, limit.Milliseconds()))) * time.Millisecond
 }
 
 // CmdResultPayload returns the structured outcome of a CmdExecPayload.
