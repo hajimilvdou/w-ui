@@ -99,6 +99,10 @@ curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/insta
   | sudo sh -s -- --standalone --with-probe --non-interactive
 ```
 
+主控安装器接受端口号、`:端口`、`主机:端口` 或 `[IPv6]:端口`，端口范围为 1–65535。主控和节点的 `--data-dir` 支持英文字母、数字、斜杠、点、下划线和短横线，相对路径按安装时的工作目录解析。
+
+自动放行仅适用于通配监听。启动后，安装器会通过 `ss` 或 `netstat` 确认主控正在监听相应端口，再向已启用的 firewalld 或 UFW 添加规则。指定主机、无法确认监听或手动启动时，请按需自行配置防火墙。安装器不会移除已有规则。
+
 ### 3. 事后开关或卸载清理探针模块
 
 除在 **管理面板 → 系统设置 → 探针模块** 一键免重启热切换外，亦可随时通过命令行操作：

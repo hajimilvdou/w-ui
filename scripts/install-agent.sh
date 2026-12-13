@@ -125,14 +125,6 @@ fi
 case "$MASTER_URL" in
   *[!][a-zA-Z0-9:./_~-]*) echo "主控地址包含服务配置不支持的字符" >&2; exit 1 ;;
 esac
-case "$DATA_DIR" in
-  "") echo "节点数据目录不能为空" >&2; exit 1 ;;
-  /*) ;;
-  *) DATA_DIR="$PWD/$DATA_DIR" ;;
-esac
-case "$DATA_DIR" in
-  *[!a-zA-Z0-9./_-]*) echo "数据目录包含服务配置不支持的字符" >&2; exit 1 ;;
-esac
 
 write_install_token() (
   umask 077
@@ -149,6 +141,18 @@ write_install_token() (
 
 # --- BEGIN shared upgrade ---
 # --- 主控与节点安装器均可独立下载。修改此段后运行 go generate ./scripts 同步 ---
+# --- 安装进程和服务的工作目录可能不同，且路径会写入服务启动参数 ---
+normalize_data_dir() {
+  case "$DATA_DIR" in
+    "") echo "数据目录不能为空" >&2; return 1 ;;
+    /*) ;;
+    *) DATA_DIR="$PWD/$DATA_DIR" ;;
+  esac
+  case "$DATA_DIR" in
+    *[!a-zA-Z0-9./_-]*) echo "数据目录包含服务配置不支持的字符" >&2; return 1 ;;
+  esac
+}
+
 service_active() {
   case "$INIT" in
     systemd) systemctl is-active --quiet "$APP.service" ;;
@@ -429,6 +433,7 @@ prepare_install() {
 
 APP=w-ui-agent
 INSTALL_BIN="/usr/local/bin/$APP"
+normalize_data_dir
 mkdir -p "$DATA_DIR" /usr/local/bin
 prepare_install
 

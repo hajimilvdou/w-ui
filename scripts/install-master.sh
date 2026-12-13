@@ -144,6 +144,18 @@ fi
 
 # --- BEGIN shared upgrade ---
 # --- 主控与节点安装器均可独立下载。修改此段后运行 go generate ./scripts 同步 ---
+# --- 安装进程和服务的工作目录可能不同，且路径会写入服务启动参数 ---
+normalize_data_dir() {
+  case "$DATA_DIR" in
+    "") echo "数据目录不能为空" >&2; return 1 ;;
+    /*) ;;
+    *) DATA_DIR="$PWD/$DATA_DIR" ;;
+  esac
+  case "$DATA_DIR" in
+    *[!a-zA-Z0-9./_-]*) echo "数据目录包含服务配置不支持的字符" >&2; return 1 ;;
+  esac
+}
+
 service_active() {
   case "$INIT" in
     systemd) systemctl is-active --quiet "$APP.service" ;;
@@ -422,22 +434,100 @@ prepare_install() {
 }
 # --- END shared upgrade ---
 
-extract_port() {
-  printf '%s' "$1" | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p'
+# --- 参数会直接写入 systemd 和 OpenRC，先校验格式，再做任何安装操作 ---
+normalize_listener() {
+  case "$1" in
+    *:*) host="${1%:*}" ;;
+    *) host="" ;;
+  esac
+  port="${1##*:}"
+  case "$host" in
+    *[!][a-zA-Z0-9:._-]*) return 1 ;;
+    \[*:*\])
+      inner="${host#\[}"
+      case "${inner%\]}" in *[!a-fA-F0-9:.]*) return 1 ;; esac ;;
+    *'['*|*']'*|*:*|-*) return 1 ;;
+  esac
+  case "$port" in
+    ""|*[!0-9]*|??????*) return 1 ;;
+  esac
+  while [ "${port#0}" != "$port" ]; do port="${port#0}"; done
+  [ -n "$port" ] && [ "$port" -le 65535 ] || return 1
+  printf '%s:%s\n' "$host" "$port"
+}
+
+check_listener() {
+  normalize_listener "$2" || {
+    echo "$1 需要有效的监听地址和 1-65535 之间的端口" >&2
+    return 1
+  }
+}
+
+# --- HTTPS 和 HTTP-01 可能未启用或端口被占用，不能仅凭服务状态放行 ---
+master_listeners() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -H -lntp 2>/dev/null || return 1
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -lntp 2>/dev/null || return 1
+  else
+    return 1
+  fi
 }
 
 open_firewall_port() {
-  port="$1"
-  [ -z "$port" ] && return 0
-  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 || true
-    firewall-cmd --reload >/dev/null 2>&1 || true
-    echo "Firewalld: allowed ${port}/tcp"
-  elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "status: active"; then
-    ufw allow "${port}/tcp" >/dev/null 2>&1 || true
+  case "${1%:*}" in
+    ""|0.0.0.0|'[::]') ;;
+    *) echo "已指定监听主机，跳过全局放行 $1，请按需配置防火墙" >&2; return 0 ;;
+  esac
+  port="${1##*:}"
+  if ! printf '%s\n' "$listeners" | awk -v p=":$port" '
+    ($4 == "*" p || $4 == "0.0.0.0" p || $4 == "[::]" p || $4 == "::" p) &&
+    (/\("w-ui-master",/ || $7 ~ /^[0-9]+\/w-ui-master$/) { found=1 }
+    END { exit !found }
+  '; then
+    echo "未确认主控监听 $port/tcp，跳过自动放行" >&2
+    return 0
+  fi
+
+  if [ "$firewall" = firewalld ]; then
+    # --- 分别写入运行及持久规则，避免全局 reload 清掉其他临时规则 ---
+    if firewall-cmd --add-port="${port}/tcp" >/dev/null 2>&1 &&
+       firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1; then
+      echo "Firewalld: allowed ${port}/tcp"
+      return 0
+    fi
+  elif ufw allow "${port}/tcp" >/dev/null 2>&1; then
     echo "UFW: allowed ${port}/tcp"
+    return 0
+  fi
+  echo "$firewall 未能完整放行 $port/tcp，请检查防火墙规则" >&2
+}
+
+configure_firewall() {
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall=firewalld
+  elif command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "status: active"; then
+    firewall=ufw
+  else
+    return 0
+  fi
+  if ! listeners="$(master_listeners)"; then
+    echo "无法获取监听信息，跳过自动放行，请检查防火墙规则" >&2
+    return 0
+  fi
+  open_firewall_port "$LISTEN_ADDR"
+  if [ "$ENABLE_TLS" = true ]; then
+    open_firewall_port "$HTTPS_ADDR"
+    if [ "${HTTPS_ADDR##*:}" = 443 ]; then open_firewall_port "$HTTP_ADDR"; fi
   fi
 }
+
+normalize_data_dir
+LISTEN_ADDR="$(check_listener --listen "$LISTEN_ADDR")"
+if [ "$ENABLE_TLS" = true ]; then
+  HTTPS_ADDR="$(check_listener --https-addr "$HTTPS_ADDR")"
+  HTTP_ADDR="$(check_listener --http-addr "$HTTP_ADDR")"
+fi
 
 APP=w-ui-master
 INSTALL_BIN="/usr/local/bin/$APP"
@@ -467,13 +557,6 @@ if [ "$STANDALONE" = "true" ]; then
 fi
 if [ "$ENABLE_TLS" = "true" ]; then
   EXTRA_FLAGS="${EXTRA_FLAGS} --enable-tls --https-addr ${HTTPS_ADDR} --http-addr ${HTTP_ADDR}"
-fi
-
-# Open panel HTTP (and optional HTTPS/ACME) port on active local firewalld/ufw.
-open_firewall_port "$(extract_port "$LISTEN_ADDR")"
-if [ "$ENABLE_TLS" = "true" ]; then
-  open_firewall_port "$(extract_port "$HTTPS_ADDR")"
-  open_firewall_port "$(extract_port "$HTTP_ADDR")"
 fi
 
 print_startup_summary() {
@@ -552,9 +635,6 @@ NoNewPrivileges=false
 WantedBy=multi-user.target
 EOF
 
-  START_EPOCH="$(date +%s)"
-  activate_service
-  print_startup_summary "systemd" "$START_EPOCH"
 elif [ "$INIT" = openrc ]; then
   mkdir -p /var/log
   if command -v supervise-daemon >/dev/null 2>&1; then
@@ -581,11 +661,14 @@ depend() {
   after firewall
 }
 EOF
-  START_EPOCH="$(date +%s)"
-  activate_service
-  print_startup_summary "openrc" "$START_EPOCH"
 else
   COMMITTED=yes
   echo "WARNING: Neither systemd nor OpenRC detected; binary installed to ${INSTALL_BIN}." >&2
   echo "Start manually with: ${INSTALL_BIN} --data-dir ${DATA_DIR} --listen ${LISTEN_ADDR}${EXTRA_FLAGS}" >&2
+  exit 0
 fi
+
+START_EPOCH="$(date +%s)"
+activate_service
+print_startup_summary "$INIT" "$START_EPOCH"
+configure_firewall
