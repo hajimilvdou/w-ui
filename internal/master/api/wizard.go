@@ -644,7 +644,7 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 		}
 		created := make([]createdItem, 0, req.Count)
 
-		err := createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expAt *time.Time) error {
+		_, err := createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expAt *time.Time) error {
 			var existingNames []string
 			if err := tx.Model(&store.User{}).Where("username LIKE ?", prefix+"%").Pluck("username", &existingNames).Error; err != nil {
 				return err
@@ -685,7 +685,7 @@ func handleBatchCreateUsers(deps AdminDeps) http.HandlerFunc {
 					Enabled:      true,
 					SubEnabled:   true,
 				}
-				if err := tx.Create(&u).Error; err != nil {
+				if err := requireSingleWrite(tx.Create(&u)); err != nil {
 					return err
 				}
 				u.Plan = plan

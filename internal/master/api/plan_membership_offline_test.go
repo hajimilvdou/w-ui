@@ -79,6 +79,8 @@ func TestOfflinePlanSwitchAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := strings.Join(ids, ",")
+	move(all+",999999", plans[1].ID, http.StatusNotFound)
+	check(plans[0].ID)
 	move(all, plans[1].ID, http.StatusInternalServerError)
 	check(plans[0].ID)
 	if err := st.DB().Exec("DROP TRIGGER reject_last").Error; err != nil {

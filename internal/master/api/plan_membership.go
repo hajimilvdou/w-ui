@@ -4,7 +4,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -46,8 +45,8 @@ func requirePlan(db *gorm.DB, id uint) error {
 }
 
 // 耗时的开户准备在锁外完成，写入前重新读取套餐，确保默认有效期与提交时一致。
-func createPlanUsers(db *gorm.DB, id uint, days int, permanent bool, create func(*gorm.DB, store.Plan, *time.Time) error) error {
-	return db.Transaction(func(tx *gorm.DB) error {
+func createPlanUsers(db *gorm.DB, id uint, days int, permanent bool, create func(*gorm.DB, store.Plan, *time.Time) error) ([]uint, error) {
+	return saveUserChange(db, func(tx *gorm.DB) error {
 		var plan store.Plan
 		if err := loadSelectedPlan(tx, id, &plan); err != nil {
 			return err
@@ -79,23 +78,4 @@ func validatePlanChange(tx *gorm.DB, patch map[string]any) error {
 	}
 	patch["plan_id"] = id
 	return requirePlan(tx, id)
-}
-
-// --- 调用方持有写事务。只改套餐归属，保留用量、到期时间和启用状态 ---
-func switchUserPlans(tx *gorm.DB, ids []uint, planID uint) (int, error) {
-	slices.Sort(ids)
-	ids = slices.Compact(ids)
-	if err := requirePlan(tx, planID); err != nil {
-		return 0, err
-	}
-	for batch := range slices.Chunk(ids, 500) {
-		result := tx.Model(&store.User{}).Where("id IN ?", batch).Update("plan_id", planID)
-		if result.Error != nil {
-			return 0, result.Error
-		}
-		if result.RowsAffected != int64(len(batch)) {
-			return 0, gorm.ErrRecordNotFound
-		}
-	}
-	return len(ids), nil
 }

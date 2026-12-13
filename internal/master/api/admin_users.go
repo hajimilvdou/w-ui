@@ -21,16 +21,11 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
 
-	pushCommittedUser := func(user store.User) {
-		if h == nil {
-			return
+	pushCommittedUser := func(user store.User, nodeIDs []uint) {
+		if h != nil {
+			pushAffectedNodeConfigs(h, nodeIDs)
+			go h.PushPlanScopedUserDelta(context.Background(), &user)
 		}
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			syncNodesWithStaticAuthInbounds(ctx, st, h)
-			cancel()
-			h.PushPlanScopedUserDelta(context.Background(), &user)
-		}()
 	}
 
 	// ---- Users (用户管理) ----
@@ -121,9 +116,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			Enabled:      true,
 			SubEnabled:   true,
 		}
-		err = createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expiry *time.Time) error {
+		nodeIDs, err := createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expiry *time.Time) error {
 			u.ExpireAt = expiry
-			if err := tx.Create(&u).Error; err != nil {
+			if err := requireSingleWrite(tx.Create(&u)); err != nil {
 				return err
 			}
 			u.Plan = plan
@@ -133,7 +128,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writePlanError(w, err)
 			return
 		}
-		pushCommittedUser(u)
+		pushCommittedUser(u, nodeIDs)
 		auditAdmin(r, st, "user.create", u.Username, fmt.Sprintf("创建用户 id=%d plan=%s", u.ID, u.Plan.Name))
 		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
 		writeJSON(w, http.StatusCreated, map[string]any{
@@ -193,24 +188,23 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			}
 		}
 		var u store.User
-		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		db := st.DB().WithContext(r.Context())
+		if len(patch) == 0 {
+			if err := db.Select("id").First(&u, id).Error; err != nil {
+				writePlanError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		nodeIDs, err := saveUserChange(db, func(tx *gorm.DB) error {
 			if err := tx.Select("id", "uuid").First(&u, id).Error; err != nil {
 				return err
-			}
-			if len(patch) == 0 {
-				return nil
 			}
 			if err := validatePlanChange(tx, patch); err != nil {
 				return err
 			}
-			res := tx.Model(&store.User{}).Where("id = ? AND uuid = ?", u.ID, u.UUID).Updates(patch)
-			if res.Error != nil {
-				return res.Error
-			}
-			if res.RowsAffected == 0 {
-				return gorm.ErrRecordNotFound
-			}
-			return nil
+			return writeCurrentUser(tx, u, patch)
 		})
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "用户不存在")
@@ -220,7 +214,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writePlanError(w, err)
 			return
 		}
-		pushCommittedUser(u)
+		pushCommittedUser(u, nodeIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -235,7 +229,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		ctx := r.Context()
 		var u store.User
-		err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		nodeIDs, err := saveUserChange(st.DB().WithContext(ctx), func(tx *gorm.DB) error {
 			if err := tx.Preload("Plan").First(&u, id).Error; err != nil {
 				return err
 			}
@@ -253,27 +247,20 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "续期保存失败")
 			return
 		}
-		pushCommittedUser(u)
+		pushCommittedUser(u, nodeIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expire_at": u.ExpireAt})
 	})
 
 	pr.Post("/api/users/{id}/reset-traffic", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var u store.User
-		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		nodeIDs, err := saveUserChange(st.DB().WithContext(r.Context()), func(tx *gorm.DB) error {
 			if err := tx.Select("id", "uuid").First(&u, id).Error; err != nil {
 				return err
 			}
 			patch := store.QuotaResetStamp(time.Now().UTC())
 			patch["traffic_used_bytes"] = 0
-			res := tx.Model(&store.User{}).Where("id = ? AND uuid = ?", u.ID, u.UUID).Updates(patch)
-			if res.Error != nil {
-				return res.Error
-			}
-			if res.RowsAffected == 0 {
-				return gorm.ErrRecordNotFound
-			}
-			return nil
+			return writeCurrentUser(tx, u, patch)
 		})
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusNotFound, "用户不存在")
@@ -283,7 +270,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "流量重置保存失败")
 			return
 		}
-		pushCommittedUser(u)
+		pushCommittedUser(u, nodeIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -325,11 +312,11 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		var u store.User
-		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		_, err := saveUserChange(st.DB().WithContext(r.Context()), func(tx *gorm.DB) error {
 			if err := tx.Select("id", "username").First(&u, id).Error; err != nil {
 				return err
 			}
-			return tx.Delete(&store.User{}, id).Error
+			return requireSingleWrite(tx.Delete(&store.User{}, id))
 		})
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -360,7 +347,6 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		action := strings.ToLower(strings.TrimSpace(req.Action))
-		ids := req.UserIDs
 		switch action {
 		case "renew_days":
 			if req.Days <= 0 || req.Days > 36500 {
@@ -378,56 +364,12 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		affected := 0
-		if err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			switch action {
-			case "renew_days":
-				var current []store.User
-				if err := tx.Select("id", "expire_at").Where("id IN ?", ids).Find(&current).Error; err != nil {
-					return err
-				}
-				if len(current) == 0 {
-					return gorm.ErrRecordNotFound
-				}
-				now := time.Now().UTC()
-				for i := range current {
-					if err := renewUserExpiry(tx, &current[i], now, req.Days); err != nil {
-						return err
-					}
-					affected++
-				}
-			case "never_expire":
-				res := tx.Model(&store.User{}).Where("id IN ?", ids).Updates(map[string]any{
-					"expire_at": nil,
-					"enabled":   true,
-				})
-				if res.Error != nil {
-					return res.Error
-				}
-				affected = int(res.RowsAffected)
-			case "set_plan":
-				var err error
-				affected, err = switchUserPlans(tx, ids, req.PlanID)
-				return err
-			case "enable", "disable":
-				want := action == "enable"
-				res := tx.Model(&store.User{}).Where("id IN ?", ids).Update("enabled", want)
-				if res.Error != nil {
-					return res.Error
-				}
-				affected = int(res.RowsAffected)
-			case "delete":
-				res := tx.Where("id IN ?", ids).Delete(&store.User{})
-				if res.Error != nil {
-					return res.Error
-				}
-				affected = int(res.RowsAffected)
-			}
-			if affected == 0 {
-				return gorm.ErrRecordNotFound
-			}
-			return nil
-		}); err != nil {
+		affected, err := saveUserBatch(st.DB().WithContext(ctx), req.UserIDs, action, req.Days, req.PlanID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, http.StatusNotFound, "所选用户已发生变更，整批未执行，请刷新后重试")
+			return
+		}
+		if err != nil {
 			writePlanError(w, err)
 			return
 		}
@@ -460,10 +402,10 @@ func renewUserExpiry(tx *gorm.DB, user *store.User, now time.Time, days int) err
 	if err != nil {
 		return err
 	}
-	if err := tx.Model(user).Updates(map[string]any{
+	if err := requireSingleWrite(tx.Model(user).Updates(map[string]any{
 		"expire_at": next,
 		"enabled":   true,
-	}).Error; err != nil {
+	})); err != nil {
 		return err
 	}
 	user.ExpireAt, user.Enabled = next, true

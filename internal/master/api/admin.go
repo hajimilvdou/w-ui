@@ -194,19 +194,6 @@ func parseID(s string) uint {
 	return uint(v)
 }
 
-func bumpNodeVersionAndSync(ctx context.Context, st *store.Store, h *hub.Hub, nodeID uint) {
-	_ = st.DB().WithContext(ctx).Exec("UPDATE nodes SET config_version = config_version + 1 WHERE id = ?", nodeID).Error
-	if h != nil {
-		go func() {
-			pushCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			if err := h.PushConfigSync(pushCtx, nodeID); err != nil {
-				log.Printf("[api] 推送节点 %d 配置同步失败: %v", nodeID, err)
-			}
-		}()
-	}
-}
-
 func bumpAffectedNodeVersions(tx *gorm.DB, nodeIDs map[uint]struct{}) ([]uint, error) {
 	ids := make([]uint, 0, len(nodeIDs))
 	for id := range nodeIDs {
@@ -249,22 +236,6 @@ func pushAffectedNodeConfigs(h *hub.Hub, nodeIDs []uint) {
 				log.Printf("[api] 推送节点 %d 配置同步失败: %v", id, err)
 			}
 		}(nodeID)
-	}
-}
-
-// syncNodesWithStaticAuthInbounds triggers a config sync ONLY on nodes hosting SOCKS5 or HTTP
-// direct proxy inbounds (which do not implement Xray's dynamic proxy.UserManager interface).
-func syncNodesWithStaticAuthInbounds(ctx context.Context, st *store.Store, h *hub.Hub) {
-	var nodeIDs []uint
-	if err := st.ReadDB().WithContext(ctx).
-		Model(&store.Inbound{}).
-		Distinct("node_id").
-		Where("enabled = ? AND lower(protocol) IN ?", true, []string{"socks5", "socks", "http"}).
-		Pluck("node_id", &nodeIDs).Error; err != nil {
-		return
-	}
-	for _, nid := range nodeIDs {
-		bumpNodeVersionAndSync(ctx, st, h, nid)
 	}
 }
 

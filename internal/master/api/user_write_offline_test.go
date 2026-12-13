@@ -1,0 +1,142 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"testing"
+	"time"
+
+	"w-ui/internal/master/store"
+)
+
+// --- 同一节点多个静态认证入站仅更新一次，其他节点继续走原有增量通知 ---
+func TestOfflineUserWriteVersions(t *testing.T) {
+	st, send := offlinePlanRouter(t)
+	db := st.DB()
+	nodes := []store.Node{{Name: "static", ConfigVersion: 5}, {Name: "dynamic", ConfigVersion: 5}}
+	if err := db.Create(&nodes).Error; err != nil {
+		t.Fatal(err)
+	}
+	rows := []store.Inbound{
+		{NodeID: nodes[0].ID, Tag: "one", Protocol: "socks5"},
+		{NodeID: nodes[0].ID, Tag: "two", Protocol: "HTTP"},
+		{NodeID: nodes[1].ID, Tag: "three", Protocol: "vless"},
+		{NodeID: nodes[1].ID, Tag: "four", Protocol: "socks"},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&rows[3]).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	plan := store.Plan{Name: "current"}
+	if err := db.Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	user := store.User{PlanID: plan.ID, Username: "offline", UUID: "offline", Enabled: true, TrafficUsedBytes: 55}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("users/%d", user.ID)
+	const batch = "users/batch-action"
+	body := fmt.Sprintf(`{"action":"disable","user_ids":[%d,%d]}`, user.ID, user.ID)
+	if err := db.Exec("CREATE TRIGGER skip_version BEFORE UPDATE OF config_version ON nodes BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, path, "{}", 200)
+	send(http.MethodPost, "users", fmt.Sprintf(`{"username":"new","plan_id":%d}`, plan.ID), 500)
+	send(http.MethodPost, "users/batch", fmt.Sprintf(`{"count":2,"plan_id":%d}`, plan.ID), 500)
+	var count int64
+	if err := db.Model(&store.User{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("unexpected users after rollback: %d, %v", count, err)
+	}
+	send(http.MethodPut, path, `{"enabled":false}`, 500)
+	send(http.MethodPost, path+"/reset-traffic", "", 500)
+	send(http.MethodPost, path+"/renew", `{"days":1}`, 500)
+	send(http.MethodPost, batch, body, 500)
+	send(http.MethodDelete, path, "", 500)
+	var current store.User
+	if err := db.First(&current, user.ID).Error; err != nil || !current.Enabled || current.ExpireAt != nil || current.TrafficUsedBytes != 55 {
+		t.Fatalf("user changed despite failed version: %v", err)
+	}
+	if err := db.Exec("DROP TRIGGER skip_version").Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, path, `{"enabled":false}`, 200)
+	send(http.MethodPost, path+"/renew", `{"days":1}`, 200)
+	if err := db.First(&current, user.ID).Error; err != nil || !current.Enabled || current.ExpireAt == nil {
+		t.Fatalf("renewal missing: %v", err)
+	}
+	res := send(http.MethodPost, batch, body, 200)
+	var result struct{ Affected int }
+	if err := json.Unmarshal(res.Body.Bytes(), &result); err != nil || result.Affected != 1 {
+		t.Fatalf("affected=%d, %v", result.Affected, err)
+	}
+	if err := db.First(&current, user.ID).Error; err != nil || current.Enabled {
+		t.Fatalf("user was not disabled: %v", err)
+	}
+	send(http.MethodDelete, path, "", 200)
+	send(http.MethodDelete, path, "", 200)
+	var got []store.Node
+	if err := db.Order("id").Find(&got).Error; err != nil || len(got) != 2 || got[0].ConfigVersion != 9 || got[1].ConfigVersion != 5 {
+		t.Fatalf("incorrect version count: %v", err)
+	}
+}
+
+func TestOfflineUserWriteBatchRollback(t *testing.T) {
+	for _, action := range []string{"enable", "disable", "never_expire", "renew_days", "delete", "set_plan"} {
+		t.Run(action, func(t *testing.T) {
+			st, send := offlinePlanRouter(t)
+			db := st.DB()
+			plans := []store.Plan{{Name: "current"}, {Name: "target"}}
+			if err := db.Create(&plans).Error; err != nil {
+				t.Fatal(err)
+			}
+			expiry := time.Date(2030, 1, 2, 0, 0, 0, 0, time.UTC)
+			users := []store.User{
+				{PlanID: plans[0].ID, Username: "one", UUID: "one", SubToken: "one", ExpireAt: &expiry},
+				{PlanID: plans[0].ID, Username: "two", UUID: "two", SubToken: "two", ExpireAt: &expiry},
+			}
+			if err := db.Create(&users).Error; err != nil {
+				t.Fatal(err)
+			}
+			startEnabled := action != "enable"
+			if !startEnabled {
+				if err := db.Model(&store.User{}).Where("id > 0").Update("enabled", false).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			change := func(last uint, status int) {
+				t.Helper()
+				body := fmt.Sprintf(`{"action":%q,"user_ids":[%d,%d],"days":3,"plan_id":%d}`, action, users[0].ID, last, plans[1].ID)
+				send(http.MethodPost, "users/batch-action", body, status)
+			}
+			change(999, 404)
+			op := "UPDATE"
+			if action == "delete" {
+				op = "DELETE"
+			}
+			if err := db.Exec("CREATE TRIGGER skip_user BEFORE " + op + " ON users WHEN OLD.username='two' BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+				t.Fatal(err)
+			}
+			change(users[1].ID, 500)
+			if action == "delete" {
+				send(http.MethodDelete, fmt.Sprintf("users/%d", users[1].ID), "", 500)
+			}
+			var after []store.User
+			if err := db.Find(&after).Error; err != nil || len(after) != 2 {
+				t.Fatalf("incomplete rollback: %v", err)
+			}
+			for _, user := range after {
+				if user.Enabled != startEnabled || user.ExpireAt == nil || !user.ExpireAt.Equal(expiry) || user.PlanID != users[0].PlanID {
+					t.Fatal("partial batch committed")
+				}
+			}
+			var count int64
+			if err := db.Model(&store.AuditLog{}).Where("status = ?", "ok").Count(&count).Error; err != nil || count != 0 {
+				t.Fatal("unexpected success audit")
+			}
+		})
+	}
+}
