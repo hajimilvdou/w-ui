@@ -314,7 +314,7 @@ func TestReplayBillingIndexLegacyQueue(t *testing.T) {
 
 // --- 模拟积压 32 批，每批 1000 条明细。初始化和首次读取不计入稳态耗时 ---
 func BenchmarkTrafficQueue(b *testing.B) {
-	for _, op := range []string{"duplicate", "rotate", "first", "replay"} {
+	for _, op := range []string{"duplicate", "rotate", "first", "replay", "drain"} {
 		b.Run(op, func(b *testing.B) {
 			s, err := NewSnapshotStore(b.TempDir())
 			if err != nil {
@@ -331,17 +331,44 @@ func BenchmarkTrafficQueue(b *testing.B) {
 			for i := range queue {
 				queue[i] = batch(i + 1)
 			}
-			if err := s.writePendingLocked(queue); err != nil {
-				b.Fatal(err)
+			prepare := func() {
+				b.Helper()
+				if err := s.writePendingLocked(queue); err != nil {
+					b.Fatal(err)
+				}
+				if err := s.AckTrafficBatch("absent"); err != nil {
+					b.Fatal(err)
+				}
 			}
-			if err := s.AckTrafficBatch("absent"); err != nil {
-				b.Fatal(err)
-			}
+			prepare()
 			n := 0
+			var written int64
 			b.ReportAllocs()
 			for b.Loop() {
 				n++
 				switch op {
+				case "drain":
+					if n > 1 {
+						b.StopTimer()
+						prepare()
+						b.StartTimer()
+					}
+					for _, report := range queue {
+						if err := s.AckTrafficBatch(report.BatchID); err != nil {
+							b.Fatal(err)
+						}
+						// --- 统计每次原子替换的文件长度，不含文件系统元数据 ---
+						info, err := os.Stat(filepath.Join(s.dataDir, trafficAckFileName))
+						if errors.Is(err, os.ErrNotExist) {
+							info = s.queue.info
+						} else if err != nil {
+							b.Fatal(err)
+						}
+						written += info.Size()
+					}
+					if len(s.queue.records) != 0 {
+						b.Fatal("仍有未确认批次")
+					}
 				case "duplicate":
 					if err := s.AckTrafficBatch("absent"); err != nil {
 						b.Fatal(err)
@@ -368,6 +395,9 @@ func BenchmarkTrafficQueue(b *testing.B) {
 						b.Fatal(sent)
 					}
 				}
+			}
+			if op == "drain" {
+				b.ReportMetric(float64(written)/float64(n), "file-B/op")
 			}
 		})
 	}

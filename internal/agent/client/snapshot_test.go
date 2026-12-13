@@ -330,6 +330,174 @@ func TestSnapshotTrafficIndexFileChanges(t *testing.T) {
 	}
 }
 
+// --- 用同一份大队列验证确认进度与主文件的提交顺序 ---
+func checkpointQueue(t *testing.T) (*SnapshotStore, []protocol.TrafficReportPayload) {
+	t.Helper()
+	store, err := NewSnapshotStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := make([]protocol.TrafficReportPayload, 6)
+	rows := make([]protocol.UserTrafficDelta, 512)
+	for i := range queue {
+		queue[i] = protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: strconv.Itoa(i + 1), Seq: int64(i + 1), UserDeltas: rows}
+	}
+	if err := store.writePendingLocked(queue); err != nil {
+		t.Fatal(err)
+	}
+	return store, queue
+}
+
+func checkRestartedQueue(t *testing.T, dir string, want []protocol.TrafficReportPayload) *SnapshotStore {
+	t.Helper()
+	reopened, err := NewSnapshotStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := reopened.PendingTrafficBatches()
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("重启后队列不符，得到 %d 批，预期 %d 批: %v", len(got), len(want), err)
+	}
+	return reopened
+}
+
+func TestSnapshotCheckpointDrain(t *testing.T) {
+	store, queue := checkpointQueue(t)
+	path := filepath.Join(store.dataDir, pendingTrafficFileName)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, batch := range queue {
+		if err := store.AckTrafficBatch(batch.BatchID); err != nil {
+			t.Fatal(err)
+		}
+		store = checkRestartedQueue(t, store.dataDir, queue[i+1:])
+		if i < len(queue)-1 {
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("第 %d 批提前改写了主文件: %v", i+1, err)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(store.dataDir, trafficAckFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("队列清空后应清除进度文件")
+	}
+}
+
+func TestSnapshotCheckpointWriteFailure(t *testing.T) {
+	store, queue := checkpointQueue(t)
+	if err := store.AckTrafficBatch("1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{trafficAckFileName, pendingTrafficFileName} {
+		if err := os.Mkdir(filepath.Join(store.dataDir, name+".tmp"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.AckTrafficBatch("1"); err != nil {
+		t.Fatalf("重复确认不应写盘: %v", err)
+	}
+	for _, id := range []string{"2", "4"} {
+		if err := store.AckTrafficBatch(id); err == nil {
+			t.Fatal("确认进度或主文件无法写入时不应返回成功")
+		}
+		checkRestartedQueue(t, store.dataDir, queue[1:])
+	}
+}
+
+func TestSnapshotCheckpointStaleAndCorrupt(t *testing.T) {
+	store, queue := checkpointQueue(t)
+	if err := store.AckTrafficBatch("1"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(store.dataDir, trafficAckFileName)
+	saved, err := os.ReadFile(path)
+	if err != nil || len(saved) != trafficAckSize {
+		t.Fatalf("缺少确认进度: %v", err)
+	}
+	changed := bytes.Clone(saved)
+	changed[3]++
+	for _, data := range [][]byte{saved[:3], changed, append(bytes.Clone(saved), 0)} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkRestartedQueue(t, store.dataDir, queue)
+	}
+	// --- 即使首批相同，主文件后半部分发生变化也不能复用旧进度 ---
+	queue[5].ProxyBytes++
+	if err := store.writePendingLocked(queue); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkRestartedQueue(t, store.dataDir, queue)
+}
+
+func TestSnapshotCheckpointCompaction(t *testing.T) {
+	store, queue := checkpointQueue(t)
+	if err := store.AckTrafficBatch("1"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(store.dataDir, trafficAckFileName)
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// --- 乱序确认只删除目标批次，同时合并已确认的前缀 ---
+	if err := store.AckTrafficBatch("4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("合并后进度未清理")
+	}
+	// --- 模拟主文件已替换但尚未清理旧进度时重启 ---
+	if err := os.WriteFile(path, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := slices.Delete(slices.Clone(queue[1:]), 2, 3)
+	store = checkRestartedQueue(t, store.dataDir, want)
+	if err := store.AckTrafficBatch("2"); err != nil {
+		t.Fatal(err)
+	}
+	next := protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: "7", Seq: 7}
+	if err := store.EnqueueTrafficBatch(next); err != nil {
+		t.Fatal(err)
+	}
+	checkRestartedQueue(t, store.dataDir, append(want[1:], next))
+}
+
+func TestSnapshotCheckpointResumeWithRetry(t *testing.T) {
+	store, queue := checkpointQueue(t)
+	if err := store.AckTrafficBatch("1"); err != nil {
+		t.Fatal(err)
+	}
+	retry := protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: "last", Seq: 7}
+	data, err := json.Marshal(retry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store.dataDir, deferredTrafficFileName), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AckTrafficBatch("2"); err != nil {
+		t.Fatal(err)
+	}
+	store = checkRestartedQueue(t, store.dataDir, append(queue[2:], retry))
+	var sent []string
+	flushPendingTraffic(t.Context(), store, func(env *protocol.Envelope) error {
+		sent = append(sent, env.ID)
+		if err := store.AckTrafficBatch(env.ID); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	if !slices.Equal(sent, []string{"3", "4", "5", "6", "last"}) {
+		t.Fatalf("恢复时批次顺序错误: %v", sent)
+	}
+	checkRestartedQueue(t, store.dataDir, queue[:0])
+}
+
 func TestSnapshotSharedQuotaRules(t *testing.T) {
 	st, err := NewSnapshotStore(t.TempDir())
 	if err != nil {

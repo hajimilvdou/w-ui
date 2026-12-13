@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sync"
+	"syscall"
 
 	"w-ui/pkg/protocol"
 )
@@ -254,6 +256,9 @@ func (s *SnapshotStore) commitTrafficLocked(queue []trafficRecord, ackIndex int)
 	if err != nil || (ackIndex < 0 && retry == nil) {
 		return queue, err
 	}
+	if ackIndex == 0 && retry == nil && len(queue) > 1 && s.queue.useCheckpoint() {
+		return s.checkpointHeadLocked(queue)
+	}
 	next, err := s.rewriteTrafficLocked(queue, ackIndex, retry)
 	if err == nil && retry != nil {
 		err = os.Remove(path)
@@ -312,11 +317,16 @@ func atomicWriteFile(path string, data []byte) error {
 }
 
 func atomicWrite(path string, write func(*os.File) error) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// --- Windows 上旧临时文件仍可能被占用。只在共享冲突时另建同目录文件 ---
+	const sharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+	if runtime.GOOS == "windows" && errors.Is(err, sharingViolation) {
+		f, err = os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	}
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	if err := write(f); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)

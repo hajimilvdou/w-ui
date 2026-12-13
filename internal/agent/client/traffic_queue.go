@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 
@@ -18,6 +20,66 @@ import (
 type trafficIndex struct {
 	info    os.FileInfo
 	records []trafficRecord
+}
+
+const (
+	trafficAckFileName = pendingTrafficFileName + ".ack"
+	trafficAckMinSize  = 64 << 10 // 小队列沿用单文件，避免额外的文件操作
+	trafficAckSize     = 4 + sha256.Size
+)
+
+// --- 前四字节记录已确认的连续批次数，摘要绑定该数量及主文件的全部批次和顺序 ---
+func (q trafficIndex) checkpoint(count int) []byte {
+	data := binary.BigEndian.AppendUint32(make([]byte, 0, trafficAckSize), uint32(count))
+	h := sha256.New()
+	h.Write(data)
+	for i := range q.records {
+		h.Write(q.records[i].digest[:])
+	}
+	return h.Sum(data)
+}
+
+func (q trafficIndex) useCheckpoint() bool {
+	return len(q.records) > 1 && q.info.Size() >= trafficAckMinSize
+}
+
+// --- 进度文件独立替换，主文件的缓存命中时也要核对。旧进度绝不能跳过新批次 ---
+func (q trafficIndex) remaining(dir string) ([]trafficRecord, error) {
+	if !q.useCheckpoint() {
+		return q.records, nil
+	}
+	f, err := os.Open(filepath.Join(dir, trafficAckFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return q.records, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, trafficAckSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == trafficAckSize {
+		count := int(binary.BigEndian.Uint32(data))
+		if count > 0 && count < len(q.records) && bytes.Equal(data, q.checkpoint(count)) {
+			return q.records[count:], nil
+		}
+	}
+	// --- 主文件替换后清理前中断，或进度损坏。交由主控按启动标识和序号去重 ---
+	return q.records, nil
+}
+
+// --- 只确认队首；末批、乱序确认、补入重试批次均由原子重写完成 ---
+func (s *SnapshotStore) checkpointHeadLocked(queue []trafficRecord) ([]trafficRecord, error) {
+	if _, err := s.rawTrafficLocked(queue[0]); err != nil {
+		return nil, err
+	}
+	count := len(s.queue.records) - len(queue) + 1
+	if err := atomicWriteFile(filepath.Join(s.dataDir, trafficAckFileName), s.queue.checkpoint(count)); err != nil {
+		return nil, err
+	}
+	return queue[1:], nil
 }
 
 type trafficRecord struct {
@@ -43,7 +105,7 @@ func (s *SnapshotStore) trafficIndexLocked() ([]trafficRecord, error) {
 		return nil, err
 	}
 	if old := s.queue.info; old != nil && old.Size() == info.Size() && old.ModTime().Equal(info.ModTime()) && os.SameFile(old, info) {
-		return s.queue.records, nil
+		return s.queue.remaining(s.dataDir)
 	}
 	s.queue = trafficIndex{}
 	records, err := scanTrafficQueue(path)
@@ -66,7 +128,7 @@ func (s *SnapshotStore) trafficIndexLocked() ([]trafficRecord, error) {
 		return nil, fmt.Errorf("读取计费队列: %w", err)
 	}
 	s.queue = trafficIndex{info: info, records: records}
-	return records, nil
+	return s.queue.remaining(s.dataDir)
 }
 
 // --- 冷启动先校验整条队列，每次只解析一批，避免跳过损坏项推进计费水位 ---
@@ -239,6 +301,12 @@ func (s *SnapshotStore) rewriteTrafficLocked(queue []trafficRecord, drop int, ad
 	})
 	if err != nil {
 		return nil, err
+	}
+	// --- 主文件已经提交，清理失败也不能要求调用方重复入队 ---
+	if s.queue.useCheckpoint() {
+		if err := os.Remove(filepath.Join(s.dataDir, trafficAckFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[agent] 清理已合并的计费确认进度失败: %v", err)
+		}
 	}
 	// --- 写入已经成功。取不到元数据时，下次访问重新扫描 ---
 	info, _ := os.Stat(path)
