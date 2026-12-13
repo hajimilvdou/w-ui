@@ -147,16 +147,158 @@ write_install_token() (
   mv -f "$pending" "$path"
 )
 
-install_agent_binary() {
-  candidate="${INSTALL_BIN}.new"
-  chmod 0755 "$candidate"
-  if [ -n "$INSTALL_TOKEN" ] && ! "$candidate" --help 2>&1 | grep -q -- '-bootstrap-token'; then
-    rm -f "$candidate"
-    echo "该节点版本不支持安全注册，请使用与安装脚本配套的节点版本" >&2
-    exit 1
+# --- BEGIN shared upgrade ---
+# --- 主控与节点安装器均可独立下载。修改此段后运行 go generate ./scripts 同步 ---
+service_active() {
+  case "$INIT" in
+    systemd) systemctl is-active --quiet "$APP.service" ;;
+    openrc) rc-service "$APP" status ;;
+    *) return 1 ;;
+  esac
+}
+
+service_action() {
+  if [ "$INIT" = systemd ]; then
+    systemctl "$1" "$APP.service"
+  else
+    rc-service "$APP" "$1"
   fi
+}
+
+# --- Type=simple 可能在初始化失败前就返回成功，恢复旧服务时也要再确认 ---
+service_ready() {
+  sleep 1
+  service_active >/dev/null 2>&1
+}
+
+# --- 同目录暂存，拒绝覆盖链接或目录。只有备份成功才允许替换 ---
+save_previous() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+    echo "安装目标不是普通文件: $1" >&2
+    return 1
+  fi
+  if [ -f "$1" ]; then
+    cp -p "$1" "$2/previous"
+  fi
+}
+
+restore_previous() {
+  if [ -f "$2/previous" ]; then
+    mv -f "$2/previous" "$1"
+  else
+    rm -f "$1"
+  fi
+}
+
+finish_upgrade() {
+  rc=$1
+  trap - EXIT HUP INT TERM
+  set +e
+  failed=0
+  if [ "$COMMITTED" != yes ]; then
+    if [ "$START_ATTEMPTED" = yes ] && [ "$WAS_ACTIVE" = no ]; then
+      service_action stop || echo "请检查 $APP 服务是否停止" >&2
+    fi
+    if [ "$TOKEN_CHANGED" = yes ]; then
+      restore_previous "$DATA_DIR/w-ui-install.token" "$TOKEN_STAGE" || failed=1
+    fi
+    if [ "$BIN_CHANGED" = yes ]; then
+      restore_previous "$INSTALL_BIN" "$BIN_STAGE" || failed=1
+      if [ -f "$INSTALL_BIN" ]; then restore_selinux "$INSTALL_BIN"; fi
+    fi
+    if [ "$UNIT_CHANGED" = yes ]; then
+      restore_previous "$UNIT" "$UNIT_STAGE" || failed=1
+      if [ "$INIT" = systemd ]; then systemctl daemon-reload || failed=1; fi
+    fi
+    if [ "$WAS_ACTIVE" = yes ] && [ "$SERVICE_TOUCHED" = yes ] && [ "$failed" = 0 ]; then
+      if ! service_action restart || ! service_ready; then
+        echo "旧版 $APP 未能恢复运行，请检查服务日志" >&2
+        failed=1
+      fi
+    fi
+    if [ "$failed" != 0 ]; then
+      echo "恢复未完成，请检查 $APP，已保留暂存目录 $BIN_STAGE $UNIT_STAGE $TOKEN_STAGE" >&2
+      exit 1
+    fi
+    if [ "$rc" = 0 ]; then rc=1; fi
+  fi
+  for work in "$BIN_STAGE" "$UNIT_STAGE" "$TOKEN_STAGE"; do
+    [ -n "$work" ] || continue
+    rm -f "$work/next" "$work/previous" "$work/checksums"
+    rmdir "$work" || echo "无法清理安装目录 $work" >&2
+  done
+  exit "$rc"
+}
+
+begin_upgrade() {
+  TOKEN_STAGE=""
+  TOKEN_CHANGED=no
+  COMMITTED=no
+  WAS_ACTIVE=no
+  SERVICE_TOUCHED=no
+  START_ATTEMPTED=no
+  BIN_CHANGED=no
+  UNIT_CHANGED=no
+  UNIT_STAGE=""
+  BIN_STAGE="$(mktemp -d "$INSTALL_BIN.install.XXXXXXXX")"
+  trap 'finish_upgrade $?' EXIT
+  trap 'exit 1' HUP INT TERM
+  if [ -n "$UNIT" ]; then
+    UNIT_STAGE="$(mktemp -d "$UNIT.install.XXXXXXXX")"
+    save_previous "$UNIT" "$UNIT_STAGE"
+    if service_active >/dev/null 2>&1; then WAS_ACTIVE=yes; fi
+  fi
+}
+
+check_candidate() {
+  # --- 与在线升级一样，先核对可执行性和程序角色 ---
+  version_output="$("$candidate" --version)" || return 1
+  case "$version_output" in
+    "$APP "*) ;;
+    *) echo "候选程序与 $APP 不匹配" >&2; return 1 ;;
+  esac
+  if [ "$APP" = w-ui-agent ] && [ -n "${INSTALL_TOKEN:-}" ]; then
+    if ! "$candidate" --help 2>&1 | grep -q -- '-bootstrap-token'; then
+      echo "该节点版本不支持安全注册，请使用与安装脚本配套的节点版本" >&2
+      return 1
+    fi
+  fi
+}
+
+activate_binary() {
+  candidate="$BIN_STAGE/next"
+  chmod 0755 "$candidate"
+  restore_selinux "$candidate"
+  check_candidate
+  save_previous "$INSTALL_BIN" "$BIN_STAGE"
+  BIN_CHANGED=yes
   mv -f "$candidate" "$INSTALL_BIN"
   restore_selinux "$INSTALL_BIN"
+}
+
+activate_service() {
+  if [ "$INIT" = systemd ]; then
+    chmod 0644 "$UNIT_STAGE/next"
+  else
+    chmod 0755 "$UNIT_STAGE/next"
+  fi
+  UNIT_CHANGED=yes
+  mv -f "$UNIT_STAGE/next" "$UNIT"
+  if [ "$INIT" = systemd ]; then systemctl daemon-reload; fi
+  SERVICE_TOUCHED=yes
+  START_ATTEMPTED=yes
+  service_action restart
+  # --- 首次注册的节点允许服务管理器在主控暂不可达时自动重试 ---
+  if { [ "$APP" != w-ui-agent ] || [ -f "$BIN_STAGE/previous" ]; } && ! service_ready; then
+    echo "$APP 启动后未保持运行，正在恢复" >&2
+    return 1
+  fi
+  if [ "$INIT" = systemd ]; then
+    systemctl enable "$APP.service"
+  else
+    rc-update add "$APP" default
+  fi
+  COMMITTED=yes
 }
 
 ensure_downloader() {
@@ -202,9 +344,6 @@ restore_selinux() {
   fi
 }
 
-INSTALL_BIN="/usr/local/bin/w-ui-agent"
-mkdir -p "$DATA_DIR" /usr/local/bin
-
 verify_sha256() {
   file="$1"
   expected="$2"
@@ -232,7 +371,7 @@ verify_sha256() {
 fetch_from_github_release() {
   repo="$1"
   ver="$2"
-  asset="w-ui-agent-linux-${ARCH_TAG}"
+  asset="${APP}-linux-${ARCH_TAG}"
   if [ "$ver" = "latest" ]; then
     base_url="https://github.com/${repo}/releases/latest/download"
   else
@@ -241,51 +380,63 @@ fetch_from_github_release() {
   dl_url="${MIRROR}${base_url}/${asset}"
   sums_url="${MIRROR}${base_url}/SHA256SUMS"
 
-  echo "Downloading ${asset} from ${dl_url} ..."
-  download_file "$dl_url" "${INSTALL_BIN}.new"
+  echo "Downloading ${asset} ..."
+  download_file "$dl_url" "$BIN_STAGE/next"
 
   if [ -z "$SHA256_EXPECT" ]; then
-    sums_tmp="$(mktemp)"
+    sums_tmp="$BIN_STAGE/checksums"
     if download_file "$sums_url" "$sums_tmp" 2>/dev/null; then
-      SHA256_EXPECT="$(grep -E "[[:space:]]${asset}$" "$sums_tmp" | awk '{print $1}' | head -n 1 || true)"
+      SHA256_EXPECT="$(awk -v name="$asset" 'NF == 2 && ($2 == name || $2 == "*" name) {print $1}' "$sums_tmp")"
     fi
-    rm -f "$sums_tmp"
   fi
-  if ! verify_sha256 "${INSTALL_BIN}.new" "$SHA256_EXPECT"; then
-    rm -f "${INSTALL_BIN}.new"
-    exit 1
-  fi
+  verify_sha256 "$BIN_STAGE/next" "$SHA256_EXPECT"
 }
 
-if [ -n "$BIN_SRC" ]; then
-  case "$BIN_SRC" in
-    http://*|https://*)
-      echo "Downloading w-ui-agent (${ARCH_TAG}) from ${BIN_SRC} ..."
-      download_file "$BIN_SRC" "${INSTALL_BIN}.new"
-      if ! verify_sha256 "${INSTALL_BIN}.new" "$SHA256_EXPECT"; then
-        rm -f "${INSTALL_BIN}.new"
-        exit 1
-      fi
-      ;;
-    *)
-      cp "$BIN_SRC" "${INSTALL_BIN}.new"
-      if [ -n "$SHA256_EXPECT" ] && ! verify_sha256 "${INSTALL_BIN}.new" "$SHA256_EXPECT"; then
-        rm -f "${INSTALL_BIN}.new"
-        exit 1
-      fi
-      ;;
-  esac
-  install_agent_binary
-elif [ -n "$REPO" ]; then
-  fetch_from_github_release "$REPO" "$VERSION"
-  install_agent_binary
-elif [ ! -x "$INSTALL_BIN" ]; then
-  echo "ERROR: Binary /usr/local/bin/w-ui-agent not found. Pass --binary <path-or-url> or --repo <owner/repo>." >&2
-  exit 1
-fi
+prepare_install() {
+  INIT=""
+  UNIT=""
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    INIT=systemd
+    UNIT="/etc/systemd/system/$APP.service"
+  elif command -v rc-service >/dev/null 2>&1 && [ -d /etc/init.d ]; then
+    INIT=openrc
+    UNIT="/etc/init.d/$APP"
+  fi
+  begin_upgrade
+  if [ -n "$BIN_SRC" ]; then
+    case "$BIN_SRC" in
+      http://*|https://*)
+        download_file "$BIN_SRC" "$BIN_STAGE/next"
+        verify_sha256 "$BIN_STAGE/next" "$SHA256_EXPECT"
+        ;;
+      *)
+        cp -- "$BIN_SRC" "$BIN_STAGE/next"
+        if [ -n "$SHA256_EXPECT" ]; then
+          verify_sha256 "$BIN_STAGE/next" "$SHA256_EXPECT"
+        fi
+        ;;
+    esac
+    activate_binary
+  elif [ -n "$REPO" ]; then
+    fetch_from_github_release "$REPO" "$VERSION"
+    activate_binary
+  elif [ ! -x "$INSTALL_BIN" ]; then
+    echo "首次安装需要提供程序文件或发布仓库" >&2
+    return 1
+  fi
+}
+# --- END shared upgrade ---
+
+APP=w-ui-agent
+INSTALL_BIN="/usr/local/bin/$APP"
+mkdir -p "$DATA_DIR" /usr/local/bin
+prepare_install
 
 EXTRA_ARGS=""
 if [ -n "$INSTALL_TOKEN" ]; then
+  TOKEN_STAGE="$(mktemp -d "$DATA_DIR/.w-ui-token.XXXXXXXX")"
+  save_previous "$DATA_DIR/w-ui-install.token" "$TOKEN_STAGE"
+  TOKEN_CHANGED=yes
   write_install_token
   unset INSTALL_TOKEN
   EXTRA_ARGS=" --bootstrap-token"
@@ -294,8 +445,8 @@ if [ "$MONITOR_ONLY" = "true" ]; then
   EXTRA_ARGS="${EXTRA_ARGS} --monitor-only"
 fi
 
-if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-  cat >/etc/systemd/system/w-ui-agent.service <<EOF
+if [ "$INIT" = systemd ]; then
+  cat >"$UNIT_STAGE/next" <<EOF
 [Unit]
 Description=W-UI Edge Telemetry Agent
 After=network-online.target
@@ -313,14 +464,12 @@ LimitNOFILE=524288
 WantedBy=multi-user.target
 EOF
 
-  systemctl daemon-reload
-  systemctl enable w-ui-agent.service
-  systemctl restart w-ui-agent.service
+  activate_service
 
   echo ""
-  echo "W-UI Agent installed via systemd (${ARCH_TAG}) and connected to ${MASTER_URL}"
+  echo "W-UI Agent installed via systemd (${ARCH_TAG}) for ${MASTER_URL}"
   echo "Check live logs with: journalctl -u w-ui-agent -n 30 --no-pager"
-elif command -v rc-service >/dev/null 2>&1 && [ -d /etc/init.d ]; then
+elif [ "$INIT" = openrc ]; then
   mkdir -p /var/log
   if command -v supervise-daemon >/dev/null 2>&1; then
     OPENRC_SUPERVISOR='supervisor="supervise-daemon"
@@ -329,7 +478,7 @@ respawn_max=0'
   else
     OPENRC_SUPERVISOR='command_background=true'
   fi
-  cat >/etc/init.d/w-ui-agent <<EOF
+  cat >"$UNIT_STAGE/next" <<EOF
 #!/sbin/openrc-run
 name="W-UI Edge Telemetry Agent"
 description="W-UI Edge Telemetry Agent"
@@ -346,14 +495,13 @@ depend() {
   after firewall
 }
 EOF
-  chmod +x /etc/init.d/w-ui-agent
-  rc-update add w-ui-agent default >/dev/null 2>&1 || true
-  rc-service w-ui-agent restart
+  activate_service
 
   echo ""
-  echo "W-UI Agent installed via OpenRC (${ARCH_TAG}) and connected to ${MASTER_URL}"
+  echo "W-UI Agent installed via OpenRC (${ARCH_TAG}) for ${MASTER_URL}"
   echo "Check live logs with: tail -n 30 /var/log/w-ui-agent.log"
 else
+  COMMITTED=yes
   echo "WARNING: Neither systemd nor OpenRC detected; binary installed to ${INSTALL_BIN}." >&2
   echo "Start manually with: ${INSTALL_BIN} --data-dir ${DATA_DIR} --master ${MASTER_URL}${EXTRA_ARGS}" >&2
 fi

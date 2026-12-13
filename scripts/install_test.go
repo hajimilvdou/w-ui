@@ -19,7 +19,7 @@ func TestOfflineInstallBootstrap(t *testing.T) {
 	}
 	script := string(installAgentScript)
 	_, part, ok := strings.Cut(script, "case \"$MASTER_URL\" in")
-	body, _, end := strings.Cut(part, "install_agent_binary() {")
+	body, _, end := strings.Cut(part, "# --- BEGIN shared upgrade ---")
 	if !ok || !end || !strings.Contains(body, "write_install_token() (") {
 		t.Fatal("缺少安装文件处理函数")
 	}

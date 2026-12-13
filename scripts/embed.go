@@ -5,6 +5,7 @@ import (
 	"net/http"
 )
 
+//go:generate go run sync_installers.go
 //go:embed install-agent.sh
 var installAgentScript []byte
 
