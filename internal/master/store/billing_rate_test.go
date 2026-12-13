@@ -74,12 +74,7 @@ func TestBillingRateOverflowRollback(t *testing.T) {
 			if _, err := st.IngestTrafficReport(t.Context(), report, now); err == nil {
 				t.Fatal("溢出仍被确认入账")
 			}
-			for _, table := range []any{&TrafficDaily{}, &NodeTrafficDaily{}, &AgentReportBootState{}} {
-				var count int64
-				if err := db.Model(table).Count(&count).Error; err != nil || count != 0 {
-					t.Fatalf("%T 未回滚", table)
-				}
-			}
+			assertBillingRolledBack(t, db)
 			var user User
 			if err := db.First(&user, 1).Error; err != nil || user.TrafficUsedBytes != tc.used {
 				t.Fatal("异常批次改写了已用流量")

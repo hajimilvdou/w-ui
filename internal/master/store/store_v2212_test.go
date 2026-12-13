@@ -134,11 +134,16 @@ func TestZO2IngestTrafficReportProjectionParity(t *testing.T) {
 
 	// Capture SQL queries during IngestTrafficReport to verify Z-O2 column projections.
 	var capturedSQL []string
-	if err := st.DB().Callback().Query().After("gorm:query").Register("test:zo2_sql", func(tx *gorm.DB) {
+	recordSQL := func(tx *gorm.DB) {
 		if tx.Statement != nil {
 			capturedSQL = append(capturedSQL, tx.Statement.SQL.String())
 		}
-	}); err != nil {
+	}
+	if err := st.DB().Callback().Query().After("gorm:query").Register("test:zo2_sql", recordSQL); err != nil {
+		t.Fatal(err)
+	}
+	// --- 流式回执走 Row 回调，也要检查字段范围 ---
+	if err := st.DB().Callback().Row().After("gorm:row").Register("test:zo2_ack_sql", recordSQL); err != nil {
 		t.Fatal(err)
 	}
 
@@ -185,13 +190,21 @@ func TestZO2IngestTrafficReportProjectionParity(t *testing.T) {
 	}
 
 	// Verify Z-O2 column projections never fetched excluded columns!
+	ackReads := 0
 	for _, sql := range capturedSQL {
 		low := strings.ToLower(sql)
+		if strings.Contains(low, "left join plans") {
+			ackReads++
+		}
 		for _, forbidden := range []string{"password_hash", "sub_token", "client_templates_json", "auto_throttle_rules_json", "brutal_config_json"} {
 			if strings.Contains(low, forbidden) {
 				t.Fatalf("Z-O2 failed: IngestTrafficReport SQL still selected %q: %s", forbidden, sql)
 			}
 		}
+	}
+
+	if ackReads != 1 {
+		t.Fatalf("预期一次回执策略查询，实际 %d", ackReads)
 	}
 
 	// 2. Backdated batch BEFORE uDouble.QuotaResetUTCDate ("2026-12-07" < "2026-12-08"):

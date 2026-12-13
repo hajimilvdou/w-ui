@@ -377,42 +377,9 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 			return fmt.Errorf("update node last_seen_at: %w", err)
 		}
 
-		// 6. Compute authoritative blocked_clients fallback list & per-user remaining quota thresholds
-		//    inside the write transaction so a policy read failure rolls back the ledger and watermark atomically.
-		var users []User
-		blocked := make([]string, 0)
-		remaining := make(map[uint]int64)
-		if err := tx.Select("id", "uuid", "username", "enabled", "expire_at",
-			"plan_id", "traffic_used_bytes", "traffic_limit_override").
-			Preload("Plan", func(plan *gorm.DB) *gorm.DB {
-				return plan.Select("id", "traffic_limit_bytes", "traffic_calc_mode")
-			}).FindInBatches(&users, trafficReadBatchSize, func(_ *gorm.DB, _ int) error {
-			for i := range users {
-				u := &users[i]
-				if u.IsBlockedAt(now) {
-					blocked = append(blocked, u.UUID)
-					if !result.Duplicate && billedByUser[u.ID] > 0 && !wasBlocked[u.ID] {
-						result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, *u)
-					}
-				}
-				rem := ComputeQuotaRemainingBytes(u, nodeMult, now)
-				if rem != 0 {
-					remaining[u.ID] = rem
-				}
-				if balance := u.QuotaBalanceAdjustment(rem); balance > 0 {
-					if result.QuotaBilled == nil {
-						result.QuotaBilled = make(map[uint]int64)
-					}
-					result.QuotaBilled[u.ID] = balance
-				}
-			}
-			return nil
-		}).Error; err != nil {
+		// --- 在入账事务中读取最新策略。重放同样刷新全部余额，读取失败则回滚水位 ---
+		if err := result.loadQuotaAck(tx, now, nodeMult, billedByUser, wasBlocked); err != nil {
 			return fmt.Errorf("准备计费回执策略: %w", err)
-		}
-		result.BlockedClients = blocked
-		if len(remaining) != 0 {
-			result.QuotaRemaining = remaining
 		}
 		return nil
 	})
@@ -420,4 +387,47 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 		return nil, err
 	}
 	return result, nil
+}
+
+// --- 已启用、永不过期且不限流量的账号不会出现在回执中。其余账号沿用同一套 Go 判定 ---
+func (result *IngestTrafficResult) loadQuotaAck(tx *gorm.DB, now time.Time, nodeMult float64, billed map[uint]int64, wasBlocked map[uint]bool) error {
+	rows, err := tx.Table("users AS u").
+		Select("u.id, u.uuid, u.username, u.enabled, u.expire_at, u.plan_id, u.traffic_used_bytes, u.traffic_limit_override, " +
+			"COALESCE(p.id, 0), COALESCE(p.traffic_limit_bytes, 0), COALESCE(p.traffic_calc_mode, '')").
+		Joins("LEFT JOIN plans AS p ON p.id = u.plan_id").
+		Where("u.enabled IS NOT 1 OR u.expire_at IS NOT NULL OR COALESCE(u.traffic_limit_override, p.traffic_limit_bytes, 0) > 0").
+		Order("u.id").Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	result.BlockedClients = make([]string, 0)
+	var u User
+	for rows.Next() {
+		if err := rows.Scan(&u.ID, &u.UUID, &u.Username, &u.Enabled, &u.ExpireAt, &u.PlanID, &u.TrafficUsedBytes, &u.TrafficLimitOverride,
+			&u.Plan.ID, &u.Plan.TrafficLimitBytes, &u.Plan.TrafficCalcMode); err != nil {
+			return err
+		}
+		if u.IsBlockedAt(now) {
+			result.BlockedClients = append(result.BlockedClients, u.UUID)
+			if !result.Duplicate && billed[u.ID] > 0 && !wasBlocked[u.ID] {
+				result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, u)
+			}
+		}
+		rem := ComputeQuotaRemainingBytes(&u, nodeMult, now)
+		if rem != 0 {
+			if result.QuotaRemaining == nil {
+				result.QuotaRemaining = make(map[uint]int64)
+			}
+			result.QuotaRemaining[u.ID] = rem
+		}
+		if balance := u.QuotaBalanceAdjustment(rem); balance > 0 {
+			if result.QuotaBilled == nil {
+				result.QuotaBilled = make(map[uint]int64)
+			}
+			result.QuotaBilled[u.ID] = balance
+		}
+	}
+	return rows.Err()
 }
