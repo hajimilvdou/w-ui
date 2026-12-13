@@ -47,8 +47,13 @@ func (s *Scheduler) SetSubIPCertHook(fn func(context.Context)) {
 	s.onSubIPCertRenew = fn
 }
 
-// Run runs an initial pass after 10s, enforces expiries every 5m, and executes hourly maintenance until ctx is cancelled.
+// Run 在 UTC 零点检查计费周期，启动十秒后及每小时执行维护，每五分钟检查到期用户。
 func (s *Scheduler) Run(ctx context.Context) {
+	// --- 证书检查可能跨过零点。独立唤醒额度重置，退出时等待事务结束 ---
+	var workers sync.WaitGroup
+	workers.Go(func() { s.runQuotaClock(ctx) })
+	defer workers.Wait()
+
 	initTimer := time.NewTimer(10 * time.Second)
 	defer initTimer.Stop()
 
@@ -68,6 +73,30 @@ func (s *Scheduler) Run(ctx context.Context) {
 			s.EnforceExpiredUsers(ctx, time.Now().UTC())
 		case <-hourlyTicker.C:
 			s.RunOnce(ctx, time.Now().UTC())
+		}
+	}
+}
+
+// --- 与小时巡检共用事务内的日期标记，两个任务同时触发也只提交一次 ---
+func (s *Scheduler) runQuotaClock(ctx context.Context) {
+	untilMidnight := func() time.Duration {
+		now := time.Now().UTC()
+		return now.Truncate(24 * time.Hour).Add(24 * time.Hour).Sub(now)
+	}
+	timer := time.NewTimer(untilMidnight())
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			err := s.resetMonthlyUserTraffic(ctx, time.Now().UTC())
+			delay := untilMidnight()
+			if err != nil {
+				// --- 失败不会推进日期标记，五分钟后从日账重建，保留期间已入账的流量 ---
+				delay = min(delay, 5*time.Minute)
+			}
+			timer.Reset(delay)
 		}
 	}
 }
