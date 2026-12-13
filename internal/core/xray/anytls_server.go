@@ -804,7 +804,10 @@ func (b *anytlsClientBridge) handleSocks5(c net.Conn) {
 		b.untrackConn(c)
 		_ = c.Close()
 	}()
-	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	deadline := time.Now().Add(bridgeSetupTimeout)
+	if err := c.SetDeadline(deadline); err != nil {
+		return
+	}
 
 	// 1. Greeting: VER(1) NMETHODS(1) METHODS(N)
 	hdr := make([]byte, 2)
@@ -887,7 +890,9 @@ func (b *anytlsClientBridge) handleSocks5(c net.Conn) {
 	}
 	dest.Port = binary.BigEndian.Uint16(portBuf)
 
-	upConn, err := b.client.CreateProxy(b.ctx, dest)
+	upConn, err := openLanding(b.ctx, deadline, func(ctx context.Context) (net.Conn, error) {
+		return b.client.CreateProxy(ctx, dest)
+	})
 	if err != nil {
 		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -904,7 +909,9 @@ func (b *anytlsClientBridge) handleSocks5(c net.Conn) {
 	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
-	_ = c.SetDeadline(time.Time{})
+	if err := c.SetDeadline(time.Time{}); err != nil {
+		return
+	}
 
 	relayBidirectional(b.ctx, c, upConn, &relayBufPool32K)
 }

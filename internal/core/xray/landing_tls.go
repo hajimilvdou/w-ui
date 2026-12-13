@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"w-ui/pkg/protocol"
@@ -104,7 +105,57 @@ func newLandingTLS(host string, port int, sni string, pins landingPins, alpn ...
 	}}, nil
 }
 
-// --- 超时覆盖 TCP 建连和 TLS 握手，成功后不限制转发时长 ---
+const bridgeSetupTimeout = 15 * time.Second
+
+// --- AnyTLS 通过同步 DialOut 回调建立新连接，复用已有会话时不会调用 ---
+type landingSetupKey struct{}
+
+type landingSetup struct {
+	stop  func() bool
+	abort func()
+}
+
+func watchLanding(ctx context.Context, c net.Conn) {
+	if setup, ok := ctx.Value(landingSetupKey{}).(*landingSetup); ok {
+		setup.abort = sync.OnceFunc(func() { _ = c.Close() })
+		setup.stop = context.AfterFunc(ctx, setup.abort)
+	}
+}
+
+func openLanding(parent context.Context, deadline time.Time, open func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	ctx, cancel := context.WithDeadline(parent, deadline)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var setup landingSetup
+	conn, err := open(context.WithValue(ctx, landingSetupKey{}, &setup))
+	// --- 返回的是业务流，可能与底层 TLS 连接不同。先解除回调再取消建连上下文 ---
+	if setup.stop != nil {
+		setup.stop()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
+	if err != nil {
+		if setup.abort != nil {
+			setup.abort()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+// --- TLS 握手之后还要发送协议首包，桥接器此时尚未接管上游连接 ---
 func (l *landingTLS) dial(ctx context.Context) (net.Conn, error) {
-	return l.dialer.DialContext(ctx, "tcp", l.address)
+	conn, err := l.dialer.DialContext(ctx, "tcp", l.address)
+	if err != nil {
+		return nil, err
+	}
+	watchLanding(ctx, conn)
+	return conn, nil
 }

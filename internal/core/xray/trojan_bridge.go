@@ -267,7 +267,10 @@ func (b *trojanClientBridge) handleSocks5(c net.Conn) {
 		b.untrackConn(c)
 		_ = c.Close()
 	}()
-	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	deadline := time.Now().Add(bridgeSetupTimeout)
+	if err := c.SetDeadline(deadline); err != nil {
+		return
+	}
 
 	hdr := make([]byte, 2)
 	if _, err := io.ReadFull(c, hdr); err != nil || hdr[0] != 0x05 {
@@ -345,7 +348,9 @@ func (b *trojanClientBridge) handleSocks5(c net.Conn) {
 	}
 	port := binary.BigEndian.Uint16(portBuf)
 
-	upConn, err := b.dialTrojan(b.ctx, atyp, addrBytes, port)
+	upConn, err := openLanding(b.ctx, deadline, func(ctx context.Context) (net.Conn, error) {
+		return b.dialTrojan(ctx, atyp, addrBytes, port)
+	})
 	if err != nil {
 		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -362,7 +367,9 @@ func (b *trojanClientBridge) handleSocks5(c net.Conn) {
 	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
-	_ = c.SetDeadline(time.Time{})
+	if err := c.SetDeadline(time.Time{}); err != nil {
+		return
+	}
 
 	relayBidirectional(b.ctx, c, upConn, &relayBufPool32K)
 }
