@@ -3,8 +3,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -250,7 +248,7 @@ func (r *Runner) run(ctx context.Context) error {
 					log.Printf("[agent] offline brutal custom ports warning: %v", startErr)
 				}
 				r.mu.Lock()
-				r.lastProxyHash = computeProxyConfigHash(snap)
+				r.lastProxyHash = snap.ProxyConfigHash()
 				r.mu.Unlock()
 				if hopErr := r.syncPortHopping(snap.Inbounds); hopErr != nil {
 					log.Printf("[agent] offline port-hop firewall sync warning: %v", hopErr)
@@ -473,25 +471,6 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	}
 }
 
-func computeProxyConfigHash(cfg *protocol.ConfigSyncPayload) string {
-	if cfg == nil {
-		return ""
-	}
-	proxyOnly := protocol.ConfigSyncPayload{
-		MonitorOnly:    cfg.MonitorOnly,
-		Inbounds:       cfg.Inbounds,
-		ChainOutbounds: cfg.ChainOutbounds,
-		Users:          cfg.Users,
-		BlockedUsers:   cfg.BlockedUsers,
-	}
-	b, err := json.Marshal(proxyOnly.WithQuotaGroups())
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
 // --- 配置相同也要确认内核仍持有该版本，避免错误复用上次的哈希 ---
 func (r *Runner) applyProxyCore(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
 	if cfg.MonitorOnly {
@@ -499,7 +478,7 @@ func (r *Runner) applyProxyCore(ctx context.Context, cfg *protocol.ConfigSyncPay
 		r.invalidateProxyConfigHash()
 		return err
 	}
-	nextHash := computeProxyConfigHash(cfg)
+	nextHash := cfg.ProxyConfigHash()
 	r.mu.RLock()
 	same := nextHash != "" && r.lastProxyHash == nextHash
 	r.mu.RUnlock()

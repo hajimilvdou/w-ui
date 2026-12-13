@@ -147,11 +147,9 @@ func (s *SnapshotStore) SaveConfig(cfg *protocol.ConfigSyncPayload) error {
 	if err := s.markConfigPending(pending); err != nil {
 		return fmt.Errorf("无法标记旧快照失效: %w", err)
 	}
-	b, err := json.Marshal(snapshot.WithQuotaGroups())
-	if err != nil {
-		return err
-	}
-	if err := atomicWriteFile(filepath.Join(s.dataDir, snapshotFileName), b); err != nil {
+	if err := atomicWrite(filepath.Join(s.dataDir, snapshotFileName), func(f *os.File) error {
+		return snapshot.WriteSnapshot(f)
+	}); err != nil {
 		return err
 	}
 	// --- 先确认新文件名已经持久化，再恢复离线启动资格 ---

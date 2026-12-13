@@ -24,6 +24,55 @@ func openOfflineStore(t *testing.T, dir string) *SnapshotStore {
 	return store
 }
 
+func TestOfflineSnapshotSharedLists(t *testing.T) {
+	dir := queueTestDir(t)
+	store := openOfflineStore(t, dir)
+	ids := []uint{1, 2, 3}
+	cfg := protocol.ConfigSyncPayload{NodeID: 3}
+	for i, list := range [][]uint{ids, ids[:2], ids, nil, {}} {
+		cfg.Inbounds = append(cfg.Inbounds, protocol.InboundRuntimeSpec{InboundID: uint(i + 1), UserIDs: list})
+	}
+	want := cfg.ProxyConfigHash()
+	if err := store.SaveConfig(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := openOfflineStore(t, dir).loadOfflineConfig()
+	if err != nil || want == "" || restored.ProxyConfigHash() != want {
+		t.Fatalf("恢复后代理摘要不一致: %v", err)
+	}
+	// --- 旧版读者不认识分组，复用名单也必须逐条保存 ---
+	data, err := os.ReadFile(filepath.Join(dir, snapshotFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type legacy protocol.ConfigSyncPayload
+	var raw legacy
+	if err := json.Unmarshal(data, &raw); err != nil || len(raw.Inbounds) != len(cfg.Inbounds) {
+		t.Fatalf("无法按旧格式读取: %v", err)
+	}
+	for i, spec := range raw.Inbounds {
+		original := cfg.Inbounds[i].UserIDs
+		if !slices.Equal(original, spec.UserIDs) || (original == nil) != (spec.UserIDs == nil) {
+			t.Fatalf("入站 %d 的授权名单未完整保存", i)
+		}
+	}
+	// --- 让错误发生在写临时文件时，确认旧快照没有被覆盖，且不能带旧权限启动 ---
+	cfg.ChainOutbounds = []protocol.ChainOutboundSpec{{SettingsJSON: json.RawMessage("{")}}
+	if err := store.SaveConfig(&cfg); err == nil {
+		t.Fatal("损坏的出站配置写入成功")
+	}
+	path := filepath.Join(dir, snapshotFileName)
+	if _, err := os.Stat(path + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("编码失败后遗留临时文件")
+	}
+	if prior, err := os.ReadFile(path); err != nil || !bytes.Equal(data, prior) {
+		t.Fatal("编码失败覆盖了已提交快照")
+	}
+	if _, err := store.loadOfflineConfig(); !errors.Is(err, errConfigPending) {
+		t.Fatal("编码失败后仍允许使用旧权限启动")
+	}
+}
+
 // --- 重新打开数据目录模拟进程重启，绝不启动真实代理 ---
 func TestOfflineSnapshotRevocationFailure(t *testing.T) {
 	dir := queueTestDir(t)
