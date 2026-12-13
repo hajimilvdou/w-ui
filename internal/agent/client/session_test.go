@@ -238,8 +238,8 @@ func TestReplayBillingSlowMaster(t *testing.T) {
 		if !slices.Equal(sent, []string{"1", "2", "3", "4"}) {
 			t.Fatalf("未收到回执，初次发送 %d 批，三次通知后共发送 %d 批", initial, len(sent))
 		}
-		time.Sleep(4 * time.Second)
-		notifyBilling(ready)
+		// --- 余下时间没有新流量和回执，重试仍须按首次发送时刻触发 ---
+		time.Sleep(replayRetryDelay - 6*time.Second)
 		synctest.Wait()
 		if !slices.Equal(sent, []string{"1", "2", "3", "4", "1"}) {
 			t.Fatalf("等待超时只能重试队首: %v", sent)
@@ -374,13 +374,68 @@ func TestReplayBillingReconnectCoalescesPendingSignal(t *testing.T) {
 		if !slices.Equal(sent, []string{"first"}) {
 			t.Errorf("离线积压通知导致重复重放: %v", sent)
 		}
-		// --- 同一批未收到确认时，下一次常规计费周期仍应重试 ---
-		time.Sleep(10 * time.Second)
+		// --- 计费通知与回执超时重合也只能重试一次 ---
+		time.Sleep(replayRetryDelay)
 		ready <- struct{}{}
 		synctest.Wait()
 		if !slices.Equal(sent, []string{"first", "first"}) {
 			t.Errorf("未正常重试未确认批次: %v", sent)
 		}
+	})
+}
+
+func twoBillingBatches(t *testing.T) *SnapshotStore {
+	t.Helper()
+	store, err := NewSnapshotStore(queueTestDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"first", "second"} {
+		if err := store.EnqueueTrafficBatch(protocol.TrafficReportPayload{BatchID: id, Seq: int64(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return store
+}
+
+func TestReplayBillingSilentRetry(t *testing.T) {
+	store := twoBillingBatches(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ready := make(chan struct{}, 1)
+		var sent []string
+		go replayBilling(ctx, store, ready, func(env *protocol.Envelope) error {
+			sent = append(sent, env.ID)
+			return nil
+		})
+		check := func(want ...string) {
+			t.Helper()
+			synctest.Wait()
+			if !slices.Equal(sent, want) {
+				t.Fatalf("重放顺序 %v，预期 %v", sent, want)
+			}
+		}
+		ack := func(id string) {
+			t.Helper()
+			if err := store.ackTrafficBatch(id, ready); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		check("first", "second")
+		// --- 临近超时收到队首回执，第二批应从接替队首时重新等待 ---
+		time.Sleep(replayRetryDelay - time.Second)
+		ack("first")
+		time.Sleep(time.Second)
+		check("first", "second")
+		time.Sleep(replayRetryDelay - time.Second)
+		check("first", "second", "second")
+		time.Sleep(replayRetryDelay)
+		check("first", "second", "second", "second")
+		ack("second")
+		time.Sleep(3 * replayRetryDelay)
+		check("first", "second", "second", "second")
 	})
 }
 
@@ -576,15 +631,7 @@ func BenchmarkTrafficQueue(b *testing.B) {
 }
 
 func TestReplayBillingStopsBetweenBatches(t *testing.T) {
-	store, err := NewSnapshotStore(queueTestDir(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, id := range []string{"first", "second"} {
-		if err := store.EnqueueTrafficBatch(protocol.TrafficReportPayload{BatchID: id, Seq: int64(i + 1)}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	store := twoBillingBatches(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var sent []string

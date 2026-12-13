@@ -182,12 +182,23 @@ func replayBilling(ctx context.Context, store *SnapshotStore, ready <-chan struc
 	default:
 	}
 	var window replayWindow
+	// --- 每个会话只用一个定时器。队首变更或成功重发后才延后期限 ---
+	retry := time.NewTimer(replayRetryDelay)
+	retry.Stop()
+	defer retry.Stop()
 	for ctx.Err() == nil {
+		previous := window.retryAt
 		window.flushPendingTraffic(ctx, store, send)
+		if window.sent[0].id == "" {
+			retry.Stop()
+		} else if window.retryAt != previous {
+			retry.Reset(time.Until(window.retryAt))
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ready:
+		case <-retry.C:
 		}
 	}
 }
