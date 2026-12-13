@@ -127,9 +127,10 @@ func TestBillingScheduleQuotaAfterReplay(t *testing.T) {
 		go schedule.runBillingSchedule(ctx, func() bool {
 			checks++
 			return enforcer.ShouldFlushQuotaEarly()
-		}, func() {
+		}, func() error {
 			_, sent, _ := tracker.SnapshotBillingDelta()
 			reports = append(reports, sent)
+			return nil
 		})
 		advance := func(seconds int, want ...int64) {
 			t.Helper()
@@ -271,16 +272,115 @@ func TestBillingShutdownInterruptedPromotion(t *testing.T) {
 	}
 }
 
+// --- 用同名目录阻止临时文件写入，不修改数据目录权限 ---
+func blockQueueWrites(t *testing.T, dir string, files ...string) func() {
+	t.Helper()
+	for _, file := range files {
+		if err := os.Mkdir(filepath.Join(dir, file+".tmp"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return func() {
+		t.Helper()
+		for _, file := range files {
+			if err := os.Remove(filepath.Join(dir, file+".tmp")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestBillingWriteFailureRestart(t *testing.T) {
+	for _, mode := range []queueMode{queueDrained, queueShutdown} {
+		store := twoBillingBatches(t)
+		dir := store.dataDir
+		want, err := store.PendingTrafficBatches()
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch := protocol.TrafficReportPayload{NodeID: 7, XrayBootID: "offline", BatchID: "third", Seq: 3,
+			CapturedAtUnixMS: 1234, NICDeltaBytes: 75, ProxyBytes: 31, ChainBytes: 7,
+			UserDeltas: []protocol.UserTrafficDelta{{UserID: 1, InboundID: 2, UpBytes: 38}}}
+		restore := blockQueueWrites(t, dir, pendingTrafficFileName)
+		var writer billingWriter
+		err = writer.flush(store, mode, func() *protocol.TrafficReportPayload { return &batch })
+		if writer.billingRetry != nil || (mode == queueShutdown && err != nil) {
+			t.Fatalf("模式 %d 的批次没有交给磁盘重试文件: %v", mode, err)
+		}
+		if mode == queueDrained {
+			if !errors.Is(err, errTrafficDeferred) {
+				t.Fatalf("没有通知调度器重试合并: %v", err)
+			}
+			err = writer.flush(store, mode, func() *protocol.TrafficReportPayload {
+				t.Fatal("主队列仍无法恢复时不能提取新流量")
+				return nil
+			})
+			if err == nil {
+				t.Fatal("未报告持续写入失败")
+			}
+		}
+		restore()
+		// --- 丢弃原写入器和索引，仅凭磁盘恢复，再次启动不应重复补入 ---
+		want = append(want, batch)
+		checkRestartedQueue(t, dir, want)
+		checkRestartedQueue(t, dir, want)
+	}
+}
+
+func TestBillingWriteFailureOfflineRetry(t *testing.T) {
+	dir := queueTestDir(t)
+	store, err := NewSnapshotStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoreQueue := blockQueueWrites(t, dir, pendingTrafficFileName)
+	restoreRetry := blockQueueWrites(t, dir, deferredTrafficFileName)
+	want := []protocol.TrafficReportPayload{
+		{NodeID: 7, XrayBootID: "offline", Seq: 1, BatchID: "first", NICDeltaBytes: 100},
+		{NodeID: 7, XrayBootID: "offline", Seq: 2, BatchID: "next", NICDeltaBytes: 51},
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var writer billingWriter
+		var schedule billingSchedule
+		schedule.billingSec.Store(300)
+		attempts, captures := 0, 0
+		go schedule.runBillingSchedule(ctx, func() bool { return false }, func() error {
+			attempts++
+			return writer.flush(store, queueDrained, func() *protocol.TrafficReportPayload {
+				captures++
+				return &want[captures-1]
+			})
+		})
+		check := func(seconds, writes, samples int, memory bool) {
+			t.Helper()
+			time.Sleep(time.Duration(seconds) * time.Second)
+			synctest.Wait()
+			if attempts != writes || captures != samples || (writer.billingRetry != nil) != memory {
+				t.Fatalf("尝试 %d 次，采集 %d 次，内存待重试=%v", attempts, captures, writer.billingRetry != nil)
+			}
+		}
+		check(0, 1, 1, true)
+		check(2, 2, 1, true)
+		restoreRetry()
+		// --- 退避期间不采集，重试位先恢复后即放弃内存副本 ---
+		check(3, 2, 1, true)
+		check(1, 3, 1, false)
+		restoreQueue()
+		check(8, 4, 2, false)
+		check(60, 4, 2, false)
+	})
+	checkRestartedQueue(t, dir, want)
+}
+
 func TestBillingShutdownPersistFailure(t *testing.T) {
 	dir := queueTestDir(t)
 	store, err := NewSnapshotStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	blocker := filepath.Join(dir, pendingTrafficFileName+".tmp")
-	if err := os.Mkdir(blocker, 0700); err != nil {
-		t.Fatal(err)
-	}
+	restore := blockQueueWrites(t, dir, pendingTrafficFileName, deferredTrafficFileName)
 	var writer billingWriter
 	stopErr := errors.New("模拟关闭失败")
 	batch := &protocol.TrafficReportPayload{NodeID: 7, XrayBootID: "offline", Seq: 1, BatchID: "failed"}
@@ -295,9 +395,7 @@ func TestBillingShutdownPersistFailure(t *testing.T) {
 	if !errors.Is(err, stopErr) || !errors.As(err, &fileErr) || calls != 1 || writer.billingRetry != batch {
 		t.Fatalf("关闭或落盘错误丢失，或重复提取: %v, %d", err, calls)
 	}
-	if err := os.Remove(blocker); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	if err := writer.flush(store, queueShutdown, func() *protocol.TrafficReportPayload { return nil }); err != nil {
 		t.Fatal(err)
 	}

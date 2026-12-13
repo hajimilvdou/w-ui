@@ -1017,10 +1017,12 @@ func (r *Runner) telemetryLoop(session *controlSession, nodeID uint) {
 	}
 }
 
-func (r *Runner) snapshotBillingToQueue(nodeID uint) {
-	if err := r.flushBilling(nodeID, queueDrained); err != nil {
-		log.Printf("[agent] 计费保存失败，保留待重试: %v", err)
+func (r *Runner) snapshotBillingToQueue(nodeID uint) error {
+	err := r.flushBilling(nodeID, queueDrained)
+	if err != nil {
+		log.Printf("[agent] 计费入队待重试: %v", err)
 	}
+	return err
 }
 
 func (r *Runner) flushBilling(nodeID uint, mode queueMode) error {
@@ -1095,9 +1097,10 @@ func (r *Runner) billingLoop(ctx context.Context, nodeID uint) {
 			return r.engine.ShouldFlushQuotaEarly()
 		}
 		return r.engine.ShouldFlushQuotaWithPending(pending)
-	}, func() {
-		r.snapshotBillingToQueue(nodeID)
+	}, func() error {
+		err := r.snapshotBillingToQueue(nodeID)
 		notifyBilling(r.trafficReady)
+		return err
 	})
 }
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"w-ui/internal/master/store"
+	"w-ui/internal/testutil"
 	"w-ui/pkg/protocol"
 )
 
@@ -154,7 +155,7 @@ func TestHandleUserDeltaAckLoggedCleanly(t *testing.T) {
 
 func TestBuildNodeConfigPerInboundPlanACLCachingParity(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "hub_o02.db"))
+	st, err := store.Open(filepath.Join(testutil.TempDir(t), "hub_o02.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

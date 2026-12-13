@@ -109,11 +109,8 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 	}
 	r.nodeID = 42
 
-	// 1. Simulate disk enqueue failure by placing a directory at the tmp file path used by atomicWriteFile.
-	tmpBlocker := filepath.Join(dir, pendingTrafficFileName+".tmp")
-	if err := os.Mkdir(tmpBlocker, 0o700); err != nil {
-		t.Fatalf("mkdir blocker: %v", err)
-	}
+	// --- 主队列和磁盘重试文件都不可写时，必须保留内存批次 ---
+	restore := blockQueueWrites(t, dir, pendingTrafficFileName, deferredTrafficFileName)
 	nic := installOfflineNIC(r)
 	nic.add(1024, 3072)
 
@@ -138,9 +135,7 @@ func TestBillingRetryOnPersistErrorAndAckOKGuard(t *testing.T) {
 	}
 
 	// Restore disk writability: next snapshot must persist the original batch with same BatchID/Seq AND enqueue fresh delta.
-	if err := os.Remove(tmpBlocker); err != nil {
-		t.Fatalf("remove blocker: %v", err)
-	}
+	restore()
 	r.snapshotBillingToQueue(42)
 	if r.billingRetry != nil {
 		t.Fatalf("expected billingRetry cleared after successful retry")

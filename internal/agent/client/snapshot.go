@@ -231,6 +231,7 @@ func (s *SnapshotStore) readConfigLocked() (*protocol.ConfigSyncPayload, error) 
 }
 
 var errTrafficQueueFull = errors.New("计费队列已满，等待主控确认")
+var errTrafficDeferred = errors.New("主队列写入失败，批次已保存到磁盘重试文件")
 
 func hasBatchIdentity(batch *protocol.TrafficReportPayload) bool {
 	return batch.BatchID != "" && batch.Seq > 0
@@ -324,7 +325,19 @@ func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload,
 		return s.appendTrafficLocked(queue, add)
 	}
 	_, err = s.rewriteTrafficLocked(queue, -1, add)
-	return err
+	if err == nil || mode == queueRegular || !add.record.replayable {
+		return err
+	}
+	// --- 未满队列通过 pendingIndexLocked 后，旧重试批次已合并并清理。
+	// 仍持有队列锁，只需单独写入已提取的这一批，避免重写整队失败后仅靠内存恢复。 ---
+	if saveErr := atomicWriteFile(filepath.Join(s.dataDir, deferredTrafficFileName), add.data); saveErr != nil {
+		return errors.Join(err, fmt.Errorf("写入计费重试文件: %w", saveErr))
+	}
+	if mode == queueShutdown {
+		log.Printf("[agent] %v: %v", errTrafficDeferred, err)
+		return nil
+	}
+	return fmt.Errorf("%w: %w", errTrafficDeferred, err)
 }
 
 func trafficBatchIndex(queue []trafficRecord, id string) int {

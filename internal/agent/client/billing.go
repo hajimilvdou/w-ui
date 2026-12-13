@@ -19,12 +19,24 @@ type billingSchedule struct {
 	monitorOnly   atomic.Bool
 }
 
-func (s *billingSchedule) runBillingSchedule(ctx context.Context, quotaDue func() bool, flush func()) {
+func (s *billingSchedule) runBillingSchedule(ctx context.Context, quotaDue func() bool, flush func() error) {
 	const checkInterval = 2 * time.Second
+	// --- 断线时也要重试落盘。持续失败逐步延长间隔，恢复后立即清除重试状态 ---
+	var retryAt time.Time
+	var backoff time.Duration
+	attempt := func() {
+		if err := flush(); err != nil {
+			backoff = min(30*time.Second, max(checkInterval, 2*backoff))
+			retryAt = time.Now().Add(backoff)
+			return
+		}
+		retryAt = time.Time{}
+		backoff = 0
+	}
 	lastReport := time.Now()
 	timer := time.NewTimer(checkInterval)
 	defer timer.Stop()
-	flush()
+	attempt()
 	for {
 		select {
 		case <-ctx.Done():
@@ -42,12 +54,20 @@ func (s *billingSchedule) runBillingSchedule(ctx context.Context, quotaDue func(
 		if remaining <= 0 {
 			lastReport = now
 			remaining = interval
-			flush()
+			attempt()
+		} else if !retryAt.IsZero() {
+			if !now.Before(retryAt) {
+				attempt()
+			}
 		} else if s.billingOnline.Load() && !s.monitorOnly.Load() && quotaDue() {
-			flush()
+			attempt()
 		}
 		// --- 常规上报与额度检查共用一个时钟，避免同时结算，提前上报不推迟常规周期 ---
-		timer.Reset(time.Until(now.Add(min(checkInterval, remaining))))
+		delay := time.Until(now.Add(min(checkInterval, remaining)))
+		if !retryAt.IsZero() {
+			delay = min(delay, time.Until(retryAt))
+		}
+		timer.Reset(delay)
 	}
 }
 
@@ -68,6 +88,11 @@ func (w *billingWriter) flush(store *SnapshotStore, mode queueMode, capture func
 				time.Sleep(time.Duration(retry) * 50 * time.Millisecond)
 				err = store.enqueueTrafficBatch(*batch, mode)
 			}
+		}
+		// --- 已落盘的重试文件由队列独占恢复，避免回执到达后又从内存重复入队 ---
+		if errors.Is(err, errTrafficDeferred) {
+			w.billingRetry = nil
+			return err
 		}
 		if err != nil {
 			w.billingRetry = batch
