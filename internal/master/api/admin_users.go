@@ -365,12 +365,8 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeSubscriptionReadError(w, err)
 			return
 		}
-		_, body, err := sub.Render(nodes, sub.RenderOptions{Format: sub.FormatURI})
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "生成订阅链接失败")
-			return
-		}
-		writeUserDetails(w, http.StatusOK, map[string]any{"count": len(nodes), "base64": string(body), "nodes": nodes})
+		body, exported := sub.ExportURIs(nodes)
+		writeUserDetails(w, http.StatusOK, map[string]any{"count": len(exported), "base64": string(body), "nodes": exported})
 	})
 
 	pr.Delete("/api/users/{id}", func(w http.ResponseWriter, r *http.Request) {

@@ -45,34 +45,8 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		Members   []string
 	}
 	var fallbacks []surgeFallback
-	prepared := prepareDisplayNodes(nodes, opts.AppendMultLabel, sanitizeSurgeName)
+	prepared := prepareDisplayNodes(nodes, opts)
 	emittedLogical := make([]ProxyNodeIR, 0, len(prepared))
-
-	// Precompute which logical proxy names are actually emittable in Surge (fixpoint over DialerProxy chains),
-	// so landing nodes chained onto a skipped VLESS entry do not emit broken underlying-proxy references.
-	supportedNames := make(map[string]bool, len(prepared))
-	for _, node := range prepared {
-		if isSurgeSupportedProtocol(node.Protocol) {
-			if eps, _ := node.ExpandDualStackEntry(); len(eps) > 0 {
-				supportedNames[node.Name] = true
-			}
-		}
-	}
-	for {
-		pruned := false
-		for _, node := range prepared {
-			if !supportedNames[node.Name] {
-				continue
-			}
-			if dp := sanitizeSurgeName(node.DialerProxy); dp != "" && !supportedNames[dp] {
-				delete(supportedNames, node.Name)
-				pruned = true
-			}
-		}
-		if !pruned {
-			break
-		}
-	}
 
 	b.WriteString("[Proxy]\n")
 	b.WriteString("DIRECT = direct\n")
@@ -80,10 +54,6 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		pType := strings.ToLower(node.Protocol)
 		if pType == "vless" {
 			b.WriteString(fmt.Sprintf("# [Surge 不支持 VLESS 协议，已跳过] %s (建议开启 AnyTLS / Hysteria2 / Trojan / VMess / SS)\n", node.Name))
-			continue
-		}
-		if dp := sanitizeSurgeName(node.DialerProxy); dp != "" && !supportedNames[dp] {
-			b.WriteString(fmt.Sprintf("# [Surge 前置链式代理不可用，已跳过] %s (underlying-proxy=%s)\n", node.Name, dp))
 			continue
 		}
 

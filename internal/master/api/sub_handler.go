@@ -280,6 +280,7 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 		}
 
 		ir := inboundToNodeIR(srv, inb, user)
+		ir.NodeKey = key
 		if ch, isChained := serverChainByTransit[inb.ID]; isChained && strings.TrimSpace(ch.Name) != "" {
 			ir.Name = ch.Name
 		}
@@ -316,12 +317,17 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 			if err != nil {
 				return nil, fmt.Errorf("解析外部订阅 %d: %w", es.ID, err)
 			}
-			for _, item := range parsed {
-				key := externalNodeKey(es.ID, item.CatalogRef)
+			// --- 外部前置节点只能按当前来源的原名解析，套餐别名稍后生效 ---
+			for i := range parsed {
+				parsed[i].NodeKey = externalNodeKey(es.ID, parsed[i].CatalogRef)
+			}
+			for _, item := range sub.ResolveDialers(parsed) {
+				key := item.NodeKey
 				if explicit && !overrides.ExternalKeys[key] {
 					continue
 				}
 				item.CatalogRef = ""
+				item.IsExternal = true
 				irByKey[key] = applyOverride(key, item)
 				if !explicit {
 					defaultOrderKeys = append(defaultOrderKeys, key)
@@ -374,6 +380,7 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 				Username:    strings.TrimSpace(ch.ExitUsername),
 				Password:    strings.TrimSpace(ch.ExitPassword),
 				DialerProxy: transitIR.Name,
+				DialerKey:   transitIR.NodeKey,
 				Multiplier:  transitIR.Multiplier,
 			})
 		default: // node_to_node client_dialer
@@ -382,13 +389,15 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 				continue
 			}
 			landingIR.ID = fmt.Sprintf("chain-%d", ch.ID)
+			landingIR.NodeKey = ""
 			landingIR.Name = ch.Name
 			landingIR.DialerProxy = transitIR.Name
+			landingIR.DialerKey = transitIR.NodeKey
 			out = append(out, landingIR)
 		}
 	}
 
-	return out, nil
+	return sub.ResolveDialers(out), nil
 }
 
 func inboundToNodeIR(srv *store.Node, inb store.Inbound, user *store.User) sub.ProxyNodeIR {

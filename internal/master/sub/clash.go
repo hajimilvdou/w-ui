@@ -143,7 +143,7 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		Members   []string
 	}
 	var fallbacks []fallbackEntry
-	prepared := prepareDisplayNodes(nodes, opts.AppendMultLabel, nil)
+	prepared := prepareDisplayNodes(nodes, opts)
 	logicalNodes := make([]ProxyNodeIR, 0, len(prepared))
 
 	b.WriteString("proxies:\n")

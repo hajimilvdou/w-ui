@@ -50,9 +50,12 @@ type ProxyNodeIR struct {
 	IsValidCACert  bool                 `json:"is_valid_ca_cert,omitempty"` // When true, do not pin cert SHA256
 	PinSHA256      string               `json:"pin_sha256,omitempty"`
 	DialerProxy    string               `json:"dialer_proxy,omitempty"` // Optional client-side front hop (Clash dialer-proxy / sing-box detour)
-	Tags           []string             `json:"tags,omitempty"`
-	IsExternal     bool                 `json:"is_external"`
-	Multiplier     float64              `json:"multiplier,omitempty"`
+	// --- 只在本次订阅中使用目录引用，名称、倍率与展示顺序都不参与授权 ---
+	NodeKey    string   `json:"-"`
+	DialerKey  string   `json:"-"`
+	Tags       []string `json:"tags,omitempty"`
+	IsExternal bool     `json:"is_external"`
+	Multiplier float64  `json:"multiplier,omitempty"`
 }
 
 // ExpandDualStackEntry expands a dual-stack raw-IP node into ordered primary/secondary endpoints
@@ -162,6 +165,8 @@ func ParseURILines(raw string, tags []string, excludeNameRegex string) []ProxyNo
 			node.Tags = append([]string(nil), tags...)
 			out = append(out, node)
 		}
+		// --- 来源本身就缺少入口时，不把不可用的链路写入外部节点目录 ---
+		return ResolveDialers(out)
 	}
 	return out
 }
@@ -251,6 +256,7 @@ func parseClashYAMLProxies(raw string) []ProxyNodeIR {
 			Name:           name,
 			Protocol:       pType,
 			Server:         server,
+			DialerProxy:    strings.TrimSpace(m["dialer-proxy"]),
 			Port:           port,
 			UUID:           m["uuid"],
 			Password:       m["password"],

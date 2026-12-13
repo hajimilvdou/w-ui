@@ -10,14 +10,28 @@ import (
 	"strings"
 )
 
-func renderBase64URIs(nodes []ProxyNodeIR, opts RenderOptions) []byte {
-	prepared := prepareDisplayNodes(nodes, opts.AppendMultLabel, nil)
+// ExportURIs 返回管理端实际导出的链接与对应端点，双栈节点按生成的链接数计数。
+func ExportURIs(nodes []ProxyNodeIR) ([]byte, []ProxyNodeIR) {
+	exported := make([]ProxyNodeIR, 0, len(nodes))
+	body := renderBase64URIs(nodes, RenderOptions{Format: FormatURI}, &exported)
+	return body, exported
+}
+
+func renderBase64URIs(nodes []ProxyNodeIR, opts RenderOptions, exported *[]ProxyNodeIR) []byte {
+	prepared := prepareDisplayNodes(nodes, opts)
 	lines := make([]string, 0, len(prepared)*2)
 	for _, node := range prepared {
+		// --- 单条分享链接无法表达前置依赖，禁止把链式落地节点降为独立直连 ---
+		if node.requiresDialer() {
+			continue
+		}
 		endpoints, _ := node.ExpandDualStackEntry()
 		for _, ep := range endpoints {
 			if uri := formatSingleURI(ep); uri != "" {
 				lines = append(lines, uri)
+				if exported != nil {
+					*exported = append(*exported, ep)
+				}
 			}
 		}
 	}

@@ -130,7 +130,7 @@ func Render(nodes []ProxyNodeIR, opts RenderOptions) (contentType string, body [
 		out, err := renderSingBoxJSON(nodes, opts)
 		return "application/json; charset=utf-8", out, err
 	default:
-		out := renderBase64URIs(nodes, opts)
+		out := renderBase64URIs(nodes, opts, nil)
 		return "text/plain; charset=utf-8", out, nil
 	}
 }
@@ -153,16 +153,19 @@ func displayNodeName(n ProxyNodeIR, appendMult bool) string {
 
 // prepareDisplayNodes assigns unique display names to all nodes (avoiding fatal duplicate proxy name
 // errors in Clash/sing-box/Surge) and remaps DialerProxy references to the resolved transit display name.
-func prepareDisplayNodes(nodes []ProxyNodeIR, appendMult bool, sanitizeFn func(string) string) []ProxyNodeIR {
+func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) []ProxyNodeIR {
+	var supported func(string) bool
+	if opts.Format == FormatSurge {
+		supported = isSurgeSupportedProtocol
+	}
 	out := make([]ProxyNodeIR, len(nodes))
 	used := make(map[string]int, len(nodes))
-	rawToFinal := make(map[string]string, len(nodes))
 
 	for i, raw := range nodes {
 		n := raw
-		cand := displayNodeName(raw, appendMult)
-		if sanitizeFn != nil {
-			cand = sanitizeFn(cand)
+		cand := displayNodeName(raw, opts.AppendMultLabel)
+		if opts.Format == FormatSurge {
+			cand = sanitizeSurgeName(cand)
 		}
 		if cand == "" {
 			cand = fmt.Sprintf("node-%d", i+1)
@@ -179,23 +182,11 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, appendMult bool, sanitizeFn func(s
 			}
 		}
 		used[finalName] = 1
-		if _, exists := rawToFinal[raw.Name]; !exists {
-			rawToFinal[raw.Name] = finalName
-		}
 		n.Name = finalName
 		out[i] = n
 	}
 
-	for i := range out {
-		if dp := strings.TrimSpace(out[i].DialerProxy); dp != "" {
-			if mapped, ok := rawToFinal[dp]; ok {
-				out[i].DialerProxy = mapped
-			} else if sanitizeFn != nil {
-				out[i].DialerProxy = sanitizeFn(dp)
-			}
-		}
-	}
-	return out
+	return resolveDialers(nodes, out, supported)
 }
 
 var clashRuleReplacer = strings.NewReplacer("\r", "", "\n", " ")

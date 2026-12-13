@@ -9,7 +9,7 @@ import (
 )
 
 func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
-	prepared := prepareDisplayNodes(nodes, opts.AppendMultLabel, nil)
+	prepared := prepareDisplayNodes(nodes, opts)
 	nodeOutbounds := make([]map[string]any, 0, len(prepared)+4)
 	logicalNodes := make([]ProxyNodeIR, 0, len(prepared))
 
