@@ -219,12 +219,12 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 			}
 			selectedSet[key] = true
 			var id uint
-			var idx int
+			var ref string
 			if strings.HasPrefix(key, "inb:") {
 				if _, err := fmt.Sscanf(key, "inb:%d", &id); err == nil {
 					inboundIDs = append(inboundIDs, id)
 				}
-			} else if _, err := fmt.Sscanf(key, "ext:%d:%d", &id, &idx); err == nil {
+			} else if _, err := fmt.Sscanf(key, "ext:%d:%s", &id, &ref); err == nil {
 				selectedSources[id] = true
 			}
 		}
@@ -286,7 +286,7 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 		return ir
 	}
 
-	// Prebuild all candidate IRs keyed by stable key ("inb:<id>" or "ext:<subId>:<idx>").
+	// --- 套餐编辑器与订阅输出必须使用同一套节点引用 ---
 	irByKey := make(map[string]sub.ProxyNodeIR, len(inbounds))
 	inboundKey := func(id uint) string { return fmt.Sprintf("inb:%d", id) }
 	defaultOrderKeys := make([]string, 0, len(inbounds))
@@ -346,15 +346,16 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 				continue
 			}
 
-			var parsed []sub.ProxyNodeIR
-			if err := json.Unmarshal([]byte(es.ParsedNodesJSON), &parsed); err != nil {
-				continue
+			parsed, err := externalCatalogNodes(es.ParsedNodesJSON)
+			if err != nil {
+				return nil, fmt.Errorf("解析外部订阅 %d: %w", es.ID, err)
 			}
-			for idx, item := range parsed {
-				key := fmt.Sprintf("ext:%d:%d", es.ID, idx)
+			for _, item := range parsed {
+				key := externalNodeKey(es.ID, item.CatalogRef)
 				if explicit && !selectedSet[key] {
 					continue
 				}
+				item.CatalogRef = ""
 				irByKey[key] = applyOverride(key, item)
 				if !explicit {
 					defaultOrderKeys = append(defaultOrderKeys, key)

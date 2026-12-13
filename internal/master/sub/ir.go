@@ -16,6 +16,7 @@ import (
 // single-hop chain entries, and imported external airport nodes.
 type ProxyNodeIR struct {
 	ID             string               `json:"id"`
+	CatalogRef     string               `json:"catalog_ref,omitempty"` // 外部节点在来源内的持久引用，与解析行号无关
 	Name           string               `json:"name"`
 	Protocol       string               `json:"protocol"` // vless | anytls | hysteria2 | trojan | vmess | ss2022 | ss | socks5 | http
 	Server         string               `json:"server"`

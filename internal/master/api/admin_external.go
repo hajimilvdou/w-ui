@@ -46,10 +46,24 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 			writeErr(w, status, "未解析到可用节点，请检查订阅内容和过滤规则，原数据未变更")
 			return 0
 		}
-		// --- 套餐按位置引用外部节点，不能再静默删除坏条目使后续节点移位 ---
+		// --- 不用残缺的节点列表覆盖原订阅 ---
 		for _, node := range nodes {
 			if strings.TrimSpace(node.Server) == "" || node.Port <= 0 || node.Port > 65535 {
 				writeErr(w, status, "订阅中存在地址或端口无效的节点，未保存")
+				return 0
+			}
+		}
+		if es.ID != 0 {
+			// --- 拉取成功后才读取旧列表，避免等待上游时占用内存 ---
+			var previous store.ExternalSub
+			err := st.DB().WithContext(ctx).Select("ParsedNodesJSON").
+				Where("id = ? AND updated_at = ?", es.ID, es.UpdatedAt).Take(&previous).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErr(w, http.StatusConflict, "外部订阅已变更或删除，请刷新后重试")
+				return 0
+			}
+			if err != nil || retainExternalRefs(previous.ParsedNodesJSON, nodes) != nil {
+				writeErr(w, http.StatusInternalServerError, "无法核对原有节点引用，未同步")
 				return 0
 			}
 		}

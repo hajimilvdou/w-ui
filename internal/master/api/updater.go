@@ -25,7 +25,6 @@ import (
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
-	"w-ui/internal/master/sub"
 	"w-ui/pkg/protocol"
 	"w-ui/pkg/sysenv"
 	"w-ui/pkg/version"
@@ -138,21 +137,26 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		}
 
 		var extSubs []store.ExternalSub
-		_ = st.DB().WithContext(ctx).Where("enabled = ?", true).Order("id asc").Find(&extSubs).Error
+		if err := st.ReadDB().WithContext(ctx).Select("ID", "Name", "TagsJSON", "ParsedNodesJSON").
+			Where("enabled = ?", true).Order("id asc").Find(&extSubs).Error; err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "读取外部节点目录失败")
+			return
+		}
 		for _, es := range extSubs {
-			var parsed []sub.ProxyNodeIR
-			if err := json.Unmarshal([]byte(es.ParsedNodesJSON), &parsed); err != nil {
-				continue
+			parsed, err := externalCatalogNodes(es.ParsedNodesJSON)
+			if err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "外部节点目录数据异常")
+				return
 			}
 			var tags []string
 			_ = json.Unmarshal([]byte(es.TagsJSON), &tags)
-			for idx, pn := range parsed {
+			for _, pn := range parsed {
 				mult := pn.Multiplier
 				if mult <= 0 {
 					mult = 1.0
 				}
 				items = append(items, catalogItem{
-					Key:        fmt.Sprintf("ext:%d:%d", es.ID, idx),
+					Key:        externalNodeKey(es.ID, pn.CatalogRef),
 					Source:     "ext",
 					Group:      "外链:" + es.Name,
 					Name:       pn.Name,
