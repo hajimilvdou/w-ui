@@ -178,7 +178,7 @@ type deviceActivity struct {
 type userState struct {
 	mu          sync.Mutex // Lock ordering: ALWAYS acquire PolicyEnforcer.mu before userState.mu.
 	policy      protocol.UserPolicy
-	quotaRem    atomic.Int64
+	quotaRem    int64 // 与 metered 一同由 PolicyEnforcer.mu 保护
 	upLimiter   atomic.Pointer[rate.Limiter]
 	downLimiter atomic.Pointer[rate.Limiter]
 	first, last *SessionHandle
@@ -204,6 +204,7 @@ type PolicyEnforcer struct {
 	userIDByUUID map[string]uint
 	blockedUUIDs map[string]struct{}
 	tracker      *TrafficTracker
+	metered      int // 需要预判额度的用户数，包含已耗尽但可能还有尾流的用户
 	nowFn        func() time.Time
 }
 
@@ -219,14 +220,19 @@ func NewPolicyEnforcer(tracker *TrafficTracker) *PolicyEnforcer {
 }
 
 // --- 旧协议继续按原始流量阈值判断。负数始终表示已耗尽 ---
-func (st *userState) setQuota(raw, billed int64) {
+func (e *PolicyEnforcer) setQuotaLocked(st *userState, raw, billed int64) {
 	st.policy.QuotaRemainingBytes = raw
 	st.policy.QuotaBilledBytes = billed
+	next := raw
 	if st.policy.QuotaRule != nil && raw >= 0 && billed > 0 {
-		st.quotaRem.Store(billed)
-	} else {
-		st.quotaRem.Store(raw)
+		next = billed
 	}
+	if st.quotaRem == 0 && next != 0 {
+		e.metered++
+	} else if st.quotaRem != 0 && next == 0 {
+		e.metered--
+	}
+	st.quotaRem = next
 }
 
 // UpdateQuotaRemaining 兼容仅包含原始流量阈值的回执。
@@ -244,7 +250,7 @@ func (e *PolicyEnforcer) UpdateQuotaBalances(rem, billed map[uint]int64) {
 		}
 		val := rem[uid]
 		st.mu.Lock()
-		st.setQuota(val, billed[uid])
+		e.setQuotaLocked(st, val, billed[uid])
 		if val < 0 {
 			if st.policy.UUID != "" {
 				e.blockedUUIDs[st.policy.UUID] = struct{}{}
@@ -257,29 +263,22 @@ func (e *PolicyEnforcer) UpdateQuotaBalances(rem, billed map[uint]int64) {
 	closeSessions(toClose)
 }
 
-// ShouldFlushQuotaEarly reports whether any quota-limited user has pending unbilled traffic
-// reaching their local remaining quota threshold, so Agent flushes billing early (<=2s cutoff).
+// ShouldFlushQuotaEarly 逐入站检查未上报流量，任一用户达到余额即停止。
 func (e *PolicyEnforcer) ShouldFlushQuotaEarly() bool {
-	if e.tracker == nil {
-		return false
-	}
-	pending, _, _ := e.tracker.billingDelta(false)
-	if len(pending) == 0 {
-		return false
-	}
+	// --- 与会话接入保持同一锁顺序：用户策略在前，流量跟踪器在后 ---
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	if e.metered == 0 || e.tracker == nil {
+		return false
+	}
 	rates := make(billing.Rates)
 	used := make(map[uint]int64)
-	for _, d := range pending {
+	for d := range e.tracker.pendingDeltas {
 		st := e.usersByID[d.UserID]
-		if st == nil {
+		if st == nil || st.quotaRem == 0 {
 			continue
 		}
-		rem := st.quotaRem.Load()
-		if rem == 0 {
-			continue
-		}
+		rem := st.quotaRem
 		if rem < 0 {
 			return true
 		}
@@ -291,10 +290,17 @@ func (e *PolicyEnforcer) ShouldFlushQuotaEarly() bool {
 			}
 		}
 		charge, err := rates.Charge(mode, d.UpBytes, d.DownBytes, mult)
-		if err != nil || charge >= rem-used[d.UserID] {
+		if err != nil {
 			return true
 		}
-		used[d.UserID] += charge
+		if charge == 0 {
+			continue
+		}
+		prev := used[d.UserID]
+		if charge >= rem-prev {
+			return true
+		}
+		used[d.UserID] = prev + charge
 	}
 	return false
 }
@@ -362,7 +368,7 @@ func (e *PolicyEnforcer) applyUserLocked(u protocol.UserPolicy, toClose []*Sessi
 	e.userIDByUUID[u.UUID] = u.UserID
 	st.applySpeedLimit(st.policy.SpeedLimitKbps, u.SpeedLimitKbps, !exists)
 	st.policy = u
-	st.setQuota(u.QuotaRemainingBytes, u.QuotaBilledBytes)
+	e.setQuotaLocked(st, u.QuotaRemainingBytes, u.QuotaBilledBytes)
 	if _, blocked := e.blockedUUIDs[u.UUID]; !u.Enabled || blocked || changed {
 		toClose = st.appendSessionsLocked(toClose)
 	}
@@ -393,6 +399,7 @@ func (e *PolicyEnforcer) removeUserLocked(uid uint, st *userState, toClose []*Se
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	e.unlinkUUIDLocked(uid, st.policy.UUID)
+	e.setQuotaLocked(st, 0, 0)
 	delete(e.usersByID, uid)
 	return st.appendSessionsLocked(toClose)
 }
@@ -447,7 +454,7 @@ func (e *PolicyEnforcer) BlockQuotaUser(userUUID string) {
 	if uid, ok := e.userIDByUUID[userUUID]; ok {
 		if st, exists := e.usersByID[uid]; exists && st != nil {
 			st.mu.Lock()
-			st.setQuota(-1, 0)
+			e.setQuotaLocked(st, -1, 0)
 			toClose = st.appendSessionsLocked(toClose)
 			st.mu.Unlock()
 		}
@@ -526,7 +533,7 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 	}
 
 	// --- 通过全部准入检查后才占用计数器，避免用户缓存长期持有历史入站 ---
-	counter := e.tracker.counterFor(counterKey{uid, inboundID, isChain}, true)
+	counter := e.tracker.counterFor(counterKey{uid, inboundID}, isChain, true)
 	sh := &SessionHandle{
 		enforcer:  e,
 		state:     st,

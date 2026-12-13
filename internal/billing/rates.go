@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"math/bits"
 	"strconv"
 )
 
@@ -54,15 +55,37 @@ func (rates Rates) Charge(mode string, up, down int64, multiplier float64) (int6
 		}
 		rates[multiplier] = rate
 	}
-	// --- 先按整条增量计算，再按半字节进位；同一入站的多条记录仍单独舍入 ---
+	// --- 常见十进制倍率用完整的 128 位乘积计算，避免逐条分配大整数 ---
+	num, den := rate.Num(), rate.Denom()
+	if num.IsUint64() && den.IsUint64() && (mode != "double_2x" || base <= math.MaxUint64/2) {
+		if mode == "double_2x" {
+			base *= 2
+		}
+		hi, lo := bits.Mul64(base, num.Uint64())
+		divisor := den.Uint64()
+		if hi >= divisor {
+			return 0, ErrOverflow
+		}
+		q, r := bits.Div64(hi, lo, divisor)
+		// 用减法判断余数是否达到一半，避免直接翻倍造成溢出。
+		roundUp := r >= divisor-r
+		if q > math.MaxInt64 || (q == math.MaxInt64 && roundUp) {
+			return 0, ErrOverflow
+		}
+		if roundUp {
+			q++
+		}
+		return int64(q), nil
+	}
+	// --- 极端倍率或双倍流量超出单字范围时，仍按有理数精确舍入 ---
 	var amount, remainder big.Int
 	amount.SetUint64(base)
 	if mode == "double_2x" {
 		amount.Lsh(&amount, 1)
 	}
-	amount.Mul(&amount, rate.Num())
-	amount.QuoRem(&amount, rate.Denom(), &remainder)
-	if remainder.Lsh(&remainder, 1).Cmp(rate.Denom()) >= 0 {
+	amount.Mul(&amount, num)
+	amount.QuoRem(&amount, den, &remainder)
+	if remainder.Lsh(&remainder, 1).Cmp(den) >= 0 {
 		amount.Add(&amount, big.NewInt(1))
 	}
 	if !amount.IsInt64() {
