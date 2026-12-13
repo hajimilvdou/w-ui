@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"log"
 	"slices"
 	"sync"
@@ -12,27 +13,36 @@ import (
 
 // controlSession 只管理当前控制连接，独立于代理内核和离线计费循环。
 type controlSession struct {
-	ctx     context.Context
-	cancel  context.CancelCauseFunc
-	workers sync.WaitGroup
-	writeMu sync.Mutex
-	write   func(context.Context, *protocol.Envelope) error
-	config  protocol.ConfigAssembler
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	workers      sync.WaitGroup
+	writeMu      sync.Mutex
+	write        func(context.Context, *protocol.Envelope) error
+	incoming     protocol.MessageAssembler
+	trafficParts bool
 }
 
-// --- 仅半包设置等待期限，避免连接静默时长期保留未完成的配置 ---
+// --- 仅半包设置等待期限，避免连接静默时长期保留未完成的消息 ---
 func (s *controlSession) readContext() (context.Context, context.CancelFunc) {
-	if s.config.Pending() {
+	if s.incoming.Pending() {
 		return context.WithTimeout(s.ctx, 20*time.Second)
 	}
 	return s.ctx, func() {}
 }
 
-// --- 只向配置应用流程交付完整消息，分段传输只产生一次最终回执 ---
+// --- 仅完整回执可以更新余额和清除队列，传输失败后由下次会话重放 ---
 func (s *controlSession) receive(env *protocol.Envelope) *protocol.Envelope {
-	frame, err := s.config.Accept(env)
+	if env.Type == protocol.MsgTrafficReportPart {
+		s.cancel(errors.New("节点收到方向错误的计费分段"))
+		return nil
+	}
+	frame, err := s.incoming.Accept(env)
 	if err != nil {
-		sendConfigAck(env.ID, protocol.ConfigAckPayload{Error: err.Error()}, s.send)
+		if env.Type == protocol.MsgConfigPart {
+			sendConfigAck(env.ID, protocol.ConfigAckPayload{Error: err.Error()}, s.send)
+		} else {
+			s.cancel(err)
+		}
 		return nil
 	}
 	return frame
@@ -64,9 +74,21 @@ func (s *controlSession) send(env *protocol.Envelope) error {
 	if err := context.Cause(s.ctx); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-	defer cancel()
-	if err := s.write(ctx, env); err != nil {
+	// --- 整批共用写锁，避免实时数据或命令回执插入两个计费段之间 ---
+	err := env.WriteFrames(s.trafficParts, func(frame *protocol.Envelope) error {
+		if err := context.Cause(s.ctx); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		defer cancel()
+		return s.write(ctx, frame)
+	})
+	if err != nil {
+		if errors.Is(err, protocol.ErrTrafficTooLarge) {
+			// 在首段发送前已停止，本次重放不跳过队首，也不反复重连。
+			log.Printf("[agent] 暂停计费重放: %v", err)
+			return err
+		}
 		// --- 唤醒等待中的读取和发送任务，保留第一次失败原因 ---
 		s.cancel(err)
 		return err

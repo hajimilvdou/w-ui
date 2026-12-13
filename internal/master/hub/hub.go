@@ -59,7 +59,9 @@ type agentConn struct {
 	quotaGroups      bool
 	inboundGroups    bool
 	configParts      bool
-	latestConfigID   string // 受 h.mu 保护，只允许最新配置的回执更新面板。
+	trafficParts     bool
+	incoming         protocol.MessageAssembler // 仅当前连接的读循环使用
+	latestConfigID   string                    // 受 h.mu 保护，只允许最新配置的回执更新面板。
 	conn             *websocket.Conn
 	done             chan struct{}
 	writeGate        chan struct{}
@@ -122,7 +124,7 @@ func (a *agentConn) sendFramesBuilt(ctx context.Context, build func(context.Cont
 		return errAgentRetired
 	default:
 	}
-	// --- 普通批次沿用总写入时限，分段配置共用上层推送期限并限制每段等待 ---
+	// --- 普通批次沿用总写入时限，分段消息共用上层推送期限并限制每段等待 ---
 	batchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	write := func(frame *protocol.Envelope) error {
@@ -131,7 +133,7 @@ func (a *agentConn) sendFramesBuilt(ctx context.Context, build func(context.Cont
 			return errAgentRetired
 		default:
 		}
-		if frame.Type == protocol.MsgConfigPart {
+		if frame.Type == protocol.MsgConfigPart || frame.Type == protocol.MsgTrafficAckPart {
 			partCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 			defer stop()
 			return wsjson.Write(partCtx, a.conn, frame)
@@ -139,7 +141,11 @@ func (a *agentConn) sendFramesBuilt(ctx context.Context, build func(context.Cont
 		return wsjson.Write(batchCtx, a.conn, frame)
 	}
 	for _, frame := range frames {
-		if err := frame.WriteFrames(a.configParts, write); err != nil {
+		parts := a.configParts
+		if frame.Type == protocol.MsgTrafficAck {
+			parts = a.trafficParts
+		}
+		if err := frame.WriteFrames(parts, write); err != nil {
 			select {
 			case <-a.done:
 				return errAgentRetired
@@ -343,6 +349,10 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 		return nil
 	}
 
+	trafficParts := r.Header.Get(protocol.HeaderTrafficParts) == "1"
+	if trafficParts {
+		w.Header().Set(protocol.HeaderTrafficParts, "1")
+	}
 	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Authenticated strictly via HMAC headers
 	})
@@ -356,6 +366,7 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 		quotaGroups:   r.Header.Get(protocol.HeaderQuotaGroups) == "1",
 		inboundGroups: r.Header.Get(protocol.HeaderInboundGroups) == "1",
 		configParts:   r.Header.Get(protocol.HeaderConfigParts) == "1",
+		trafficParts:  trafficParts,
 		conn:          wsConn,
 		done:          make(chan struct{}),
 		writeGate:     make(chan struct{}, 1),
@@ -417,7 +428,11 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for {
-		readCtx, readCancel := context.WithTimeout(sessCtx, 90*time.Second)
+		timeout := 90 * time.Second
+		if ac.incoming.Pending() {
+			timeout = 20 * time.Second
+		}
+		readCtx, readCancel := context.WithTimeout(sessCtx, timeout)
 		var env protocol.Envelope
 		err := wsjson.Read(readCtx, wsConn, &env)
 		readCancel()
@@ -616,6 +631,20 @@ func buildForCurrentAgent[T any](h *Hub, ac *agentConn, build func() (T, error))
 }
 
 func (h *Hub) handleCurrentAgentFrame(ctx context.Context, ac *agentConn, env *protocol.Envelope) error {
+	if (env.Type == protocol.MsgTrafficReportPart && !ac.trafficParts) ||
+		env.Type == protocol.MsgConfigPart || env.Type == protocol.MsgTrafficAckPart {
+		return errors.New("节点发送了未协商或方向错误的分段消息")
+	}
+	if env.Type == protocol.MsgTrafficReportPart || ac.incoming.Pending() {
+		if !h.isCurrentAgent(ac) {
+			return errAgentRetired
+		}
+		frame, err := ac.incoming.Accept(env)
+		if err != nil || frame == nil {
+			return err
+		}
+		env = frame
+	}
 	if env.Type == protocol.MsgTrafficReport {
 		return h.handleTrafficReport(ctx, ac, env)
 	}
@@ -760,7 +789,7 @@ func (h *Hub) handleTrafficReport(ctx context.Context, ac *agentConn, env *proto
 				ack.QuotaRemaining = res.QuotaRemaining
 				ack.QuotaBilled = res.QuotaBilled
 			}
-			return protocol.NewEnvelope(protocol.MsgTrafficAck, env.ID, ack)
+			return ac.trafficAckFrame(env.ID, ack)
 		})
 	})
 	if ingestErr != nil {
@@ -773,6 +802,19 @@ func (h *Hub) handleTrafficReport(ctx context.Context, ac *agentConn, env *proto
 		return fmt.Errorf("发送计费批次 %s 回执: %w", tr.BatchID, ackErr)
 	}
 	return nil
+}
+
+// --- 旧节点无法接收完整余额时只发送失败回执，防止空列表误清阻断或删除队列 ---
+func (ac *agentConn) trafficAckFrame(id string, ack protocol.TrafficAckPayload) (*protocol.Envelope, error) {
+	frame, err := protocol.NewEnvelope(protocol.MsgTrafficAck, id, ack)
+	if err != nil {
+		return nil, err
+	}
+	if err := frame.CheckFrameSize(ac.trafficParts); err != nil {
+		log.Printf("[hub] 节点 %d 无法接收完整计费回执: %v", ac.nodeID, err)
+		return protocol.NewEnvelope(protocol.MsgTrafficAck, id, protocol.TrafficAckPayload{BatchID: ack.BatchID})
+	}
+	return frame, nil
 }
 
 func (h *Hub) recordTelemetry(ctx context.Context, ac *agentConn, tp protocol.TelemetryPushPayload) {

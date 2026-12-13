@@ -77,7 +77,7 @@ func TestConfigPartsBoundary(t *testing.T) {
 	wrong.ID = "different"
 	accept(&wrong, true)
 	first()
-	var corrupt configPart
+	var corrupt messagePart
 	if err := json.Unmarshal(parts[1].Payload, &corrupt); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestConfigPartsBoundary(t *testing.T) {
 }
 
 func TestConfigPartsBoundedWrite(t *testing.T) {
-	env := &Envelope{Type: MsgConfigSync, ID: "offline", Payload: make([]byte, maxConfigBytes+1)}
+	env := &Envelope{Type: MsgConfigSync, ID: "offline", Payload: make([]byte, maxMessageBytes+1)}
 	calls := 0
 	failure := errors.New("模拟写入中断")
 	write := func(*Envelope) error {
@@ -110,13 +110,13 @@ func TestConfigPartsBoundedWrite(t *testing.T) {
 	if err := env.WriteFrames(true, write); !errors.Is(err, ErrConfigTooLarge) || calls != 0 {
 		t.Fatal("超出总上限仍尝试写入")
 	}
-	env.Payload = env.Payload[:maxConfigBytes]
+	env.Payload = env.Payload[:maxMessageBytes]
 	if err := env.WriteFrames(true, write); !errors.Is(err, failure) || calls != 1 {
 		t.Fatal("首段失败后未立即停止")
 	}
 	var assembler ConfigAssembler
-	for _, total := range []int{-1, 0, maxConfigBytes + 1} {
-		bad, err := NewEnvelope(MsgConfigPart, env.ID, configPart{Total: total, Digest: make([]byte, 32), Data: env.Payload[:configPartBytes]})
+	for _, total := range []int{-1, 0, maxMessageBytes + 1} {
+		bad, err := NewEnvelope(MsgConfigPart, env.ID, messagePart{Total: total, Digest: make([]byte, 32), Data: env.Payload[:messagePartBytes]})
 		if err != nil {
 			t.Fatal(err)
 		}

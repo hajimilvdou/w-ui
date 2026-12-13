@@ -25,13 +25,13 @@ func TestControlSessionConfigReadDeadline(t *testing.T) {
 	check(false)
 	env := &protocol.Envelope{ID: "offline", Type: protocol.MsgConfigSync, Payload: make([]byte, protocol.ControlMessageLimit+1)}
 	err := env.WriteFrames(true, func(part *protocol.Envelope) error {
-		got, err := s.config.Accept(part)
+		got, err := s.incoming.Accept(part)
 		if err == nil {
 			check(got == nil)
 		}
 		return err
 	})
-	if err != nil || s.config.Pending() {
+	if err != nil || s.incoming.Pending() {
 		t.Fatalf("分段传输未结束 %v", err)
 	}
 }
@@ -54,6 +54,88 @@ func TestControlSessionConfigFailureAck(t *testing.T) {
 	next := &protocol.Envelope{Type: protocol.MsgConfigSync, ID: "next"}
 	if s.receive(next) != next || len(replies) != 1 {
 		t.Fatal("前一条配置异常影响新配置")
+	}
+}
+
+func TestControlSessionTrafficReplay(t *testing.T) {
+	store, err := NewSnapshotStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := protocol.TrafficReportPayload{NodeID: 1, XrayBootID: "offline", BatchID: "large", Seq: 1, UserDeltas: make([]protocol.UserTrafficDelta, 75000)}
+	for i := range first.UserDeltas {
+		first.UserDeltas[i] = protocol.UserTrafficDelta{UserID: uint(i + 1), InboundID: 1, UpBytes: 2}
+	}
+	for _, batch := range []protocol.TrafficReportPayload{first, {NodeID: 1, XrayBootID: "offline", BatchID: "next", Seq: 2}} {
+		if err := store.EnqueueTrafficBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// --- 旧主控不能收分段时，不跳过大批次，不中断其他控制消息 ---
+	writes := 0
+	legacy := newControlSession(t.Context(), func(context.Context, *protocol.Envelope) error {
+		writes++
+		return nil
+	})
+	defer legacy.stop()
+	flushPendingTraffic(legacy.ctx, store, legacy.send)
+	if writes != 0 || legacy.ctx.Err() != nil {
+		t.Fatal("未协商时发送了超限批次、跳过队首或取消了会话")
+	}
+	// --- 第二段写入失败，重连后必须从同一批次的首段重放 ---
+	failure := errors.New("模拟计费写入中断")
+	broken := newControlSession(t.Context(), func(_ context.Context, frame *protocol.Envelope) error {
+		writes++
+		if frame.Type != protocol.MsgTrafficReportPart || frame.ID != first.BatchID {
+			t.Fatal("未完成首批时写入了其他批次")
+		}
+		if writes == 2 {
+			return failure
+		}
+		return nil
+	})
+	defer broken.stop()
+	broken.trafficParts = true
+	flushPendingTraffic(broken.ctx, store, broken.send)
+	if writes != 2 || !errors.Is(context.Cause(broken.ctx), failure) {
+		t.Fatal("分段写入失败后未立即停止")
+	}
+	var assembler protocol.MessageAssembler
+	var delivered []string
+	retry := newControlSession(t.Context(), func(_ context.Context, frame *protocol.Envelope) error {
+		full, err := assembler.Accept(frame)
+		if err != nil || full == nil {
+			return err
+		}
+		delivered = append(delivered, full.ID)
+		return nil
+	})
+	defer retry.stop()
+	retry.trafficParts = true
+	flushPendingTraffic(retry.ctx, store, retry.send)
+	pending, err := store.PendingTrafficBatches()
+	if err != nil || !slices.Equal(delivered, []string{"large", "next"}) || len(pending) != 2 || pending[0].Seq != 1 || pending[1].Seq != 2 {
+		t.Fatalf("重放顺序错误或回执前提前清理 %v %v", delivered, err)
+	}
+}
+
+func TestControlSessionTrafficAckInterrupted(t *testing.T) {
+	s := newControlSession(t.Context(), nil)
+	defer s.stop()
+	s.trafficParts = true
+	ack := &protocol.Envelope{Type: protocol.MsgTrafficAck, ID: "offline", Payload: make([]byte, protocol.ControlMessageLimit+1)}
+	stop := errors.New("模拟只收到第一段")
+	err := ack.WriteFrames(true, func(frame *protocol.Envelope) error {
+		if s.receive(frame) != nil || !s.incoming.Pending() {
+			t.Fatal("不完整的回执进入余额更新流程")
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	if s.receive(&protocol.Envelope{Type: protocol.MsgTrafficAck, ID: "next"}) != nil || s.ctx.Err() == nil || s.incoming.Pending() {
+		t.Fatal("回执被中断后未清理缓存并停止会话")
 	}
 }
 

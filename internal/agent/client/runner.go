@@ -387,9 +387,10 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	headers.Set(protocol.HeaderQuotaGroups, "1")
 	headers.Set(protocol.HeaderInboundGroups, "1")
 	headers.Set(protocol.HeaderConfigParts, "1")
+	headers.Set(protocol.HeaderTrafficParts, "1")
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, creds.MasterWS, &websocket.DialOptions{
+	conn, response, err := websocket.Dial(dialCtx, creds.MasterWS, &websocket.DialOptions{
 		HTTPHeader: headers,
 	})
 	cancel()
@@ -402,6 +403,7 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	session := newControlSession(ctx, func(wc context.Context, env *protocol.Envelope) error {
 		return wsjson.Write(wc, conn, env)
 	})
+	session.trafficParts = response.Header.Get(protocol.HeaderTrafficParts) == "1"
 	defer session.stop()
 
 	session.workers.Go(func() { r.telemetryLoop(session, creds.NodeID) })
