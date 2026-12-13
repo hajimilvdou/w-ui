@@ -125,14 +125,7 @@ func TestOfflineInboundLandingRotation(t *testing.T) {
 	checkPins(22, next, pin)
 
 	// --- 多条链路引用同一落地节点时只推一次，未选用的备用地址不触发同步 ---
-	update := func(patch map[string]any, want ...uint) {
-		t.Helper()
-		change, err := saveNodePatch(db, nodes[0].ID, patch)
-		slices.Sort(change.syncIDs)
-		if err != nil || !slices.Equal(change.syncIDs, want) {
-			t.Fatalf("同步节点 %v，预期 %v，错误 %v", change.syncIDs, want, err)
-		}
-	}
+	update := offlineNodeEditor(t, st, nodes[0].ID)
 	const backup = "2001:db8::3"
 	update(map[string]any{"public_ipv6": backup})
 	checkVersions(13, 22)

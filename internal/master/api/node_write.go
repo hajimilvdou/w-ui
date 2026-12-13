@@ -136,7 +136,7 @@ func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, erro
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var node store.Node
 		// --- 旧库的非整数间隔不能扫描到 int。仅在比较时标记为无效，待提交新值时修复 ---
-		if err := tx.Select(`id, nic_interface, monitor_only, ping_mode, public_host, public_ipv4, public_ipv6,
+		if err := tx.Select(`id, name, traffic_multiplier, nic_interface, monitor_only, ping_mode, public_host, public_ipv4, public_ipv6,
 			CASE WHEN typeof(telemetry_sec) = 'integer' THEN telemetry_sec ELSE -1 END AS telemetry_sec,
 			CASE WHEN typeof(report_sec) = 'integer' THEN report_sec ELSE -1 END AS report_sec,
 			custom_targets_json, custom_target_next_id, brutal_config_json`).First(&node, id).Error; err != nil {
@@ -167,6 +167,13 @@ func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, erro
 				syncLocal = true
 				break
 			}
+		}
+		// --- 套餐按小写节点名匹配入站，节点倍率决定本地额度。纯监控模式不下发这两项 ---
+		if !syncLocal && !node.MonitorOnly {
+			name, hasName := patch["name"].(string)
+			multiplier, hasMultiplier := patch["traffic_multiplier"].(float64)
+			syncLocal = (hasName && strings.ToLower(name) != strings.ToLower(node.Name)) ||
+				(hasMultiplier && multiplier != node.TrafficMultiplier)
 		}
 		ids, err := node.BumpAddressTransits(tx, patch, syncLocal)
 		if err != nil {

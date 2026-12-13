@@ -3,11 +3,74 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
+	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
 )
+
+func offlineNodeEditor(t *testing.T, st *store.Store, id uint) func(map[string]any, ...uint) {
+	return func(patch map[string]any, want ...uint) {
+		t.Helper()
+		change, err := saveNodePatch(st.DB(), id, patch)
+		slices.Sort(change.syncIDs)
+		if err != nil || !slices.Equal(change.syncIDs, want) {
+			t.Fatalf("同步节点 %v，预期 %v，错误 %v", change.syncIDs, want, err)
+		}
+	}
+}
+
+func TestOfflineNodeWritePolicy(t *testing.T) {
+	f := newSubscriptionFixture(t)
+	id := f.inbound.NodeID
+	update := offlineNodeEditor(t, f.st, id)
+	if err := f.st.DB().Model(&f.plan).Update("node_tags_json", `["snapshot"]`).Error; err != nil {
+		t.Fatal(err)
+	}
+	f.user.Plan = f.plan
+	// --- 同时核对订阅、节点授权名单与本地额度，不启动代理 ---
+	check := func(version, remaining int64, multiplier float64, users ...uint) {
+		t.Helper()
+		nodes, err := buildUserNodesIR(f.st.ReadDB(), &f.user)
+		if err != nil || len(nodes) != len(users) || (len(nodes) == 1 && nodes[0].Multiplier != multiplier) {
+			t.Fatalf("版本 %d 订阅可见性或倍率错误 %v", version, err)
+		}
+		cfg, err := hub.BuildNodeConfig(t.Context(), f.st, id)
+		if err != nil || cfg.Version != version || len(cfg.Inbounds) != 1 || len(cfg.Users) != 1 {
+			t.Fatalf("未生成预期版本 %d 的节点配置 %v", version, err)
+		}
+		if ids := cfg.Inbounds[0].UserIDs; ids == nil || !slices.Equal(ids, users) {
+			t.Fatalf("版本 %d 授权名单 %v，预期 %v", version, ids, users)
+		}
+		policy := cfg.Users[0]
+		rule := policy.QuotaRule
+		wantRule := multiplier != 0 && multiplier != 1
+		if policy.QuotaRemainingBytes != remaining || (rule != nil) != wantRule || (rule != nil && rule.Multiplier != multiplier) {
+			t.Fatalf("版本 %d 额度或计费规则未更新", version)
+		}
+	}
+	check(1, 1000, 1, f.user.ID)
+	update(map[string]any{"name": "other"}, id)
+	check(2, 1000, 1)
+	update(map[string]any{"name": "SNAPSHOT"}, id)
+	check(3, 1000, 1, f.user.ID)
+	update(map[string]any{"traffic_multiplier": 2.0}, id)
+	check(4, 500, 2, f.user.ID)
+	update(map[string]any{"name": "snapshot", "traffic_multiplier": 2.0})
+	check(4, 500, 2, f.user.ID)
+	update(map[string]any{"traffic_multiplier": 0.0}, id)
+	check(5, 0, 0, f.user.ID)
+	update(map[string]any{"traffic_multiplier": 0.5}, id)
+	check(6, 2000, 0.5, f.user.ID)
+
+	// --- 纯监控节点没有代理授权和额度，恢复代理时统一下发 ---
+	update(map[string]any{"monitor_only": true}, id)
+	update(map[string]any{"name": "other", "traffic_multiplier": 1.0})
+	update(map[string]any{"monitor_only": false}, id)
+	check(8, 1000, 1)
+}
 
 func TestOfflineNodeWriteAtomic(t *testing.T) {
 	st, send := offlineNodeRouter(t, "nodes")
@@ -59,6 +122,7 @@ func TestOfflineNodeWriteAtomic(t *testing.T) {
 		saved.QuotaResetDay != 28 || saved.TrafficOffsetTx != -45 || saved.PublicVisible {
 		t.Fatalf("额度、日期或布尔值未正确保存 %v", err)
 	}
+	check("new", 30, 10)
 	update(`{"BillingExpireAt":null,"TrafficMultiplier":0,"QuotaResetDay":0}`, http.StatusOK)
 	var cleared store.Node
 	if err := db.First(&cleared, node.ID).Error; err != nil || cleared.BillingExpireAt != nil ||
@@ -73,7 +137,7 @@ func TestOfflineNodeWriteAtomic(t *testing.T) {
 	} {
 		update(body, http.StatusBadRequest)
 	}
-	check("new", 30, 10)
+	check("new", 30, 11)
 	if code := send(http.MethodPut, "99999", edit); code != http.StatusNotFound {
 		t.Fatalf("缺失服务器返回 %d", code)
 	}
@@ -82,7 +146,7 @@ func TestOfflineNodeWriteAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	update(`{"report_sec":30}`, http.StatusOK)
-	check("new", 30, 11)
+	check("new", 30, 12)
 	if err := db.Migrator().DropTable(&store.Node{}); err != nil {
 		t.Fatal(err)
 	}
