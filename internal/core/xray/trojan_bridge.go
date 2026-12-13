@@ -2,18 +2,13 @@ package xray
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
 	"sync"
-	"time"
 
 	"w-ui/pkg/protocol"
 )
@@ -24,7 +19,7 @@ import (
 // BufferedWriter bug ("common/buf: buffer is full") on >2KB HTTP POST/upload payloads.
 type trojanChainManager struct {
 	mu      sync.Mutex
-	bridges []*trojanClientBridge
+	bridges []*landingBridge
 }
 
 func newTrojanChainManager() *trojanChainManager {
@@ -42,13 +37,13 @@ func (m *trojanChainManager) Stop() {
 }
 
 // PrepareChainBridges rewrites any ChainOutboundSpec whose Protocol=="trojan" into a local
-// loopback SOCKS5 endpoint backed by trojanClientBridge.
+// loopback SOCKS5 endpoint backed by landingBridge.
 func (m *trojanChainManager) PrepareChainBridges(parentCtx context.Context, chains []protocol.ChainOutboundSpec) ([]protocol.ChainOutboundSpec, error) {
 	if len(chains) == 0 {
 		return nil, nil
 	}
 	out := make([]protocol.ChainOutboundSpec, 0, len(chains))
-	var created []*trojanClientBridge
+	var created []*landingBridge
 	for _, ch := range chains {
 		if !strings.EqualFold(strings.TrimSpace(ch.Protocol), "trojan") {
 			out = append(out, ch)
@@ -68,20 +63,6 @@ func (m *trojanChainManager) PrepareChainBridges(parentCtx context.Context, chai
 	m.bridges = append(m.bridges, created...)
 	m.mu.Unlock()
 	return out, nil
-}
-
-type trojanClientBridge struct {
-	listener net.Listener
-	landing  *landingTLS
-	keyHex   [56]byte
-	user     string
-	pass     string
-	ctx      context.Context
-	cancel   context.CancelFunc
-
-	connsMu sync.Mutex
-	conns   map[net.Conn]struct{}
-	closed  bool
 }
 
 func parseTrojanLanding(ch protocol.ChainOutboundSpec) (*landingTLS, string, error) {
@@ -124,252 +105,30 @@ func parseTrojanLanding(ch protocol.ChainOutboundSpec) (*landingTLS, string, err
 	return landing, password, err
 }
 
-func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*trojanClientBridge, protocol.ChainOutboundSpec, error) {
+func startTrojanClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*landingBridge, protocol.ChainOutboundSpec, error) {
 	landing, password, err := parseTrojanLanding(ch)
 	if err != nil {
 		return nil, protocol.ChainOutboundSpec{}, err
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, protocol.ChainOutboundSpec{}, err
-	}
-
-	tok := make([]byte, 16)
-	_, _ = rand.Read(tok)
-	bridgeUser := "wui-trj-br"
-	bridgePass := hex.EncodeToString(tok)
-
-	// Trojan auth key is lowercase hex(SHA224(password)) (56 ASCII bytes).
+	b := newLandingBridge(parentCtx, "wui-trj-br")
 	sum := sha256.Sum224([]byte(password))
-	var keyHex [56]byte
-	hex.Encode(keyHex[:], sum[:])
-
-	ctx, cancel := context.WithCancel(parentCtx)
-	br := &trojanClientBridge{
-		listener: ln,
-		landing:  landing,
-		keyHex:   keyHex,
-		user:     bridgeUser,
-		pass:     bridgePass,
-		ctx:      ctx,
-		cancel:   cancel,
-		conns:    make(map[net.Conn]struct{}),
-	}
-	go br.acceptLoop()
-
-	port := ln.Addr().(*net.TCPAddr).Port
-	rewrittenSettings, _ := json.Marshal(map[string]any{
-		"settings": map[string]any{
-			"servers": []map[string]any{
-				{
-					"address": "127.0.0.1",
-					"port":    port,
-					"users": []map[string]any{
-						{"user": bridgeUser, "pass": bridgePass},
-					},
-				},
-			},
-		},
-	})
-
-	rewritten := ch
-	rewritten.Protocol = "socks"
-	rewritten.TargetHost = "127.0.0.1"
-	rewritten.TargetPort = port
-	rewritten.SettingsJSON = rewrittenSettings
-	return br, rewritten, nil
-}
-
-func (b *trojanClientBridge) trackConn(c net.Conn) bool {
-	b.connsMu.Lock()
-	defer b.connsMu.Unlock()
-	if b.closed {
-		return false
-	}
-	b.conns[c] = struct{}{}
-	return true
-}
-
-func (b *trojanClientBridge) untrackConn(c net.Conn) {
-	b.connsMu.Lock()
-	if b.conns != nil {
-		delete(b.conns, c)
-	}
-	b.connsMu.Unlock()
-}
-
-func (b *trojanClientBridge) Close() {
-	b.cancel()
-	if b.listener != nil {
-		_ = b.listener.Close()
-	}
-	b.connsMu.Lock()
-	b.closed = true
-	active := make([]net.Conn, 0, len(b.conns))
-	for c := range b.conns {
-		active = append(active, c)
-	}
-	b.conns = nil
-	b.connsMu.Unlock()
-	for _, c := range active {
-		_ = c.Close()
-	}
-}
-
-func (b *trojanClientBridge) acceptLoop() {
-	var tempDelay time.Duration
-	for {
-		c, err := b.listener.Accept()
+	key := hex.EncodeToString(sum[:])
+	b.dial = func(ctx context.Context, target []byte) (net.Conn, error) {
+		conn, err := landing.dial(ctx)
 		if err != nil {
-			if b.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return
-			}
-			var ok bool
-			tempDelay, ok = acceptBackoffSleep(b.ctx, tempDelay)
-			if !ok {
-				return
-			}
-			continue
+			return nil, err
 		}
-		tempDelay = 0
-		if !b.trackConn(c) {
-			_ = c.Close()
-			return
-		}
-		go b.handleSocks5(c)
+		return conn, writeTrojanHeader(conn, key, target)
 	}
+	return b.start(ch)
 }
 
-func (b *trojanClientBridge) dialTrojan(ctx context.Context, atyp byte, addrBytes []byte, port uint16) (net.Conn, error) {
-	tc, err := b.landing.dial(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	// Build Trojan TCP header: 56B hex(sha224) + "\r\n" + cmd(1) + atyp(1) + addr + port(2) + "\r\n"
-	hdr := make([]byte, 0, 64+len(addrBytes))
-	hdr = append(hdr, b.keyHex[:]...)
-	hdr = append(hdr, '\r', '\n', 0x01, atyp)
-	hdr = append(hdr, addrBytes...)
-	var pbuf [2]byte
-	binary.BigEndian.PutUint16(pbuf[:], port)
-	hdr = append(hdr, pbuf[:]...)
-	hdr = append(hdr, '\r', '\n')
-	if _, err := tc.Write(hdr); err != nil {
-		_ = tc.Close()
-		return nil, err
-	}
-	return tc, nil
-}
-
-func (b *trojanClientBridge) handleSocks5(c net.Conn) {
-	defer func() {
-		b.untrackConn(c)
-		_ = c.Close()
-	}()
-	deadline := time.Now().Add(bridgeSetupTimeout)
-	if err := c.SetDeadline(deadline); err != nil {
-		return
-	}
-
-	hdr := make([]byte, 2)
-	if _, err := io.ReadFull(c, hdr); err != nil || hdr[0] != 0x05 {
-		return
-	}
-	methods := make([]byte, hdr[1])
-	if _, err := io.ReadFull(c, methods); err != nil {
-		return
-	}
-	if _, err := c.Write([]byte{0x05, 0x02}); err != nil {
-		return
-	}
-
-	authHdr := make([]byte, 2)
-	if _, err := io.ReadFull(c, authHdr); err != nil || authHdr[0] != 0x01 {
-		return
-	}
-	uBuf := make([]byte, authHdr[1])
-	if _, err := io.ReadFull(c, uBuf); err != nil {
-		return
-	}
-	pLen := make([]byte, 1)
-	if _, err := io.ReadFull(c, pLen); err != nil {
-		return
-	}
-	pBuf := make([]byte, pLen[0])
-	if _, err := io.ReadFull(c, pBuf); err != nil {
-		return
-	}
-	if string(uBuf) != b.user || string(pBuf) != b.pass {
-		_, _ = c.Write([]byte{0x01, 0x01})
-		return
-	}
-	if _, err := c.Write([]byte{0x01, 0x00}); err != nil {
-		return
-	}
-
-	reqHdr := make([]byte, 4)
-	if _, err := io.ReadFull(c, reqHdr); err != nil || reqHdr[0] != 0x05 || reqHdr[1] != 0x01 {
-		_, _ = c.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	atyp := reqHdr[3]
-	var addrBytes []byte
-	switch atyp {
-	case 0x01:
-		ip := make([]byte, 4)
-		if _, err := io.ReadFull(c, ip); err != nil {
-			return
-		}
-		addrBytes = ip
-	case 0x03:
-		dl := make([]byte, 1)
-		if _, err := io.ReadFull(c, dl); err != nil {
-			return
-		}
-		dom := make([]byte, dl[0])
-		if _, err := io.ReadFull(c, dom); err != nil {
-			return
-		}
-		addrBytes = append([]byte{dl[0]}, dom...)
-	case 0x04:
-		ip := make([]byte, 16)
-		if _, err := io.ReadFull(c, ip); err != nil {
-			return
-		}
-		addrBytes = ip
-	default:
-		_, _ = c.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	portBuf := make([]byte, 2)
-	if _, err := io.ReadFull(c, portBuf); err != nil {
-		return
-	}
-	port := binary.BigEndian.Uint16(portBuf)
-
-	upConn, err := openLanding(b.ctx, deadline, func(ctx context.Context) (net.Conn, error) {
-		return b.dialTrojan(ctx, atyp, addrBytes, port)
-	})
-	if err != nil {
-		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	if !b.trackConn(upConn) {
-		_ = upConn.Close()
-		return
-	}
-	defer func() {
-		b.untrackConn(upConn)
-		_ = upConn.Close()
-	}()
-
-	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
-		return
-	}
-	if err := c.SetDeadline(time.Time{}); err != nil {
-		return
-	}
-
-	relayBidirectional(b.ctx, c, upConn, &relayBufPool32K)
+// --- 保留目标地址的原始编码，认证和命令头在同一次写入中发送 ---
+func writeTrojanHeader(w io.Writer, key string, target []byte) error {
+	frame := make([]byte, 0, len(key)+5+len(target))
+	frame = append(frame, key...)
+	frame = append(frame, '\r', '\n', 1)
+	frame = append(frame, target...)
+	frame = append(frame, '\r', '\n')
+	return writeBridgeFrame(w, frame)
 }

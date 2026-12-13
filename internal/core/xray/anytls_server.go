@@ -2,17 +2,13 @@ package xray
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +17,6 @@ import (
 
 	singanytls "github.com/anytls/sing-anytls"
 	anytlsPadding "github.com/anytls/sing-anytls/padding"
-	anytlsSession "github.com/anytls/sing-anytls/session"
 	singAuth "github.com/sagernet/sing/common/auth"
 	singLogger "github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -43,7 +38,7 @@ import (
 type anytlsManager struct {
 	mu         sync.Mutex
 	inbounds   map[string]*anytlsInbound
-	bridges    []*anytlsClientBridge
+	bridges    []*landingBridge
 	brutalCtrl *brutal.Controller
 }
 
@@ -82,7 +77,7 @@ func (m *anytlsManager) PrepareChainBridges(ctx context.Context, chains []protoc
 		return nil, nil
 	}
 	out := make([]protocol.ChainOutboundSpec, 0, len(chains))
-	var created []*anytlsClientBridge
+	var created []*landingBridge
 
 	for _, ch := range chains {
 		if !strings.EqualFold(strings.TrimSpace(ch.Protocol), "anytls") {
@@ -642,19 +637,6 @@ func parseAnyTLSPaddingScheme(extra map[string]any) []byte {
 
 // ==================== AnyTLS Landing Chain Bridge (Loopback SOCKS5 -> AnyTLS Client) ====================
 
-type anytlsClientBridge struct {
-	listener net.Listener
-	client   *anytlsSession.Client
-	user     string
-	pass     string
-	ctx      context.Context
-	cancel   context.CancelFunc
-
-	connsMu sync.Mutex
-	conns   map[net.Conn]struct{}
-	closed  bool
-}
-
 func parseAnyTLSLanding(ch protocol.ChainOutboundSpec) (*landingTLS, string, error) {
 	var settings struct {
 		Password string      `json:"password"`
@@ -671,236 +653,16 @@ func parseAnyTLSLanding(ch protocol.ChainOutboundSpec) (*landingTLS, string, err
 	return landing, settings.Password, err
 }
 
-func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*anytlsClientBridge, protocol.ChainOutboundSpec, error) {
+func startAnyTLSClientBridge(parentCtx context.Context, ch protocol.ChainOutboundSpec) (*landingBridge, protocol.ChainOutboundSpec, error) {
 	landing, password, err := parseAnyTLSLanding(ch)
 	if err != nil {
 		return nil, protocol.ChainOutboundSpec{}, err
 	}
-	ctx, cancel := context.WithCancel(parentCtx)
-	cli := newAnyTLSLandingClient(ctx, landing.dial, password)
-
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		_ = cli.Close()
-		cancel()
-		return nil, protocol.ChainOutboundSpec{}, err
+	b := newLandingBridge(parentCtx, "wui-anytls-br")
+	client := newAnyTLSLandingClient(b.ctx, landing.dial, password)
+	b.client = client
+	b.dial = func(ctx context.Context, target []byte) (net.Conn, error) {
+		return openAnyTLSStream(ctx, client, target)
 	}
-
-	tok := make([]byte, 16)
-	_, _ = rand.Read(tok)
-	bridgeUser := "wui-anytls-br"
-	bridgePass := hex.EncodeToString(tok)
-
-	br := &anytlsClientBridge{
-		listener: ln,
-		client:   cli,
-		user:     bridgeUser,
-		pass:     bridgePass,
-		ctx:      ctx,
-		cancel:   cancel,
-		conns:    make(map[net.Conn]struct{}),
-	}
-	go br.acceptLoop()
-
-	port := ln.Addr().(*net.TCPAddr).Port
-	rewrittenSettings, _ := json.Marshal(map[string]any{
-		"settings": map[string]any{
-			"servers": []map[string]any{
-				{
-					"address": "127.0.0.1",
-					"port":    port,
-					"users": []map[string]any{
-						{"user": bridgeUser, "pass": bridgePass},
-					},
-				},
-			},
-		},
-	})
-
-	rewritten := ch
-	rewritten.Protocol = "socks"
-	rewritten.TargetHost = "127.0.0.1"
-	rewritten.TargetPort = port
-	rewritten.SettingsJSON = rewrittenSettings
-	return br, rewritten, nil
-}
-
-func (b *anytlsClientBridge) trackConn(c net.Conn) bool {
-	b.connsMu.Lock()
-	defer b.connsMu.Unlock()
-	if b.closed {
-		return false
-	}
-	b.conns[c] = struct{}{}
-	return true
-}
-
-func (b *anytlsClientBridge) untrackConn(c net.Conn) {
-	b.connsMu.Lock()
-	if b.conns != nil {
-		delete(b.conns, c)
-	}
-	b.connsMu.Unlock()
-}
-
-func (b *anytlsClientBridge) Close() {
-	b.cancel()
-	if b.listener != nil {
-		_ = b.listener.Close()
-	}
-	b.connsMu.Lock()
-	b.closed = true
-	active := make([]net.Conn, 0, len(b.conns))
-	for c := range b.conns {
-		active = append(active, c)
-	}
-	b.conns = nil
-	b.connsMu.Unlock()
-	for _, c := range active {
-		_ = c.Close()
-	}
-	if b.client != nil {
-		_ = b.client.Close()
-	}
-}
-
-func (b *anytlsClientBridge) acceptLoop() {
-	var tempDelay time.Duration
-	for {
-		c, err := b.listener.Accept()
-		if err != nil {
-			if b.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return
-			}
-			var ok bool
-			tempDelay, ok = acceptBackoffSleep(b.ctx, tempDelay)
-			if !ok {
-				return
-			}
-			continue
-		}
-		tempDelay = 0
-		if !b.trackConn(c) {
-			_ = c.Close()
-			return
-		}
-		go b.handleSocks5(c)
-	}
-}
-
-func (b *anytlsClientBridge) handleSocks5(c net.Conn) {
-	defer func() {
-		b.untrackConn(c)
-		_ = c.Close()
-	}()
-	deadline := time.Now().Add(bridgeSetupTimeout)
-	if err := c.SetDeadline(deadline); err != nil {
-		return
-	}
-
-	// 1. Greeting: VER(1) NMETHODS(1) METHODS(N)
-	hdr := make([]byte, 2)
-	if _, err := io.ReadFull(c, hdr); err != nil || hdr[0] != 0x05 {
-		return
-	}
-	methods := make([]byte, hdr[1])
-	if _, err := io.ReadFull(c, methods); err != nil {
-		return
-	}
-	// Require RFC 1929 Username/Password auth (0x02)
-	if _, err := c.Write([]byte{0x05, 0x02}); err != nil {
-		return
-	}
-
-	// 2. Auth: VER(1) ULEN(1) UNAME PLEN(1) PASSWD
-	authHdr := make([]byte, 2)
-	if _, err := io.ReadFull(c, authHdr); err != nil || authHdr[0] != 0x01 {
-		return
-	}
-	uBuf := make([]byte, authHdr[1])
-	if _, err := io.ReadFull(c, uBuf); err != nil {
-		return
-	}
-	pLen := make([]byte, 1)
-	if _, err := io.ReadFull(c, pLen); err != nil {
-		return
-	}
-	pBuf := make([]byte, pLen[0])
-	if _, err := io.ReadFull(c, pBuf); err != nil {
-		return
-	}
-	if string(uBuf) != b.user || string(pBuf) != b.pass {
-		_, _ = c.Write([]byte{0x01, 0x01})
-		return
-	}
-	if _, err := c.Write([]byte{0x01, 0x00}); err != nil {
-		return
-	}
-
-	// 3. Request: VER(1) CMD(1) RSV(1) ATYP(1) DST.ADDR DST.PORT
-	reqHdr := make([]byte, 4)
-	if _, err := io.ReadFull(c, reqHdr); err != nil || reqHdr[0] != 0x05 || reqHdr[1] != 0x01 {
-		_, _ = c.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	var dest M.Socksaddr
-	switch reqHdr[3] {
-	case 0x01: // IPv4
-		ip := make([]byte, 4)
-		if _, err := io.ReadFull(c, ip); err != nil {
-			return
-		}
-		a, _ := netip.AddrFromSlice(ip)
-		dest.Addr = a
-	case 0x03: // Domain
-		dl := make([]byte, 1)
-		if _, err := io.ReadFull(c, dl); err != nil {
-			return
-		}
-		dom := make([]byte, dl[0])
-		if _, err := io.ReadFull(c, dom); err != nil {
-			return
-		}
-		dest.Fqdn = string(dom)
-	case 0x04: // IPv6
-		ip := make([]byte, 16)
-		if _, err := io.ReadFull(c, ip); err != nil {
-			return
-		}
-		a, _ := netip.AddrFromSlice(ip)
-		dest.Addr = a
-	default:
-		_, _ = c.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	portBuf := make([]byte, 2)
-	if _, err := io.ReadFull(c, portBuf); err != nil {
-		return
-	}
-	dest.Port = binary.BigEndian.Uint16(portBuf)
-
-	upConn, err := openLanding(b.ctx, deadline, func(ctx context.Context) (net.Conn, error) {
-		return openAnyTLSStream(ctx, b.client, dest)
-	})
-	if err != nil {
-		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	if !b.trackConn(upConn) {
-		_ = upConn.Close()
-		return
-	}
-	defer func() {
-		b.untrackConn(upConn)
-		_ = upConn.Close()
-	}()
-
-	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
-		return
-	}
-	if err := c.SetDeadline(time.Time{}); err != nil {
-		return
-	}
-
-	relayBidirectional(b.ctx, c, upConn, &relayBufPool32K)
+	return b.start(ch)
 }

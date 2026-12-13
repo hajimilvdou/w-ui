@@ -54,8 +54,12 @@ func TestOfflineAnyTLSLandingReuse(t *testing.T) {
 		return raw, nil
 	}, t.Name())
 	defer client.Close()
+	var target bytes.Buffer
+	if err := M.SocksaddrSerializer.WriteAddrPort(&target, M.SocksaddrFrom(testDNSv6, 9001)); err != nil {
+		t.Fatal(err)
+	}
 	open := func(ctx context.Context) (net.Conn, error) {
-		return openAnyTLSStream(ctx, client, M.SocksaddrFrom(testDNSv6, 9001))
+		return openAnyTLSStream(ctx, client, target.Bytes())
 	}
 	first, err := openLanding(t.Context(), time.Now().Add(bridgeSetupTimeout), open)
 	if err != nil {

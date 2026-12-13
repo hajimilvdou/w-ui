@@ -13,7 +13,6 @@ import (
 	"github.com/sagernet/sing/common/atomic"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
-	M "github.com/sagernet/sing/common/metadata"
 )
 
 const anyTLSHeaderSize = sha256.Size + 2
@@ -49,14 +48,10 @@ func writeAnyTLSHeader(w io.Writer, digest [sha256.Size]byte, scheme *padding.Pa
 	frame := make([]byte, anyTLSHeaderSize+size)
 	copy(frame, digest[:])
 	binary.BigEndian.PutUint16(frame[sha256.Size:], uint16(size))
-	n, err := w.Write(frame)
-	if err == nil && n != len(frame) {
-		return io.ErrShortWrite
-	}
-	return err
+	return writeBridgeFrame(w, frame)
 }
 
-func openAnyTLSStream(ctx context.Context, client *session.Client, dest M.Socksaddr) (net.Conn, error) {
+func openAnyTLSStream(ctx context.Context, client *session.Client, target []byte) (net.Conn, error) {
 	stream, err := client.CreateStream(ctx)
 	if err != nil {
 		return nil, err
@@ -66,5 +61,5 @@ func openAnyTLSStream(ctx context.Context, client *session.Client, dest M.Socksa
 	if err := ctx.Err(); err != nil {
 		return stream, err
 	}
-	return stream, M.SocksaddrSerializer.WriteAddrPort(stream, dest)
+	return stream, writeBridgeFrame(stream, target)
 }
