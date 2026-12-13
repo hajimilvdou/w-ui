@@ -120,10 +120,10 @@ func deployCertToMatchingInbounds(ctx context.Context, st *store.Store, h *hub.H
 		}
 		// --- 中转只更新指纹，不计入实际部署证书的服务器数量 ---
 		deployed = len(affected)
-		if err := addLandingTransits(tx, affected, landingIDs); err != nil {
+		if err := store.AddLandingTransits(tx, affected, landingIDs); err != nil {
 			return err
 		}
-		ids, err = bumpAffectedNodeVersions(tx, affected)
+		ids, err = store.BumpNodeVersions(tx, affected)
 		if err != nil {
 			return err
 		}
@@ -135,7 +135,7 @@ func deployCertToMatchingInbounds(ctx context.Context, st *store.Store, h *hub.H
 	if err != nil {
 		return 0, err
 	}
-	pushAffectedNodeConfigs(h, ids)
+	h.PushNodeConfigsAsync(ids)
 	return deployed, nil
 }
 

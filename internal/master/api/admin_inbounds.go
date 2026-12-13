@@ -154,7 +154,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeInboundError(w, err)
 			return
 		}
-		pushAffectedNodeConfigs(h, syncIDs)
+		h.PushNodeConfigsAsync(syncIDs)
 		auditAdmin(r, st, "inbound.create", inb.Name, fmt.Sprintf("创建节点 id=%d proto=%s port=%d node_id=%d", inb.ID, inb.Protocol, inb.ListenPort, inb.NodeID))
 		writeJSON(w, http.StatusCreated, inb)
 	})
@@ -275,7 +275,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeInboundError(w, err)
 			return
 		}
-		pushAffectedNodeConfigs(h, syncIDs)
+		h.PushNodeConfigsAsync(syncIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -313,7 +313,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 				affected[ch.LandingNodeID] = struct{}{}
 			}
 			var bumpErr error
-			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, affected)
+			syncIDs, bumpErr = store.BumpNodeVersions(tx, affected)
 			return bumpErr
 		})
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -325,7 +325,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		pushAffectedNodeConfigs(h, syncIDs)
+		h.PushNodeConfigsAsync(syncIDs)
 		auditAdmin(r, st, "inbound.delete", entry.Name,
 			fmt.Sprintf("删除入站 id=%d proto=%s port=%d", entry.ID, entry.Protocol, entry.ListenPort))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -397,7 +397,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			}
 			ch.Enabled = wantEnabled
 			var bumpErr error
-			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, map[uint]struct{}{
+			syncIDs, bumpErr = store.BumpNodeVersions(tx, map[uint]struct{}{
 				ch.TransitNodeID: {},
 				ch.LandingNodeID: {},
 			})
@@ -411,7 +411,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		pushAffectedNodeConfigs(h, syncIDs)
+		h.PushNodeConfigsAsync(syncIDs)
 		writeJSON(w, http.StatusCreated, ch)
 	})
 	pr.Put("/api/chains/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -440,7 +440,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 				return err
 			}
 			var bumpErr error
-			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, map[uint]struct{}{
+			syncIDs, bumpErr = store.BumpNodeVersions(tx, map[uint]struct{}{
 				before.TransitNodeID: {}, before.LandingNodeID: {},
 				after.TransitNodeID: {}, after.LandingNodeID: {},
 			})
@@ -458,7 +458,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		pushAffectedNodeConfigs(h, syncIDs)
+		h.PushNodeConfigsAsync(syncIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 	pr.Delete("/api/chains/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -478,7 +478,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 				return err
 			}
 			var bumpErr error
-			syncIDs, bumpErr = bumpAffectedNodeVersions(tx, map[uint]struct{}{
+			syncIDs, bumpErr = store.BumpNodeVersions(tx, map[uint]struct{}{
 				ch.TransitNodeID: {},
 				ch.LandingNodeID: {},
 			})
@@ -492,7 +492,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "删除链式路由失败")
 			return
 		}
-		pushAffectedNodeConfigs(h, syncIDs)
+		h.PushNodeConfigsAsync(syncIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 

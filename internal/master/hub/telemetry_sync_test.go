@@ -1,7 +1,10 @@
 package hub
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/netip"
 	"path/filepath"
 	"testing"
 
@@ -22,6 +25,111 @@ func telemetryTestStore(t *testing.T) *store.Store {
 		t.Fatal(err)
 	}
 	return st
+}
+
+// --- 离线模拟首次地址补报与重新注册，只在内存中比较两端的桥接身份 ---
+func TestOfflineLandingIdentity(t *testing.T) {
+	st := telemetryTestStore(t)
+	db := st.DB()
+	h := NewHub(st)
+	ctx := t.Context()
+	generate := func() string {
+		t.Helper()
+		value, err := protocol.GenerateSecureToken(24)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	token := generate()
+	landing := store.Node{Name: "landing", ConfigVersion: 4, Secret: generate(), InstallTokenHash: protocol.HashToken(token)}
+	transit := store.Node{Name: "transit", ConfigVersion: 8}
+	for _, node := range []*store.Node{&landing, &transit} {
+		if err := db.Create(node).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := store.Inbound{NodeID: transit.ID, Tag: "entry", Protocol: "socks5", TLSMode: "none", ListenPort: 10001}
+	exit := store.Inbound{NodeID: landing.ID, Tag: "exit", Protocol: "anytls", TLSMode: "tls", SNIOrDomain: "landing.invalid", ListenPort: 10002}
+	for _, item := range []*store.Inbound{&entry, &exit} {
+		if err := db.Create(item).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	route := store.ChainRoute{Name: "chain", TransitNodeID: transit.ID, TransitInboundID: entry.ID, LandingNodeID: landing.ID, LandingInboundID: exit.ID}
+	if err := db.Create(&route).Error; err != nil {
+		t.Fatal(err)
+	}
+	ac := &agentConn{nodeID: landing.ID, done: make(chan struct{})}
+	h.agents[landing.ID] = ac
+	enableFailure := func(enabled bool) {
+		t.Helper()
+		sql := "DROP TRIGGER stop_transit"
+		if enabled {
+			sql = "CREATE TRIGGER stop_transit BEFORE UPDATE OF config_version ON nodes WHEN OLD.name='transit' BEGIN SELECT RAISE(IGNORE); END"
+		}
+		if err := db.Exec(sql).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(id uint) store.Node {
+		t.Helper()
+		var node store.Node
+		if err := db.First(&node, id).Error; err != nil {
+			t.Fatal(err)
+		}
+		return node
+	}
+	const ipv6 = "2001:db8::7"
+	enableFailure(true)
+	h.syncNodeMetadata(ctx, ac, protocol.TelemetryPushPayload{PublicIPv6: ipv6})
+	if read(landing.ID).PublicIPv6 != "" || ac.metadata.saved.ipv6 != "" {
+		t.Fatal("中转版本写入失败后地址未回滚")
+	}
+	enableFailure(false)
+	h.syncNodeMetadata(ctx, ac, protocol.TelemetryPushPayload{})
+	h.syncNodeMetadata(ctx, ac, protocol.TelemetryPushPayload{PublicIPv4: "invalid", PublicIPv6: "2001:db8::8"})
+	if node := read(landing.ID); node.PublicIPv6 != ipv6 || node.PublicIPv4 != "" || read(transit.ID).ConfigVersion != 9 {
+		t.Fatal("补报地址未正确重试，或未生效的地址触发了额外同步")
+	}
+	checkBridge := func(host string, version int64) string {
+		t.Helper()
+		source, err := BuildNodeConfig(ctx, st, transit.ID)
+		if err != nil || source.Version != version || len(source.ChainOutbounds) != 1 || source.ChainOutbounds[0].TargetHost != host {
+			t.Fatalf("中转地址或版本错误，构建错误 %v", err)
+		}
+		var auth struct {
+			Password string `json:"password"`
+		}
+		if json.Unmarshal(source.ChainOutbounds[0].SettingsJSON, &auth) != nil || auth.Password == "" {
+			t.Fatal("缺少桥接凭据")
+		}
+		target, err := BuildNodeConfig(ctx, st, landing.ID)
+		if err != nil || len(target.Users) != 1 || target.Users[0].UserID != 0 || target.Users[0].UUID != auth.Password {
+			t.Fatal("落地和中转身份不一致")
+		}
+		return auth.Password
+	}
+	old := checkBridge(ipv6, 9)
+	ipv4 := netip.AddrFrom4([4]byte{192, 0, 2, 4}).String()
+	req := protocol.RegisterRequest{InstallToken: token, PublicIPv4: ipv4}
+	enableFailure(true)
+	reply, status, _ := h.registerAgentCredentials(ctx, req)
+	failed := read(landing.ID)
+	if status != http.StatusInternalServerError || reply.NodeSecret != "" || failed.Secret != landing.Secret || failed.InstallTokenHash != landing.InstallTokenHash ||
+		failed.PublicIPv4 != "" || failed.ConfigVersion != 4 || !h.isCurrentAgent(ac) || read(transit.ID).ConfigVersion != 9 {
+		t.Fatal("注册失败必须保留旧连接、凭据和可重试的安装令牌")
+	}
+	enableFailure(false)
+	reply, status, _ = h.registerAgentCredentials(ctx, req)
+	saved := read(landing.ID)
+	if status != http.StatusOK || reply.NodeSecret == "" || reply.NodeSecret != saved.Secret || saved.Secret == landing.Secret ||
+		saved.InstallTokenHash != "" || saved.ConfigVersion != 5 || h.isCurrentAgent(ac) || checkBridge(ipv4, 10) == old {
+		t.Fatal("重新注册未同步切换地址、身份和版本")
+	}
+	if _, status, _ := h.registerAgentCredentials(ctx, req); status != http.StatusNotFound || read(transit.ID).ConfigVersion != 10 {
+		t.Fatal("安装令牌被重复消费")
+	}
 }
 
 func TestTelemetryReconnectDropsOldCounters(t *testing.T) {

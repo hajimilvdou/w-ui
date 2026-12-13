@@ -430,13 +430,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			if !okNode || !okInb || !landingInb.Enabled || landingInb.NodeID != ch.LandingNodeID {
 				return nil, fmt.Errorf("链路 %d 的落地入站不可用", ch.ID)
 			}
-			targetHost := landingNode.PublicHost
-			if targetHost == "" {
-				targetHost = landingNode.PublicIPv4
-			}
-			if targetHost == "" {
-				targetHost = landingNode.PublicIPv6
-			}
+			targetHost := landingNode.LandingHost()
 			bridgeUUID := deriveChainBridgeUUID(landingNode.Secret, landingNode.ID)
 			outSettings := buildLandingOutboundSettings(landingInb, targetHost, bridgeUUID)
 			chainSpecs = append(chainSpecs, protocol.ChainOutboundSpec{

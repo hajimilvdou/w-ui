@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -192,51 +190,6 @@ func NewAdminRouter(deps AdminDeps) http.Handler {
 func parseID(s string) uint {
 	v, _ := strconv.ParseUint(s, 10, 64)
 	return uint(v)
-}
-
-func bumpAffectedNodeVersions(tx *gorm.DB, nodeIDs map[uint]struct{}) ([]uint, error) {
-	ids := make([]uint, 0, len(nodeIDs))
-	for id := range nodeIDs {
-		if id > 0 {
-			ids = append(ids, id)
-		}
-	}
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	slices.Sort(ids)
-	result := tx.Model(&store.Node{}).Where("id IN ?", ids).
-		Update("config_version", gorm.Expr("config_version + 1"))
-	if result.Error != nil {
-		return nil, result.Error
-	}
-	if result.RowsAffected != int64(len(ids)) {
-		// --- 删除旧记录时允许原服务器已不存在，仍在库的服务器必须全部更新 ---
-		var present []uint
-		if err := tx.Model(&store.Node{}).Where("id IN ?", ids).Order("id").Pluck("id", &present).Error; err != nil {
-			return nil, err
-		}
-		if result.RowsAffected != int64(len(present)) {
-			return nil, fmt.Errorf("配置版本仅更新 %d/%d 台服务器", result.RowsAffected, len(present))
-		}
-		return present, nil
-	}
-	return ids, nil
-}
-
-func pushAffectedNodeConfigs(h *hub.Hub, nodeIDs []uint) {
-	if h == nil || len(nodeIDs) == 0 {
-		return
-	}
-	for _, nodeID := range nodeIDs {
-		go func(id uint) {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			if err := h.PushConfigSync(ctx, id); err != nil {
-				log.Printf("[api] 推送节点 %d 配置同步失败: %v", id, err)
-			}
-		}(nodeID)
-	}
 }
 
 // --- 单条写入必须实际命中一行，不能将数据库忽略的写入判为成功 ---

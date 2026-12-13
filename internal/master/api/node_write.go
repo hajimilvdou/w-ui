@@ -101,6 +101,9 @@ func parseNodePatch(fields map[string]json.RawMessage) (map[string]any, error) {
 			if json.Unmarshal(raw, &v) != nil || (field == "name" && strings.TrimSpace(v) == "") {
 				return nil, invalid
 			}
+			if field == "public_host" || field == "public_ipv4" || field == "public_ipv6" {
+				v = strings.TrimSpace(v)
+			}
 			patch[field] = v
 		}
 	}
@@ -108,7 +111,10 @@ func parseNodePatch(fields map[string]json.RawMessage) (map[string]any, error) {
 }
 
 type nodeEditError struct{ error }
-type nodeChange struct{ sync, targets bool }
+type nodeChange struct {
+	syncIDs []uint
+	targets bool
+}
 
 func writeNodeEditError(w http.ResponseWriter, err error) {
 	var invalid nodeEditError
@@ -130,7 +136,7 @@ func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, erro
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var node store.Node
 		// --- 旧库的非整数间隔不能扫描到 int。仅在比较时标记为无效，待提交新值时修复 ---
-		if err := tx.Select(`id, nic_interface, monitor_only, ping_mode,
+		if err := tx.Select(`id, nic_interface, monitor_only, ping_mode, public_host, public_ipv4, public_ipv6,
 			CASE WHEN typeof(telemetry_sec) = 'integer' THEN telemetry_sec ELSE -1 END AS telemetry_sec,
 			CASE WHEN typeof(report_sec) = 'integer' THEN report_sec ELSE -1 END AS report_sec,
 			custom_targets_json, custom_target_next_id, brutal_config_json`).First(&node, id).Error; err != nil {
@@ -151,18 +157,29 @@ func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, erro
 			}
 			patch["brutal_config_json"] = encoded
 		}
-		change.sync = change.targets
+		syncLocal := change.targets
 		for field, current := range map[string]any{
 			"nic_interface": node.NICInterface, "monitor_only": node.MonitorOnly,
 			"telemetry_sec": node.TelemetrySec, "report_sec": node.ReportSec,
 			"ping_mode": node.PingMode, "brutal_config_json": node.BrutalConfigJSON,
 		} {
 			if v, ok := patch[field]; ok && v != current {
-				change.sync = true
+				syncLocal = true
 				break
 			}
 		}
-		return writeNodeFields(tx, &node, patch, change.sync)
+		ids, err := node.BumpAddressTransits(tx, patch, syncLocal)
+		if err != nil {
+			return err
+		}
+		if err := writeNodeFields(tx, &node, patch, syncLocal); err != nil {
+			return err
+		}
+		if syncLocal {
+			ids = append(ids, id)
+		}
+		change.syncIDs = ids
+		return nil
 	})
 	return change, err
 }

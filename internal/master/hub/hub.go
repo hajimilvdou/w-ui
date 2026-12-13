@@ -278,39 +278,55 @@ func (h *Hub) registerAgentCredentials(ctx context.Context, req protocol.Registe
 	var reply protocol.RegisterResponse
 	tokenHash := protocol.HashToken(strings.TrimSpace(req.InstallToken))
 	var node store.Node
-	if err := h.store.DB().WithContext(ctx).First(&node, "install_token_hash = ?", tokenHash).Error; err != nil {
-		return reply, http.StatusNotFound, ""
-	}
-	secret, err := protocol.GenerateSecureToken(24)
-	if err != nil {
-		return reply, http.StatusInternalServerError, "keygen failed"
-	}
+	var syncIDs []uint
+	var secret string
 	now := time.Now().UTC()
-	updates := map[string]any{
-		"secret":             secret,
-		"secret_hash":        protocol.HashToken(secret),
-		"install_token_hash": "", // One-time token immediately invalidated
-		"has_ipv4":           req.HasIPv4,
-		"has_ipv6":           req.HasIPv6,
-		"last_seen_at":       &now,
-	}
-	if req.PublicIPv4 != "" && (node.PublicIPv4 == "" || node.PublicIPv4 == "127.0.0.1") {
-		updates["public_ipv4"] = req.PublicIPv4
-	}
-	if req.PublicIPv6 != "" && (node.PublicIPv6 == "" || node.PublicIPv6 == "::1") {
-		updates["public_ipv6"] = req.PublicIPv6
-	}
-	if cc := normalizeCountryCode(req.CountryCode); cc != "" && (strings.TrimSpace(node.RegionCode) == "" || strings.EqualFold(strings.TrimSpace(node.RegionCode), "AUTO")) {
-		updates["region_code"] = cc
-	}
-	result := h.store.DB().WithContext(ctx).Model(&store.Node{}).
-		Where("id = ? AND install_token_hash = ?", node.ID, tokenHash).
-		Updates(updates)
-	if result.Error != nil {
-		return reply, http.StatusInternalServerError, "persist node credentials failed"
-	}
-	if result.RowsAffected == 0 {
+	err := h.store.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Select("id, public_ipv4, public_ipv6, region_code").First(&node, "install_token_hash = ?", tokenHash).Error; err != nil {
+			return err
+		}
+		var err error
+		secret, err = protocol.GenerateSecureToken(24)
+		if err != nil {
+			return err
+		}
+		updates := map[string]any{
+			"secret":             secret,
+			"secret_hash":        protocol.HashToken(secret),
+			"install_token_hash": "", // One-time token immediately invalidated
+			"has_ipv4":           req.HasIPv4,
+			"has_ipv6":           req.HasIPv6,
+			"last_seen_at":       &now,
+		}
+		fillReportedAddresses(&node, updates, req.PublicIPv4, req.PublicIPv6)
+		if cc := normalizeCountryCode(req.CountryCode); cc != "" && (strings.TrimSpace(node.RegionCode) == "" || strings.EqualFold(strings.TrimSpace(node.RegionCode), "AUTO")) {
+			updates["region_code"] = cc
+		}
+
+		// --- 注册会更换桥接身份，旧凭据失效和所有依赖节点的版本更新必须一起提交 ---
+		affected, err := store.LandingTransits(tx, node.ID)
+		if err != nil {
+			return err
+		}
+		if len(affected) > 0 {
+			updates["config_version"] = gorm.Expr("config_version + 1")
+			delete(affected, node.ID)
+		}
+		result := tx.Model(&store.Node{}).Where("id = ? AND install_token_hash = ?", node.ID, tokenHash).Updates(updates)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		syncIDs, err = store.BumpNodeVersions(tx, affected)
+		return err
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return reply, http.StatusNotFound, ""
+	}
+	if err != nil {
+		return reply, http.StatusInternalServerError, "persist node credentials failed"
 	}
 	h.mu.Lock()
 	previous := h.agents[node.ID]
@@ -322,6 +338,7 @@ func (h *Hub) registerAgentCredentials(ctx context.Context, req protocol.Registe
 		}
 		h.scheduleProbeBroadcast()
 	}
+	h.PushNodeConfigsAsync(syncIDs)
 	reply.NodeID = node.ID
 	reply.NodeSecret = secret
 	return reply, http.StatusOK, ""
@@ -1048,6 +1065,18 @@ func (h *Hub) BroadcastConfigSync(ctx context.Context) {
 		ids = append(ids, id)
 	}
 	h.mu.RUnlock()
+	h.pushNodeConfigs(ctx, ids)
+}
+
+// PushNodeConfigsAsync 在事务提交后异步同步受影响节点，与广播共用并发和超时限制。
+func (h *Hub) PushNodeConfigsAsync(ids []uint) {
+	if h == nil || len(ids) == 0 {
+		return
+	}
+	go h.pushNodeConfigs(context.Background(), slices.Clone(ids))
+}
+
+func (h *Hub) pushNodeConfigs(ctx context.Context, ids []uint) {
 	if len(ids) == 0 {
 		return
 	}

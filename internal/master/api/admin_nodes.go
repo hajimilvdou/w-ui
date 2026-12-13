@@ -329,9 +329,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeNodeEditError(w, err)
 			return
 		}
-		if change.sync {
-			pushAffectedNodeConfigs(h, []uint{id})
-		}
+		h.PushNodeConfigsAsync(change.syncIDs)
 		if h != nil && len(patch) > 0 {
 			if change.targets {
 				go h.PruneStaleCarriers(context.Background())
@@ -395,7 +393,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 				}
 				delete(affected, id)
 				var bumpErr error
-				syncIDs, bumpErr = bumpAffectedNodeVersions(tx, affected)
+				syncIDs, bumpErr = store.BumpNodeVersions(tx, affected)
 				return bumpErr
 			})
 		}
@@ -414,7 +412,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "删除服务器失败")
 			return
 		}
-		pushAffectedNodeConfigs(h, syncIDs)
+		h.PushNodeConfigsAsync(syncIDs)
 		targetName := delNode.Name
 		if targetName == "" {
 			targetName = fmt.Sprintf("node#%d", id)
@@ -425,12 +423,25 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 
 	pr.Post("/api/nodes/{id}/token", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
+		if id == 0 {
+			writeErr(w, http.StatusNotFound, "服务器不存在")
+			return
+		}
 		var node store.Node
-		_ = st.DB().WithContext(r.Context()).Select("id, monitor_only").First(&node, id).Error
-		tok, _ := protocol.GenerateSecureToken(16)
-		if err := st.DB().WithContext(r.Context()).Model(&store.Node{}).Where("id = ?", id).
-			Update("install_token_hash", protocol.HashToken(tok)).Error; err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+		tok, err := protocol.GenerateSecureToken(16)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "生成安装令牌失败")
+			return
+		}
+		// --- 只有新令牌已成功写入，才返回可用的安装命令 ---
+		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Select("id, monitor_only").First(&node, id).Error; err != nil {
+				return err
+			}
+			return requireSingleWrite(tx.Model(&node).Update("install_token_hash", protocol.HashToken(tok)))
+		})
+		if err != nil {
+			writeNodeEditError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -487,7 +498,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		if result.changed {
-			pushAffectedNodeConfigs(h, []uint{id})
+			h.PushNodeConfigsAsync([]uint{id})
 		}
 		cfg := result.config
 		auditAdmin(r, st, "node.brutal_config", result.name, fmt.Sprintf("更新 TCP 加速配置 engine=%s strategy=%s rate=%dMbps custom_ports=%d updated_inbounds=%d",

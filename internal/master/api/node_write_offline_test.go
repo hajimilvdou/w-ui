@@ -89,6 +89,34 @@ func TestOfflineNodeWriteAtomic(t *testing.T) {
 	update(edit, http.StatusInternalServerError)
 }
 
+func TestOfflineNodeWriteInstallToken(t *testing.T) {
+	st, send := offlineNodeRouter(t, "nodes")
+	db := st.DB()
+	node := store.Node{Name: "new"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	request := func(id uint, want int) {
+		t.Helper()
+		if got := send(http.MethodPost, fmt.Sprintf("%d/token", id), ""); got != want {
+			t.Fatalf("安装令牌接口返回 %d，预期 %d", got, want)
+		}
+	}
+	request(0, http.StatusNotFound)
+	request(node.ID+1, http.StatusNotFound)
+	if err := db.Exec("CREATE TRIGGER skip_token BEFORE UPDATE OF install_token_hash ON nodes BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	request(node.ID, http.StatusInternalServerError)
+	if err := db.Exec("DROP TRIGGER skip_token").Error; err != nil {
+		t.Fatal(err)
+	}
+	request(node.ID, http.StatusOK)
+	if err := db.First(&node, node.ID).Error; err != nil || node.InstallTokenHash == "" || node.Secret != "" {
+		t.Fatal("发放令牌只应写入摘要，注册成功后再生成节点密钥")
+	}
+}
+
 func TestOfflineNodeWriteDeleteRollback(t *testing.T) {
 	st, send := offlineNodeRouter(t, "nodes")
 	db := st.DB()

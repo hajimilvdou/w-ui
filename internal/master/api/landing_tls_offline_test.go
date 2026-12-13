@@ -123,4 +123,44 @@ func TestOfflineInboundLandingRotation(t *testing.T) {
 	send(http.MethodPut, path, fmt.Sprintf(`{"settings_json":%q}`, raw), http.StatusOK)
 	checkVersions(13, 22)
 	checkPins(22, next, pin)
+
+	// --- 多条链路引用同一落地节点时只推一次，未选用的备用地址不触发同步 ---
+	update := func(patch map[string]any, want ...uint) {
+		t.Helper()
+		change, err := saveNodePatch(db, nodes[0].ID, patch)
+		slices.Sort(change.syncIDs)
+		if err != nil || !slices.Equal(change.syncIDs, want) {
+			t.Fatalf("同步节点 %v，预期 %v，错误 %v", change.syncIDs, want, err)
+		}
+	}
+	const backup = "2001:db8::3"
+	update(map[string]any{"public_ipv6": backup})
+	checkVersions(13, 22)
+	update(map[string]any{"public_host": ""}, nodes[1].ID)
+	checkVersions(13, 23)
+	cfg, err := hub.BuildNodeConfig(t.Context(), st, nodes[1].ID)
+	if err != nil || len(cfg.ChainOutbounds) != 2 {
+		t.Fatal("无法构建中转配置")
+	}
+	for _, out := range cfg.ChainOutbounds {
+		if out.TargetHost != backup {
+			t.Fatal("中转未切换到备用地址")
+		}
+	}
+	if err := db.Exec("CREATE TRIGGER block_address BEFORE UPDATE OF public_host ON nodes BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := saveNodePatch(db, nodes[0].ID, map[string]any{"public_host": domain}); err == nil {
+		t.Fatal("地址未保存时应失败")
+	}
+	checkVersions(13, 23)
+	if err := db.Exec("DROP TRIGGER block_address").Error; err != nil {
+		t.Fatal(err)
+	}
+	local := route("local", 0, 1)
+	if err := db.Create(&local).Error; err != nil {
+		t.Fatal(err)
+	}
+	update(map[string]any{"public_host": domain, "report_sec": 45}, nodes[0].ID, nodes[1].ID)
+	checkVersions(14, 24)
 }

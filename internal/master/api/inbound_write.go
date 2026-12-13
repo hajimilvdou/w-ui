@@ -192,33 +192,13 @@ func validateInboundPorts(tx *gorm.DB, row *store.Inbound) error {
 	return nil
 }
 
-// --- 中转配置内含落地端口、证书指纹和传输设置，变更时必须一起更新版本 ---
-func addLandingTransits(tx *gorm.DB, affected map[uint]struct{}, landingIDs []uint) error {
-	for batch := range slices.Chunk(landingIDs, 500) {
-		var nodes []uint
-		err := tx.Table("chain_routes AS route").
-			Joins("JOIN inbounds AS entry ON entry.id = route.transit_inbound_id AND entry.node_id = route.transit_node_id").
-			Joins("JOIN inbounds AS landing ON landing.id = route.landing_inbound_id AND landing.node_id = route.landing_node_id").
-			Where("route.landing_inbound_id IN ? AND route.enabled = ? AND entry.enabled = ? AND landing.enabled = ?", batch, true, true, true).
-			Where("LOWER(route.delivery_mode) <> ? AND LOWER(TRIM(route.chain_type)) IN ?", "client_dialer", []string{"", "node_to_node"}).
-			Distinct().Pluck("route.transit_node_id", &nodes).Error
-		if err != nil {
-			return err
-		}
-		for _, id := range nodes {
-			affected[id] = struct{}{}
-		}
-	}
-	return nil
-}
-
 // --- 归属变更时两端各更新一次，目标服务器必须实际存在 ---
 func bumpInboundVersions(tx *gorm.DB, before, after uint, landingIDs ...uint) ([]uint, error) {
 	affected := map[uint]struct{}{before: {}, after: {}}
-	if err := addLandingTransits(tx, affected, landingIDs); err != nil {
+	if err := store.AddLandingTransits(tx, affected, landingIDs); err != nil {
 		return nil, err
 	}
-	ids, err := bumpAffectedNodeVersions(tx, affected)
+	ids, err := store.BumpNodeVersions(tx, affected)
 	if err != nil {
 		return nil, err
 	}

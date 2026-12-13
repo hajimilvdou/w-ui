@@ -113,7 +113,7 @@ func bumpStaticAuthVersions(tx *gorm.DB) ([]uint, error) {
 	for _, id := range nodes {
 		affected[id] = struct{}{}
 	}
-	return bumpAffectedNodeVersions(tx, affected)
+	return store.BumpNodeVersions(tx, affected)
 }
 
 func writeCurrentUser(tx *gorm.DB, user store.User, patch map[string]any) error {
