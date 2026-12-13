@@ -37,7 +37,7 @@ import { useListOrder } from '../useListOrder'
 import { ProbeIntegrationsCard } from './ProbeIntegrationsCard'
 import { ProbeTrafficValuePanel } from './ProbeTrafficValuePanel'
 import { AlertSettingsPanel } from './AlertSettingsPanel'
-import { agentReleaseRequest, releaseLabel, validDigest, type ReleaseCheck } from './settings/releaseCheck'
+import { agentReleaseRequest, masterReleaseRequest, releaseLabel, validDigest, type ReleaseCheck } from './settings/releaseCheck'
 import { SkinsPanel } from './settings/SkinsPanel'
 import { SecurityAuditPanel } from './settings/SecurityAuditPanel'
 import { BackupRestorePanel } from './settings/BackupRestorePanel'
@@ -105,6 +105,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const releaseRef = useRef<AbortController | null>(null)
   const updateRepo = settings.system_update_repo ?? sysVer?.update_repo ?? 'hajimilvdou/w-ui'
   const updateManifest = settings.system_update_manifest_url ?? sysVer?.update_manifest_url ?? ''
+  const masterRelease = remoteRelease && masterReleaseRequest(remoteRelease)
   const agentRelease = remoteRelease && agentReleaseRequest(remoteRelease)
 
   // --- 切换更新源后，中止旧请求并使旧确认框失效 ---
@@ -1603,10 +1604,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       {remoteRelease.version_status === 'newer' && remoteRelease.download_url && (
                         <button
                           type="button"
-                          disabled={masterSwapBusy || updatingAgents || !validDigest(remoteRelease.sha256)}
+                          disabled={masterSwapBusy || updatingAgents || !masterRelease}
                           title={validDigest(remoteRelease.sha256) ? undefined : '当前发布缺少有效 SHA-256，请从可信发布源补齐校验值后使用下方直链更新'}
                           onClick={async () => {
-                            if (masterSwapBusy) return
+                            if (masterSwapBusy || !masterRelease) return
                             const request = releaseRef.current
                             if (!(await confirm({ title: '在线热更新主控', message: `确认从${remoteRelease.source === 'github' ? ' GitHub Release ' : '自定义清单'}拉取 ${remoteRelease.latest_version}（含 SHA-256 强校验）并原地原子热更新主控？`, confirmLabel: '立即热更新' }))) return
                             if (!request || request.signal.aborted) return
@@ -1614,10 +1615,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                               './api/system/update/apply',
                               {
                                 method: 'POST',
-                                body: JSON.stringify({
-                                  download_url: remoteRelease.download_url,
-                                  sha256: remoteRelease.sha256 || '',
-                                }),
+                                body: JSON.stringify(masterRelease),
                               },
                               '更新请求在主控热重启期间断开，正在等待主控恢复后自动刷新...',
                             )

@@ -20,18 +20,23 @@ import (
 
 // Binary 是通过文件格式、大小和摘要校验的候选文件。调用方负责清理或接管 Path。
 type Binary struct {
-	Path     string
-	SHA256   string
-	rollback bool
+	Path          string
+	SHA256        string
+	rollback      bool
+	targetVersion string
 }
 
 // Download 要求远端包提供独立摘要。错误消息不包含带临时凭据的地址。
-func Download(ctx context.Context, dir, rawURL, expected string, timeout time.Duration) (Binary, error) {
-	expected, err := protocol.RequireSHA256(expected)
+func Download(ctx context.Context, dir string, source protocol.BinaryUpdate, timeout time.Duration) (Binary, error) {
+	// --- 确认后进程可能已重启或升级，下载前按当前程序版本复核 ---
+	if source.TargetVersion != "" && version.ReleaseStatus(version.Version, source.TargetVersion) != "newer" {
+		return Binary{}, errors.New("目标版本不高于当前版本或无法比较，请重新检查更新")
+	}
+	expected, err := protocol.RequireSHA256(source.SHA256)
 	if err != nil {
 		return Binary{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source.DownloadURL, nil)
 	if err != nil || req.URL.Hostname() == "" || (req.URL.Scheme != "https" && req.URL.Scheme != "http") {
 		return Binary{}, errors.New("更新包下载地址无效")
 	}
@@ -51,7 +56,12 @@ func Download(ctx context.Context, dir, rawURL, expected string, timeout time.Du
 	if resp.StatusCode != http.StatusOK {
 		return Binary{}, fmt.Errorf("更新包下载返回 HTTP %d", resp.StatusCode)
 	}
-	return Stage(ctx, dir, resp.Body, expected)
+	b, err := Stage(ctx, dir, resp.Body, expected)
+	if err != nil {
+		return Binary{}, err
+	}
+	b.targetVersion = source.TargetVersion
+	return b, nil
 }
 
 // Stage 在目标目录独占创建临时文件，单次读取完成限长、ELF 校验和摘要计算。

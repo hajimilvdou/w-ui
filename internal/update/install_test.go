@@ -170,11 +170,11 @@ func TestInvalidBackupAndCancellation(t *testing.T) {
 func TestVersionOutput(t *testing.T) {
 	const role = "w-ui-agent"
 	for _, out := range []string{"w-ui-master v1", "not-w-ui-agent v1", "w-ui-agent", "w-ui-agent v1\nerror"} {
-		if _, err := parseVersion(out, role); err == nil {
+		if _, err := CheckVersion(out, role, ""); err == nil {
 			t.Fatal("错误角色或输出不应通过自检")
 		}
 	}
-	if got, err := parseVersion(role+" v1 (test)\n", role); got != role+" v1 (test)" || err != nil {
+	if got, err := CheckVersion(role+" v1 (test)\n", role, ""); got != role+" v1 (test)" || err != nil {
 		t.Fatal("未识别正确版本")
 	}
 	var out versionOutput

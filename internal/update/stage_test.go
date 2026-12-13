@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"w-ui/internal/testutil"
+	"w-ui/pkg/protocol"
+	"w-ui/pkg/version"
 )
 
 func TestPrivateStage(t *testing.T) {
@@ -66,20 +68,50 @@ func TestOfflineDownload(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(nextBinary))}, nil
 	})
-	url := "https" + "://agent.invalid/update?ref=" + t.Name()
-	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(nextBinary)))
+	source := protocol.BinaryUpdate{DownloadURL: "https" + "://agent.invalid/update?ref=" + t.Name()}
 	for _, sha := range []string{"", "bad"} {
-		if _, err := Download(t.Context(), dir, url, sha, time.Second); err == nil || calls != 0 {
+		source.SHA256 = sha
+		if _, err := Download(t.Context(), dir, source, time.Second); err == nil || calls != 0 {
 			t.Fatal("摘要无效时不应下载")
 		}
 	}
-	if _, err := Download(t.Context(), dir, url, digest, time.Second); err == nil || strings.Contains(err.Error(), t.Name()) {
+	source.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(nextBinary)))
+	oldVersion := version.Version
+	version.Version = "v2.2.10"
+	t.Cleanup(func() { version.Version = oldVersion })
+	for _, target := range []string{"v2.2.10", "2.2.10+build", "v2.2.9", "dev"} {
+		source.TargetVersion = target
+		if _, err := Download(t.Context(), dir, source, time.Second); err == nil || calls != 0 {
+			t.Fatalf("过期或未知目标 %s 不应触发下载", target)
+		}
+	}
+	source.TargetVersion = ""
+	if _, err := Download(t.Context(), dir, source, time.Second); err == nil || strings.Contains(err.Error(), t.Name()) {
 		t.Fatalf("下载错误泄露地址 %v", err)
 	}
 	checkCount(t, dir, 0)
-	b, err := Download(t.Context(), dir, url, digest, time.Second)
+	source.TargetVersion = "v2.2.11-rc.2+build.1"
+	b, err := Download(t.Context(), dir, source, time.Second)
 	if err != nil || calls != 2 {
 		t.Fatalf("下载失败 %v", err)
 	}
 	checkFile(t, b.Path, nextBinary)
+	// --- 模拟版本输出，禁止执行下载文件 ---
+	for _, role := range []string{"w-ui-master", "w-ui-agent"} {
+		for _, tag := range []string{"v2.2.10", "v2.2.12", "v2.2.11-rc.1+build.1", "v2.2.11-rc.2+build.2", "v2.2.11-rc.2"} {
+			if _, err := CheckVersion(role+" "+tag+" (test)", role, b.targetVersion); err == nil {
+				t.Fatalf("%s 错误放行 %s", role, tag)
+			}
+		}
+		if _, err := CheckVersion(role+" 2.2.11-rc.2+build.1 (test)", role, b.targetVersion); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manual, err := Stage(t.Context(), dir, strings.NewReader(oldBinary), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckVersion("w-ui-master dev (test)", "w-ui-master", manual.targetVersion); err != nil {
+		t.Fatal("未指定清单版本的手动上传应继续按角色自检")
+	}
 }

@@ -308,10 +308,10 @@ func TestOfflineBillingQueueFullConcurrentNICAndDuplicateAckNoRewrite(t *testing
 }
 
 func TestPerformAgentSelfUpdateRequiresValidSHA256(t *testing.T) {
-	if _, _, err := performAgentSelfUpdate(context.Background(), "https://127.0.0.1:1/w-ui-agent", ""); err == nil {
-		t.Fatal("expected empty SHA-256 to be rejected before downloading")
-	}
-	if _, _, err := performAgentSelfUpdate(context.Background(), "https://127.0.0.1:1/w-ui-agent", "not-a-valid-sha"); err == nil {
-		t.Fatal("expected malformed SHA-256 to be rejected before downloading")
+	for _, digest := range []string{"", "not-a-valid-sha"} {
+		source := protocol.BinaryUpdate{DownloadURL: "https" + "://agent.invalid/update", SHA256: digest}
+		if _, _, err := performAgentSelfUpdate(t.Context(), source); err == nil {
+			t.Fatal("下载前应拒绝无效的 SHA-256")
+		}
 	}
 }

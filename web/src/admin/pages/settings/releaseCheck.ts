@@ -26,11 +26,22 @@ export function validDigest(value: string): boolean {
   return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value.trim())
 }
 
+// --- 清单地址、摘要和版本必须来自同一次检查 ---
+export function masterReleaseRequest(release: ReleaseCheck) {
+  if (release.version_status !== 'newer' || !release.latest_version?.trim() ||
+      !release.download_url?.trim() || !validDigest(release.sha256)) return null
+  return {
+    download_url: release.download_url,
+    sha256: release.sha256,
+    target_version: release.latest_version,
+  }
+}
+
 // --- 不允许空目标退化为全量更新，保留检查时的节点范围和目标版本 ---
 export function agentReleaseRequest(release: ReleaseCheck) {
   const ids = release.agent_update_ids
   if (!Array.isArray(ids) || !ids.length || !ids.every(id => Number.isSafeInteger(id) && id > 0)) return null
-  if (!release.latest_version || !Object.keys(release.agent_assets || {}).length) return null
+  if (!release.latest_version?.trim() || !Object.keys(release.agent_assets || {}).length) return null
   return {
     node_ids: ids,
     target_version: release.latest_version,

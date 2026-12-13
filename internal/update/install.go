@@ -23,11 +23,16 @@ func (out *versionOutput) Write(p []byte) (int, error) {
 	return out.Builder.Write(p)
 }
 
-func parseVersion(text, role string) (string, error) {
+// CheckVersion 同时用于本机自检和主控核对节点回执，不回显未经校验的输出。
+func CheckVersion(text, role, target string) (string, error) {
 	text = strings.TrimSpace(text)
 	fields := strings.Fields(text)
 	if len(fields) < 2 || fields[0] != role || strings.ContainsAny(text, "\r\n") {
 		return "", fmt.Errorf("版本信息与 %s 不匹配", role)
+	}
+	// --- 排序忽略构建信息，但安装必须匹配选定的构建，只兼容可选的 v 前缀 ---
+	if target != "" && strings.TrimPrefix(fields[1], "v") != strings.TrimPrefix(target, "v") {
+		return "", errors.New("更新包实际版本与清单不一致，已取消替换")
 	}
 	return text, nil
 }
@@ -50,7 +55,7 @@ func (b Binary) Probe(ctx context.Context, role string) (string, error) {
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("%s 版本自检失败: %w", role, err)
 	}
-	return parseVersion(out.String(), role)
+	return CheckVersion(out.String(), role, b.targetVersion)
 }
 
 func regularFile(path string) error {

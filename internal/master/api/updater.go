@@ -221,15 +221,16 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 			defer f.Close()
 			candidate, err = update.Stage(r.Context(), dir, f, strings.TrimSpace(r.FormValue("sha256")))
 		} else {
-			var req struct {
-				DownloadURL string `json:"download_url"`
-				SHA256      string `json:"sha256"`
-			}
-			if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.DownloadURL) == "" {
-				writeErr(w, http.StatusBadRequest, "请提供下载地址 download_url 或直接上传二进制文件")
+			raw, ok := readUpdateBody(w, r)
+			if !ok {
 				return
 			}
-			candidate, err = update.Download(r.Context(), dir, strings.TrimSpace(req.DownloadURL), req.SHA256, 110*time.Second)
+			source, parseErr := protocol.ParseBinaryUpdate(raw)
+			if parseErr != nil {
+				writeErr(w, http.StatusBadRequest, parseErr.Error())
+				return
+			}
+			candidate, err = update.Download(r.Context(), dir, source, 110*time.Second)
 		}
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -317,11 +318,11 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				return
 			}
 		} else {
-			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, "无法读取更新请求")
+			raw, ok := readUpdateBody(w, r)
+			if !ok {
 				return
 			}
+			var err error
 			req, err = protocol.ParseAgentUpdateRequest(raw)
 			if err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
@@ -412,12 +413,13 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 				result["error"] = err.Error()
 				continue
 			}
-			res, err := h.SendCommand(ctx, n.ID, "self_update", map[string]any{
-				"download_url": asset.URL,
-				"sha256":       asset.SHA256,
-			})
+			res, err := h.SendCommand(ctx, n.ID, "self_update", asset)
 			if err != nil {
 				result["error"] = err.Error()
+				continue
+			}
+			if res.OK && asset.TargetVersion != "" && !agentVersionConfirmed(res.Output, asset.TargetVersion) {
+				result["error"] = "节点已接受更新，但回执未确认目标版本，请在节点重连后核对"
 				continue
 			}
 			result["ok"], result["error"], result["output"] = res.OK, res.Error, json.RawMessage(res.Output)
@@ -425,6 +427,27 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		finishUpdate()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "results": results})
 	})
+}
+
+// --- 老节点可能忽略目标版本，收到成功回执后仍要核对实际版本 ---
+func agentVersionConfirmed(output json.RawMessage, target string) bool {
+	var reply struct {
+		NewVersion string `json:"new_version"`
+	}
+	if json.Unmarshal(output, &reply) != nil {
+		return false
+	}
+	_, err := update.CheckVersion(reply.NewVersion, "w-ui-agent", target)
+	return err == nil
+}
+
+func readUpdateBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无法读取更新请求")
+		return nil, false
+	}
+	return raw, true
 }
 
 // --- node_ids 与 JSON 接口含义相同，上传时也必须是单个数组字段 ---

@@ -8,9 +8,10 @@ import (
 	"time"
 
 	"w-ui/internal/update"
+	"w-ui/pkg/protocol"
 )
 
-func performAgentSelfUpdate(ctx context.Context, downloadURL, expectedSHA string) (newVer, execPath string, err error) {
+func performAgentSelfUpdate(ctx context.Context, source protocol.BinaryUpdate) (newVer, execPath string, err error) {
 	ep, err := os.Executable()
 	if err != nil {
 		return "", "", fmt.Errorf("resolve executable: %w", err)
@@ -19,7 +20,7 @@ func performAgentSelfUpdate(ctx context.Context, downloadURL, expectedSHA string
 		ep = rp
 	}
 
-	candidate, err := update.Download(ctx, filepath.Dir(ep), downloadURL, expectedSHA, 90*time.Second)
+	candidate, err := update.Download(ctx, filepath.Dir(ep), source, 90*time.Second)
 	if err != nil {
 		return "", "", err
 	}

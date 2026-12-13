@@ -341,7 +341,7 @@ func TestPerformAgentSelfUpdateRejectsOversizeBeforeReplacing(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, _, err := performAgentSelfUpdate(context.Background(), srv.URL, dummySHA)
+	_, _, err := performAgentSelfUpdate(context.Background(), protocol.BinaryUpdate{DownloadURL: srv.URL, SHA256: dummySHA})
 	if err == nil || !strings.Contains(err.Error(), "128 MiB") {
 		t.Fatalf("expected 128 MiB rejection error from performAgentSelfUpdate, got %v", err)
 	}

@@ -856,16 +856,13 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 			res.Error = "self_update already in progress"
 			return res
 		}
-		var req struct {
-			DownloadURL string `json:"download_url"`
-			SHA256      string `json:"sha256"`
-		}
-		if err := json.Unmarshal(cmd.Payload, &req); err != nil || strings.TrimSpace(req.DownloadURL) == "" {
+		req, err := protocol.ParseBinaryUpdate(cmd.Payload)
+		if err != nil {
 			r.selfUpdating.Store(false)
-			res.Error = "missing download_url"
+			res.Error = err.Error()
 			return res
 		}
-		newVer, execPath, err := performAgentSelfUpdate(ctx, strings.TrimSpace(req.DownloadURL), strings.TrimSpace(req.SHA256))
+		newVer, execPath, err := performAgentSelfUpdate(ctx, req)
 		if err != nil {
 			r.selfUpdating.Store(false)
 			res.Error = err.Error()

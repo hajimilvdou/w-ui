@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { agentReleaseRequest, releaseLabel, validDigest } from '../src/admin/pages/settings/releaseCheck.ts'
+import { agentReleaseRequest, masterReleaseRequest, releaseLabel, validDigest } from '../src/admin/pages/settings/releaseCheck.ts'
+
+test('主控一键更新必须同时提交本次检查的版本、地址和摘要', () => {
+  const release = { version_status: 'newer', latest_version: 'v2.3.0', download_url: 'master.invalid', sha256: 'a'.repeat(64) }
+  assert.deepEqual(masterReleaseRequest(release), {
+    target_version: release.latest_version, download_url: release.download_url, sha256: release.sha256,
+  })
+  for (const patch of [{ latest_version: ' ' }, { version_status: 'older' }, { sha256: '' }, { download_url: '' }]) {
+    assert.equal(masterReleaseRequest({ ...release, ...patch }), null)
+  }
+})
 
 test('旧版或未知版本不显示最新或升级提示', () => {
   assert.equal(releaseLabel({version_status: 'older'}), '低于当前主控版本')

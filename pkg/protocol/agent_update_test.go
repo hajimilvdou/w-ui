@@ -9,7 +9,7 @@ import (
 
 func TestAgentUpdateSelectionRoundTrip(t *testing.T) {
 	for _, ids := range [][]uint{nil, {}, {1}} {
-		raw, err := json.Marshal(AgentUpdateRequest{DownloadURL: "agent.invalid", NodeIDs: ids})
+		raw, err := json.Marshal(AgentUpdateRequest{BinaryUpdate: BinaryUpdate{DownloadURL: "agent.invalid"}, NodeIDs: ids})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -35,7 +35,7 @@ func TestAgentUpdateAsset(t *testing.T) {
 		{"amd64", "", "amd"},
 	} {
 		asset, err := req.AssetFor(tc.live, tc.stored)
-		if err != nil || asset.URL != tc.want || asset.SHA256 != strings.ToLower(digest) {
+		if err != nil || asset.DownloadURL != tc.want || asset.SHA256 != strings.ToLower(digest) {
 			t.Fatalf("匹配架构 %v 失败 %v", tc, err)
 		}
 	}
@@ -44,11 +44,40 @@ func TestAgentUpdateAsset(t *testing.T) {
 		t.Fatal("缺少架构时不应回退到直链")
 	}
 	req.AgentAssets = nil
-	if asset, err := req.AssetFor("", ""); err != nil || asset.URL != "fallback" {
+	if asset, err := req.AssetFor("", ""); err != nil || asset.DownloadURL != "fallback" {
 		t.Fatal("直链更新失败")
 	}
 	req.SHA256 = ""
 	if _, err := req.AssetFor("", ""); err == nil {
 		t.Fatal("缺少摘要应拒绝分发")
+	}
+}
+
+func TestAgentTargetVersion(t *testing.T) {
+	raw := fmt.Sprintf(`{"target_version":"v3.0.0","agent_assets":{"arm64":{"url":"agent.invalid","sha256":%q}}}`, strings.Repeat("a", 64))
+	req, err := ParseAgentUpdateRequest([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, err := req.AssetFor("aarch64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseBinaryUpdate(wire)
+	if err != nil || parsed != command || parsed.TargetVersion != "v3.0.0" {
+		t.Fatalf("分发时丢失目标版本 %v, %v", parsed, err)
+	}
+	for _, field := range []string{`null`, `""`, `" "`, `"v3.0.0","target_version":"v4.0.0"`} {
+		raw := []byte(`{"download_url":"agent.invalid","target_version":` + field + "}")
+		if _, err := ParseBinaryUpdate(raw); err == nil {
+			t.Fatal("不应把无效版本降为手动更新")
+		}
+		if _, err := ParseAgentUpdateRequest(raw); err == nil {
+			t.Fatal("不应分发无效版本")
+		}
 	}
 }
