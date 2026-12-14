@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,46 @@ func offlineInboundRouter(t *testing.T) (*store.Store, func(string, string, stri
 		}
 	}
 	return st, send
+}
+
+func TestOfflineInboundWizardSummary(t *testing.T) {
+	st, send := offlineAdminRouter(t, registerAdminInboundRoutes)
+	db := st.DB()
+	const path = "inbounds?summary=1"
+	for i := 1; i <= 2; i++ {
+		node := store.Node{Name: fmt.Sprintf("offline-%d", i)}
+		if err := db.Create(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		input := fmt.Sprintf(`{"NodeID":%d,"Tag":"run-http","Name":"demo","Protocol":"http","ListenPort":8001,"TagsJSON":"[\"run\"]","SettingsJSON":"{\"label\":\"internal-only\"}"}`, node.ID)
+		created := send(http.MethodPost, path, input, 201).Body.String()
+		var row map[string]any
+		if json.Unmarshal([]byte(created), &row) != nil || len(row) != 8 || row["ID"] != float64(i) ||
+			row["NodeID"] != float64(i) || row["Tag"] != "run-http" || row["Name"] != "demo" ||
+			row["Protocol"] != "http" || row["ListenPort"] != float64(8001) ||
+			row["TagsJSON"] != `["run"]` || row["Enabled"] != true {
+			t.Fatal("向导回执应仅包含确认入口所需的字段")
+		}
+	}
+	body := send(http.MethodGet, path+"&node_id=1", "", 200).Body.String()
+	var list []map[string]any
+	if json.Unmarshal([]byte(body), &list) != nil || len(list) != 1 || len(list[0]) != 8 ||
+		list[0]["NodeID"] != float64(1) || list[0]["Tag"] != "run-http" || strings.Contains(body, "internal-only") {
+		t.Fatal("摘要列表必须按服务器筛选并排除入站配置")
+	}
+	if !strings.Contains(send(http.MethodGet, "inbounds", "", 200).Body.String(), "internal-only") {
+		t.Fatal("旧版详情列表丢失设置")
+	}
+	for _, id := range []string{"", "0", "-1", "1.5", "18446744073709551616"} {
+		send(http.MethodGet, path+"&node_id="+id, "", 400)
+	}
+	if got := send(http.MethodGet, path+"&node_id=3", "", 200); strings.TrimSpace(got.Body.String()) != "[]" {
+		t.Fatal("没有入站的服务器应返回空数组")
+	}
+	if err := db.Migrator().DropTable(&store.Inbound{}); err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodGet, path+"&node_id=1", "", 500)
 }
 
 func TestOfflineInboundCreateAtomic(t *testing.T) {

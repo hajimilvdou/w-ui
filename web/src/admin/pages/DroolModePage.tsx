@@ -33,7 +33,8 @@ import {
 } from 'lucide-react'
 import { apiFetch, copyToClipboard, downloadBlob, formatBytes } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
-import { type BatchReply, confirmedInbound, confirmedUsers, createdID, makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
+import { type BatchReply, confirmedUsers, createdID, makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
+import { wizardInboundStep, type WizardInbound } from './drool/wizardInbounds'
 import { wizardChainEntries, wizardLanding } from './drool/wizardChains'
 import { checkWizardPorts, portAllowed, transports, wizardEndpoints, wizardPorts, WizardRequest } from './drool/wizardPorts'
 import { DroolCatIcon } from '@shared/CatArt'
@@ -41,7 +42,7 @@ import { CatgirlGuide, CatgirlMood } from '@shared/CatgirlGuide'
 import { QrCodeBox } from '@shared/QrCodeBox'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
-import { InboundModel, NodeSummary, SubTemplateModel, ToastFn } from '../types'
+import { NodeSummary, SubTemplateModel, ToastFn } from '../types'
 import { cachedExternalSources, createExternalSource, loadExternalSources } from './nodes/externalSources'
 import { cachedChains, createWizardChains, loadChains } from './chainRoutes'
 import { chainInputHint, parseExternalProxyURI } from './chainInput'
@@ -720,18 +721,9 @@ export const DroolModePage: React.FC<{
     return steps
   }
 
-  const buildInboundPayload = async (
-    nodeId: number,
-    proto: ProtoKey,
-    port: number,
-    planTag: string,
-    customLabel?: string,
-  ) => {
+  const buildInboundDetails = async (proto: ProtoKey) => {
     const srvName = (nodeNamePrefix.trim() || selectedNode?.name || 'W-UI').trim()
-    const tagList = [planTag, '流口水模式']
-    const baseName =
-      customLabel ||
-      `${srvName}-${proto === 'ss2022' ? 'SS' : proto === 'hysteria2' ? 'Hy2' : proto.toUpperCase()}`
+    const baseName = `${srvName}-${proto === 'ss2022' ? 'SS' : proto === 'hysteria2' ? 'Hy2' : proto.toUpperCase()}`
 
     const effEntry = enableDualStackOpt ? entryIpMode : 'dual_prefer_v4'
     const effExit = enableDualStackOpt ? exitIpMode : 'dual_prefer_v4'
@@ -761,17 +753,12 @@ export const DroolModePage: React.FC<{
         },
       }
       return {
-        NodeID: nodeId,
         Name: baseName,
-        Protocol: 'vless',
-        ListenPort: port,
         TLSMode: 'reality',
         SNIOrDomain: hostOnly,
         EntryIPMode: effEntry,
         ExitIPMode: effExit,
-        TagsJSON: JSON.stringify(tagList),
         SettingsJSON: JSON.stringify(settings),
-        Enabled: true,
       }
     }
 
@@ -812,17 +799,12 @@ export const DroolModePage: React.FC<{
         ...tlsCfg.fields,
       }
       return {
-        NodeID: nodeId,
         Name: baseName,
-        Protocol: 'anytls',
-        ListenPort: port,
         TLSMode: 'tls',
         SNIOrDomain: tlsCfg.sni,
         EntryIPMode: effEntry,
         ExitIPMode: effExit,
-        TagsJSON: JSON.stringify(tagList),
         SettingsJSON: JSON.stringify(settings),
-        Enabled: true,
       }
     }
 
@@ -841,18 +823,13 @@ export const DroolModePage: React.FC<{
         settings.obfsPassword = hy2ObfsPwd.trim()
       }
       return {
-        NodeID: nodeId,
         Name: baseName,
-        Protocol: 'hysteria2',
-        ListenPort: port,
         PortHopRange: hy2PortHop.trim(),
         TLSMode: 'tls',
         SNIOrDomain: tlsCfg.sni,
         EntryIPMode: effEntry,
         ExitIPMode: effExit,
-        TagsJSON: JSON.stringify(tagList),
         SettingsJSON: JSON.stringify(settings),
-        Enabled: true,
       }
     }
 
@@ -864,17 +841,12 @@ export const DroolModePage: React.FC<{
         streamSettings: { network: 'tcp', security: 'tls' },
       }
       return {
-        NodeID: nodeId,
         Name: baseName,
-        Protocol: 'trojan',
-        ListenPort: port,
         TLSMode: 'tls',
         SNIOrDomain: tlsCfg.sni,
         EntryIPMode: effEntry,
         ExitIPMode: effExit,
-        TagsJSON: JSON.stringify(tagList),
         SettingsJSON: JSON.stringify(settings),
-        Enabled: true,
       }
     }
 
@@ -895,17 +867,12 @@ export const DroolModePage: React.FC<{
         },
       }
       return {
-        NodeID: nodeId,
         Name: enableCFCDN ? `${srvName}-CF-CDN` : baseName,
-        Protocol: 'vmess',
-        ListenPort: port,
         TLSMode: 'tls',
         SNIOrDomain: sniVal,
         EntryIPMode: effEntry,
         ExitIPMode: effExit,
-        TagsJSON: JSON.stringify(tagList),
         SettingsJSON: JSON.stringify(settings),
-        Enabled: true,
       }
     }
 
@@ -923,33 +890,23 @@ export const DroolModePage: React.FC<{
         network: 'tcp,udp',
       }
       return {
-        NodeID: nodeId,
         Name: baseName,
-        Protocol: is2022 ? 'ss2022' : 'ss',
-        ListenPort: port,
         TLSMode: 'none',
         SNIOrDomain: '',
         EntryIPMode: effEntry,
         ExitIPMode: effExit,
-        TagsJSON: JSON.stringify(tagList),
         SettingsJSON: JSON.stringify(settings),
-        Enabled: true,
       }
     }
 
     // socks5 / http
     return {
-      NodeID: nodeId,
       Name: baseName,
-      Protocol: proto,
-      ListenPort: port,
       TLSMode: 'none',
       SNIOrDomain: '',
       EntryIPMode: effEntry,
       ExitIPMode: effExit,
-      TagsJSON: JSON.stringify(tagList),
       SettingsJSON: JSON.stringify({ auth: 'password', udp: proto === 'socks5' }),
-      Enabled: true,
     }
   }
 
@@ -993,13 +950,18 @@ export const DroolModePage: React.FC<{
     }
 
     const memo = {
-      createdInbounds: [] as InboundModel[],
+      createdInbounds: [] as WizardInbound[],
       landing: null as Awaited<ReturnType<typeof wizardLanding>> | null,
       templateId: 0,
       planId: 0,
       planTag: `drool-${randomAlphaNum(16).toLowerCase()}`,
       usersCreated: [] as BatchUserResult[],
     }
+    const createInbounds = wizardInboundStep(selectedNodeId, memo.planTag, selectedProtos.map(p => ({
+      protocol: p === 'ss2022' && !ssMethod.startsWith('2022-') ? 'ss' : p,
+      port: ports[p],
+      build: () => buildInboundDetails(p),
+    })), () => mountedRef.current)
     setStage(4)
     setExecDone(false)
     setDeliveredUsers([])
@@ -1018,22 +980,9 @@ export const DroolModePage: React.FC<{
           clearSwrCache(['./api/nodes'])
           return `已设置 ${nodeQuotaGB} GB 月流量配额`
         } else if (st.id === 'create_inbounds') {
-          const alreadyProtos = new Set(memo.createdInbounds.map((x) => x.Protocol.toLowerCase()))
-          for (const p of selectedProtos) {
-            const matchKey = p === 'ss2022' && !ssMethod.startsWith('2022-') ? 'ss' : p
-            if (alreadyProtos.has(matchKey)) continue
-            const port = ports[p]
-            const payload = await buildInboundPayload(selectedNodeId, p, port, memo.planTag)
-            const created = await apiFetch<InboundModel>('./api/inbounds', {
-              method: 'POST',
-              body: JSON.stringify(payload),
-            })
-            clearSwrCache(['./api/inbounds'])
-            confirmedInbound(created, selectedNodeId, matchKey, port)
-            memo.createdInbounds.push(created)
-          }
+          memo.createdInbounds = await createInbounds()
           const summary = memo.createdInbounds.map((i) => `${i.Name} (:${i.ListenPort})`).join('、')
-          return `已下发 ${summary}`
+          return `已保存 ${summary}`
         } else if (st.id === 'create_chain') {
           const transit = memo.createdInbounds[0]
           if (!transit || memo.createdInbounds.length !== selectedProtos.length) throw new Error('缺少已确认的入口节点')

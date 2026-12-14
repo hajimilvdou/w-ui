@@ -41,9 +41,9 @@ export interface BatchReply {
 }
 
 /** 入口和新建落地都须确认服务器、协议、端口和启用状态。 */
-export function confirmedInbound(row: InboundModel, nodeID: number, protocol: string, port: number) {
+export function confirmedInbound(row: Pick<InboundModel, 'ID' | 'NodeID' | 'Protocol' | 'ListenPort' | 'Enabled'>, nodeID: number, protocol: string, port: number) {
   const id = createdID(row, '入站')
-  if (row.NodeID !== nodeID || row.Protocol?.toLowerCase() !== protocol || row.ListenPort !== port || row.Enabled !== true) {
+  if (row.NodeID !== nodeID || typeof row.Protocol !== 'string' || row.Protocol.toLowerCase() !== protocol || row.ListenPort !== port || row.Enabled !== true) {
     throw new Error('入站回执与提交信息不一致，请核对已创建的节点')
   }
   return id

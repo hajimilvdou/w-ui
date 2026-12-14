@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,18 +18,36 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+// --- 向导只需确认入站身份与状态，不读取或回传协议配置 ---
+type wizardInboundSummary struct {
+	ID, NodeID                    uint
+	Tag, Name, Protocol, TagsJSON string
+	ListenPort                    int
+	Enabled                       bool
+}
+
 func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
 
 	// ---- Inbounds / Proxy Nodes (节点管理) ----
 	pr.Get("/api/inbounds", func(w http.ResponseWriter, r *http.Request) {
-		var inbounds []store.Inbound
-		if err := st.ReadDB().WithContext(r.Context()).Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
+		db := st.ReadDB().WithContext(r.Context()).Model(&store.Inbound{}).Order("sort_order asc, id asc")
+		var rows any = &[]store.Inbound{}
+		if r.URL.Query().Get("summary") == "1" {
+			nodeID, err := strconv.ParseUint(r.URL.Query().Get("node_id"), 10, 63)
+			if err != nil || nodeID == 0 {
+				writeErr(w, http.StatusBadRequest, "请选择有效的服务器")
+				return
+			}
+			db = db.Where("node_id = ?", nodeID)
+			rows = &[]wizardInboundSummary{}
+		}
+		if err := db.Find(rows).Error; err != nil {
 			writeErr(w, http.StatusInternalServerError, "读取入站列表失败")
 			return
 		}
-		writeJSON(w, http.StatusOK, inbounds)
+		writeJSON(w, http.StatusOK, rows)
 	})
 
 	pr.Post("/api/inbounds", func(w http.ResponseWriter, r *http.Request) {
@@ -156,6 +175,13 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		h.PushNodeConfigsAsync(syncIDs)
 		auditAdmin(r, st, "inbound.create", inb.Name, fmt.Sprintf("创建节点 id=%d proto=%s port=%d node_id=%d", inb.ID, inb.Protocol, inb.ListenPort, inb.NodeID))
+		if r.URL.Query().Get("summary") == "1" {
+			writeJSON(w, http.StatusCreated, wizardInboundSummary{
+				ID: inb.ID, NodeID: inb.NodeID, Tag: inb.Tag, Name: inb.Name,
+				Protocol: inb.Protocol, TagsJSON: inb.TagsJSON, ListenPort: inb.ListenPort, Enabled: inb.Enabled,
+			})
+			return
+		}
 		writeJSON(w, http.StatusCreated, inb)
 	})
 

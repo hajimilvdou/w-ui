@@ -8,9 +8,10 @@ import { confirmedInbound, wizardRun } from '../src/admin/pages/drool/wizardRun.
 const node = { id: 2, name: 'landing' }
 const first = { ID: 1, NodeID: 1, Protocol: 'vless', ListenPort: 1001, Enabled: true }
 const second = { ...first, ID: 2, Protocol: 'trojan', ListenPort: 1002 }
-const shared = { ...second, NodeID: 2, ID: 3 }
+const shared = { ...second, NodeID: 2, ID: 3, Name: 'shared', Tag: 'shared', TagsJSON: '[]' }
 const active = () => true
-const inbounds = './api/inbounds'
+const inbounds = './api/inbounds?summary=1'
+const landingList = inbounds + '&node_id=2'
 afterEach(() => clearSwrCache())
 
 test('每个入口独立命名，单协议保留原名，多协议重试的名称稳定', () => {
@@ -55,9 +56,9 @@ test('外部落地一次绑定所有入口，回执不全时不建套餐，重�
 })
 
 test('复用已启用的其他落地时不隐藏共享入口，列表无效或已离开时停止', async t => {
-  let rows = [first, { ...shared, Enabled: false, ID: 4 }, shared]
+  let rows = [{ ...shared, Enabled: false, ID: 4, Tag: 'paused' }, shared]
   t.mock.method(globalThis, 'fetch', async (url, init) => {
-    assert.equal(url, inbounds)
+    assert.equal(url, landingList)
     assert.equal(init.method, undefined)
     return Response.json(rows)
   })
@@ -72,7 +73,7 @@ test('落地创建回执丢失后能找回本次新建的入站，不再创建�
   let calls = 0
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     if (url === './api/wizard/preflight') return Response.json({ node, suggested_port_map: { trojan: 1003 } })
-    assert.equal(url, inbounds)
+    assert.equal(url, init.method ? inbounds : landingList)
     if (!init.method) return Response.json(created ? [shared, created] : [])
     calls++
     created = { ...JSON.parse(init.body), ID: 5 }
@@ -83,4 +84,7 @@ test('落地创建回执丢失后能找回本次新建的入站，不再创建�
   assert.equal(calls, 1)
   assert.equal(created.NodeID, node.id)
   assert.equal(created.ListenPort, 1003)
+  created.Enabled = false
+  await assert.rejects(wizardLanding(node, 'run', active), /变更/)
+  assert.equal(calls, 1)
 })
