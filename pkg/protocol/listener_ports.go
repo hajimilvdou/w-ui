@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // ErrCustomTCPConflict 表示启用的自定义转发规则无法同时生效。
@@ -58,55 +60,102 @@ func (mode IPStackMode) EntryListenHost(value any) (string, error) {
 // ErrInboundSettings 表示入站设置不是有效对象，不向外返回可能包含密钥的原文。
 var ErrInboundSettings = errors.New("入站设置必须是有效的 JSON 对象")
 
-// --- 省略监听地址时采用默认值，显式传入空值则拒绝 ---
-type listenOverride struct {
-	host *string
+func parseListenOverrideValue(data json.RawMessage) (string, error) {
+	var host *string
+	if json.Unmarshal(data, &host) != nil || host == nil || strings.TrimSpace(*host) == "" {
+		return "", ErrEntryListen
+	}
+	return *host, nil
 }
 
-func (v *listenOverride) UnmarshalJSON(data []byte) error {
-	if json.Unmarshal(data, &v.host) != nil || v.host == nil || strings.TrimSpace(*v.host) == "" {
-		return ErrEntryListen
-	}
-	return nil
-}
-
-func readListenOverride(raw json.RawMessage) (string, error) {
-	var opt struct {
-		Listen listenOverride   `json:"listen"`
-		Stream *json.RawMessage `json:"streamSettings"`
-		Brutal *json.RawMessage `json:"tcpBrutal"`
-	}
-	// --- 旧同步帧用 null 表示未配置。对象内的重复字段必须在转成 map 前拦截 ---
-	if len(raw) != 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		if err := UnmarshalUniqueObject(raw, &opt); err != nil {
-			if errors.Is(err, ErrEntryListen) {
-				return "", err
+// --- 仅校验面板会读取或改写的子对象结构，保留第三方扩展字段语义 ---
+func validateStreamSettingsObject(raw json.RawMessage) bool {
+	seen := make(map[string]struct{})
+	return validObjectFields(raw, func(name string, value json.RawMessage) bool {
+		key := foldFieldKey(name)
+		if _, exists := seen[key]; exists {
+			return false
+		}
+		seen[key] = struct{}{}
+		if strings.EqualFold(name, "tlsSettings") {
+			if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+				return true
 			}
-			return "", ErrInboundSettings
+			return UnmarshalUniqueObject(value, &struct{}{}) == nil
 		}
+		return true
+	})
+}
+
+func validateNestedSettingsField(name string, value json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(value)
+	switch {
+	case strings.EqualFold(name, "streamSettings"):
+		if bytes.Equal(trimmed, []byte("null")) {
+			return true
+		}
+		return validateStreamSettingsObject(trimmed)
+	case strings.EqualFold(name, "tcpBrutal"):
+		if bytes.Equal(trimmed, []byte("null")) {
+			return true
+		}
+		return UnmarshalUniqueObject(trimmed, &struct{}{}) == nil
+	default:
+		return true
 	}
-	// --- 仅检查面板会读取或改写的子对象，保留第三方扩展字段的原有语义 ---
-	if opt.Stream != nil {
-		var stream struct {
-			TLS *json.RawMessage `json:"tlsSettings"`
+}
+
+// ValidateInboundSettingsObject 校验入站设置对象结构（含受控子对象）并提取可选监听地址覆盖。
+// allowNull 仅用于兼容旧同步帧中的 null；管理接口必须传 false。
+func ValidateInboundSettingsObject(raw json.RawMessage, allowNull bool) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		if allowNull {
+			return "", nil
 		}
-		if UnmarshalUniqueObject(*opt.Stream, &stream) != nil ||
-			(stream.TLS != nil && UnmarshalUniqueObject(*stream.TLS, &struct{}{}) != nil) {
-			return "", ErrInboundSettings
-		}
-	}
-	if opt.Brutal != nil && UnmarshalUniqueObject(*opt.Brutal, &struct{}{}) != nil {
 		return "", ErrInboundSettings
 	}
-	if opt.Listen.host == nil {
-		return "", nil
+	if bytes.Equal(trimmed, []byte("null")) {
+		if allowNull {
+			return "", nil
+		}
+		return "", ErrInboundSettings
 	}
-	return *opt.Listen.host, nil
+	seen := make(map[string]struct{})
+	var listenHost string
+	var listenErr error
+	ok := validObjectFields(trimmed, func(name string, value json.RawMessage) bool {
+		key := foldFieldKey(name)
+		if _, exists := seen[key]; exists {
+			if key == "LISTEN" {
+				listenErr = ErrEntryListen
+			}
+			return false
+		}
+		seen[key] = struct{}{}
+		if strings.EqualFold(name, "listen") {
+			host, err := parseListenOverrideValue(value)
+			if err != nil {
+				listenErr = err
+				return false
+			}
+			listenHost = host
+			return true
+		}
+		return validateNestedSettingsField(name, value)
+	})
+	if !ok {
+		if listenErr != nil {
+			return "", listenErr
+		}
+		return "", ErrInboundSettings
+	}
+	return listenHost, nil
 }
 
 // ValidateEntryListen 在配置写入或下发前拦截与入口模式冲突的地址。
 func (inb *InboundRuntimeSpec) ValidateEntryListen() error {
-	host, err := readListenOverride(inb.SettingsJSON)
+	host, err := ValidateInboundSettingsObject(inb.SettingsJSON, true)
 	if err != nil {
 		return err
 	}
@@ -114,29 +163,71 @@ func (inb *InboundRuntimeSpec) ValidateEntryListen() error {
 	return err
 }
 
-// DecodeInboundSettings 统一证书生成和节点编译的监听字段，并保留其他设置的数字精度。
+// DecodeInboundSettings 单遍校验入站设置并保留数字精度，同时规范化监听字段大小写。
 func DecodeInboundSettings(raw json.RawMessage) (map[string]any, error) {
 	extra := map[string]any{}
 	if len(raw) == 0 {
 		return extra, nil
 	}
-	host, err := readListenOverride(raw)
-	if err != nil {
-		return nil, err
+	if !utf8.Valid(raw) {
+		return nil, ErrInboundSettings
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if dec.Decode(&extra) != nil || extra == nil {
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
 		return nil, ErrInboundSettings
 	}
-	if host != "" {
-		for key := range extra {
-			if key != "listen" && strings.EqualFold(key, "listen") {
-				delete(extra, key)
-				extra["listen"] = host
-				break
-			}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		tok, err := dec.Token()
+		name, ok := tok.(string)
+		if err != nil || !ok {
+			return nil, ErrInboundSettings
 		}
+		key := foldFieldKey(name)
+		if _, exists := seen[key]; exists {
+			if key == "LISTEN" {
+				return nil, ErrEntryListen
+			}
+			return nil, ErrInboundSettings
+		}
+		seen[key] = struct{}{}
+		switch {
+		case strings.EqualFold(name, "listen"):
+			var rawVal json.RawMessage
+			if dec.Decode(&rawVal) != nil {
+				return nil, ErrInboundSettings
+			}
+			host, err := parseListenOverrideValue(rawVal)
+			if err != nil {
+				return nil, err
+			}
+			extra["listen"] = host
+		case strings.EqualFold(name, "streamSettings"), strings.EqualFold(name, "tcpBrutal"):
+			var rawVal json.RawMessage
+			if dec.Decode(&rawVal) != nil || !validateNestedSettingsField(name, rawVal) {
+				return nil, ErrInboundSettings
+			}
+			sub := json.NewDecoder(bytes.NewReader(rawVal))
+			sub.UseNumber()
+			var decoded any
+			if sub.Decode(&decoded) != nil {
+				return nil, ErrInboundSettings
+			}
+			extra[name] = decoded
+		default:
+			var decoded any
+			if dec.Decode(&decoded) != nil {
+				return nil, ErrInboundSettings
+			}
+			extra[name] = decoded
+		}
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, ErrInboundSettings
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, ErrInboundSettings
 	}
 	return extra, nil
 }
@@ -329,6 +420,9 @@ func (inb *InboundRuntimeSpec) listenerNetworks() (tcp, udp bool, listen string)
 		Stream  struct {
 			Network string `json:"network"`
 		} `json:"streamSettings"`
+		Brutal struct {
+			Enabled bool `json:"enabled"`
+		} `json:"tcpBrutal"`
 	}
 	if len(inb.SettingsJSON) > 0 {
 		_ = json.Unmarshal(inb.SettingsJSON, &opt)
@@ -339,14 +433,14 @@ func (inb *InboundRuntimeSpec) listenerNetworks() (tcp, udp bool, listen string)
 		return false, true, listen
 	case "ss", "ss2022", "shadowsocks", "shadowsocks2022":
 		network := strings.ToLower(strings.TrimSpace(opt.Network))
-		tcp = network != "udp" || ParseInboundBrutalSpec(inb.SettingsJSON).Enabled
+		tcp = network != "udp" || opt.Brutal.Enabled
 		return tcp, network == "" || strings.Contains(network, "udp"), listen
 	case "socks", "socks5":
 		return true, opt.UDP, listen
 	case "vless", "vmess", "trojan":
 		switch strings.ToLower(strings.TrimSpace(opt.Stream.Network)) {
 		case "kcp", "mkcp", "quic", "hysteria":
-			return ParseInboundBrutalSpec(inb.SettingsJSON).Enabled, true, listen
+			return opt.Brutal.Enabled, true, listen
 		}
 	}
 	return true, false, listen

@@ -119,6 +119,7 @@ type Controller struct {
 	activeByClient   map[string]int
 	ports            map[string]registeredPort
 	nextConnID       atomic.Uint64
+	closingConns     atomic.Int64 // 已置位 closed 但尚未在锁内移除的连接数，用于 O(1) 周期计算
 	brutalV1Fallback atomic.Bool
 	stopCh           chan struct{}
 	stopOnce         sync.Once
@@ -505,6 +506,7 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 	var detachOnce sync.Once
 	return func() {
 		detachOnce.Do(func() {
+			c.closingConns.Add(1)
 			tc.closed.Store(true)
 			c.mu.Lock()
 			if _, ok := c.conns[id]; ok {
@@ -515,6 +517,7 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 					c.activeByClient[clientKey] = cnt - 1
 				}
 			}
+			c.closingConns.Add(-1)
 			c.mu.Unlock()
 		})
 	}
@@ -536,16 +539,23 @@ func computeAdaptiveTickMs(totalConns, uniqueClients int) int {
 func (c *Controller) nextAdaptiveTickMs() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	total := 0
-	seen := make(map[string]struct{}, 16)
-	for _, tc := range c.conns {
-		if tc.closed.Load() {
-			continue
+	var total, unique int
+	// 无并发关闭中连接或活跃客户端不超过 1 时，直接读取已维护计数，避免持锁扫描和 map 分配。
+	if len(c.activeByClient) <= 1 || c.closingConns.Load() == 0 {
+		total = len(c.conns)
+		unique = len(c.activeByClient)
+	} else {
+		seen := make(map[string]struct{}, len(c.activeByClient))
+		for _, tc := range c.conns {
+			if tc.closed.Load() {
+				continue
+			}
+			total++
+			seen[tc.clientKey] = struct{}{}
 		}
-		total++
-		seen[tc.clientKey] = struct{}{}
+		unique = len(seen)
 	}
-	nextMs := computeAdaptiveTickMs(total, len(seen))
+	nextMs := computeAdaptiveTickMs(total, unique)
 	c.currentTickMs = nextMs
 	return nextMs
 }

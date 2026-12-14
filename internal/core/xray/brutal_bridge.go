@@ -85,8 +85,12 @@ func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int
 
 	for _, spec := range cfg.Inbounds {
 		protoLow := strings.ToLower(strings.TrimSpace(spec.Protocol))
+		if !protocol.SupportsTCPBrutalProtocol(protoLow) || protoLow == "anytls" {
+			out.Inbounds = append(out.Inbounds, spec)
+			continue
+		}
 		bs := protocol.ParseInboundBrutalSpec(spec.SettingsJSON)
-		if !bs.Enabled || !protocol.SupportsTCPBrutalProtocol(protoLow) || protoLow == "anytls" {
+		if !bs.Enabled {
 			out.Inbounds = append(out.Inbounds, spec)
 			continue
 		}

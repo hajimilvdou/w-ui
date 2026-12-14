@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -65,7 +64,7 @@ func ReadRegistration[T RegisterRequest | RegisterResponse](r io.Reader, dst *T)
 	}
 	// --- 与 encoding/json 的字段匹配规则一致，大小写变化也视为同一字段 ---
 	seen := make(map[string]bool, 3)
-	if !utf8.Valid(data) || !validObjectFields(data, func(name string, value json.RawMessage) bool {
+	if !validObjectFields(data, func(name string, value json.RawMessage) bool {
 		for _, key := range []string{"install_token", "node_id", "node_secret"} {
 			if strings.EqualFold(name, key) {
 				if seen[key] || bytes.Equal(value, []byte("null")) {
