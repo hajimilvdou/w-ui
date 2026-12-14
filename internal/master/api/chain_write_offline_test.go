@@ -12,7 +12,7 @@ import (
 const chainInput = `{"Name":"first","TransitNodeID":1,"TransitInboundID":1,"LandingNodeID":2,"LandingInboundID":2}`
 
 // --- 只注册离线路由，使用相同编号的虚拟服务器和入站，便于核对版本 ---
-func offlineChainRouter(t *testing.T) (*store.Store, func(string, string, string, int), func(...int)) {
+func offlineChainRouter(t *testing.T) (*store.Store, func(string, string, string, int) string, func(...int)) {
 	t.Helper()
 	st, request := offlineAdminRouter(t, registerAdminInboundRoutes)
 	db := st.DB()
@@ -26,12 +26,13 @@ func offlineChainRouter(t *testing.T) (*store.Store, func(string, string, string
 			t.Fatal(err)
 		}
 	}
-	send := func(method, path, body string, code int) {
+	send := func(method, path, body string, code int) string {
 		t.Helper()
 		resp := request(method, "chains"+path, body, code)
 		if strings.Contains(resp.Body.String(), "test-db-error") || strings.Contains(resp.Body.String(), "UNIQUE constraint") {
 			t.Fatal("接口返回了数据库内部错误")
 		}
+		return strings.TrimSpace(resp.Body.String())
 	}
 	versions := func(want ...int) {
 		t.Helper()
@@ -44,6 +45,65 @@ func offlineChainRouter(t *testing.T) (*store.Store, func(string, string, string
 		}
 	}
 	return st, send, versions
+}
+
+func TestOfflineChainBatch(t *testing.T) {
+	st, send, versions := offlineChainRouter(t)
+	const entries = `"TransitNodeID":1,"Entries":[{"Name":"first","TransitInboundID":1},{"Name":"second","TransitInboundID":3}]`
+	const local = `{` + entries + `,"LandingNodeID":2,"LandingInboundID":2,"HideLandingNode":true}`
+	const external = `{` + entries + `,"ChainType":"node_to_http","ExitHost":"exit.invalid","ExitPort":80,"ExitUsername":"demo-user"}`
+	post := func(body string, status int) string {
+		t.Helper()
+		return send(http.MethodPost, "/batch", body, status)
+	}
+	// --- 第二个入口不属于同一台服务器时，首条必须随事务回滚 ---
+	post(local, 400)
+	db := st.DB()
+	var count int64
+	if err := db.Model(&store.ChainRoute{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatal("错误的批次留下了部分路由")
+	}
+	if err := db.Model(&store.Inbound{}).Where("id = ?", 3).Update("node_id", 1).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		"{}", strings.Replace(local, "second", "first", 1),
+		strings.Replace(local, `"TransitInboundID":3`, `"TransitInboundID":1`, 1),
+		strings.Replace(local, "{", `{"Enabled":false,`, 1),
+		strings.Replace(local, "{", `{"DeliveryMode":"client_dialer",`, 1),
+	} {
+		post(bad, 400)
+	}
+	versions(1, 1, 1, 1)
+	if err := db.Exec("CREATE TRIGGER batch_version BEFORE UPDATE ON nodes WHEN OLD.id = 2 BEGIN SELECT RAISE(ABORT, 'test-db-error'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	post(local, 500)
+	versions(1, 1, 1, 1)
+	if err := db.Model(&store.ChainRoute{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatal("版本更新失败后应撤销整批路由")
+	}
+	if err := db.Exec("DROP TRIGGER batch_version").Error; err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if post(local, 200) != `{"ids":[1,2]}` {
+			t.Fatal("两次保存的链路编号应保持一致")
+		}
+		versions(2, 2, 1, 1)
+	}
+	post(external, 400)
+	versions(2, 2, 1, 1)
+	send(http.MethodDelete, "/1", "", 200)
+	send(http.MethodDelete, "/2", "", 200)
+	for range 2 {
+		if post(external, 200) != `{"ids":[3,4]}` {
+			t.Fatal("外部落地回执只应按提交顺序包含链路编号")
+		}
+		versions(5, 4, 1, 1)
+	}
+	post(strings.Replace(external, "demo-user", "changed", 1), 400)
+	versions(5, 4, 1, 1)
 }
 
 func TestOfflineChainMove(t *testing.T) {

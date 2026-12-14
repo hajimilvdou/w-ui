@@ -213,14 +213,3 @@ export function encodeBase64UTF8(str: string): string {
   }
 }
 
-export function makeUniqueName(base: string, existingNames: string[]): string {
-  const clean = base.trim() || 'W-UI'
-  const set = new Set(existingNames.map((n) => n.trim().toLowerCase()))
-  if (!set.has(clean.toLowerCase())) return clean
-  for (let i = 2; i <= 99; i++) {
-    const cand = `${clean} #${i}`
-    if (!set.has(cand.toLowerCase())) return cand
-  }
-  return `${clean}-${Date.now().toString(36)}`
-}
-

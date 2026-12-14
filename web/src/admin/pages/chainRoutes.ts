@@ -33,6 +33,20 @@ export async function createChainRoute(input: Record<string, unknown>) {
   return createdID(reply, '链式路由')
 }
 
+/** 向导的入口按提交顺序确认，全部成功后才能继续建套餐。 */
+export async function createWizardChains(nodeID: number, entries: { Name: string; TransitInboundID: number }[], exit: Record<string, unknown>) {
+  const reply = await apiFetch<{ ids: number[] }>(base + '/batch', {
+    method: 'POST',
+    body: JSON.stringify({ ...exit, TransitNodeID: nodeID, Entries: entries }),
+  })
+  clearSwrCache(affectedLists)
+  const ids = reply?.ids
+  if (!Array.isArray(ids) || ids.length !== entries.length || new Set(ids).size !== entries.length ||
+    ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+    throw new Error('链式路由回执不完整，请核对后重试')
+  }
+}
+
 /** 传入 null 表示删除，启停使用明确的目标状态。 */
 export async function changeChainRoute(id: number, enabled: boolean | null) {
   const reply = await apiFetch<{ ok: boolean }>(`${base}/${id}`, enabled === null

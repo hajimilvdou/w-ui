@@ -33,7 +33,8 @@ import {
 } from 'lucide-react'
 import { apiFetch, copyToClipboard, downloadBlob, formatBytes } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
-import { type BatchReply, confirmedUsers, createdID, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
+import { type BatchReply, confirmedInbound, confirmedUsers, createdID, makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
+import { wizardChainEntries, wizardLanding } from './drool/wizardChains'
 import { checkWizardPorts, portAllowed, transports, wizardEndpoints, wizardPorts, WizardRequest } from './drool/wizardPorts'
 import { DroolCatIcon } from '@shared/CatArt'
 import { CatgirlGuide, CatgirlMood } from '@shared/CatgirlGuide'
@@ -42,7 +43,7 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { InboundModel, NodeSummary, SubTemplateModel, ToastFn } from '../types'
 import { cachedExternalSources, createExternalSource, loadExternalSources } from './nodes/externalSources'
-import { cachedChains, createChainRoute, loadChains } from './chainRoutes'
+import { cachedChains, createWizardChains, loadChains } from './chainRoutes'
 import { chainInputHint, parseExternalProxyURI } from './chainInput'
 import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
 import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
@@ -58,7 +59,6 @@ import {
   encodeBase64UTF8,
   ExecStep,
   EXTRA_PROTOS,
-  makeUniqueName,
   PreflightResp,
   PresetID,
   PRESETS,
@@ -104,7 +104,6 @@ export const DroolModePage: React.FC<{
   // Live backend inventory (initialized synchronously from SWR cache for zero-flash switching)
   const cachedNodes = readSwrCache<NodeSummary[]>('./api/nodes') || []
   const [nodes, setNodes] = useState<NodeSummary[]>(() => cachedNodes)
-  const [existingInbounds, setExistingInbounds] = useState<InboundModel[]>(() => readSwrCache<InboundModel[]>('./api/inbounds') || [])
   const [templates, setTemplates] = useState<SubTemplateModel[]>(() => readSwrCache<SubTemplateModel[]>('./api/templates') || [])
   const [existingPlanNames, setExistingPlanNames] = useState<string[]>(() => (readSwrCache<Array<{ Name?: string }>>('./api/plans') || []).map((p) => p.Name || '').filter(Boolean))
   const [existingChainNames, setExistingChainNames] = useState<string[]>(() => cachedChains().map(c => c.Name))
@@ -220,9 +219,8 @@ export const DroolModePage: React.FC<{
 
   const loadInventory = useCallback(async () => {
     try {
-      const [ns, inbs, tpls, plans, chains, exts] = await Promise.all([
+      const [ns, tpls, plans, chains, exts] = await Promise.all([
         fetchSwr<NodeSummary[]>('./api/nodes'),
-        fetchSwr<InboundModel[]>('./api/inbounds'),
         fetchSwr<SubTemplateModel[]>('./api/templates'),
         fetchSwr<Array<{ Name?: string }>>('./api/plans').catch(() => []),
         loadChains().catch(() => cachedChains()),
@@ -231,7 +229,6 @@ export const DroolModePage: React.FC<{
       if (!mountedRef.current) return
       const list = ns || []
       setNodes(list)
-      setExistingInbounds(inbs || [])
       setTemplates(tpls || [])
       setExistingPlanNames((plans || []).map((p) => p.Name || '').filter(Boolean))
       setExistingChainNames(chains.map(c => c.Name))
@@ -354,6 +351,13 @@ export const DroolModePage: React.FC<{
 
   const applyPreset = (id: PresetID) => {
     resumeRef.current = null
+    // --- 新场景不能带入上次的出口认证或外部订阅 ---
+    setChainExtUri('')
+    setChainDisplayName('链式家宽专线')
+    setChainKind('external_uri')
+    setChainTargetNodeId(0)
+    setExtSubUrl('')
+    setExtSubName('备用机场')
     preflightRequest.invalidate()
     lastPreflightNodeRef.current = 0
     setPortSnapshot(null)
@@ -699,11 +703,11 @@ export const DroolModePage: React.FC<{
     if (enableChain) {
       steps.push({
         id: 'create_chain',
-        label: chainKind === 'vps' ? '搭建落地节点并绑定两机链式专线' : '绑定外部 SOCKS5/HTTP 家宽链式出口',
+        label: `为 ${selectedProtos.length} 个入口绑定${chainKind === 'vps' ? '落地服务器' : '外部 SOCKS5/HTTP 出口'}`,
         status: 'pending',
       })
     }
-    if (enableExtSub && extSubUrl.trim()) {
+    if (enableExtSub) {
       steps.push({ id: 'create_ext_sub', label: `导入并混编外部机场源「${extSubName.trim() || '备用机场'}」`, status: 'pending' })
     }
     steps.push({ id: 'create_plan', label: `配置 ${ruleSource === 'metacubex_official' ? 'MetaCubeX' : ruleSource} 规则与流控套餐`, status: 'pending' })
@@ -967,6 +971,10 @@ export const DroolModePage: React.FC<{
       notify('请选择与入口不同的可用落地服务器', 'err')
       return
     }
+    if (enableExtSub && !extSubUrl.trim()) {
+      notify('请填写备用订阅地址，或关闭混编选项', 'err')
+      return
+    }
     const prefix = (userMode === 'batch' ? batchPrefix : soloUsername).trim()
     if (!prefix) {
       notify(userMode === 'batch' ? '请填写批量账号前缀' : '请填写自用账号名', 'err')
@@ -986,7 +994,7 @@ export const DroolModePage: React.FC<{
 
     const memo = {
       createdInbounds: [] as InboundModel[],
-      landingInboundId: 0,
+      landing: null as Awaited<ReturnType<typeof wizardLanding>> | null,
       templateId: 0,
       planId: 0,
       planTag: `drool-${randomAlphaNum(16).toLowerCase()}`,
@@ -1020,83 +1028,36 @@ export const DroolModePage: React.FC<{
               method: 'POST',
               body: JSON.stringify(payload),
             })
-            createdID(created, '节点')
-            if (created.NodeID !== selectedNodeId || created.Protocol?.toLowerCase() !== matchKey || created.ListenPort !== port) {
-              throw new Error('节点回执与提交信息不一致，请核对已创建的节点')
-            }
+            clearSwrCache(['./api/inbounds'])
+            confirmedInbound(created, selectedNodeId, matchKey, port)
             memo.createdInbounds.push(created)
           }
           const summary = memo.createdInbounds.map((i) => `${i.Name} (:${i.ListenPort})`).join('、')
           return `已下发 ${summary}`
         } else if (st.id === 'create_chain') {
-          if (memo.createdInbounds.length > 0) {
-            const transit = memo.createdInbounds[0]
-            if (chainKind === 'external_uri') {
-              const parsed = parseExternalProxyURI(chainExtUri)
-              if (!parsed) throw new Error(chainInputHint)
-              const uniqueChainName = makeUniqueName(chainDisplayName.trim() || `${transit.Name}-家宽出口`, existingChainNames)
-              await createChainRoute({
-                Name: uniqueChainName, ChainType: parsed.type, DeliveryMode: 'server_xray',
-                TransitNodeID: selectedNodeId, TransitInboundID: transit.ID,
-                ExitHost: parsed.host, ExitPort: parsed.port,
-                ExitUsername: parsed.username, ExitPassword: parsed.password, Enabled: true,
-              })
-              setExistingChainNames(names => [...names, uniqueChainName])
-              return `已合成单节点「${uniqueChainName}」→ ${parsed.host}:${parsed.port}`
-            } else {
-              if (!chainTargetNodeId) throw new Error('请选择第 2 台落地服务器')
-              if (chainTargetNodeId === selectedNodeId) throw new Error('落地服务器不能与入口服务器相同，请选择另一台机器')
-              const landingSrv = nodes.find((n) => n.id === chainTargetNodeId)
-              if (landingSrv?.monitor_only) throw new Error('所选落地服务器为纯监控探针，无法作为代理落地机')
-              let landingId = memo.landingInboundId
-              if (!landingId) {
-                const existingLanding = existingInbounds.find(
-                  (x) => x.NodeID === chainTargetNodeId && x.Enabled && (x.Protocol === 'vless' || x.Protocol === 'trojan' || x.Protocol === 'anytls'),
-                )
-                if (existingLanding) {
-                  landingId = existingLanding.ID
-                } else {
-                  const landPre = await apiFetch<PreflightResp>('./api/wizard/preflight', {
-                    method: 'POST',
-                    body: JSON.stringify({ node_id: chainTargetNodeId, check_sni: false, port_count: 4 }),
-                  })
-                  if (landPre?.node?.id !== chainTargetNodeId) throw new Error('落地服务器体检结果不匹配')
-                  const landPort = landPre.suggested_port_map?.trojan
-                  if (!Number.isInteger(landPort) || landPort < 1 || landPort > 65535) throw new Error('落地服务器没有可用的端口建议')
-                  const landNodeName = nodes.find((n) => n.id === chainTargetNodeId)?.name || '落地机'
-                  const createdLand = await apiFetch<InboundModel>('./api/inbounds', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      NodeID: chainTargetNodeId,
-                      Name: `${landNodeName}-落地`,
-                      Protocol: 'trojan',
-                      ListenPort: landPort,
-                      TLSMode: 'tls',
-                      SNIOrDomain: 'www.bing.com',
-                      EntryIPMode: 'dual_prefer_v4',
-                      ExitIPMode: 'dual_prefer_v4',
-                      TagsJSON: JSON.stringify(['链式落地']),
-                      SettingsJSON: JSON.stringify({ fingerprint: 'chrome', streamSettings: { network: 'tcp', security: 'tls' } }),
-                      Enabled: true,
-                    }),
-                  })
-                  landingId = createdID(createdLand, '落地节点')
-                }
-                memo.landingInboundId = landingId
-              }
-              const uniqueChainName = makeUniqueName(chainDisplayName.trim() || '两机中转专线', existingChainNames)
-              await createChainRoute({
-                Name: uniqueChainName, ChainType: 'node_to_node', DeliveryMode: 'server_xray',
-                TransitNodeID: selectedNodeId, TransitInboundID: transit.ID,
-                LandingNodeID: chainTargetNodeId, LandingInboundID: landingId,
-                HideLandingNode: true, Enabled: true,
-              })
-              setExistingChainNames(names => [...names, uniqueChainName])
-              return `两机级联「${uniqueChainName}」合成完成，客户端直连 1 个入口即可走落地出口`
-            }
+          const transit = memo.createdInbounds[0]
+          if (!transit || memo.createdInbounds.length !== selectedProtos.length) throw new Error('缺少已确认的入口节点')
+          const fallback = chainKind === 'external_uri' ? `${transit.Name}-家宽出口` : '两机中转专线'
+          const entries = wizardChainEntries(memo.createdInbounds, chainDisplayName.trim() || fallback, existingChainNames)
+          if (chainKind === 'external_uri') {
+            const parsed = parseExternalProxyURI(chainExtUri)
+            if (!parsed) throw new Error(chainInputHint)
+            await createWizardChains(selectedNodeId, entries, {
+              ChainType: parsed.type, ExitHost: parsed.host, ExitPort: parsed.port,
+              ExitUsername: parsed.username, ExitPassword: parsed.password,
+            })
           } else {
-            throw new Error('缺少已确认的入口节点')
+            const node = otherNodes.find(n => n.id === chainTargetNodeId)
+            if (!node) throw new Error('请选择与入口不同的可用落地服务器')
+            memo.landing ??= await wizardLanding(node, memo.planTag, () => mountedRef.current)
+            if (!mountedRef.current) throw new Error('已离开向导，停止绑定链路')
+            await createWizardChains(selectedNodeId, entries, {
+              ChainType: 'node_to_node', LandingNodeID: node.id, ...memo.landing,
+            })
           }
+          const names = entries.map(entry => entry.Name)
+          setExistingChainNames(current => [...current, ...names])
+          return `已保存 ${names.length} 条链式路由（${names.join('、')}），等待服务器同步`
         } else if (st.id === 'create_ext_sub') {
           if (extSubUrl.trim()) {
             const raw = extSubUrl.trim()
@@ -2764,7 +2725,7 @@ export const DroolModePage: React.FC<{
                 />
               </label>
               <p className="text-[11px] m-muted m-0">
-                服务端隐形两跳，合成单节点直出！支持串另一台 VPS 或直接粘贴 socks5:// / http:// 住宅代理。
+                每个选中的协议入口都会绑定同一个出口，可选另一台服务器或外部 SOCKS5 / HTTP 代理。混编的外部订阅保持原配置。
               </p>
               {enableChain && (
                 <div className="space-y-2 pt-2 border-t m-border">
@@ -2790,14 +2751,14 @@ export const DroolModePage: React.FC<{
                   </div>
                   <input
                     className="m-input w-full"
-                    placeholder="合成后的单节点显示名称"
+                    placeholder={selectedProtos.length > 1 ? '链路名称（自动附加协议名）' : '链路显示名称'}
                     value={chainDisplayName}
                     onChange={(e) => setChainDisplayName(e.target.value)}
                   />
                   {chainKind === 'external_uri' ? (
                     <input
                       className="m-input w-full font-mono"
-                      placeholder="socks5://user:pass@1.2.3.4:1080 或 http://..."
+                      placeholder="粘贴 SOCKS5 或 HTTP 代理链接"
                       type="password"
                       autoComplete="new-password"
                       value={chainExtUri}
@@ -3203,6 +3164,8 @@ export const DroolModePage: React.FC<{
                     />
                     <input
                       className="m-input sm:col-span-2 font-mono"
+                      type="password"
+                      autoComplete="new-password"
                       placeholder="粘贴 https:// 订阅链接或单条节点链接"
                       value={extSubUrl}
                       onChange={(e) => setExtSubUrl(e.target.value)}

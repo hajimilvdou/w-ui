@@ -116,6 +116,7 @@ func registerAdminChainRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}
 	pr.Post("/api/chains", save)
+	pr.Post("/api/chains/batch", createWizardChains(deps))
 	pr.Put("/api/chains/{id}", save)
 
 	pr.Delete("/api/chains/{id}", func(w http.ResponseWriter, r *http.Request) {

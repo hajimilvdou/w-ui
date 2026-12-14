@@ -1,5 +1,15 @@
 import { BYTES_PER_GB, planLimitFields, toBaseUnit } from '../planLimits.ts'
 import type { BatchUserResult, ExecStep } from './droolPresets'
+import type { InboundModel } from '../../types'
+
+/** 相同的名称列表在重试时生成相同的名称，避免依赖时间戳。 */
+export function makeUniqueName(base: string, existingNames: string[]): string {
+  const clean = base.trim() || 'W-UI'
+  const set = new Set(existingNames.map(n => n.trim().toLowerCase()))
+  let candidate = clean
+  for (let i = 2; set.has(candidate.toLowerCase()); i++) candidate = `${clean} #${i}`
+  return candidate
+}
 
 /** 关闭保护时不改节点。启用时必须提供有效的正额度和重置日。 */
 export function wizardQuota(enabled: boolean, gb: string, day: string) {
@@ -28,6 +38,15 @@ export interface BatchReply {
   plan_id: number
   count: number
   users: BatchUserResult[]
+}
+
+/** 入口和新建落地都须确认服务器、协议、端口和启用状态。 */
+export function confirmedInbound(row: InboundModel, nodeID: number, protocol: string, port: number) {
+  const id = createdID(row, '入站')
+  if (row.NodeID !== nodeID || row.Protocol?.toLowerCase() !== protocol || row.ListenPort !== port || row.Enabled !== true) {
+    throw new Error('入站回执与提交信息不一致，请核对已创建的节点')
+  }
+  return id
 }
 
 /** 只有套餐、人数和账号明细全部匹配，才可进入交付。 */
