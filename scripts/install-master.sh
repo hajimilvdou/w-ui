@@ -6,7 +6,7 @@ set -eu
 #   - Zero-arg interactive TTY wizard (`sudo sh install-master.sh` or `sudo bash install-master.sh`)
 #   - Unattended CLI flags (`--binary`, `--repo`, `--version`, `--mirror`, `--sha256`, `--standalone`, `--enable-tls`, ...)
 #   - Automatic amd64/arm64 architecture detection + curl/wget/auto-dep fetch + SHA256 verification
-#   - SELinux Enforcing relabeling (Rocky/Alma/RHEL/Fedora) + auto firewalld/ufw port opening
+#   - SELinux Enforcing relabeling (Rocky/Alma/RHEL/Fedora) + auto firewalld/ufw/nftables/iptables port opening
 #   - Native systemd + OpenRC (Alpine Linux) service installation
 #   - Adaptive runtime GOMEMLIMIT/GOGC (scales cleanly from 256MB-512MB micro VPS up to large hosts)
 
@@ -18,7 +18,8 @@ VERSION="${WUI_VERSION:-latest}"
 MIRROR="${WUI_MIRROR:-}"
 SHA256_EXPECT=""
 DATA_DIR="/var/lib/w-ui"
-LISTEN_ADDR=":12889"
+LISTEN_ADDR=""
+LISTEN_EXPLICIT="false"
 HTTPS_ADDR=":443"
 HTTP_ADDR=":80"
 STANDALONE="false"
@@ -35,7 +36,7 @@ while [ $# -gt 0 ]; do
     --mirror)          MIRROR="$2"; shift 2 ;;
     --sha256)          SHA256_EXPECT="$2"; shift 2 ;;
     --data-dir)        DATA_DIR="$2"; shift 2 ;;
-    --listen)          LISTEN_ADDR="$2"; shift 2 ;;
+    --listen)          LISTEN_ADDR="$2"; LISTEN_EXPLICIT="true"; shift 2 ;;
     --https-addr)      HTTPS_ADDR="$2"; shift 2 ;;
     --http-addr)       HTTP_ADDR="$2"; shift 2 ;;
     --standalone)      STANDALONE="true"; shift 1 ;;
@@ -58,7 +59,7 @@ Options:
   --mirror <prefix>      Optional GitHub download mirror prefix (e.g. https://ghfast.top/)
   --sha256 <hex>         Expected SHA-256 checksum for downloaded binary
   --data-dir <dir>       Persistent SQLite & certificate directory (default: /var/lib/w-ui)
-  --listen <addr>        HTTP listen address (default: :12889)
+  --listen <addr|random> HTTP listen address (default: random unused port on fresh install, keeps existing port on upgrade)
   --standalone           Run Master + embedded local Agent all-in-one
   --enable-tls           Enable built-in ACME HTTPS listener (:443/:80)
   --with-probe           Enable optional public Probe & carrier latency module (OFF by default)
@@ -89,58 +90,6 @@ esac
 lower_str() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
-
-# Zero-arg interactive TTY wizard
-if [ "$ARG_COUNT" -eq 0 ] && [ "$NON_INTERACTIVE" != "true" ] && [ -t 0 ]; then
-  echo "=========================================="
-  echo "  W-UI Master 交互式一键安装向导 (${ARCH_TAG})"
-  echo "=========================================="
-  printf "监听端口地址 [默认 :12889]: "
-  read -r in_listen || true
-  [ -n "${in_listen:-}" ] && LISTEN_ADDR="$in_listen"
-
-  printf "数据持久化目录 [默认 /var/lib/w-ui]: "
-  read -r in_data || true
-  [ -n "${in_data:-}" ] && DATA_DIR="$in_data"
-
-  printf "是否开启单机一体模式 (--standalone，本机同时充当节点)? [Y/n]: "
-  read -r in_sa || true
-  in_sa_l="$(lower_str "${in_sa:-}")"
-  if [ -z "$in_sa_l" ] || [ "$in_sa_l" = "y" ] || [ "$in_sa_l" = "yes" ]; then
-    STANDALONE="true"
-  fi
-
-  printf "是否开启公开探针与多线路拨测模块? (默认关闭=纯代理面板，日后可在面板随时开启) [y/N]: "
-  read -r in_probe || true
-  in_probe_l="$(lower_str "${in_probe:-}")"
-  if [ "$in_probe_l" = "y" ] || [ "$in_probe_l" = "yes" ]; then
-    PROBE_MODE="on"
-  else
-    PROBE_MODE="off"
-  fi
-
-  printf "是否开启内置 HTTPS 监听 (:443 / :80)? [y/N]: "
-  read -r in_tls || true
-  in_tls_l="$(lower_str "${in_tls:-}")"
-  if [ "$in_tls_l" = "y" ] || [ "$in_tls_l" = "yes" ]; then
-    ENABLE_TLS="true"
-  fi
-
-  if [ ! -x "/usr/local/bin/w-ui-master" ]; then
-    printf "二进制路径/直链 URL (留空则从 GitHub Release 拉取): "
-    read -r in_bin || true
-    if [ -n "${in_bin:-}" ]; then
-      BIN_SRC="$in_bin"
-    else
-      printf "GitHub 仓库 (owner/repo) [默认 %s]: " "${REPO:-hajimilvdou/w-ui}"
-      read -r in_repo || true
-      [ -n "${in_repo:-}" ] && REPO="$in_repo"
-      printf "可选下载加速前缀 (如 https://ghfast.top/，留空直连): "
-      read -r in_mirror || true
-      [ -n "${in_mirror:-}" ] && MIRROR="$in_mirror"
-    fi
-  fi
-fi
 
 # --- BEGIN shared upgrade ---
 # --- 主控与节点安装器均可独立下载。修改此段后运行 go generate ./scripts 同步 ---
@@ -463,6 +412,108 @@ check_listener() {
   }
 }
 
+# --- 随机端口避开已占用端口与 Linux 默认临时端口段 (32768-60999) ---
+collect_used_tcp_ports() {
+  raw_list=""
+  if command -v ss >/dev/null 2>&1; then
+    raw_list="$( ss -H -lnt 2>/dev/null || true )"
+  elif command -v netstat >/dev/null 2>&1; then
+    raw_list="$( netstat -lnt 2>/dev/null || true )"
+  fi
+  [ -n "$raw_list" ] || return 0
+  printf '%s\n' "$raw_list" | awk '
+    {
+      addr = $4
+      sub(/.*:/, "", addr)
+      if (addr ~ /^[0-9]+$/) printf " %s ", addr
+    }
+  '
+}
+
+pick_random_port() {
+  used_ports="$(collect_used_tcp_ports)"
+  tries=0
+  while [ "$tries" -lt 24 ]; do
+    raw=""
+    if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+      raw="$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | awk '{print $1}')"
+      case "$raw" in
+        ""|*[!0-9]*) raw="" ;;
+      esac
+    fi
+    if [ -z "$raw" ]; then
+      raw="$(awk -v s="$$" -v t="$tries" 'BEGIN { srand(s + t * 7919); printf "%d", int(rand() * 65536) }')"
+    fi
+    cand=$((10000 + (raw % 22000)))
+    case " ${used_ports} " in
+      *" ${cand} "*) tries=$((tries + 1)); continue ;;
+    esac
+    printf ':%s\n' "$cand"
+    return 0
+  done
+  printf ':12889\n'
+}
+
+detect_existing_listen() {
+  for unit_file in "${SYSTEMD_UNIT_PATH:-/etc/systemd/system/w-ui-master.service}" "${OPENRC_UNIT_PATH:-/etc/init.d/w-ui-master}"; do
+    [ -f "$unit_file" ] || continue
+    found="$(awk '
+      /^[[:space:]]*(ExecStart=|command_args=)/ {
+        for (i = 1; i < NF; i++) {
+          if ($i == "--listen") {
+            v = $(i + 1)
+            gsub(/^["\047]|["\047]$/, "", v)
+            print v
+            exit
+          }
+        }
+      }
+    ' "$unit_file" 2>/dev/null || true)"
+    if [ -n "$found" ] && norm="$(normalize_listener "$found" 2>/dev/null)"; then
+      printf '%s\n' "$norm"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_default_listen() {
+  case "${LISTEN_ADDR:-}" in
+    [Rr][Aa][Nn][Dd][Oo][Mm])
+      LISTEN_ADDR="$(pick_random_port)"
+      return 0
+      ;;
+  esac
+  if [ "${LISTEN_EXPLICIT:-false}" = true ] || [ -n "${LISTEN_ADDR:-}" ]; then
+    return 0
+  fi
+  if existing_listen="$(detect_existing_listen)"; then
+    LISTEN_ADDR="$existing_listen"
+    return 0
+  fi
+  if [ -f "${DATA_DIR}/w-ui.db" ]; then
+    LISTEN_ADDR=":12889"
+    return 0
+  fi
+  LISTEN_ADDR="$(pick_random_port)"
+}
+
+# --- 防火墙识别、最小开口放行与持久化（不启停未启用防火墙，不破坏已有黑名单/策略） ---
+FW_NOTES=""
+FW_TARGET_PORTS=""
+
+append_fw_note() {
+  FW_NOTES="${FW_NOTES}${FW_NOTES:+
+}$1"
+}
+
+append_fw_target_port() {
+  case ", ${FW_TARGET_PORTS}, " in
+    *", $1, "*) ;;
+    *) FW_TARGET_PORTS="${FW_TARGET_PORTS:+${FW_TARGET_PORTS}, }$1" ;;
+  esac
+}
+
 # --- HTTPS 和 HTTP-01 可能未启用或端口被占用，不能仅凭服务状态放行 ---
 master_listeners() {
   if command -v ss >/dev/null 2>&1; then
@@ -474,10 +525,446 @@ master_listeners() {
   fi
 }
 
+nftables_service_active() {
+  if [ -n "${NFTABLES_SERVICE_ACTIVE:-}" ]; then
+    [ "$NFTABLES_SERVICE_ACTIVE" = yes ]
+    return $?
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nftables >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v rc-service >/dev/null 2>&1 && rc-service nftables status >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+NFT_AWK_LIB='
+  function is_allow_port(s) {
+    if (s ~ /(^|[[:space:]])(saddr|iif[[:space:]]+"lo"|iifname[[:space:]]+"lo"|!=)/) return 0
+    if (s !~ /(^|[[:space:]])accept([[:space:];]|$)/) return 0
+    if (s ~ ("tcp[[:space:]]+dport[[:space:]]+" port "([[:space:];]|$)")) return 1
+    if (s ~ ("tcp[[:space:]]+dport[[:space:]]+\\{[^}]*[[:space:],{]" port "[[:space:],}][^}]*\\}")) return 1
+    return 0
+  }
+  function is_catchall(s, t) {
+    t = s
+    sub(/^[[:space:]]+/, "", t)
+    sub(/#.*$/, "", t)
+    sub(/[[:space:]]+$/, "", t)
+    sub(/^counter([[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+)?[[:space:]]+/, "", t)
+    sub(/^(iif|iifname)[[:space:]]*!=[[:space:]]*"lo"[[:space:]]+/, "", t)
+    sub(/^(meta[[:space:]]+l4proto|ip[[:space:]]+protocol)[[:space:]]+tcp[[:space:]]+/, "", t)
+    return (t ~ /^(drop|reject)([[:space:];]|$)/)
+  }
+  function count_char(s, ch,   i, n) {
+    n = 0
+    for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == ch) n++
+    return n
+  }
+  function parse_table_hdr(code, out,   tmp_l, n, parts) {
+    tmp_l = code
+    sub(/^[[:space:]]*table[[:space:]]+/, "", tmp_l)
+    sub(/\{.*/, "", tmp_l)
+    sub(/[[:space:]]+$/, "", tmp_l)
+    n = split(tmp_l, parts, /[[:space:]]+/)
+    out[1] = (n == 2) ? parts[1] : "ip"
+    out[2] = (n == 2) ? parts[2] : parts[1]
+  }
+  function parse_chain_name(code,   tmp_l) {
+    tmp_l = code
+    sub(/^[[:space:]]*chain[[:space:]]+/, "", tmp_l)
+    sub(/\{.*/, "", tmp_l)
+    sub(/[[:space:]]+$/, "", tmp_l)
+    return tmp_l
+  }
+'
+
+persist_nft_rule() {
+  p_fam="$1"
+  p_tbl="$2"
+  p_chn="$3"
+  p_port="$4"
+  for conf in ${NFT_CONF_PATHS:-/etc/nftables.conf /etc/nftables.nft /etc/sysconfig/nftables.conf}; do
+    [ -f "$conf" ] || continue
+    tmp="$(mktemp "${conf}.wui.XXXXXXXX" 2>/dev/null || true)"
+    [ -n "$tmp" ] || continue
+    rc=0
+    awk -v fam="$p_fam" -v tbl="$p_tbl" -v chn="$p_chn" -v port="$p_port" "$NFT_AWK_LIB"'
+      BEGIN { in_tbl = 0; t_depth = 0; in_chn = 0; c_depth = 0; already = 0; inserted = 0; indent = "        " }
+      {
+        line = $0
+        code = line
+        sub(/#.*$/, "", code)
+        opens = count_char(code, "{")
+        closes = count_char(code, "}")
+
+        if (!in_tbl && code ~ /^[[:space:]]*table[[:space:]]+/) {
+          parse_table_hdr(code, hdr)
+          if (hdr[1] == fam && hdr[2] == tbl && opens > closes) {
+            in_tbl = 1
+            t_depth = opens - closes
+          }
+          print line
+          next
+        }
+
+        if (in_tbl && !in_chn) {
+          if (t_depth == 1 && code ~ /^[[:space:]]*chain[[:space:]]+/ && opens > closes && parse_chain_name(code) == chn) {
+            in_chn = 1
+            c_depth = opens - closes
+            t_depth += opens - closes
+            print line
+            next
+          }
+          t_depth += opens - closes
+          if (t_depth <= 0) { in_tbl = 0; t_depth = 0 }
+          print line
+          next
+        }
+
+        if (in_chn) {
+          if (c_depth == 1) {
+            if (match(line, /^[[:space:]]+/) && line !~ /^[[:space:]]*\}/) {
+              indent = substr(line, RSTART, RLENGTH)
+            }
+            if (!inserted && !already && is_allow_port(code)) {
+              already = 1
+            }
+            if (!inserted && !already && is_catchall(code)) {
+              print indent "tcp dport " port " accept comment \"w-ui-master\""
+              inserted = 1
+            }
+          }
+          next_c = c_depth + opens - closes
+          if (c_depth == 1 && next_c <= 0 && !inserted && !already && code ~ /^[[:space:]]*\}/) {
+            print indent "tcp dport " port " accept comment \"w-ui-master\""
+            inserted = 1
+          }
+          print line
+          c_depth = next_c
+          t_depth += opens - closes
+          if (c_depth <= 0) { in_chn = 0; c_depth = 0 }
+          if (t_depth <= 0) { in_tbl = 0; t_depth = 0 }
+          next
+        }
+
+        print line
+      }
+      END {
+        if (already) exit 3
+        if (inserted) exit 0
+        exit 2
+      }
+    ' "$conf" >"$tmp" || rc=$?
+    if [ "$rc" -eq 3 ]; then
+      rm -f "$tmp"
+      printf '%s\n' "$conf"
+      return 0
+    fi
+    if [ "$rc" -eq 0 ] && [ -s "$tmp" ]; then
+      if nft -c -f "$tmp" >/dev/null 2>&1; then
+        chmod --reference="$conf" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+        if mv -f "$tmp" "$conf"; then
+          printf '%s\n' "$conf"
+          return 0
+        fi
+      fi
+    fi
+    rm -f "$tmp"
+  done
+  return 1
+}
+
+open_nft_port() {
+  port="$1"
+  nft_acted=no
+  nft_changed=no
+  nft_failed=no
+  nft_persisted=yes
+  nft_conf_used=""
+
+  command -v nft >/dev/null 2>&1 || return 0
+  ruleset="$( nft -a list ruleset 2>/dev/null || true )"
+  [ -n "$ruleset" ] || return 0
+
+  has_ipt=0
+  if command -v iptables >/dev/null 2>&1; then has_ipt=1; fi
+  nft_svc=0
+  if nftables_service_active; then nft_svc=1; fi
+
+  targets="$(printf '%s\n' "$ruleset" | awk -v port="$port" -v has_ipt="$has_ipt" -v nft_svc="$nft_svc" "$NFT_AWK_LIB"'
+    {
+      line = $0
+      code = line
+      sub(/#.*$/, "", code)
+      opens = count_char(code, "{")
+      closes = count_char(code, "}")
+
+      if (!in_tbl && code ~ /^[[:space:]]*table[[:space:]]+/) {
+        parse_table_hdr(code, hdr)
+        cur_fam = hdr[1]; cur_tbl = hdr[2]
+        if (opens > closes) { in_tbl = 1; t_depth = opens - closes }
+        next
+      }
+      if (in_tbl && !in_chn) {
+        if (t_depth == 1 && code ~ /^[[:space:]]*chain[[:space:]]+/ && opens > closes) {
+          cur_chn = parse_chain_name(code)
+          in_chn = 1; c_depth = opens - closes
+          is_input = 0; is_drop = 0; already = 0; catch_h = "-"
+        }
+        t_depth += opens - closes
+        if (t_depth <= 0) { in_tbl = 0; t_depth = 0 }
+        next
+      }
+      if (in_chn) {
+        if (c_depth == 1) {
+          if (code ~ /type[[:space:]]+filter[[:space:]]+hook[[:space:]]+input([[:space:];]|$)/) {
+            is_input = 1
+            if (code ~ /policy[[:space:]]+drop([[:space:];]|$)/) is_drop = 1
+          } else if (catch_h == "-") {
+            if (!already && is_allow_port(code)) {
+              already = 1
+            } else if (is_catchall(code)) {
+              if (match(line, /#[[:space:]]*handle[[:space:]]+[0-9]+/)) {
+                h = substr(line, RSTART, RLENGTH)
+                sub(/^#[[:space:]]*handle[[:space:]]+/, "", h)
+                catch_h = h
+              } else {
+                catch_h = "0"
+              }
+            }
+          }
+        }
+        c_depth += opens - closes
+        t_depth += opens - closes
+        if (c_depth <= 0) {
+          skip_compat = (has_ipt == 1 && nft_svc == 0 && (cur_fam == "ip" || cur_fam == "ip6") && cur_tbl == "filter" && cur_chn == "INPUT")
+          if (is_input && (is_drop || catch_h != "-") && !skip_compat) {
+            print cur_fam, cur_tbl, cur_chn, already, catch_h
+          }
+          in_chn = 0; c_depth = 0
+        }
+        if (t_depth <= 0) { in_tbl = 0; t_depth = 0 }
+      }
+    }
+  ')"
+  [ -n "$targets" ] || return 0
+
+  nft_acted=yes
+  while IFS=' ' read -r fam tbl chn already catch_h; do
+    [ -n "$fam" ] || continue
+    if [ "$already" = 1 ]; then
+      continue
+    fi
+    added=no
+    if [ "$catch_h" != "-" ] && [ "$catch_h" != "0" ]; then
+      if nft insert rule "$fam" "$tbl" "$chn" position "$catch_h" tcp dport "$port" accept comment '"w-ui-master"' >/dev/null 2>&1 ||
+         nft insert rule "$fam" "$tbl" "$chn" position "$catch_h" tcp dport "$port" accept >/dev/null 2>&1; then
+        added=yes
+      fi
+    else
+      if nft add rule "$fam" "$tbl" "$chn" tcp dport "$port" accept comment '"w-ui-master"' >/dev/null 2>&1 ||
+         nft add rule "$fam" "$tbl" "$chn" tcp dport "$port" accept >/dev/null 2>&1; then
+        added=yes
+      fi
+    fi
+    if [ "$added" = yes ]; then
+      nft_changed=yes
+      if saved_conf="$(persist_nft_rule "$fam" "$tbl" "$chn" "$port")"; then
+        nft_conf_used="$saved_conf"
+      else
+        nft_persisted=no
+      fi
+    else
+      nft_failed=yes
+    fi
+  done <<EOF
+$targets
+EOF
+}
+
+inspect_iptables_input() {
+  ipt_rules="$1"
+  ipt_port="$2"
+  printf '%s\n' "$ipt_rules" | awk -v port="$ipt_port" '
+    function is_allow_port(s) {
+      if (s !~ /(^|[[:space:]])-p[[:space:]]+tcp([[:space:]]|$)/) return 0
+      if (s !~ /(^|[[:space:]])-j[[:space:]]+ACCEPT([[:space:]]|$)/) return 0
+      if (s ~ /(^|[[:space:]])(!?[[:space:]]*-s[[:space:]]+|![[:space:]]*-p[[:space:]]|-i[[:space:]]+lo([[:space:]]|$))/) return 0
+      if (s ~ ("(^|[[:space:]])--dport[[:space:]]+" port "([[:space:]]|$)")) return 1
+      if (s ~ ("(^|[[:space:]])--dports[[:space:]]+([^[:space:]]*,)?" port "(,[^[:space:]]*)?([[:space:]]|$)")) return 1
+      return 0
+    }
+    function is_catchall(s, r) {
+      if (s !~ /(^|[[:space:]])-j[[:space:]]+(DROP|REJECT)([[:space:]]|$)/) return 0
+      r = s
+      sub(/^-A[[:space:]]+INPUT[[:space:]]+/, "", r)
+      sub(/[[:space:]]*-j[[:space:]]+(DROP|REJECT).*$/, "", r)
+      gsub(/-m[[:space:]]+comment([[:space:]]+--comment[[:space:]]+("[^"]*"|[^[:space:]]+))?/, "", r)
+      gsub(/![[:space:]]+-i[[:space:]]+lo([[:space:]]|$)/, " ", r)
+      gsub(/(^|[[:space:]])-p[[:space:]]+tcp([[:space:]]|$)/, " ", r)
+      gsub(/(^|[[:space:]])-m[[:space:]]+tcp([[:space:]]|$)/, " ", r)
+      gsub(/[[:space:]]+/, "", r)
+      return (r == "")
+    }
+    BEGIN { policy = "ACCEPT"; idx = 0; already = 0; catch_pos = 0 }
+    /^-P[[:space:]]+INPUT[[:space:]]+/ { policy = $3; next }
+    /^-A[[:space:]]+INPUT[[:space:]]+/ {
+      idx++
+      if (catch_pos == 0) {
+        if (!already && is_allow_port($0)) {
+          already = 1
+        } else if (is_catchall($0)) {
+          catch_pos = idx
+        }
+      }
+    }
+    END { print policy, already, catch_pos }
+  '
+}
+
+run_ipt_family() {
+  fam="$1"
+  shift
+  if [ "$fam" = v4 ]; then
+    iptables "$@"
+  else
+    ip6tables "$@"
+  fi
+}
+
+apply_iptables_family() {
+  fam="$1"
+  port="$2"
+  fam_acted=no
+  fam_changed=no
+  fam_failed=no
+
+  if [ "$fam" = v4 ]; then
+    command -v iptables >/dev/null 2>&1 || return 0
+  else
+    command -v ip6tables >/dev/null 2>&1 || return 0
+  fi
+  rules="$(run_ipt_family "$fam" -S INPUT 2>/dev/null || true)"
+  [ -n "$rules" ] || return 0
+
+  IFS=' ' read -r pol already catch_pos <<EOF
+$(inspect_iptables_input "$rules" "$port")
+EOF
+  if [ "$pol" = ACCEPT ] && [ "$catch_pos" -eq 0 ]; then
+    return 0
+  fi
+  fam_acted=yes
+  if [ "$already" -eq 1 ]; then
+    return 0
+  fi
+
+  if [ "$catch_pos" -gt 0 ]; then
+    if run_ipt_family "$fam" -I INPUT "$catch_pos" -p tcp --dport "$port" -m comment --comment w-ui-master -j ACCEPT >/dev/null 2>&1 ||
+       run_ipt_family "$fam" -I INPUT "$catch_pos" -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+      fam_changed=yes
+    else
+      fam_failed=yes
+    fi
+  else
+    if run_ipt_family "$fam" -A INPUT -p tcp --dport "$port" -m comment --comment w-ui-master -j ACCEPT >/dev/null 2>&1 ||
+       run_ipt_family "$fam" -A INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+      fam_changed=yes
+    else
+      fam_failed=yes
+    fi
+  fi
+}
+
+save_ipt_file() {
+  fam="$1"
+  paths="$2"
+  if [ "$fam" = v4 ]; then
+    command -v iptables-save >/dev/null 2>&1 || return 1
+  else
+    command -v ip6tables-save >/dev/null 2>&1 || return 1
+  fi
+  for f in $paths; do
+    [ -f "$f" ] || continue
+    tmp="$(mktemp "${f}.wui.XXXXXXXX" 2>/dev/null || true)"
+    [ -n "$tmp" ] || continue
+    ok=no
+    if [ "$fam" = v4 ]; then
+      if iptables-save >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then ok=yes; fi
+    else
+      if ip6tables-save >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then ok=yes; fi
+    fi
+    if [ "$ok" = yes ]; then
+      chmod --reference="$f" "$tmp" 2>/dev/null || chmod 0600 "$tmp"
+      if mv -f "$tmp" "$f"; then
+        printf '%s\n' "$f"
+        return 0
+      fi
+    fi
+    rm -f "$tmp"
+  done
+  return 1
+}
+
+persist_iptables_rules() {
+  need4="$1"
+  need6="$2"
+  if command -v netfilter-persistent >/dev/null 2>&1; then
+    if netfilter-persistent save >/dev/null 2>&1; then
+      printf '%s\n' "netfilter-persistent"
+      return 0
+    fi
+  fi
+  if [ "${INIT:-}" = openrc ] && [ -x /etc/init.d/iptables ]; then
+    ok=1
+    if [ "$need4" = yes ]; then /etc/init.d/iptables save >/dev/null 2>&1 || ok=0; fi
+    if [ "$need6" = yes ]; then
+      if [ -x /etc/init.d/ip6tables ]; then
+        /etc/init.d/ip6tables save >/dev/null 2>&1 || ok=0
+      else
+        ok=0
+      fi
+    fi
+    if [ "$ok" = 1 ]; then
+      printf '%s\n' "openrc-iptables"
+      return 0
+    fi
+  fi
+
+  saved4=yes
+  saved6=yes
+  saved_desc=""
+  if [ "$need4" = yes ]; then
+    saved4=no
+    if f4="$(save_ipt_file v4 "${IPTABLES_V4_PATHS:-/etc/iptables/rules.v4 /etc/sysconfig/iptables /etc/iptables/iptables.rules}")"; then
+      saved4=yes
+      saved_desc="$f4"
+    fi
+  fi
+  if [ "$need6" = yes ]; then
+    saved6=no
+    if f6="$(save_ipt_file v6 "${IPTABLES_V6_PATHS:-/etc/iptables/rules.v6 /etc/sysconfig/ip6tables /etc/iptables/ip6tables.rules}")"; then
+      saved6=yes
+      saved_desc="${saved_desc:+${saved_desc}, }$f6"
+    fi
+  fi
+  if [ "$saved4" = yes ] && [ "$saved6" = yes ] && [ -n "$saved_desc" ]; then
+    printf '%s\n' "$saved_desc"
+    return 0
+  fi
+  return 1
+}
+
 open_firewall_port() {
-  case "${1%:*}" in
+  host="${1%:*}"
+  case "$host" in
     ""|0.0.0.0|'[::]') ;;
-    *) echo "已指定监听主机，跳过全局放行 $1，请按需配置防火墙" >&2; return 0 ;;
+    *)
+      echo "已指定监听主机，跳过全局放行 $1，请按需配置防火墙" >&2
+      append_fw_note "跳过 ${1}（非通配监听，请按需自行放行）"
+      return 0
+      ;;
   esac
   port="${1##*:}"
   if ! printf '%s\n' "$listeners" | awk -v p=":$port" '
@@ -486,33 +973,103 @@ open_firewall_port() {
     END { exit !found }
   '; then
     echo "未确认主控监听 $port/tcp，跳过自动放行" >&2
+    append_fw_note "跳过 ${port}/tcp（未确认主控监听）"
     return 0
   fi
+  append_fw_target_port "${port}/tcp"
 
   if [ "$firewall" = firewalld ]; then
     # --- 分别写入运行及持久规则，避免全局 reload 清掉其他临时规则 ---
     if firewall-cmd --add-port="${port}/tcp" >/dev/null 2>&1 &&
        firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1; then
       echo "Firewalld: allowed ${port}/tcp"
+      append_fw_note "Firewalld 已放行 ${port}/tcp（运行时 + 永久规则）"
       return 0
     fi
-  elif ufw allow "${port}/tcp" >/dev/null 2>&1; then
-    echo "UFW: allowed ${port}/tcp"
+    echo "$firewall 未能完整放行 $port/tcp，请检查防火墙规则" >&2
+    append_fw_note "Firewalld 未能完整放行 ${port}/tcp，请手动检查"
     return 0
   fi
-  echo "$firewall 未能完整放行 $port/tcp，请检查防火墙规则" >&2
+
+  if [ "$firewall" = ufw ]; then
+    if ufw allow "${port}/tcp" >/dev/null 2>&1; then
+      echo "UFW: allowed ${port}/tcp"
+      append_fw_note "UFW 已放行 ${port}/tcp（运行时 + 永久规则）"
+      return 0
+    fi
+    echo "$firewall 未能完整放行 $port/tcp，请检查防火墙规则" >&2
+    append_fw_note "UFW 未能完整放行 ${port}/tcp，请手动检查"
+    return 0
+  fi
+
+  # --- 未启用 firewalld/UFW 时，按实际拦截规则对原生 nftables 与 iptables/ip6tables 精准开口 ---
+  any_acted=no
+  open_nft_port "$port"
+  if [ "$nft_acted" = yes ]; then
+    any_acted=yes
+    if [ "$nft_failed" = yes ]; then
+      echo "nftables 未能完整放行 $port/tcp，请检查防火墙规则" >&2
+      append_fw_note "nftables 未能完整放行 ${port}/tcp，请手动检查"
+    elif [ "$nft_changed" = no ]; then
+      echo "nftables: already allowed ${port}/tcp"
+      append_fw_note "nftables 已存在 ${port}/tcp 放行规则（保持原状）"
+    elif [ "$nft_persisted" = yes ] && [ -n "$nft_conf_used" ]; then
+      echo "nftables: allowed ${port}/tcp (persisted to ${nft_conf_used})"
+      append_fw_note "nftables 已放行 ${port}/tcp（运行时 + 已写入 ${nft_conf_used}）"
+    else
+      echo "nftables: allowed ${port}/tcp (runtime only; please persist manually)" >&2
+      append_fw_note "nftables 已临时放行 ${port}/tcp（重启后需按本机配置持久化）"
+    fi
+  fi
+
+  ipt4_acted=no; ipt4_changed=no; ipt4_failed=no
+  ipt6_acted=no; ipt6_changed=no; ipt6_failed=no
+  apply_iptables_family v4 "$port"
+  ipt4_acted="$fam_acted"; ipt4_changed="$fam_changed"; ipt4_failed="$fam_failed"
+  if [ "$host" != "0.0.0.0" ]; then
+    apply_iptables_family v6 "$port"
+    ipt6_acted="$fam_acted"; ipt6_changed="$fam_changed"; ipt6_failed="$fam_failed"
+  fi
+  if [ "$ipt4_acted" = yes ] || [ "$ipt6_acted" = yes ]; then
+    any_acted=yes
+    if [ "$ipt4_failed" = yes ] || [ "$ipt6_failed" = yes ]; then
+      echo "iptables 未能完整放行 $port/tcp，请检查防火墙规则" >&2
+      append_fw_note "iptables 未能完整放行 ${port}/tcp，请手动检查"
+    elif [ "$ipt4_changed" = no ] && [ "$ipt6_changed" = no ]; then
+      echo "iptables: already allowed ${port}/tcp"
+      append_fw_note "iptables 已存在 ${port}/tcp 放行规则（保持原状）"
+    else
+      if saved_via="$(persist_iptables_rules "$ipt4_changed" "$ipt6_changed")"; then
+        echo "iptables: allowed ${port}/tcp (persisted via ${saved_via})"
+        append_fw_note "iptables 已放行 ${port}/tcp（运行时 + 已通过 ${saved_via} 持久化）"
+      else
+        echo "iptables: allowed ${port}/tcp (runtime only; please persist manually)" >&2
+        append_fw_note "iptables 已临时放行 ${port}/tcp（未检测到持久化服务，重启前请保存规则）"
+      fi
+    fi
+  fi
+
+  if [ "$any_acted" = no ]; then
+    append_fw_note "未检测到拦截 ${port}/tcp 的本机防火墙规则（无需改动）"
+  fi
 }
 
 configure_firewall() {
+  FW_NOTES=""
+  FW_TARGET_PORTS=""
   if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
     firewall=firewalld
   elif command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "status: active"; then
     firewall=ufw
   else
-    return 0
+    firewall=native
   fi
   if ! listeners="$(master_listeners)"; then
     echo "无法获取监听信息，跳过自动放行，请检查防火墙规则" >&2
+    append_fw_note "无法获取监听信息，跳过自动放行（请确认已放行 ${LISTEN_ADDR##*:}/tcp）"
+    case "${LISTEN_ADDR%:*}" in
+      ""|0.0.0.0|'[::]') append_fw_target_port "${LISTEN_ADDR##*:}/tcp" ;;
+    esac
     return 0
   fi
   open_firewall_port "$LISTEN_ADDR"
@@ -521,6 +1078,64 @@ configure_firewall() {
     if [ "${HTTPS_ADDR##*:}" = 443 ]; then open_firewall_port "$HTTP_ADDR"; fi
   fi
 }
+
+resolve_default_listen
+
+# Zero-arg interactive TTY wizard
+if [ "${ARG_COUNT:-1}" -eq 0 ] && [ "${NON_INTERACTIVE:-false}" != "true" ] && [ -t 0 ]; then
+  echo "=========================================="
+  echo "  W-UI Master 交互式一键安装向导 (${ARCH_TAG})"
+  echo "=========================================="
+  printf "监听端口地址 [默认 %s，可直接回车或输入具体端口/random]: " "$LISTEN_ADDR"
+  read -r in_listen || true
+  if [ -n "${in_listen:-}" ]; then
+    LISTEN_ADDR="$in_listen"
+    LISTEN_EXPLICIT="true"
+    resolve_default_listen
+  fi
+
+  printf "数据持久化目录 [默认 /var/lib/w-ui]: "
+  read -r in_data || true
+  [ -n "${in_data:-}" ] && DATA_DIR="$in_data"
+
+  printf "是否开启单机一体模式 (--standalone，本机同时充当节点)? [Y/n]: "
+  read -r in_sa || true
+  in_sa_l="$(lower_str "${in_sa:-}")"
+  if [ -z "$in_sa_l" ] || [ "$in_sa_l" = "y" ] || [ "$in_sa_l" = "yes" ]; then
+    STANDALONE="true"
+  fi
+
+  printf "是否开启公开探针与多线路拨测模块? (默认关闭=纯代理面板，日后可在面板随时开启) [y/N]: "
+  read -r in_probe || true
+  in_probe_l="$(lower_str "${in_probe:-}")"
+  if [ "$in_probe_l" = "y" ] || [ "$in_probe_l" = "yes" ]; then
+    PROBE_MODE="on"
+  else
+    PROBE_MODE="off"
+  fi
+
+  printf "是否开启内置 HTTPS 监听 (:443 / :80)? [y/N]: "
+  read -r in_tls || true
+  in_tls_l="$(lower_str "${in_tls:-}")"
+  if [ "$in_tls_l" = "y" ] || [ "$in_tls_l" = "yes" ]; then
+    ENABLE_TLS="true"
+  fi
+
+  if [ ! -x "/usr/local/bin/w-ui-master" ]; then
+    printf "二进制路径/直链 URL (留空则从 GitHub Release 拉取): "
+    read -r in_bin || true
+    if [ -n "${in_bin:-}" ]; then
+      BIN_SRC="$in_bin"
+    else
+      printf "GitHub 仓库 (owner/repo) [默认 %s]: " "${REPO:-hajimilvdou/w-ui}"
+      read -r in_repo || true
+      [ -n "${in_repo:-}" ] && REPO="$in_repo"
+      printf "可选下载加速前缀 (如 https://ghfast.top/，留空直连): "
+      read -r in_mirror || true
+      [ -n "${in_mirror:-}" ] && MIRROR="$in_mirror"
+    fi
+  fi
+fi
 
 normalize_data_dir
 LISTEN_ADDR="$(check_listener --listen "$LISTEN_ADDR")"
@@ -559,7 +1174,7 @@ if [ "$ENABLE_TLS" = "true" ]; then
   EXTRA_FLAGS="${EXTRA_FLAGS} --enable-tls --https-addr ${HTTPS_ADDR} --http-addr ${HTTP_ADDR}"
 fi
 
-print_startup_summary() {
+collect_startup_summary() {
   init_sys="$1"
   start_epoch="$2"
   admin_url=""
@@ -581,7 +1196,10 @@ print_startup_summary() {
     sleep 1
     i=$((i + 1))
   done
+}
 
+print_startup_summary() {
+  init_sys="$1"
   echo ""
   echo "================================================================"
   echo "  W-UI Master 安装完成并已启动！(${ARCH_TAG} / ${init_sys})"
@@ -602,6 +1220,23 @@ print_startup_summary() {
     else
       echo "    tail -n 30 /var/log/w-ui-master.log"
     fi
+  fi
+  if [ -n "${FW_NOTES:-}" ]; then
+    first_fw=1
+    while IFS= read -r fw_line; do
+      [ -n "$fw_line" ] || continue
+      if [ "$first_fw" -eq 1 ]; then
+        echo "  本机防火墙   : ${fw_line}"
+        first_fw=0
+      else
+        echo "                 ${fw_line}"
+      fi
+    done <<EOF
+$FW_NOTES
+EOF
+  fi
+  if [ -n "${FW_TARGET_PORTS:-}" ]; then
+    echo "  云安全组提醒 : 若使用云服务器，请在控制台安全组放行 TCP: ${FW_TARGET_PORTS}"
   fi
   echo "----------------------------------------------------------------"
   if [ "$init_sys" = "systemd" ]; then
@@ -670,5 +1305,6 @@ fi
 
 START_EPOCH="$(date +%s)"
 activate_service
-print_startup_summary "$INIT" "$START_EPOCH"
+collect_startup_summary "$INIT" "$START_EPOCH"
 configure_firewall
+print_startup_summary "$INIT"
