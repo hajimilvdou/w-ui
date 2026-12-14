@@ -2,13 +2,71 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/coder/websocket"
 )
+
+type bootstrapTransport func(*http.Request) (*http.Response, error)
+
+func (fn bootstrapTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+// --- 内存传输模拟注册和握手跳转，不打开端口或连接主控 ---
+func TestOfflineBootstrapRedirect(t *testing.T) {
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, handshake := range []bool{false, true} {
+			c := nodeIdentityFixture(t)
+			client := masterHTTPClient()
+			calls := 0
+			client.Transport = bootstrapTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Body != nil {
+					_ = req.Body.Close()
+				}
+				calls++
+				if calls > 1 {
+					return nil, errors.New("意外的第二次请求")
+				}
+				return &http.Response{
+					StatusCode: code, Body: http.NoBody, Request: req,
+					Header: http.Header{"Location": {"//other.invalid/next"}},
+				}, nil
+			})
+			if handshake {
+				_, _, err := websocket.Dial(t.Context(), c.MasterWS, &websocket.DialOptions{HTTPClient: client})
+				if err == nil {
+					t.Fatal("跳转被误判为握手成功")
+				}
+			} else {
+				endpoint := strings.Replace(c.MasterWS, "wss", "https", 1) + "/register"
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(t.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Errorf("跳转未返回原始响应: %v", err)
+				} else {
+					_ = resp.Body.Close()
+					if resp.StatusCode != code {
+						t.Error("跳转响应状态改变")
+					}
+				}
+			}
+			if calls != 1 {
+				t.Errorf("状态码 %d，握手 %v，共发出 %d 次请求", code, handshake, calls)
+			}
+		}
+	}
+}
 
 // --- 全程模拟主控响应，检查失败重试、成功清理和离线重启 ---
 func TestOfflineBootstrapRegistration(t *testing.T) {
@@ -102,15 +160,137 @@ func TestOfflineBootstrapGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// --- 已登记的长期凭据写盘失败时，不宣称安装成功 ---
-	if err := os.Mkdir(filepath.Join(dir, authFileName+".tmp"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadOrRegisterAgent(t.Context(), dir, creds.MasterWS, "", true, func(context.Context, string, string) (*AuthCredentials, error) { return &creds, nil }); err == nil {
+	// --- 模拟主控返回凭据前目标位置被占用，不能宣称安装成功 ---
+	if _, err := loadOrRegisterAgent(t.Context(), dir, creds.MasterWS, "", true, func(context.Context, string, string) (*AuthCredentials, error) {
+		if err := os.Mkdir(filepath.Join(dir, authFileName), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return &creds, nil
+	}); err == nil {
 		t.Fatal("忽略了凭据写入失败")
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal("写盘失败提前删除了安装文件")
+	}
+}
+
+func TestOfflineBootstrapBeforeRegister(t *testing.T) {
+	c := nodeIdentityFixture(t)
+	dir := queueTestDir(t)
+	path := filepath.Join(dir, bootstrapFileName)
+	if err := os.WriteFile(path, []byte(t.Name()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	load := func(dir, master string, bootstrap bool) {
+		t.Helper()
+		token := ""
+		if !bootstrap {
+			token = t.Name()
+		}
+		_, err := loadOrRegisterAgent(t.Context(), dir, master, token, bootstrap, func(context.Context, string, string) (*AuthCredentials, error) {
+			calls++
+			return nil, errors.New("不应提交安装令牌")
+		})
+		if err == nil || calls != 0 {
+			t.Errorf("本地检查失败时仍尝试注册或忽略失败: %v", err)
+		}
+		calls = 0
+	}
+	load(dir, strings.TrimPrefix(c.MasterWS, "wss:"), true)
+	load(dir, "ws://", true)
+	load(dir, strings.Replace(c.MasterWS, "wss", "https", 1), true)
+	load(filepath.Join(dir, "missing"), c.MasterWS, false)
+	for _, invalid := range []string{"{", strings.Repeat(" ", authFileLimit+1)} {
+		if err := os.WriteFile(filepath.Join(dir, authFileName), []byte(invalid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		load(dir, c.MasterWS, true)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("本地检查失败后丢失安装令牌")
+	}
+}
+
+func TestOfflineBootstrapSavedEndpoint(t *testing.T) {
+	dir := queueTestDir(t)
+	c := nodeIdentityFixture(t)
+	master := c.MasterWS
+	c.MasterWS = ""
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, authFileName), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, bootstrapFileName)
+	if err := os.WriteFile(path, []byte(t.Name()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load := func(endpoint string) (*AuthCredentials, error) {
+		return loadOrRegisterAgent(t.Context(), dir, endpoint, "", true, func(context.Context, string, string) (*AuthCredentials, error) {
+			t.Fatal("已有凭据时不应重复注册")
+			return nil, nil
+		})
+	}
+	if _, err := load(""); err == nil {
+		t.Fatal("主控地址缺失未上报")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("地址无效时提前删除了令牌")
+	}
+	if saved, err := load(master); err != nil || *saved != c {
+		t.Fatalf("指定主控后未保留原始节点身份: %v", err)
+	}
+}
+
+func TestOfflineBootstrapPublish(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		dir := queueTestDir(t)
+		c := nodeIdentityFixture(t)
+		tokenPath := filepath.Join(dir, bootstrapFileName)
+		authPath := filepath.Join(dir, authFileName)
+		if err := os.WriteFile(tokenPath, []byte(t.Name()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// --- 旧临时文件可能有其他硬链接，不能截断或写入凭据 ---
+		original := []byte("untouched")
+		if err := os.WriteFile(authPath+".tmp", original, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadOrRegisterAgent(t.Context(), dir, c.MasterWS, "", true, func(context.Context, string, string) (*AuthCredentials, error) {
+			if conflict {
+				other := c
+				other.NodeID++
+				data, err := json.Marshal(other)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(authPath, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return &c, nil
+		})
+		if (err != nil) != conflict {
+			t.Errorf("并发注册冲突判断有误: %v", err)
+		}
+		if data, err := os.ReadFile(authPath + ".tmp"); err != nil || string(data) != string(original) {
+			t.Error("复用了旧临时文件")
+		}
+		if _, err := os.Stat(tokenPath); conflict && err != nil || !conflict && !errors.Is(err, os.ErrNotExist) {
+			t.Error("安装令牌清理时机错误")
+		}
+		var saved AuthCredentials
+		data, err := os.ReadFile(authPath)
+		want := c.NodeID
+		if conflict {
+			want++
+		}
+		if err != nil || json.Unmarshal(data, &saved) != nil || saved.NodeID != want {
+			t.Error("覆盖了其他节点的长期凭据")
+		}
 	}
 }
 

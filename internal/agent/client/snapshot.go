@@ -153,13 +153,13 @@ func (s *SnapshotStore) SaveConfig(cfg *protocol.ConfigSyncPayload) error {
 		return err
 	}
 	// --- 先确认新文件名已经持久化，再恢复离线启动资格 ---
-	if err := s.syncConfigDir(); err != nil {
+	if err := syncStateDir(s.dataDir); err != nil {
 		return err
 	}
 	if err := os.Remove(pending); err != nil {
 		return fmt.Errorf("清除快照待同步标记: %w", err)
 	}
-	return s.syncConfigDir()
+	return syncStateDir(s.dataDir)
 }
 
 func (s *SnapshotStore) markConfigPending(path string) error {
@@ -178,14 +178,14 @@ func (s *SnapshotStore) markConfigPending(path string) error {
 	} else if err := f.Close(); err != nil {
 		return err
 	}
-	return s.syncConfigDir()
+	return syncStateDir(s.dataDir)
 }
 
-func (s *SnapshotStore) syncConfigDir() error {
+func syncStateDir(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil // Windows 不支持普通目录句柄 Sync，文件本身已由 atomicWrite 同步。
 	}
-	dir, err := os.Open(s.dataDir)
+	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}

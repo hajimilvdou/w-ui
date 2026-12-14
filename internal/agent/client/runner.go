@@ -9,7 +9,6 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -327,9 +326,9 @@ func (r *Runner) ensureCredentials(ctx context.Context) (*AuthCredentials, error
 }
 
 func (r *Runner) registerOnce(ctx context.Context, wsURL, installToken string) (*AuthCredentials, error) {
-	u, err := url.Parse(wsURL)
+	u, err := parseMasterWS(wsURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse master URL: %w", err)
+		return nil, err
 	}
 	switch u.Scheme {
 	case "wss":
@@ -363,8 +362,7 @@ func (r *Runner) registerOnce(ctx context.Context, wsURL, installToken string) (
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := masterHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("agent register request failed: %w", err)
 	}
@@ -398,6 +396,7 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, response, err := websocket.Dial(dialCtx, creds.MasterWS, &websocket.DialOptions{
+		HTTPClient: masterHTTPClient(),
 		HTTPHeader: headers,
 	})
 	cancel()

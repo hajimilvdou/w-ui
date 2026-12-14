@@ -50,10 +50,19 @@ func (s *SnapshotStore) decodeNodeConfig(data []byte, cfg *protocol.ConfigSyncPa
 	return cfg.ValidateListenerPorts()
 }
 
+// --- 注册和重启使用相同的地址校验，避免消耗令牌后才发现无法建立控制连接 ---
+func parseMasterWS(master string) (*url.URL, error) {
+	u, err := url.Parse(master)
+	if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Hostname() == "" {
+		return nil, errors.New("主控地址须包含 ws 或 wss 协议和主机名")
+	}
+	return u, nil
+}
+
 // --- 目录标识不包含明文地址或密钥。内置节点的本地端口可以随主控重启而改变 ---
 func (c AuthCredentials) stateID(embedded bool) (string, error) {
-	u, err := url.Parse(c.MasterWS)
-	if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Hostname() == "" || !c.validIdentity() {
+	u, err := parseMasterWS(c.MasterWS)
+	if err != nil || !c.validIdentity() {
 		return "", errors.New("节点凭据或主控地址不完整")
 	}
 	endpoint := "embedded"
@@ -70,6 +79,24 @@ const stateOwnerFile = snapshotFileName + ".owner"
 
 var errInvalidStateOwner = errors.New("节点目录归属标记损坏，请核对原目录并从备份恢复标记")
 
+// --- 打开后复核文件身份，并限制对安装令牌、长期凭据和归属标记的读取量 ---
+func readPrivateFile(path string, info os.FileInfo, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	current, err := f.Stat()
+	if err != nil || !os.SameFile(info, current) {
+		return nil, errors.New("文件已变更")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, errors.New("文件过大")
+	}
+	return data, err
+}
+
 // --- 空文件、半条摘要和非普通文件都不能证明目录属于另一个节点 ---
 func readStateOwner(path string) ([]byte, error) {
 	info, err := os.Lstat(path)
@@ -80,12 +107,7 @@ func readStateOwner(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() || info.Size() != size {
 		return nil, errInvalidStateOwner
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, size+1))
+	data, err := readPrivateFile(path, info, size)
 	if err != nil {
 		return nil, err
 	}
@@ -201,18 +223,25 @@ func (root *SnapshotStore) bindState(id string, trustedLegacy bool) (*SnapshotSt
 	return separate, nil
 }
 
-// --- 写完并同步后才发布归属。硬链接只允许创建，不覆盖其他进程刚绑定的目录 ---
 func (s *SnapshotStore) claimState(path, id string) error {
-	f, err := os.CreateTemp(s.dataDir, stateOwnerFile+".tmp-*")
+	return createPrivateFile(path, func(f *os.File) error {
+		_, err := f.WriteString(id)
+		return err
+	})
+}
+
+// --- 节点身份文件先独立写入并同步，再以硬链接发布，禁止覆盖并发写入的身份 ---
+func createPrivateFile(path string, write func(*os.File) error) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	_, writeErr := f.WriteString(id)
-	if err = errors.Join(writeErr, f.Sync(), f.Close()); err == nil {
+	if err = errors.Join(write(f), f.Sync(), f.Close()); err == nil {
 		err = os.Link(f.Name(), path)
 	}
 	if err != nil {
 		return errors.Join(err, os.Remove(f.Name()))
 	}
-	return errors.Join(os.Remove(f.Name()), s.syncConfigDir())
+	return errors.Join(os.Remove(f.Name()), syncStateDir(dir))
 }

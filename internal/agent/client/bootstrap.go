@@ -5,42 +5,81 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const (
 	authFileName      = "agent_auth.json"
+	authFileLimit     = 64 << 10
 	bootstrapFileName = "w-ui-install.token"
 )
 
-// --- 只接受安装器创建的私有普通文件，限制读取量，不把内容写进错误信息 ---
+// --- 注册正文含一次性令牌，握手头含签名。两者只发给配置的主控端点 ---
+func masterHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// --- 令牌和长期凭据只从私有普通文件读取，错误信息不包含文件内容 ---
+func privateFileInfo(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
+		return nil, errors.New("必须是仅所有者可读写的普通文件")
+	}
+	return info, nil
+}
+
 func readBootstrapToken(path string, info os.FileInfo) (string, error) {
 	if info == nil {
 		return "", errors.New("安装令牌文件不存在")
 	}
-	f, err := os.Open(path)
+	data, err := readPrivateFile(path, info, 4096)
 	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	current, err := f.Stat()
-	if err != nil || !os.SameFile(info, current) {
-		return "", errors.New("安装令牌文件已变更")
-	}
-	const limit = 4096
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return "", err
+		return "", fmt.Errorf("读取安装令牌: %w", err)
 	}
 	value := strings.TrimSpace(string(data))
-	if value == "" || len(data) > limit || strings.ContainsAny(value, "\r\n\x00") {
+	if value == "" || strings.ContainsAny(value, "\r\n\x00") {
 		return "", errors.New("安装令牌格式错误")
 	}
 	return value, nil
+}
+
+// --- 仅凭据缺失时允许注册，损坏或不可读时保留原件 ---
+func loadAgentCredentials(path, master string) (*AuthCredentials, error) {
+	info, err := privateFileInfo(path)
+	if err != nil || info == nil {
+		return nil, err
+	}
+	data, err := readPrivateFile(path, info, authFileLimit)
+	if err != nil {
+		return nil, err
+	}
+	var saved AuthCredentials
+	if json.Unmarshal(data, &saved) != nil || !saved.validIdentity() {
+		return nil, errors.New("节点凭据损坏，已保留原文件和安装令牌")
+	}
+	if master == "" {
+		master = saved.MasterWS
+	}
+	if _, err := parseMasterWS(master); err != nil {
+		return nil, err
+	}
+	return &saved, nil
 }
 
 // --- 注册失败保留重试文件。已持久化凭据优先，重启无需再次提交一次性令牌 ---
@@ -54,12 +93,9 @@ func loadOrRegisterAgent(ctx context.Context, dir, master, token string, bootstr
 	var pending os.FileInfo
 	if bootstrap {
 		var err error
-		pending, err = os.Lstat(path)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		pending, err = privateFileInfo(path)
+		if err != nil {
 			return nil, fmt.Errorf("检查安装令牌: %w", err)
-		}
-		if pending != nil && (!pending.Mode().IsRegular() || (runtime.GOOS != "windows" && pending.Mode().Perm()&0077 != 0)) {
-			return nil, errors.New("安装令牌文件必须是仅所有者可读写的普通文件")
 		}
 	}
 	finish := func(creds *AuthCredentials) (*AuthCredentials, error) {
@@ -78,17 +114,21 @@ func loadOrRegisterAgent(ctx context.Context, dir, master, token string, bootstr
 		return creds, nil
 	}
 	authPath := filepath.Join(dir, authFileName)
-	if b, err := os.ReadFile(authPath); err == nil {
-		var saved AuthCredentials
-		if json.Unmarshal(b, &saved) == nil && saved.validIdentity() {
-			return finish(&saved)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	saved, err := loadAgentCredentials(authPath, master)
+	if err != nil {
 		return nil, fmt.Errorf("读取节点凭据: %w", err)
+	}
+	if saved != nil {
+		// --- 上次可能在提交凭据后、目录同步前退出 ---
+		if pending != nil {
+			if err := syncStateDir(dir); err != nil {
+				return nil, fmt.Errorf("同步节点凭据目录: %w", err)
+			}
+		}
+		return finish(saved)
 	}
 
 	if bootstrap {
-		var err error
 		token, err = readBootstrapToken(path, pending)
 		if err != nil {
 			return nil, fmt.Errorf("读取安装令牌: %w", err)
@@ -98,21 +138,42 @@ func loadOrRegisterAgent(ctx context.Context, dir, master, token string, bootstr
 		return nil, errors.New("缺少节点凭据，请提供主控地址及安装令牌")
 	}
 
-	creds, err := register(ctx, master, token)
+	if _, err := parseMasterWS(master); err != nil {
+		return nil, err
+	}
+	// --- 主控注册成功即作废令牌。先确认能创建私有文件，再提交注册请求 ---
+	var creds AuthCredentials
+	err = createPrivateFile(authPath, func(f *os.File) error {
+		// --- 提前验证文件系统支持提交凭据所需的硬链接和目录同步 ---
+		probe := f.Name() + ".check"
+		if err := os.Link(f.Name(), probe); err != nil {
+			return fmt.Errorf("检查凭据目录硬链接支持: %w", err)
+		}
+		if err := errors.Join(os.Remove(probe), syncStateDir(dir)); err != nil {
+			return fmt.Errorf("检查凭据目录同步: %w", err)
+		}
+		registered, err := register(ctx, master, token)
+		if err != nil {
+			return err
+		}
+		if registered == nil || !registered.validIdentity() {
+			return errors.New("主控返回的节点凭据不完整")
+		}
+		creds = *registered
+		creds.MasterWS = master
+		creds.ScopedState = true
+		data, err := json.MarshalIndent(&creds, "", "  ")
+		if err != nil {
+			return err
+		}
+		if len(data) > authFileLimit {
+			return errors.New("节点凭据超过文件大小限制")
+		}
+		_, err = f.Write(data)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	if creds == nil || !creds.validIdentity() {
-		return nil, errors.New("主控返回的节点凭据不完整")
-	}
-	// --- 先保存一次性注册结果。即使创建数据目录时中断，下次也不接管旧身份的数据 ---
-	creds.ScopedState = true
-	b, err := json.MarshalIndent(creds, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := atomicWriteFile(authPath, b); err != nil {
-		return nil, err
-	}
-	return finish(creds)
+	return finish(&creds)
 }
