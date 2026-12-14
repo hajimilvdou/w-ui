@@ -713,7 +713,7 @@ func applySubscriptionTemplate(tx *gorm.DB, user *store.User, opts *sub.RenderOp
 	if tpl == nil {
 		return nil
 	}
-	content, err := decodeTemplateContent([]byte(tpl.GroupsSpecJSON), []byte(tpl.CustomRulesJSON))
+	content, err := decodeTemplateContent([]byte(tpl.GroupsSpecJSON), []byte(tpl.CustomRulesJSON), opts.Format)
 	if err != nil {
 		return fmt.Errorf("订阅模板 %d 配置无效: %w", tpl.ID, err)
 	}

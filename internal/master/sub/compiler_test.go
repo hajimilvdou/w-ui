@@ -446,8 +446,70 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 	}
 	for _, reserved := range []string{"Direct", "Reject", "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE"} {
 		if err := ValidateGroups([]GroupSpec{{Name: reserved, Type: "select", IncludeAll: true}}); err == nil {
-			t.Fatalf("ValidateGroups 应拒绝内置保留策略组名 %q", reserved)
+			t.Fatalf("ValidateGroups 应拒绝 Mihomo 内置保留策略组名 %q", reserved)
 		}
+	}
+	// 第五轮 P1 (4.1): 按目标格式区分策略组与节点保留名（sing-box 允许 PASS；Surge 拒绝 REJECT-DROP / REJECT-NO-DROP / REJECT-TINYGIF / CELLULAR / HYBRID）。
+	if err := ValidateGroupsForFormat([]GroupSpec{{Name: "PASS", Type: "select", IncludeAll: true}}, FormatSingBox); err != nil {
+		t.Fatalf("sing-box 不应误拦组名 PASS: %v", err)
+	}
+	for _, surgeReserved := range []string{"REJECT-DROP", "REJECT-NO-DROP", "REJECT-TINYGIF", "CELLULAR", "CELLULAR-ONLY", "HYBRID", "NO-HYBRID"} {
+		if err := ValidateGroupsForFormat([]GroupSpec{{Name: surgeReserved, Type: "select", IncludeAll: true}}, FormatSurge); err == nil {
+			t.Fatalf("Surge 校验应拒绝内置保留策略组名 %q", surgeReserved)
+		}
+	}
+	if _, surgeResBytes, err := Render([]ProxyNodeIR{
+		{Name: "REJECT-DROP", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "s1.invalid", Port: 443},
+		{Name: "CELLULAR", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "s2.invalid", Port: 443},
+	}, RenderOptions{Format: FormatSurge}); err != nil ||
+		!strings.Contains(string(surgeResBytes), "REJECT-DROP (2) = ss,") ||
+		!strings.Contains(string(surgeResBytes), "CELLULAR (2) = ss,") {
+		t.Fatalf("Surge 应自动重命名命中内置保留字的真实节点: err=%v\n%s", err, string(surgeResBytes))
+	}
+
+	// 第五轮 P0 (3.1): 旧模板手写非全大写 "Direct" 作为固定成员或自定义规则目标时，绝不能静默退化为内置 DIRECT：
+	// 1) 同名真实节点存在时继续绑定改名后的真实代理并保留 UDP 保护；2) 节点移除或重名歧义时降级为 REJECT；3) 已有 "Direct (2)" 节点时不得抢占其原名。
+	directNode := ProxyNodeIR{Name: "Direct", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "d1.invalid", Port: 443, DisableUDP: true}
+	otherNode := ProxyNodeIR{Name: "Other", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "o1.invalid", Port: 443, DisableUDP: true}
+	direct2Node := ProxyNodeIR{Name: "Direct (2)", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "d2.invalid", Port: 443, DisableUDP: true}
+	legacyDirectGroup := []GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"Direct"}}}
+	if _, gotBytes, err := Render([]ProxyNodeIR{directNode}, RenderOptions{Format: FormatClash, Groups: legacyDirectGroup}); err != nil {
+		t.Fatal(err)
+	} else {
+		got := string(gotBytes)
+		if !strings.Contains(got, "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"Direct (2)\"\n") ||
+			!strings.Contains(got, "\"NETWORK,UDP,主组\"\n  - \"NETWORK,UDP,REJECT\"\n  - \"MATCH,主组\"\n") {
+			t.Fatalf("旧模板手写 Direct 应继续指向改名后的真实代理并带 UDP 保护:\n%s", got)
+		}
+	}
+	if _, gotBytes, err := Render([]ProxyNodeIR{otherNode}, RenderOptions{Format: FormatClash, Groups: legacyDirectGroup}); err != nil {
+		t.Fatal(err)
+	} else if !strings.Contains(string(gotBytes), "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"REJECT\"\n") {
+		t.Fatalf("节点 Direct 移除后，旧固定成员 Direct 不得变成内置 DIRECT，应退化为 REJECT:\n%s", string(gotBytes))
+	}
+	customDirectRule := []CustomRuleProvider{{Name: "Legacy", URL: "https://rules.invalid/a.yaml", Behavior: "domain", TargetGroup: "Direct"}}
+	if _, gotBytes, err := Render([]ProxyNodeIR{directNode, otherNode}, RenderOptions{Format: FormatClash, CustomRules: customDirectRule}); err != nil {
+		t.Fatal(err)
+	} else if !strings.Contains(string(gotBytes), "\"RULE-SET,legacy,Direct (2)\"\n  - \"AND,((NETWORK,UDP),(RULE-SET,legacy)),REJECT\"") {
+		t.Fatalf("自定义规则目标写 Direct 且存在该真实节点时应指向 Direct (2) 并附 UDP 保护:\n%s", string(gotBytes))
+	}
+	if _, gotBytes, err := Render([]ProxyNodeIR{otherNode}, RenderOptions{Format: FormatClash, CustomRules: customDirectRule}); err != nil {
+		t.Fatal(err)
+	} else if !strings.Contains(string(gotBytes), "\"RULE-SET,legacy,REJECT\"") {
+		t.Fatalf("自定义规则目标写 Direct 且不存在该节点时应拒绝而非直连:\n%s", string(gotBytes))
+	}
+	if _, gotBytes, err := Render([]ProxyNodeIR{directNode, direct2Node}, RenderOptions{
+		Format: FormatClash,
+		Groups: []GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"Direct", "Direct (2)"}}},
+	}); err != nil {
+		t.Fatal(err)
+	} else if !strings.Contains(string(gotBytes), "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"Direct (3)\"\n      - \"Direct (2)\"\n") {
+		t.Fatalf("已存在节点 Direct (2) 时，Direct 改名不得抢占原 Direct (2) 名称:\n%s", string(gotBytes))
+	}
+	if _, gotBytes, err := Render([]ProxyNodeIR{directNode, directNode}, RenderOptions{Format: FormatClash, CustomRules: customDirectRule}); err != nil {
+		t.Fatal(err)
+	} else if !strings.Contains(string(gotBytes), "\"RULE-SET,legacy,REJECT\"") {
+		t.Fatalf("存在多个同名 Direct 节点产生歧义时，自定义规则目标 Direct 应拒绝而非静默选错:\n%s", string(gotBytes))
 	}
 	// 纯直连主组 / 空代理退化主组不需要额外的 NETWORK,UDP 代理兜底行，避免冗余规则。
 	if _, pureDirectClash, err := Render(nil, RenderOptions{

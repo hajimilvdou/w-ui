@@ -279,15 +279,40 @@ func TestOfflineExternalConnectionChange(t *testing.T) {
 	if err := retainExternalRefs(twoWithChildren, keptB); err != nil || keptB[0].CatalogRef != "ref-B" || keptB[1].CatalogRef != "ref-exit-B" {
 		t.Fatalf("二变一中名称与状态均一致的保留项应延续原引用与下游引用: err=%v refs=[%q,%q]", err, keptB[0].CatalogRef, keptB[1].CatalogRef)
 	}
-	// 同连接且完全同名的两条记录缩减为一条时无唯一证据，不得按数组顺序盲配旧引用。
+	// 第五轮 P1 (5.2): 同连接且完全同名的重复项在连续不变同步时应稳定保留原引用，避免手选套餐每次同步都失效；
+	// 仅在数量缩减/扩张或 UDP 状态出现歧义时拒绝盲配。
 	dupSameNameOld := sub.MarshalParsedNodes([]sub.ProxyNodeIR{
 		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443, CatalogRef: "ref-dup-1", RefVersion: externalRefVersionUDP},
 		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443, CatalogRef: "ref-dup-2", RefVersion: externalRefVersionUDP},
 	})
+	dupUnchanged1 := []sub.ProxyNodeIR{
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443},
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443},
+	}
+	if err := retainExternalRefs(dupSameNameOld, dupUnchanged1); err != nil || dupUnchanged1[0].CatalogRef != "ref-dup-1" || dupUnchanged1[1].CatalogRef != "ref-dup-2" {
+		t.Fatalf("内容不变的同名重复项首次同步不应丢失原引用: err=%v refs=[%q,%q]", err, dupUnchanged1[0].CatalogRef, dupUnchanged1[1].CatalogRef)
+	}
+	dupUnchanged2 := []sub.ProxyNodeIR{
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443},
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443},
+	}
+	if err := retainExternalRefs(sub.MarshalParsedNodes(dupUnchanged1), dupUnchanged2); err != nil || dupUnchanged2[0].CatalogRef != "ref-dup-1" || dupUnchanged2[1].CatalogRef != "ref-dup-2" {
+		t.Fatalf("内容不变的同名重复项连续二次同步不应丢失原引用: err=%v refs=[%q,%q]", err, dupUnchanged2[0].CatalogRef, dupUnchanged2[1].CatalogRef)
+	}
 	dupSameNameNext := []sub.ProxyNodeIR{
 		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443},
 	}
 	if err := retainExternalRefs(dupSameNameOld, dupSameNameNext); err != nil || dupSameNameNext[0].CatalogRef == "ref-dup-1" || dupSameNameNext[0].CatalogRef == "ref-dup-2" {
 		t.Fatalf("同连接同名重复项缩减时不得按数组顺序任意认领旧引用: err=%v ref=%q", err, dupSameNameNext[0].CatalogRef)
+	}
+	dupUDPMixedOld := sub.MarshalParsedNodes([]sub.ProxyNodeIR{
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443, DisableUDP: true, CatalogRef: "ref-udp-off", RefVersion: externalRefVersionUDP},
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443, DisableUDP: false, CatalogRef: "ref-udp-on", RefVersion: externalRefVersionUDP},
+	})
+	dupUDPMixedShrink := []sub.ProxyNodeIR{
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443, DisableUDP: false},
+	}
+	if err := retainExternalRefs(dupUDPMixedOld, dupUDPMixedShrink); err != nil || dupUDPMixedShrink[0].CatalogRef == "ref-udp-on" || dupUDPMixedShrink[0].CatalogRef == "ref-udp-off" {
+		t.Fatalf("同名但不同 UDP 状态的重复项缩减为一条时存在歧义，不应继承旧引用: err=%v ref=%q", err, dupUDPMixedShrink[0].CatalogRef)
 	}
 }

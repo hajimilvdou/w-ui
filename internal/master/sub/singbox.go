@@ -105,14 +105,14 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 		routeRules = append(routeRules, map[string]any{"ip_is_private": true, "outbound": "direct"})
 	}
 	appendSingBoxRoute := func(tag, target string) {
-		if strings.EqualFold(target, "REJECT") {
+		if target == "REJECT" {
 			routeRules = append(routeRules, map[string]any{
 				"rule_set": tag,
 				"action":   "reject",
 			})
 			return
 		}
-		if strings.EqualFold(target, "DIRECT") {
+		if target == "DIRECT" || target == "direct" {
 			target = "direct"
 		}
 		routeRules = append(routeRules, map[string]any{

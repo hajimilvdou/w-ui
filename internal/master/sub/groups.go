@@ -70,7 +70,7 @@ type compiledGroups struct {
 	format     ClientFormat
 }
 
-// targetHasProxy 判断已解析的规则目标是否包含真实代理（按实体类型区分策略组、真实代理节点与内置策略，避免名称大小写变体误判）。
+// targetHasProxy 判断已解析的规则目标是否包含真实代理（按实体类型区分策略组、真实代理节点与精确内置动作）。
 func (c compiledGroups) targetHasProxy(dest string) bool {
 	if dest == "" {
 		return false
@@ -81,7 +81,7 @@ func (c compiledGroups) targetHasProxy(dest string) bool {
 	if c.proxyNodes[dest] {
 		return true
 	}
-	if strings.EqualFold(dest, "DIRECT") || strings.EqualFold(dest, "REJECT") {
+	if isExactBuiltinAction(c.format, dest) {
 		return false
 	}
 	return true
@@ -90,12 +90,12 @@ func (c compiledGroups) targetHasProxy(dest string) bool {
 func (c compiledGroups) lookup(name string) string {
 	name = c.format.label(name)
 	switch {
-	case strings.EqualFold(name, "DIRECT"):
+	case name == "DIRECT" || (c.format == FormatSingBox && name == "direct"):
 		if c.format == FormatSingBox {
 			return "direct"
 		}
 		return "DIRECT"
-	case strings.EqualFold(name, "REJECT"):
+	case name == "REJECT":
 		return "REJECT"
 	}
 	return c.targets[name]
@@ -119,7 +119,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	targets := make(map[string]string, len(nodes)+len(specs))
 	nonProxyNode := make(map[string]bool)
 	proxyNodes := make(map[string]bool, len(nodes)+len(names.endpoints))
-	// --- 倍率会改变显示名。原名仅在唯一且非保留策略名时生效 ---
+	// --- 倍率标签或保留字重命名会改变显示名；原名仅在唯一且非精确内置动作时保留向后兼容映射 ---
 	for i := range nodes {
 		name := nodes[i].Name
 		if nodes[i].Protocol != "" && !isProxyProtocol(nodes[i].Protocol) {
@@ -127,7 +127,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		} else if name != "" {
 			proxyNodes[name] = true
 		}
-		if source := names.sources[name]; source != "" && !isReservedPolicyName(format, source) {
+		if source := names.sources[name]; source != "" && !isExactBuiltinAction(format, source) {
 			if _, exists := targets[source]; exists {
 				targets[source] = ""
 			} else {
@@ -159,19 +159,20 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		groups[i] = g
 	}
 	isDirectToken := func(name string) bool {
-		return strings.EqualFold(strings.TrimSpace(name), "DIRECT")
+		trimmed := strings.TrimSpace(name)
+		return trimmed == "DIRECT" || (format == FormatSingBox && trimmed == "direct")
+	}
+	isRejectToken := func(name string) bool {
+		return strings.TrimSpace(name) == "REJECT"
 	}
 	isBuiltinDirect := func(member string) bool {
 		if proxyNodes[member] {
 			return false
 		}
-		if format == FormatSingBox && member == "direct" {
-			return true
-		}
-		return strings.EqualFold(member, "DIRECT")
+		return member == "DIRECT" || (format == FormatSingBox && member == "direct")
 	}
 	isBuiltinReject := func(member string) bool {
-		return !proxyNodes[member] && strings.EqualFold(member, "REJECT")
+		return !proxyNodes[member] && member == "REJECT"
 	}
 	memberDefaultIsDirect := func(member string) bool {
 		if isBuiltinDirect(member) {
@@ -230,9 +231,15 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 			if subIdx, ok := groupIndex[m]; ok {
 				if hasDirect[subIdx] {
 					if !hasProxy[subIdx] {
-						continue
+						// 拒绝优先但含直连的子组（如 [REJECT, DIRECT]）在副本中折叠为字面 REJECT，保持拒绝语义同时移除直连
+						if !defaultIsDirect[subIdx] && format != FormatSingBox {
+							m = "REJECT"
+						} else {
+							continue
+						}
+					} else {
+						m = ensureProxyOnlyClone(subIdx)
 					}
-					m = ensureProxyOnlyClone(subIdx)
 				}
 			}
 			if m != "" && !seen[m] {
@@ -246,7 +253,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		hasProxy = append(hasProxy, true)
 		hasDirect = append(hasDirect, false)
 		defaultIsDirect = append(defaultIsDirect, false)
-		targets[clone.Name] = clone.Name
+		// 内部副本仅通过返回值交给自动组，不登记到用户显式查找表 targets，避免接住失效的旧自定义规则目标
 		proxyClone[origIdx] = clone.Name
 		return clone.Name
 	}
@@ -270,7 +277,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		}
 		hasNonDirectFixed := false
 		for _, fixed := range specs[i].Proxies {
-			if isDirectToken(fixed) || strings.EqualFold(strings.TrimSpace(fixed), "REJECT") {
+			if isDirectToken(fixed) || isRejectToken(fixed) {
 				continue
 			}
 			// 引用非空的纯直连或纯拒绝子组不算“要求代理”；已筛空的代理子组则仍算要求代理
@@ -310,6 +317,27 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 			add(member)
 		}
 		matchGroupNodes(*g, nodes, add)
+		// 要求代理但零代理的父组不得保留任何可达直连的子组（防止拒绝优先混合子组因客户端历史选择恢复直连）；
+		// 将这类子组折叠为字面 REJECT（sing-box 中移除以触发空组 503），同时保持原独立子组不受影响。
+		if expectsProxy && !isAutoGroup && !hasProxy[i] && hasDirect[i] {
+			filtered := make([]string, 0, len(g.Proxies))
+			seenFiltered := make(map[string]bool, len(g.Proxies))
+			for _, m := range g.Proxies {
+				if childIdx, ok := groupIndex[m]; ok && hasDirect[childIdx] {
+					if !defaultIsDirect[childIdx] && format != FormatSingBox {
+						m = "REJECT"
+					} else {
+						continue
+					}
+				}
+				if m != "" && !seenFiltered[m] {
+					filtered = append(filtered, m)
+					seenFiltered[m] = true
+				}
+			}
+			g.Proxies = filtered
+			hasDirect[i] = false
+		}
 		// 自动调度组（url-test / fallback / load-balance）不保留直连备选；手选组在有可用代理时将延后直连附在末尾
 		if hasProxy[i] && !isAutoGroup {
 			for _, member := range deferredDirect {

@@ -178,7 +178,8 @@ func TestGroupUnusableMembers(t *testing.T) {
 		!strings.Contains(string(body), "直优先混合 = select, 美国-01, 先直后拒\n") {
 		t.Fatalf("Surge 显式 REJECT / 混合子组顺序不符合预期: err=%v\n%s", err, string(body))
 	}
-	// 默认直连子组（先直后拒）在代理全部筛空时不得让主组退化成直连。
+	// 默认直连子组（先直后拒）与拒绝优先混合子组（先拒后直）在要求代理且零代理的主组中均不得保留直连可达路径，
+	// 防止客户端 store-selected 历史选择将先拒后直恢复成 DIRECT；原独立子组本身不受影响。
 	directFirstEmpty := []GroupSpec{
 		{Name: "主组", Type: "select", Filter: "日本", Proxies: []string{"先直后拒"}},
 		{Name: "先直后拒", Type: "select", Proxies: []string{"DIRECT", "REJECT"}},
@@ -186,6 +187,18 @@ func TestGroupUnusableMembers(t *testing.T) {
 	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: directFirstEmpty}); err != nil ||
 		!strings.Contains(string(body), "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"REJECT\"\n") {
 		t.Fatalf("零代理时先直后拒子组不应保留在主组中: err=%v\n%s", err, string(body))
+	}
+	rejectFirstEmpty := []GroupSpec{
+		{Name: "主组", Type: "select", Filter: "^未命中$", Proxies: []string{"先拒后直"}},
+		{Name: "先拒后直", Type: "select", Proxies: []string{"REJECT", "DIRECT"}},
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: rejectFirstEmpty}); err != nil ||
+		!strings.Contains(string(body), "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"REJECT\"\n") ||
+		!strings.Contains(string(body), "  - name: \"先拒后直\"\n    type: select\n    proxies:\n      - \"REJECT\"\n      - \"DIRECT\"") {
+		t.Fatalf("零代理主组应将先拒后直折叠为字面 REJECT（且保持独立子组原样）: err=%v\n%s", err, string(body))
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatSingBox, Groups: rejectFirstEmpty}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
+		t.Fatalf("sing-box 零代理主组仅剩先拒后直子组时应返回 ErrNoGroupMembers: err=%v", err)
 	}
 
 	// 第三轮 P1 (4.1) & 第四轮 P1 (4.1): 自动调度组（url-test / fallback / load-balance）要求代理时
@@ -252,9 +265,9 @@ func TestGroupUnusableMembers(t *testing.T) {
 		for _, ob := range sb.Outbounds {
 			byTag[ob.Tag] = ob.Outbounds
 		}
-		var reachesDirect func(tag string, visited map[string]bool) bool
-		reachesDirect = func(tag string, visited map[string]bool) bool {
-			if tag == "direct" {
+		var reaches func(tag, target string, visited map[string]bool) bool
+		reaches = func(tag, target string, visited map[string]bool) bool {
+			if tag == target {
 				return true
 			}
 			if visited[tag] {
@@ -262,20 +275,50 @@ func TestGroupUnusableMembers(t *testing.T) {
 			}
 			visited[tag] = true
 			for _, m := range byTag[tag] {
-				if reachesDirect(m, visited) {
+				if reaches(m, target, visited) {
 					return true
 				}
 			}
 			return false
 		}
 		for _, autoTag := range []string{"自动测速", "故障回退", "负载均衡"} {
-			if reachesDirect(autoTag, map[string]bool{}) {
+			if len(byTag[autoTag]) == 0 {
+				t.Fatalf("sing-box 自动组 %s 缺失或为空: %+v", autoTag, byTag)
+			}
+			if !reaches(autoTag, "美国-01", map[string]bool{}) {
+				t.Fatalf("sing-box 自动组 %s 应能到达真实代理 美国-01: %+v", autoTag, byTag)
+			}
+			if reaches(autoTag, "direct", map[string]bool{}) {
 				t.Fatalf("sing-box 自动组 %s 仍存在可达 direct 的嵌套路径: %+v", autoTag, byTag)
 			}
 		}
 		if !slices.Contains(byTag["一层混合手选"], "direct") {
 			t.Fatalf("原手选子组的一层手动直连选项不应被破坏: %+v", byTag["一层混合手选"])
 		}
+	}
+
+	// 第五轮 P1 (3.3) & P2 (3.4): 内部隐藏副本不得进入用户显式查找表接住失效自定义规则，
+	// 用户实际声明的同名组仍优先；且副本对嵌套“先拒后直”子组应折叠为 REJECT 保持与字面 REJECT 一致。
+	staleRule := []CustomRuleProvider{{Name: "Stale", URL: "https://rules.invalid/stale.yaml", Behavior: "domain", TargetGroup: "一层混合手选 [仅代理]"}}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: autoWithDirect, CustomRules: staleRule}); err != nil ||
+		!strings.Contains(string(body), "\"RULE-SET,stale,REJECT\"") {
+		t.Fatalf("内部隐藏副本不应接住失效自定义规则目标: err=%v\n%s", err, string(body))
+	}
+	userDeclaredClone := append(slices.Clone(autoWithDirect), GroupSpec{Name: "一层混合手选 [仅代理]", Type: "select", Proxies: []string{"美国-01"}})
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: userDeclaredClone, CustomRules: staleRule}); err != nil ||
+		!strings.Contains(string(body), "\"RULE-SET,stale,一层混合手选 [仅代理]\"") ||
+		!strings.Contains(string(body), "  - name: \"一层混合手选 [仅代理] (2)\"\n    type: select\n    hidden: true\n") {
+		t.Fatalf("用户声明同名组时应优先归属用户组且自动副本另取新名: err=%v\n%s", err, string(body))
+	}
+	nestedRejectAuto := []GroupSpec{
+		{Name: "主手选", Type: "select", Proxies: []string{"自动组", "混合组"}},
+		{Name: "自动组", Type: "url-test", Proxies: []string{"混合组"}},
+		{Name: "混合组", Type: "select", Proxies: []string{"先拒后直", "美国-01", "DIRECT"}},
+		{Name: "先拒后直", Type: "select", Proxies: []string{"REJECT", "DIRECT"}},
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: nestedRejectAuto}); err != nil ||
+		!strings.Contains(string(body), "  - name: \"混合组 [仅代理]\"\n    type: select\n    hidden: true\n    proxies:\n      - \"REJECT\"\n      - \"美国-01\"\n") {
+		t.Fatalf("自动副本应将嵌套先拒后直子组折叠为 REJECT 保留拒绝优先语义: err=%v\n%s", err, string(body))
 	}
 }
 

@@ -125,26 +125,34 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 	if len(before) == 0 || len(after) == 0 {
 		return nil
 	}
-	// --- 同时统计前后两侧忽略 DisableUDP 后的基础连接出现次数：无论是一变二还是二变一，只要任一侧同连接不唯一就必须按唯一名称核对，避免跨记录转移手选引用 ---
+	// --- 同时统计前后两侧忽略 DisableUDP 后的基础连接与“(基础连接, 名称)”出现次数 ---
+	type baseNameKey struct {
+		base [sha256.Size]byte
+		name string
+	}
 	baseIdentity := func(n sub.ProxyNodeIR) ([sha256.Size]byte, error) {
 		n.DisableUDP = false
 		return externalIdentity(n)
 	}
 	beforeBaseCount := make(map[[sha256.Size]byte]int, len(before))
+	beforeBaseNameCount := make(map[baseNameKey]int, len(before))
 	for _, i := range before {
 		baseKey, err := baseIdentity(old[i])
 		if err != nil {
 			return err
 		}
 		beforeBaseCount[baseKey]++
+		beforeBaseNameCount[baseNameKey{base: baseKey, name: old[i].Name}]++
 	}
 	afterBaseCount := make(map[[sha256.Size]byte]int, len(after))
+	afterBaseNameCount := make(map[baseNameKey]int, len(after))
 	for _, i := range after {
 		baseKey, err := baseIdentity(next[i])
 		if err != nil {
 			return err
 		}
 		afterBaseCount[baseKey]++
+		afterBaseNameCount[baseNameKey{base: baseKey, name: next[i].Name}]++
 	}
 	claimedOld := make(map[int]bool, len(before))
 	matchPass := func(ignoreUDPUpgrade bool) error {
@@ -195,7 +203,7 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 				claimedOld[g.before[0]] = true
 				continue
 			}
-			// --- 重复连接或同连接 UDP 分化/缩减时仅允许同名且两侧名称唯一的记录继承，禁止按数组顺序盲配 ---
+			// --- 重复连接或同连接 UDP 分化/缩减时按名称核对：仅当同组同名条数与基础连接同名总数均未变化时稳定延续既有映射，数量变动或 UDP 歧义时拒绝猜测 ---
 			beforeByName := make(map[string][]int, len(g.before))
 			for _, i := range g.before {
 				beforeByName[old[i].Name] = append(beforeByName[old[i].Name], i)
@@ -206,10 +214,13 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 			}
 			for name, afterList := range afterByName {
 				beforeList := beforeByName[name]
-				if len(beforeList) == 1 && len(afterList) == 1 {
-					oldIdx := beforeList[0]
-					next[afterList[0]].CatalogRef = old[oldIdx].CatalogRef
-					claimedOld[oldIdx] = true
+				bn := baseNameKey{base: g.baseKey, name: name}
+				if len(beforeList) > 0 && len(beforeList) == len(afterList) && beforeBaseNameCount[bn] == afterBaseNameCount[bn] {
+					for k, afterIdx := range afterList {
+						oldIdx := beforeList[k]
+						next[afterIdx].CatalogRef = old[oldIdx].CatalogRef
+						claimedOld[oldIdx] = true
+					}
 				}
 			}
 		}

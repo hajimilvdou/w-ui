@@ -272,11 +272,24 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 			var tpl store.SubTemplate
-			if err := tx.Select("id").First(&tpl, id).Error; err != nil {
+			if err := tx.Select("id", "client_family", "groups_spec_json").First(&tpl, id).Error; err != nil {
 				return err
 			}
 			if len(fields) == 0 {
 				return nil
+			}
+			if slices.Contains(fields, "ClientFamily") || slices.Contains(fields, "GroupsSpecJSON") {
+				effectiveFamily := tpl.ClientFamily
+				if slices.Contains(fields, "ClientFamily") {
+					effectiveFamily = patch.ClientFamily
+				}
+				effectiveGroups := tpl.GroupsSpecJSON
+				if slices.Contains(fields, "GroupsSpecJSON") {
+					effectiveGroups = patch.GroupsSpecJSON
+				}
+				if _, err := decodeTemplateContent([]byte(effectiveGroups), nil, templateValidationFormat(effectiveFamily)); err != nil {
+					return templateValidationError{err: err}
+				}
 			}
 			return requireSingleWrite(tx.Model(&tpl).Select(fields).Updates(&patch))
 		})
@@ -310,7 +323,11 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		content, err := decodeTemplateContent(req.Groups, req.CustomRules)
+		format := sub.SniffClientFormat(req.Format, "")
+		if req.Format == "" {
+			format = sub.FormatClash
+		}
+		content, err := decodeTemplateContent(req.Groups, req.CustomRules, format)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -321,10 +338,6 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		if err != nil {
 			writeSubscriptionReadError(w, err)
 			return
-		}
-		format := sub.SniffClientFormat(req.Format, "")
-		if req.Format == "" {
-			format = sub.FormatClash
 		}
 		hardenedSec := strings.EqualFold(st.GetSetting(r.Context(), store.SettingSubHardenedSecurity, "true"), "true")
 		blockQUIC := strings.EqualFold(st.GetSetting(r.Context(), store.SettingSubBlockQUIC, "true"), "true")

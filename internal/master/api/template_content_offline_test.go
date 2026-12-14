@@ -64,10 +64,27 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 		t.Fatalf("builtin templates: %v", err)
 	}
 	for _, row := range builtins {
-		if _, err := decodeTemplateContent([]byte(row.GroupsSpecJSON), []byte(row.CustomRulesJSON)); err != nil {
+		if _, err := decodeTemplateContent([]byte(row.GroupsSpecJSON), []byte(row.CustomRulesJSON), templateValidationFormat(row.ClientFamily)); err != nil {
 			t.Fatalf("builtin template %d: %v", row.ID, err)
 		}
 	}
+
+	// 第五轮 P1 (4.1): 保存、预览、更新与订阅读取按目标格式一致校验保留策略组名。
+	// sing-box 模板允许组名 PASS，而修改其 ClientFamily 为 clash 时必须拦截；Surge 模板拦截 REJECT-NO-DROP / CELLULAR。
+	sbResp := send(http.MethodPost, "templates", `{"Name":"sb-pass","ClientFamily":"singbox","GroupsSpecJSON":"[{\"name\":\"PASS\",\"type\":\"select\",\"include_all\":true}]"}`, 201)
+	var sbTpl store.SubTemplate
+	if err := json.Unmarshal(sbResp.Body.Bytes(), &sbTpl); err != nil || sbTpl.ID == 0 {
+		t.Fatalf("sing-box 模板保存失败: %s", sbResp.Body.String())
+	}
+	previewPass := send(http.MethodPost, "templates/preview", `{"format":"singbox","groups":[{"name":"PASS","type":"select","proxies":["DIRECT"]}]}`, 200)
+	var pv struct{ Preview string }
+	if err := json.Unmarshal(previewPass.Body.Bytes(), &pv); err != nil || !strings.Contains(pv.Preview, `"tag": "PASS"`) {
+		t.Fatalf("sing-box 预览应允许组名 PASS: %s", previewPass.Body.String())
+	}
+	send(http.MethodPut, fmt.Sprintf("templates/%d", sbTpl.ID), `{"ClientFamily":"clash"}`, 400)
+	send(http.MethodPost, "templates", `{"Name":"surge-bad1","ClientFamily":"surge","GroupsSpecJSON":"[{\"name\":\"REJECT-NO-DROP\",\"type\":\"select\",\"include_all\":true}]"}`, 400)
+	send(http.MethodPost, "templates", `{"Name":"surge-bad2","ClientFamily":"surge","GroupsSpecJSON":"[{\"name\":\"CELLULAR\",\"type\":\"select\",\"include_all\":true}]"}`, 400)
+	send(http.MethodPost, "templates/preview", `{"format":"surge","groups":[{"name":"REJECT-NO-DROP","type":"select","include_all":true}]}`, 400)
 }
 
 func TestOfflineTemplateContentRead(t *testing.T) {
@@ -99,6 +116,16 @@ func TestOfflineTemplateContentRead(t *testing.T) {
 	}
 	if err := f.st.DB().Model(&f.tpl).Update("cdn_mirror", "fastly_jsdelivr").Error; err != nil {
 		t.Fatal(err)
+	}
+	// 第五轮 P1 (4.1): sing-box 模板使用组名 PASS 时，sing-box 实际订阅读取应成功（不再被按 Clash 规则误拦 503）。
+	if err := f.st.DB().Model(&f.tpl).Updates(map[string]any{
+		"client_family":    "singbox",
+		"groups_spec_json": `[{"name":"PASS","type":"select","include_all":true}]`,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if resp := f.pull("singbox"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"tag": "PASS"`) {
+		t.Fatalf("sing-box 模板组名 PASS 应正常下发: code=%d body=%s", resp.Code, resp.Body.String())
 	}
 }
 

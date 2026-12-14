@@ -18,10 +18,17 @@ var (
 	errTemplateMapping = errors.New("客户端模板设置格式错误")
 )
 
+type templateValidationError struct{ err error }
+
+func (e templateValidationError) Error() string { return e.err.Error() }
+
 func writeTemplateError(w http.ResponseWriter, err error) {
+	var validErr templateValidationError
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		writeErr(w, http.StatusNotFound, "模板不存在")
+	case errors.As(err, &validErr):
+		writeErr(w, http.StatusBadRequest, validErr.Error())
 	case errors.Is(err, errTemplateBuiltin), errors.Is(err, errTemplateMapping):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, gorm.ErrDuplicatedKey), strings.Contains(err.Error(), "UNIQUE constraint"):

@@ -171,14 +171,25 @@ func displayNodeName(n ProxyNodeIR, appendMult bool) string {
 	return name
 }
 
+// isExactBuiltinAction 判断模板固定成员或规则目标是否为明确的内置策略动作（仅认精确关键字，避免旧模板手写 Direct 静默变成直连）。
+func isExactBuiltinAction(format ClientFormat, name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "DIRECT" || name == "REJECT" {
+		return true
+	}
+	return format == FormatSingBox && name == "direct"
+}
+
 // isReservedPolicyName 统一各格式不可被真实节点或自定义策略组占用的内置保留名（不区分大小写）。
 func isReservedPolicyName(format ClientFormat, name string) bool {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
 	case "DIRECT", "REJECT":
 		return true
-	case "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE":
+	case "REJECT-DROP":
+		return format == FormatClash || format == FormatSurge
+	case "COMPATIBLE", "PASS", "PASS-RULE":
 		return format == FormatClash
-	case "REJECT-TINYGIF", "REJECT-NO-DROP":
+	case "REJECT-TINYGIF", "REJECT-NO-DROP", "CELLULAR", "CELLULAR-ONLY", "HYBRID", "NO-HYBRID":
 		return format == FormatSurge
 	}
 	return false
@@ -239,21 +250,43 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 		}
 	}
 	out := make([]ProxyNodeIR, len(nodes))
-
+	cands := make([]string, len(nodes))
+	reservedCand := make([]bool, len(nodes))
 	for i, raw := range nodes {
-		n := raw
 		cand := opts.Format.label(displayNodeName(raw, opts.AppendMultLabel))
 		if cand == "" {
 			cand = fmt.Sprintf("node-%d", i+1)
 		}
-		n.Name = names.claim(cand)
-		if opts.AppendMultLabel && raw.Multiplier > 0 && raw.Multiplier != 1 && opts.Format.usesGroups() {
-			if names.sources == nil {
-				names.sources = make(map[string]string)
-			}
-			names.sources[n.Name] = opts.Format.label(raw.Name)
+		cands[i] = cand
+		reservedCand[i] = opts.Format.usesGroups() && isReservedPolicyName(opts.Format, cand)
+	}
+	// --- 第一遍先保留所有非冲突、非保留字节点的原始名称，避免靠前的 Direct 重命名时抢占后面已有节点 Direct (2) 的名称 ---
+	for i, raw := range nodes {
+		n := raw
+		cand := cands[i]
+		if !reservedCand[i] && used[cand] == 0 {
+			used[cand] = 1
+			n.Name = cand
+			out[i] = n
 		}
-		out[i] = n
+	}
+	// --- 第二遍再为重名、与策略组冲突或命中内置保留字的节点分配唯一序号 ---
+	for i, raw := range nodes {
+		if out[i].Name == "" {
+			n := raw
+			n.Name = names.claim(cands[i])
+			out[i] = n
+		}
+		if opts.Format.usesGroups() {
+			origLabel := opts.Format.label(raw.Name)
+			multRenamed := opts.AppendMultLabel && raw.Multiplier > 0 && raw.Multiplier != 1
+			if origLabel != "" && out[i].Name != origLabel && (multRenamed || reservedCand[i]) && !isExactBuiltinAction(opts.Format, origLabel) {
+				if names.sources == nil {
+					names.sources = make(map[string]string)
+				}
+				names.sources[out[i].Name] = origLabel
+			}
+		}
 	}
 
 	return resolveDialers(nodes, out, opts.Format), names
@@ -306,9 +339,17 @@ func groupPatterns(g GroupSpec) (include, exclude, kind *regexp.Regexp) {
 	return
 }
 
-// ValidateGroups 检查策略组名称、依赖关系和过滤条件。
+// ValidateGroups 检查策略组名称、依赖关系和过滤条件（默认按 Clash/Mihomo 规则校验）。
 func ValidateGroups(groups []GroupSpec) error {
-	if _, err := groupOrder(groups, FormatClash); err != nil {
+	return ValidateGroupsForFormat(groups, FormatClash)
+}
+
+// ValidateGroupsForFormat 按目标客户端格式检查策略组保留名、去重、依赖关系和过滤条件。
+func ValidateGroupsForFormat(groups []GroupSpec, format ClientFormat) error {
+	if !format.usesGroups() {
+		format = FormatClash
+	}
+	if _, err := groupOrder(groups, format); err != nil {
 		return err
 	}
 	for i, group := range groups {
