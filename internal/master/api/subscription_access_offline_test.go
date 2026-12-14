@@ -6,7 +6,6 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -129,7 +128,7 @@ func TestOfflineSubscriptionAccess(t *testing.T) {
 
 // --- 模拟登录校验通过后、资料读取前的会话撤销 ---
 func TestOfflineSubscriptionRevokedSession(t *testing.T) {
-	f := newSubscriptionFixtureAt(t, filepath.Join(t.TempDir(), "session.db"))
+	f := newDiskSubscriptionFixture(t)
 	send := portalRequest(t, f)
 	revoked := false
 	if err := f.st.ReadDB().Callback().Query().After("gorm:query").Register("test:revoke_portal", func(tx *gorm.DB) {

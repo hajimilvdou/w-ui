@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
@@ -29,13 +32,35 @@ func newSubscriptionFixture(t *testing.T) *subscriptionFixture {
 	return newSubscriptionFixtureAt(t, ":memory:")
 }
 
+// --- 两个读写快照测试都需要磁盘数据库，关闭连接后再清理临时目录 ---
+func newDiskSubscriptionFixture(t *testing.T) *subscriptionFixture {
+	t.Helper()
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Cleanup(func() {
+			// Windows 删除 SQLite 文件后可能短暂报告目录非空，最终清理由 t.TempDir 核对。
+			for attempt := 0; attempt < 3; attempt++ {
+				if !errors.Is(os.RemoveAll(dir), os.ErrExist) {
+					return
+				}
+				time.Sleep(10 * time.Millisecond << attempt)
+			}
+		})
+	}
+	return newSubscriptionFixtureAt(t, filepath.Join(dir, "sub.db"))
+}
+
 func newSubscriptionFixtureAt(t *testing.T, path string) *subscriptionFixture {
 	t.Helper()
 	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("关闭订阅测试数据库失败: %v", err)
+		}
+	})
 	auth, err := NewAuthService(st)
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +94,7 @@ func (f *subscriptionFixture) pull(format string) *httptest.ResponseRecorder {
 
 func TestSubscriptionSnapshotAcrossUpdates(t *testing.T) {
 	// --- 只有并发快照测试需要文件库提供独立的读写连接 ---
-	f := newSubscriptionFixtureAt(t, filepath.Join(t.TempDir(), "sub.db"))
+	f := newDiskSubscriptionFixture(t)
 	updated := false
 	// --- 在读完旧套餐后一次性提交三个变更，当前请求应读到完整的旧版本 ---
 	if err := f.st.ReadDB().Callback().Query().After("gorm:query").Register("test:update_subscription", func(tx *gorm.DB) {
