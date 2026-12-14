@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { ApiHTTPError, apiFetch, formatBytes } from '@shared/format'
+import { ApiHTTPError, apiFetch, calcModeShort, formatBytes, formatLimitSpeed } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
@@ -91,13 +91,6 @@ function safeParseJSON<T>(raw: string | undefined, fallback: T): T {
   } catch {
     return fallback
   }
-}
-
-function calcModeShort(mode?: string) {
-  if (mode === 'double_2x') return '双向×2'
-  if (mode === 'down_only') return '仅下行'
-  if (mode === 'up_only') return '仅上行'
-  return '双向'
 }
 
 export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
@@ -240,16 +233,17 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       </div>
                     </div>
                     <div>
-                      <div className="m-muted">限速策略</div>
+                      <div className="m-muted">每节点限速</div>
                       <div className="font-mono font-semibold mt-0.5">
-                        {p.SpeedLimitKbps > 0 ? `${p.SpeedLimitKbps / 1000} Mbps` : '不限速'}
+                        {formatLimitSpeed(p.SpeedLimitKbps)}
                         {rules && rules.length > 0 && <span className="ml-1 text-[10px] m-muted">{rules.length} 条规则仅保存</span>}
                       </div>
                     </div>
                     <div>
-                      <div className="m-muted">连接 / 在线 IP</div>
+                      <div className="m-muted">每节点连接 / 在线 IP</div>
                       <div className="font-mono font-semibold mt-0.5">
                         {p.MaxConnections || '∞'} 连 / {p.MaxOnlineIPs || '∞'} IP
+                        {p.OverLimitAction === 'warn_only' && '（允许超限）'}
                       </div>
                     </div>
                     <div>

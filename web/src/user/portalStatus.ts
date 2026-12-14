@@ -13,7 +13,9 @@ interface PortalStatusInput {
 export function portalStatus(profile: PortalStatusInput | null) {
   if (!profile) return { canImport: false, usedPct: 0, resetLabel: '' }
   const canImport = profile.enabled && profile.sub_enabled && Boolean(profile.sub_url)
-  const resetLabel = profile.monthly_reset_enabled === false ? '周期不自动重置' : `每月 ${profile.reset_day} 日重置`
+  const resetLabel = profile.monthly_reset_enabled === false
+    ? '不按月重置'
+    : `每月 ${profile.reset_day} 日重置（UTC${profile.reset_day > 28 ? '，短月取月末' : ''}）`
   const limit = profile.traffic_limit_bytes
   // --- 字节数可能超过 JS 精确整数范围。服务端仍提示预警时，进度不能被舍入为已耗尽 ---
   const ceiling = profile.alerts?.some(alert => alert.code === 'quota_warning') ? 99.9 : 100

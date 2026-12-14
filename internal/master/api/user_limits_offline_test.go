@@ -15,7 +15,7 @@ func TestOfflineUserLimits(t *testing.T) {
 	db := st.DB()
 	plans := []store.Plan{
 		{Name: "first", TrafficLimitBytes: 1234, SpeedLimitKbps: 128},
-		{Name: "second", TrafficLimitBytes: 5678, SpeedLimitKbps: 512},
+		{Name: "second", TrafficLimitBytes: 5678, SpeedLimitKbps: 512, OverLimitAction: "warn_only"},
 	}
 	if err := db.Create(&plans).Error; err != nil {
 		t.Fatal(err)
@@ -57,12 +57,13 @@ func TestOfflineUserLimits(t *testing.T) {
 			Speed   json.RawMessage `json:"speed_limit_override"`
 			Bytes   int64           `json:"traffic_limit_bytes"`
 			Kbps    int             `json:"speed_limit_kbps"`
+			Action  string          `json:"over_limit_action"`
 		}
 		if err := json.Unmarshal(res.Body.Bytes(), &rows); err != nil || len(rows) != 1 {
 			t.Fatalf("user list: %v", err)
 		}
 		row := rows[0]
-		if string(row.Traffic) != traffic || string(row.Speed) != speed || row.Bytes != bytes || row.Kbps != kbps {
+		if string(row.Traffic) != traffic || string(row.Speed) != speed || row.Bytes != bytes || row.Kbps != kbps || row.Action != "warn_only" {
 			t.Fatal("incorrect override or effective limit")
 		}
 	}

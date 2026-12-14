@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import { SmilingCatLogo } from '@shared/CatArt'
 import { ConfirmProvider, useConfirm } from '@shared/ConfirmDialog'
-import { apiFetch, formatBytes, formatShortDate, formatSpeed } from '@shared/format'
+import { apiFetch, calcModeShort, formatBytes, formatLimitSpeed, formatNodeLimits, formatShortDate, formatSpeed } from '@shared/format'
 import { Modal } from '@shared/Modal'
 import { QrCodeBox } from '@shared/QrCodeBox'
 import { subscriptionLinks, type ClientLinkKind } from '@shared/subscriptionLinks'
@@ -51,9 +51,11 @@ interface UserProfile {
   plan_name: string
   traffic_used_bytes: number
   traffic_limit_bytes: number
+  traffic_calc_mode?: string
   speed_limit_kbps: number
   max_connections: number
   max_online_ips: number
+  over_limit_action?: string
   monthly_reset_enabled?: boolean
   reset_day: number
   days_until_reset?: number
@@ -397,13 +399,6 @@ const UserPortalInner: React.FC = () => {
     }
   }
 
-  const speedLimitLabel =
-    !profile || profile.speed_limit_kbps <= 0
-      ? '不限速'
-      : profile.speed_limit_kbps >= 1000
-        ? `限速 ${Number((profile.speed_limit_kbps / 1000).toFixed(1))} Mbps`
-        : `限速 ${profile.speed_limit_kbps} Kbps`
-
   const themeClass = skin === 'classic' ? (dark ? 'theme-meow-dark' : 'theme-meow-light') : ''
 
   return (
@@ -554,12 +549,17 @@ const UserPortalInner: React.FC = () => {
                   套餐：{profile.plan_name} · 订阅节点 {profile.node_count} 个
                 </div>
               </div>
-              <span className="px-3 py-1 rounded-full m-rose-pill text-xs font-semibold">{speedLimitLabel}</span>
+              <span className="px-3 py-1 rounded-full m-rose-pill text-xs font-semibold">
+                {formatLimitSpeed(profile.speed_limit_kbps, '每节点限速 ')}
+              </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="m-card p-4 space-y-2">
-                <div className="m-muted">本周期已用流量（双向×倍率）</div>
+                <div className="m-muted">
+                  本周期已用流量
+                  {profile.traffic_calc_mode && `（${calcModeShort(profile.traffic_calc_mode)}×倍率）`}
+                </div>
                 <div className="skin-kpi-num text-xl font-bold font-mono">
                   {formatBytes(profile.traffic_used_bytes)}{' '}
                   <span className="text-xs font-normal font-sans m-muted">
@@ -585,26 +585,23 @@ const UserPortalInner: React.FC = () => {
                       style={{ color: 'var(--m-teal)' }}
                     >
                       <CalendarClock size={11} />
-                      距重置 {profile.days_until_reset} 天
+                      {profile.days_until_reset === 0 ? '今日重置' : `距重置 ${profile.days_until_reset} 天`}
                     </span>
                   )}
                 </div>
               </div>
 
               <div className="m-card p-4 space-y-1.5">
-                <div className="m-muted">在线设备与实时速率</div>
+                <div className="m-muted">在线节点合计</div>
                 <div className="skin-kpi-num text-xl font-bold font-mono">
-                  {profile.online_ips}{' '}
-                  <span className="text-xs font-normal font-sans m-muted">
-                    / {profile.max_online_ips > 0 ? `${profile.max_online_ips} 台` : '不限设备'}
-                  </span>
+                  {profile.online_ips} IP · {profile.active_conns} 连接
                 </div>
                 <div className="font-mono">
                   <span style={{ color: 'var(--m-blue)' }}>↓ {formatSpeed(profile.live_down_bps)}</span>
                   <span className="mx-1.5 m-muted">·</span>
                   <span style={{ color: 'var(--m-teal)' }}>↑ {formatSpeed(profile.live_up_bps)}</span>
                 </div>
-                <div className="m-muted">当前并发连接：{profile.active_conns}</div>
+                <div className="m-muted">{formatNodeLimits(profile)}</div>
               </div>
 
               <div className="m-card p-4 space-y-1.5">

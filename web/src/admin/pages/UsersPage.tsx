@@ -12,7 +12,7 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react'
-import { ApiHTTPError, apiFetch, copyToClipboard, formatBytes, formatShortDate, formatSpeed } from '@shared/format'
+import { ApiHTTPError, apiFetch, copyToClipboard, formatBytes, formatLimitSpeed, formatNodeLimits, formatShortDate, formatSpeed } from '@shared/format'
 import { prepareUserAction, userSelection, type UserAction } from './userActions'
 import { createUser, enrollmentExpiry, saveUserEdit, userPassword, type CreatedUserInfo } from './userForm'
 import { useConfirm } from '@shared/ConfirmDialog'
@@ -27,12 +27,6 @@ import { changedFields, planLimitDraft, userLimitFields } from './planLimits'
 function cachedList<T>(url: string): T[] | undefined {
   const rows = readSwrCache<T[]>(url)
   return Array.isArray(rows) ? rows : undefined
-}
-
-function formatLimitSpeed(kbps: number): string {
-  if (!kbps || kbps <= 0) return '不限'
-  if (kbps >= 1000) return `${kbps / 1000} Mbps`
-  return `${kbps} Kbps`
 }
 
 export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
@@ -445,8 +439,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         {u.plan_name || '未绑定'}
                       </span>
                       <div className="text-[10px] m-muted mt-1">
-                        限速 {formatLimitSpeed(u.speed_limit_kbps)} · IP≤
-                        {u.max_online_ips || '∞'}
+                        {formatLimitSpeed(u.speed_limit_kbps, '每节点限速 ')}
+                        <div>{formatNodeLimits(u)}</div>
                       </div>
                     </td>
                     <td className="py-3 pr-3 min-w-[140px]">

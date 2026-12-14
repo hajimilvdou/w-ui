@@ -148,6 +148,72 @@ func TestOfflineSubscriptionRevokedSession(t *testing.T) {
 	}
 }
 
+// --- 用户门户展示当前套餐口径、个人覆盖和各节点独立执行的限制 ---
+func TestOfflinePortalPlanLimits(t *testing.T) {
+	f := newSubscriptionFixture(t)
+	send := portalRequest(t, f)
+	db := f.st.DB()
+	if err := db.Model(&f.plan).Updates(map[string]any{
+		"traffic_calc_mode": "down_only", "monthly_reset_enabled": false,
+		"speed_limit_kbps": 2500, "max_connections": 30, "max_online_ips": 2, "over_limit_action": "warn_only",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&f.user).Updates(map[string]any{
+		"traffic_used_bytes": f.plan.TrafficLimitBytes, "speed_limit_override": 1536,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	check := func(day int, notice string) {
+		t.Helper()
+		rec := send(http.MethodGet, "/api/me", false)
+		var profile struct {
+			Mode        string `json:"traffic_calc_mode"`
+			Speed       int    `json:"speed_limit_kbps"`
+			Connections int    `json:"max_connections"`
+			IPs         int    `json:"max_online_ips"`
+			Action      string `json:"over_limit_action"`
+			Reset       bool   `json:"monthly_reset_enabled"`
+			Day         int    `json:"reset_day"`
+			Alerts      []struct{ Code, Message string }
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &profile) != nil {
+			t.Fatalf("无法读取用户资料，状态码 %d", rec.Code)
+		}
+		if profile.Mode != "down_only" || profile.Speed != 1536 || profile.Connections != 30 ||
+			profile.IPs != 2 || profile.Action != "warn_only" || profile.Day != day || profile.Reset != (day > 0) {
+			t.Fatal("用户资料与实际生效的套餐或个人设置不一致")
+		}
+		if len(profile.Alerts) != 1 || profile.Alerts[0].Code != "quota_exceeded" || !strings.Contains(profile.Alerts[0].Message, notice) {
+			t.Fatal("额度用尽后的提示与重置规则不一致")
+		}
+	}
+	check(0, "未开启按月重置")
+	if err := db.Model(&f.user).Update("custom_reset_day", 31).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(31, "等待下次重置")
+}
+
+func TestOfflinePortalRenewalAdvice(t *testing.T) {
+	due := time.Date(2030, 3, 1, 0, 0, 0, 0, time.UTC)
+	u := store.User{Enabled: true, SubEnabled: true, ExpireAt: &due}
+	for _, action := range []string{"disable", "throttle", "auto_renew"} {
+		u.Plan.ExpireAction = action
+		for _, now := range []time.Time{due.Add(-time.Hour), due} {
+			alerts := buildUserPortalAlerts(&u, 0, now)
+			if len(alerts) != 1 {
+				t.Fatal("缺少到期提醒")
+			}
+			message := alerts[0]["message"].(string)
+			if strings.Contains(message, "自动续期") != (action == "auto_renew") ||
+				strings.Contains(message, "联系管理员续期") == (action == "auto_renew") {
+				t.Fatalf("到期提醒不符合套餐策略 %s", action)
+			}
+		}
+	}
+}
+
 func TestOfflineSubscriptionBoundaries(t *testing.T) {
 	due := time.Now().UTC()
 	u := store.User{Enabled: true, SubEnabled: true, ExpireAt: &due}

@@ -152,6 +152,7 @@ export interface UserSummary {
   speed_limit_override: number | null
   max_connections: number
   max_online_ips: number
+  over_limit_action?: string
   expire_at: string | null
   enabled: boolean
   sub_enabled: boolean

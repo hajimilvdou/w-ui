@@ -255,9 +255,11 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				"plan_name":             user.Plan.Name,
 				"traffic_used_bytes":    user.TrafficUsedBytes,
 				"traffic_limit_bytes":   limitBytes,
+				"traffic_calc_mode":     user.Plan.TrafficCalcMode,
 				"speed_limit_kbps":      user.EffectiveSpeedLimitKbps(),
 				"max_connections":       user.Plan.MaxConnections,
 				"max_online_ips":        user.Plan.MaxOnlineIPs,
+				"over_limit_action":     user.Plan.OverLimitAction,
 				"monthly_reset_enabled": resetEnabled,
 				"reset_day":             resetDay,
 				"days_until_reset":      daysUntilReset,
@@ -458,13 +460,18 @@ func buildUserPortalAlerts(u *store.User, limitBytes int64, now time.Time) []map
 		})
 	}
 	if u.ExpireAt != nil {
+		autoRenew := u.Plan.ExpireAction == "auto_renew"
 		rem := u.ExpireAt.UTC().Sub(now)
 		if rem <= 0 {
+			message := "您的订阅有效期已过，请联系管理员续期以继续使用。"
+			if autoRenew {
+				message = "订阅已到期，自动续期尚未完成。请稍后刷新，若仍未恢复请联系管理员。"
+			}
 			out = append(out, map[string]any{
 				"level":   "critical",
 				"code":    "expired",
 				"title":   "订阅已到期",
-				"message": "您的订阅有效期已过，请联系管理员续期以继续使用。",
+				"message": message,
 			})
 		} else {
 			daysLeft := int(math.Ceil(rem.Hours() / 24.0))
@@ -473,12 +480,16 @@ func buildUserPortalAlerts(u *store.User, limitBytes int64, now time.Time) []map
 				if daysLeft <= 1 {
 					lvl = "critical"
 				}
+				advice := "请提前联系管理员续期。"
+				if autoRenew {
+					advice = "套餐已开启自动续期，续期成功后会清零本周期用量。"
+				}
 				out = append(out, map[string]any{
 					"level":     lvl,
 					"code":      "expiring_soon",
 					"days_left": daysLeft,
 					"title":     "订阅即将到期",
-					"message":   "距离到期还剩 " + strconv.Itoa(daysLeft) + " 天（到期日 " + u.ExpireAt.UTC().Format("2006-01-02") + "），请提前联系管理员续期。",
+					"message":   "距离到期还剩 " + strconv.Itoa(daysLeft) + " 天（UTC 到期日 " + u.ExpireAt.UTC().Format(time.DateOnly) + "）。" + advice,
 				})
 			}
 		}
@@ -486,12 +497,17 @@ func buildUserPortalAlerts(u *store.User, limitBytes int64, now time.Time) []map
 	if limitBytes > 0 {
 		pct := float64(u.TrafficUsedBytes) / float64(limitBytes) * 100.0
 		if u.TrafficUsedBytes >= limitBytes {
+			// --- 个人重置日优先于套餐开关，只有实际启用时才提示等待 ---
+			message := "当前周期流量已达上限，未开启按月重置，请联系管理员扩容。"
+			if _, enabled := u.TrafficResetDay(); enabled {
+				message = "当前周期流量已达上限，请等待下次重置或联系管理员扩容。"
+			}
 			out = append(out, map[string]any{
 				"level":   "critical",
 				"code":    "quota_exceeded",
 				"pct":     100,
 				"title":   "本周期流量配额已耗尽",
-				"message": "当前周期流量已达上限，请等待下次重置或联系管理员扩容。",
+				"message": message,
 			})
 		} else if pct >= 80 {
 			// --- 大整数转浮点时可能舍入到 100%，耗尽状态只按字节判断 ---

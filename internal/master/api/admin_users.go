@@ -42,7 +42,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				"quota_reset_utc_date", "quota_reset_utc_at",
 				"expire_at", "enabled", "sub_enabled", "preferred_template_id").
 			Preload("Plan", func(q *gorm.DB) *gorm.DB {
-				return q.Select("id", "name", "traffic_limit_bytes", "speed_limit_kbps", "max_connections", "max_online_ips")
+				return q.Select("id", "name", "traffic_limit_bytes", "speed_limit_kbps", "max_connections", "max_online_ips", "over_limit_action")
 			}).Order("id asc").Find(&list).Error
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "读取用户列表失败，请稍后重试")
@@ -77,6 +77,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				"speed_limit_override":   u.SpeedLimitOverride,
 				"max_connections":        u.Plan.MaxConnections,
 				"max_online_ips":         u.Plan.MaxOnlineIPs,
+				"over_limit_action":      u.Plan.OverLimitAction,
 				"expire_at":              u.ExpireAt,
 				"enabled":                u.Enabled,
 				"sub_enabled":            u.SubEnabled,
