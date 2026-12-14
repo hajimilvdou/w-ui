@@ -6,7 +6,7 @@ import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { CustomRuleProvider, GroupSpec, RuleSourceInfo, SubTemplateModel, ToastFn } from '../types'
-import { groupReferences, isMrsRule, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
+import { applyCustomRulePatch, groupReferences, isMrsRule, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
 
 const DEFAULT_GROUP: GroupSpec = {
   name: '自动测速',
@@ -281,14 +281,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   }
 
   const updateCustomRule = (idx: number, patch: Partial<CustomRuleProvider>) => {
-    setCustomRules((prev) => prev.map((r, i) => {
-      if (i !== idx) return r
-      const next = { ...r, ...patch }
-      if (isMrsRule(next) && (!next.behavior || next.behavior === 'classical')) {
-        next.behavior = 'domain'
-      }
-      return next
-    }))
+    setCustomRules((prev) => prev.map((r, i) => (i === idx ? applyCustomRulePatch(r, patch) : r)))
   }
 
   return (

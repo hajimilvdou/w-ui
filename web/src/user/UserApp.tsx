@@ -708,7 +708,7 @@ const UserPortalInner: React.FC = () => {
                     >
                       <div>
                         <div className="font-bold">FlClash / Clash Meta</div>
-                        <div className="text-[11px] m-muted mt-0.5">推荐 · 全协议与规则集支持</div>
+                        <div className="text-[11px] m-muted mt-0.5">推荐 · 内置分流规则与主流代理协议</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>
@@ -898,7 +898,7 @@ const UserPortalInner: React.FC = () => {
                 <span className="text-sm font-bold flex items-center gap-1.5">
                   <ShieldCheck size={15} /> 安全防泄露使用建议（校园网 / 公共 Wi-Fi 必看）
                 </span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">Mihomo / sing-box / Surge 内置规则与加密 DNS</span>
+                <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">完整订阅含分流规则（加密 DNS 随面板加固开关下发）</span>
               </div>
               <div className="m-muted leading-relaxed space-y-1.5">
                 <p>1. <strong>建议开启客户端 TUN（虚拟网卡）模式</strong>：Mihomo 订阅默认不强行改写整机路由（<code>tun.enable: false</code>），sing-box 订阅由客户端宿主提供入站；仅用“系统代理”时，命令行、部分桌面软件、UDP 与系统 DNS 可能绕过代理。</p>

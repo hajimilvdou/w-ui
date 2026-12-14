@@ -62,9 +62,22 @@ func groupOrder(groups []GroupSpec, format ClientFormat) ([]int, error) {
 }
 
 type compiledGroups struct {
-	groups  []GroupSpec
-	targets map[string]string
-	format  ClientFormat
+	groups     []GroupSpec
+	targets    map[string]string
+	groupIndex map[string]int
+	hasProxy   []bool
+	format     ClientFormat
+}
+
+// targetHasProxy 判断已解析的规则目标是否包含真实代理（排除 DIRECT、REJECT 与纯直连/纯拒绝策略组）。
+func (c compiledGroups) targetHasProxy(dest string) bool {
+	if dest == "" || strings.EqualFold(dest, "DIRECT") || strings.EqualFold(dest, "REJECT") {
+		return false
+	}
+	if idx, ok := c.groupIndex[dest]; ok {
+		return c.hasProxy[idx]
+	}
+	return true
 }
 
 func (c compiledGroups) lookup(name string) string {
@@ -122,7 +135,8 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	groups := make([]GroupSpec, len(specs))
 	groupIndex := make(map[string]int, len(specs))
 	hasProxy := make([]bool, len(specs))
-	compiled := compiledGroups{groups: groups, targets: targets, format: format}
+	hasDirect := make([]bool, len(specs))
+	compiled := compiledGroups{groups: groups, targets: targets, groupIndex: groupIndex, hasProxy: hasProxy, format: format}
 	for i, g := range specs {
 		g.Name = format.label(g.Name)
 		groupIndex[g.Name] = i
@@ -132,6 +146,15 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	}
 	isDirectToken := func(name string) bool {
 		return strings.EqualFold(strings.TrimSpace(name), "DIRECT")
+	}
+	isDirectOnlyTarget := func(member string) bool {
+		if strings.EqualFold(member, "DIRECT") {
+			return true
+		}
+		if childIdx, ok := groupIndex[member]; ok {
+			return !hasProxy[childIdx] && hasDirect[childIdx]
+		}
+		return false
 	}
 	isProxyTarget := func(member string) bool {
 		if member == "" || strings.EqualFold(member, "DIRECT") || strings.EqualFold(member, "REJECT") || nonProxyNode[member] {
@@ -152,6 +175,11 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 				if isProxyTarget(name) {
 					hasProxy[i] = true
 				}
+				if strings.EqualFold(name, "DIRECT") {
+					hasDirect[i] = true
+				} else if childIdx, ok := groupIndex[name]; ok && hasDirect[childIdx] {
+					hasDirect[i] = true
+				}
 			}
 		}
 		hasNonDirectFixed := false
@@ -159,37 +187,37 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 			if isDirectToken(fixed) || strings.EqualFold(strings.TrimSpace(fixed), "REJECT") {
 				continue
 			}
-			// 引用显式纯直连子组不算“要求代理”
+			// 引用非空的纯直连或纯拒绝子组不算“要求代理”；已筛空的代理子组则仍算要求代理
 			if childIdx, ok := groupIndex[format.label(fixed)]; ok && !hasProxy[childIdx] && len(groups[childIdx].Proxies) > 0 {
 				continue
 			}
 			hasNonDirectFixed = true
 			break
 		}
-		// --- 只要策略组声明了代理匹配或非直连成员，就不允许在零代理时静默退化为仅直连，也不允许直连分支排到代理之前 ---
+		// --- 只要策略组声明了代理匹配或非直连成员，就不允许在零代理时退化为仅直连；仅延后纯直连分支，保留 REJECT 的原顺序 ---
 		expectsProxy := specs[i].IncludeAll || specs[i].Filter != "" || specs[i].IncludeType != "" || specs[i].OnlySelfHost || specs[i].OnlyExternal || hasNonDirectFixed
-		var deferredNonProxy []string
+		gType := strings.ToLower(strings.TrimSpace(g.Type))
+		isAutoGroup := gType == "url-test" || gType == "fallback" || gType == "load-balance"
+		var deferredDirect []string
 		for _, fixed := range specs[i].Proxies {
 			member := compiled.lookup(fixed)
 			// sing-box 的 reject 只能用作路由动作，不能用作出站标签。
 			if format == FormatSingBox && member == "REJECT" {
 				continue
 			}
-			if expectsProxy && member != "" && !isProxyTarget(member) {
-				// 将字面 DIRECT 与嵌套纯直连子组延后到真实代理之后，防止首选代理组被筛空后默认走直连
-				deferredNonProxy = append(deferredNonProxy, member)
+			if expectsProxy && member != "" && isDirectOnlyTarget(member) {
+				// 仅延后字面 DIRECT 与嵌套纯直连子组；REJECT 及纯拒绝子组保持管理员原顺序
+				deferredDirect = append(deferredDirect, member)
 				continue
 			}
 			add(member)
 		}
 		matchGroupNodes(*g, nodes, add)
-		if hasProxy[i] {
-			for _, member := range deferredNonProxy {
+		// 自动调度组（url-test / fallback / load-balance）不保留直连备选，避免测速/回退/UDP 候选自动切到直连
+		if hasProxy[i] && !isAutoGroup {
+			for _, member := range deferredDirect {
 				add(member)
 			}
-		}
-		if expectsProxy && !hasProxy[i] {
-			g.Proxies = nil
 		}
 		if len(g.Proxies) > 0 {
 			targets[g.Name] = g.Name

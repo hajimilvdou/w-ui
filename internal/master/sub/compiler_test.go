@@ -383,6 +383,34 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 	if strings.Contains(clashStr, "RULE-SET,mcx_cn_ip,DIRECT,no-resolve") {
 		t.Fatal("mcx_cn_ip 末尾兜底规则不应加 no-resolve，否则未收录国内站会绕海外代理")
 	}
+	// 第三轮 P0: Mihomo 业务代理规则后应紧跟同集 UDP 拒绝，最终 MATCH 后应紧跟 NETWORK,UDP,REJECT 防止不支持 UDP 时落回内建 DIRECT。
+	for _, want := range []string{
+		"\"RULE-SET,mcx_ai,节点选择\"\n  - \"AND,((NETWORK,UDP),(RULE-SET,mcx_ai)),REJECT\"",
+		"\"RULE-SET,mcx_telegram_ip,节点选择,no-resolve\"\n  - \"AND,((NETWORK,UDP),(RULE-SET,mcx_telegram_ip,no-resolve)),REJECT\"",
+		"\"NETWORK,UDP,节点选择\"\n  - \"NETWORK,UDP,REJECT\"\n  - \"MATCH,节点选择\"\n",
+	} {
+		if !strings.Contains(clashStr, want) {
+			t.Fatalf("Mihomo 缺少防 UDP 意外直连兜底规则 %q", want)
+		}
+	}
+	if !strings.HasSuffix(clashStr, "  - \"MATCH,节点选择\"\n") {
+		t.Fatalf("Mihomo 规则列表应保持 MATCH 在最后一条:\n%s", clashStr[max(0, len(clashStr)-240):])
+	}
+	for _, forbidden := range []string{
+		"AND,((NETWORK,UDP),(RULE-SET,mcx_cn_domain)),REJECT",
+		"AND,((NETWORK,UDP),(RULE-SET,mcx_ads)),REJECT",
+	} {
+		if strings.Contains(clashStr, forbidden) {
+			t.Fatalf("直连或拒绝规则不应生成额外 UDP 拦截 %q", forbidden)
+		}
+	}
+	// 纯直连主组 / 空代理退化主组不需要额外的 NETWORK,UDP 代理兜底行，避免冗余规则。
+	if _, pureDirectClash, err := Render(nil, RenderOptions{
+		Format: FormatClash,
+		Groups: []GroupSpec{{Name: "仅直连", Type: "select", Proxies: []string{"DIRECT"}}},
+	}); err != nil || strings.Contains(string(pureDirectClash), "NETWORK,UDP,REJECT") || !strings.HasSuffix(string(pureDirectClash), "  - \"MATCH,仅直连\"\n") {
+		t.Fatalf("纯直连主组不应追加多余的 NETWORK,UDP 拒绝规则: err=%v\n%s", err, string(pureDirectClash))
+	}
 	// blackmatrix7 的 bm7_apple 是 classical，不得写入 nameserver-policy，但 bm7_apple_domain 应写入并补全分片。
 	_, bm7Clash, err := Render(nodes, RenderOptions{Format: FormatClash, RuleSource: RuleSourceBlackmatrix7})
 	if err != nil {

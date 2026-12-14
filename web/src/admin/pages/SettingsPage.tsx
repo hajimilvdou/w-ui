@@ -1425,7 +1425,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
               <div className="text-xs m-muted leading-relaxed space-y-1.5 pt-1">
                 <p>• <strong>服务端加密</strong>：面板 TLS 1.2+/1.3 强前向安全套件 + 正式域名 HSTS，节点自动强推 TLS 1.2+ / REALITY + 后量子抗干扰。</p>
-                <p>• <strong>客户端补齐</strong>：Mihomo / sing-box / Surge 订阅已预置加密 DNS 参数（Base64 仅含节点），整机流量接管仍需在客户端内开启 <strong>TUN 模式</strong>并确认实际生效配置。</p>
+                <p>
+                  • <strong>客户端补齐</strong>：
+                  {settings.sub_hardened_security !== 'false'
+                    ? '当前已开启加固，Mihomo / sing-box / Surge 完整订阅会下发加密 DNS 与防泄露参数（Base64 仅含节点）；整机流量接管仍需在客户端内开启 '
+                    : '当前已关闭加固，sing-box 不下发内置加密 DNS 与域名嗅探，Mihomo/Surge 亦退回基础配置（Base64 仅含节点）；整机流量接管需在客户端内开启 '}
+                  <strong>TUN 模式</strong>并确认实际生效配置。
+                </p>
               </div>
               <SubIPCertWarningModal
                 open={ipCertModalOpen}

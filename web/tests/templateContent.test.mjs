@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  groupReferences, isMrsRule, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft,
+  applyCustomRulePatch, groupReferences, isMrsRule, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft,
 } from '../src/admin/pages/templateContent.ts'
 
 test('损坏列表保留原文，未损坏的另一项仍能载入', () => {
@@ -102,4 +102,14 @@ test('isMrsRule 仅按 URL 路径后缀或显式 mrs 格式判定，不把查询
   assert.equal(isMrsRule({ format: 'yaml', url: 'https://rules.invalid/cn.MRS#frag' }), true)
   assert.equal(isMrsRule({ format: '', url: 'https://rules.invalid/rules?file=cn.mrs' }), false)
   assert.equal(isMrsRule({ format: 'yml', url: 'https://rules.invalid/cn.mrs' }), false)
+})
+
+test('applyCustomRulePatch 编辑旧 MRS 规则的名称或目标时不隐式覆盖 behavior，仅在切换进 MRS 时收敛默认值', () => {
+  const legacyMrs = { name: 'old', url: 'https://rules.invalid/ip.mrs', format: 'mrs', behavior: 'classical', target_group: 'DIRECT' }
+  assert.equal(applyCustomRulePatch(legacyMrs, { name: 'renamed' }).behavior, 'classical')
+  assert.equal(applyCustomRulePatch(legacyMrs, { target_group: '节点选择' }).behavior, 'classical')
+  assert.equal(applyCustomRulePatch(legacyMrs, { behavior: 'ipcidr' }).behavior, 'ipcidr')
+  const fresh = { name: 'new', url: 'https://rules.invalid/a.yaml', format: '', behavior: 'classical', target_group: 'DIRECT' }
+  assert.equal(applyCustomRulePatch(fresh, { format: 'mrs' }).behavior, 'domain')
+  assert.equal(applyCustomRulePatch(fresh, { url: 'https://rules.invalid/a.mrs' }).behavior, 'domain')
 })

@@ -6,8 +6,8 @@ func (n *ProxyNodeIR) requiresDialer() bool {
 	return n.DialerKey != "" || n.DialerProxy != ""
 }
 
-// isProxyProtocol 只允许真正的代理协议，阻止外部订阅把 direct / reject / 未知出站混充为代理节点。
-func isProxyProtocol(proto string) bool {
+// IsProxyProtocol 只允许真正的代理协议，阻止外部订阅把 direct / reject / 未知出站混充为代理节点。
+func IsProxyProtocol(proto string) bool {
 	switch strings.ToLower(strings.TrimSpace(proto)) {
 	case "vless", "vmess", "trojan", "anytls", "hysteria2", "ss", "ss2022", "shadowsocks", "socks", "socks5", "http":
 		return true
@@ -15,6 +15,8 @@ func isProxyProtocol(proto string) bool {
 		return false
 	}
 }
+
+func isProxyProtocol(proto string) bool { return IsProxyProtocol(proto) }
 
 // --- 节点和链路入口按协议与传输层共同检查，不能把非代理出站、核心不支持的传输或 TLS SOCKS 降级成普通连接 ---
 func (format ClientFormat) supportsNode(n *ProxyNodeIR) bool {

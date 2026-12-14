@@ -325,14 +325,24 @@ func clashRoutingRules(b *bytes.Buffer, names displayNames, compiled compiledGro
 		writeQuotedLine(b, "      - ", name)
 		return alias
 	}
-	rules := make([]string, 0, len(providers)+2)
+	rules := make([]string, 0, len(providers)*2+4)
 	quicEmitted := !blockQUIC
 	for _, rp := range providers {
-		rule := "RULE-SET," + rp.Key + "," + target(compiled.target(rp.Role, rp.CustomDest))
+		rawDest := compiled.target(rp.Role, rp.CustomDest)
+		dest := target(rawDest)
+		rule := "RULE-SET," + rp.Key + "," + dest
 		if rp.NoResolve {
 			rule += ",no-resolve"
 		}
 		rules = append(rules, rule)
+		// --- Mihomo 会在目标节点不支持 UDP 时跳过该规则继续向下匹配；对包含代理的目标补一条同集 UDP 拒绝，防止业务 UDP 落入后续 CN IP 或内建 DIRECT ---
+		if compiled.targetHasProxy(rawDest) {
+			subRule := "RULE-SET," + rp.Key
+			if rp.NoResolve {
+				subRule += ",no-resolve"
+			}
+			rules = append(rules, "AND,((NETWORK,UDP),("+subRule+")),REJECT")
+		}
 		// --- 将 UDP/443 拦截放在国内直连域名段之后，放行国内 QUIC 同时促使海外流量回退 TCP ---
 		if !quicEmitted && rp.BlockQUICAfter {
 			rules = append(rules, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
@@ -342,7 +352,13 @@ func clashRoutingRules(b *bytes.Buffer, names displayNames, compiled compiledGro
 	if !quicEmitted {
 		rules = append(rules, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
 	}
-	return append(rules, "MATCH,"+target(compiled.groups[0].Name))
+	primaryRaw := compiled.groups[0].Name
+	primary := target(primaryRaw)
+	// --- 在最终 MATCH 前补 NETWORK,UDP 兜底拒绝：主组当前选中不支持 UDP 的代理时拒绝该 UDP，阻止 Mihomo 跳过 MATCH 回落到内建 DIRECT，同时保持 MATCH 为最后一条规则 ---
+	if compiled.targetHasProxy(primaryRaw) {
+		rules = append(rules, "NETWORK,UDP,"+primary, "NETWORK,UDP,REJECT")
+	}
+	return append(rules, "MATCH,"+primary)
 }
 
 // VerifiedClashKeys 核对实际生成的 YAML，只返回所有端点都匹配的逻辑节点引用。

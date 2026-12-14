@@ -143,6 +143,74 @@ func TestGroupUnusableMembers(t *testing.T) {
 	if _, body, err = Render(nil, RenderOptions{Format: FormatSingBox, Groups: nestedGroups}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
 		t.Fatalf("所有代理子组都为空时，嵌套纯直连子组不应让代理主组通过校验: err=%v", err)
 	}
+
+	// 第三轮 P1 (4.2): 显式排在首位的 REJECT 或纯拒绝子组不得被延后到代理节点之后。
+	rejectFirstGroups := []GroupSpec{
+		{Name: "默认拦截", Type: "select", Proxies: []string{"REJECT", "美国-01"}},
+		{Name: "经子组拦截", Type: "select", Proxies: []string{"纯拒子组", "美国-01"}},
+		{Name: "拒或直连", Type: "select", Proxies: []string{"纯拒子组", "DIRECT"}},
+		{Name: "纯拒子组", Type: "select", Proxies: []string{"REJECT"}},
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: rejectFirstGroups}); err != nil {
+		t.Fatal(err)
+	} else {
+		s := string(body)
+		if !strings.Contains(s, "  - name: \"默认拦截\"\n    type: select\n    proxies:\n      - \"REJECT\"\n      - \"美国-01\"") ||
+			!strings.Contains(s, "  - name: \"经子组拦截\"\n    type: select\n    proxies:\n      - \"纯拒子组\"\n      - \"美国-01\"") ||
+			!strings.Contains(s, "  - name: \"拒或直连\"\n    type: select\n    proxies:\n      - \"纯拒子组\"\n      - \"DIRECT\"") {
+			t.Fatalf("显式排首位的 REJECT 或纯拒绝子组被意外后移或丢失直连备选:\n%s", s)
+		}
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatSurge, Groups: rejectFirstGroups}); err != nil ||
+		!strings.Contains(string(body), "默认拦截 = select, REJECT, 美国-01\n") {
+		t.Fatalf("Surge 显式排首位的 REJECT 被意外后移: err=%v\n%s", err, string(body))
+	}
+
+	// 第三轮 P1 (4.1): 自动调度组（url-test / fallback / load-balance）要求代理时必须剔除直连分支，避免测速/回退/UDP 自动走直连。
+	autoWithDirect := []GroupSpec{
+		{Name: "主手选", Type: "select", IncludeAll: true, Proxies: []string{"自动测速", "故障回退", "负载均衡", "DIRECT"}},
+		{Name: "自动测速", Type: "url-test", IncludeAll: true, Proxies: []string{"DIRECT", "本地直连组"}},
+		{Name: "故障回退", Type: "fallback", IncludeAll: true, Proxies: []string{"DIRECT", "本地直连组"}},
+		{Name: "负载均衡", Type: "load-balance", IncludeAll: true, Proxies: []string{"DIRECT"}},
+		{Name: "本地直连组", Type: "select", Proxies: []string{"DIRECT"}},
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: autoWithDirect}); err != nil {
+		t.Fatal(err)
+	} else {
+		s := string(body)
+		for _, autoName := range []string{"自动测速", "故障回退", "负载均衡"} {
+			idx := strings.Index(s, `name: "`+autoName+`"`)
+			if idx < 0 {
+				t.Fatalf("缺少自动组 %s", autoName)
+			}
+			end := strings.Index(s[idx+1:], "\n  - name: ")
+			chunk := s[idx:]
+			if end > 0 {
+				chunk = s[idx : idx+1+end]
+			}
+			if strings.Contains(chunk, `"DIRECT"`) || strings.Contains(chunk, `"本地直连组"`) {
+				t.Fatalf("自动调度组 %s 不应保留直连分支:\n%s", autoName, chunk)
+			}
+		}
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatSingBox, Groups: autoWithDirect}); err != nil {
+		t.Fatal(err)
+	} else {
+		var sb struct {
+			Outbounds []struct {
+				Tag       string   `json:"tag"`
+				Outbounds []string `json:"outbounds"`
+			} `json:"outbounds"`
+		}
+		if err := json.Unmarshal(body, &sb); err != nil {
+			t.Fatal(err)
+		}
+		for _, ob := range sb.Outbounds {
+			if ob.Tag == "自动测速" && (slices.Contains(ob.Outbounds, "direct") || slices.Contains(ob.Outbounds, "本地直连组")) {
+				t.Fatalf("sing-box 自动测速组不应包含直连分支: %+v", ob.Outbounds)
+			}
+		}
+	}
 }
 
 func TestGroupInvalidReferences(t *testing.T) {

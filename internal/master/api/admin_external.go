@@ -67,6 +67,8 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 				writeErr(w, http.StatusInternalServerError, "无法核对原有节点引用，未同步")
 				return 0
 			}
+		} else {
+			stampExternalRefVersion(nodes)
 		}
 		now := time.Now().UTC()
 		es.ParsedNodesJSON = sub.MarshalParsedNodes(nodes)

@@ -11,6 +11,15 @@ import (
 	"w-ui/internal/master/sub"
 )
 
+// externalRefVersionUDP 标记该节点缓存已显式记录 DisableUDP 能力；仅低于该版本的历史缓存允许一次性 UDP 升级兼容匹配。
+const externalRefVersionUDP = 2
+
+func stampExternalRefVersion(nodes []sub.ProxyNodeIR) {
+	for i := range nodes {
+		nodes[i].RefVersion = externalRefVersionUDP
+	}
+}
+
 func externalNodeKey(source uint, ref string) string {
 	return fmt.Sprintf("ext:%d:%s", source, ref)
 }
@@ -60,7 +69,7 @@ func externalCatalogNodes(raw string) ([]sub.ProxyNodeIR, error) {
 func externalIdentity(n sub.ProxyNodeIR) ([sha256.Size]byte, error) {
 	// --- 前置关系按父节点的持久引用单独匹配，不能依赖可变的显示名称 ---
 	n.ID, n.CatalogRef, n.Name, n.DialerProxy = "", "", "", ""
-	n.Tags, n.Multiplier, n.IsExternal = nil, 0, false
+	n.Tags, n.Multiplier, n.IsExternal, n.RefVersion = nil, 0, false, 0
 	data, err := json.Marshal(n)
 	if err != nil {
 		return [sha256.Size]byte{}, err
@@ -107,6 +116,7 @@ func retainExternalRefs(previous string, next []sub.ProxyNodeIR) error {
 			// --- 新节点不复用任何历史位置，避免继承已删除节点的套餐 ---
 			next[i].CatalogRef = "n" + rand.Text()
 		}
+		next[i].RefVersion = externalRefVersionUDP
 	}
 	return nil
 }
@@ -115,14 +125,26 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 	if len(before) == 0 || len(after) == 0 {
 		return nil
 	}
+	// --- 统计忽略 DisableUDP 后的基础连接出现次数：当同连接同时存在多条仅 UDP 状态不同的候选时，必须按名称消歧，禁止新节点抢走旧同名节点引用 ---
+	baseCount := make(map[[sha256.Size]byte]int, len(after))
+	for _, i := range after {
+		cand := next[i]
+		cand.DisableUDP = false
+		baseKey, err := externalIdentity(cand)
+		if err != nil {
+			return err
+		}
+		baseCount[baseKey]++
+	}
 	claimedOld := make(map[int]bool, len(before))
 	matchPass := func(ignoreUDPUpgrade bool) error {
 		type group struct {
+			baseKey       [sha256.Size]byte
 			before, after []int
 		}
 		groups := make(map[[sha256.Size]byte]*group, len(before))
 		for _, i := range before {
-			if claimedOld[i] || (ignoreUDPUpgrade && old[i].DisableUDP) {
+			if claimedOld[i] || (ignoreUDPUpgrade && (old[i].DisableUDP || old[i].RefVersion >= externalRefVersionUDP)) {
 				continue
 			}
 			key, err := externalIdentity(old[i])
@@ -130,7 +152,13 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 				return err
 			}
 			if groups[key] == nil {
-				groups[key] = &group{}
+				base := old[i]
+				base.DisableUDP = false
+				baseKey, err := externalIdentity(base)
+				if err != nil {
+					return err
+				}
+				groups[key] = &group{baseKey: baseKey}
 			}
 			groups[key].before = append(groups[key].before, i)
 		}
@@ -154,12 +182,12 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 			if len(g.after) == 0 {
 				continue
 			}
-			if len(g.before) == 1 && len(g.after) == 1 {
+			if len(g.before) == 1 && len(g.after) == 1 && baseCount[g.baseKey] == 1 {
 				next[g.after[0]].CatalogRef = old[g.before[0]].CatalogRef
 				claimedOld[g.before[0]] = true
 				continue
 			}
-			// --- 重复连接按同名逐个匹配，每个历史引用最多认领一次 ---
+			// --- 重复连接或同连接 UDP 分化时按同名逐个匹配，每个历史引用最多认领一次 ---
 			refs := make(map[string][]int, len(g.before))
 			for _, i := range g.before {
 				refs[old[i].Name] = append(refs[old[i].Name], i)
@@ -179,6 +207,6 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 	if err := matchPass(false); err != nil {
 		return err
 	}
-	// --- 兼容升级：旧缓存未解析过 udp: false 时，对同父链且其余连接参数完全一致的节点延续原引用 ---
+	// --- 一次性升级兼容：仅对 RefVersion < 2（旧缓存未记录过 udp: false）且其余连接参数完全一致的节点延续原引用 ---
 	return matchPass(true)
 }

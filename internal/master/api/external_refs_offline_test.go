@@ -165,11 +165,12 @@ func TestOfflineExternalDialerCatalog(t *testing.T) {
 		{Name: "lost", DialerProxy: "missing"},
 		{Name: "loop", DialerProxy: "loop"},
 		{Name: "single", Server: "single.invalid", Port: 80, Protocol: "http"},
+		{Name: "legacy-direct", Server: "1.2.3.4", Port: 443, Protocol: "direct"},
 	}
 	source := store.ExternalSub{ID: 1, TagsJSON: "[]", ParsedNodesJSON: sub.MarshalParsedNodes(broken)}
 	items, err := planCatalogItems(nil, nil, []store.ExternalSub{source}, nil)
 	if err != nil || len(items) != 1 || items[0].Key != "ext:1:2" {
-		t.Fatal("目录应排除旧缓存中的失效链路，并保留其他节点的历史位置")
+		t.Fatal("目录应排除旧缓存中的失效链路与非代理出站，并保留其他节点的历史位置")
 	}
 }
 
@@ -208,5 +209,44 @@ func TestOfflineExternalConnectionChange(t *testing.T) {
 	}
 	if err := retainExternalRefs(legacyRaw, mutated); err != nil || mutated[0].CatalogRef == "ref-front" || mutated[0].CatalogRef == "" {
 		t.Fatalf("连接端口已变化时不应借由 DisableUDP 兼容路径继承旧引用: err=%v ref=%q", err, mutated[0].CatalogRef)
+	}
+
+	// 第三轮 P1 (5.2): 同连接新出现仅 UDP 状态不同的节点 B 时，B 不得在精确轮抢走同名旧节点 A 的引用。
+	ambiguousOld := sub.MarshalParsedNodes([]sub.ProxyNodeIR{
+		{Name: "A", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, CatalogRef: "ref-A"},
+	})
+	ambiguousNext := []sub.ProxyNodeIR{
+		{Name: "A", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: true},
+		{Name: "B", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: false},
+	}
+	if err := retainExternalRefs(ambiguousOld, ambiguousNext); err != nil || ambiguousNext[0].CatalogRef != "ref-A" || ambiguousNext[1].CatalogRef == "ref-A" || ambiguousNext[1].CatalogRef == "" {
+		t.Fatalf("同连接 UDP 分化时新节点 B 不得抢走旧节点 A 的引用: err=%v refs=[%q,%q]", err, ambiguousNext[0].CatalogRef, ambiguousNext[1].CatalogRef)
+	}
+	// 同连接同时改名并分化 UDP 状态时，两个候选均不得静默继承旧引用（歧义时 fail-closed）。
+	ambiguousRenamed := []sub.ProxyNodeIR{
+		{Name: "B", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: false},
+		{Name: "C", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: true},
+	}
+	if err := retainExternalRefs(ambiguousOld, ambiguousRenamed); err != nil || ambiguousRenamed[0].CatalogRef == "ref-A" || ambiguousRenamed[1].CatalogRef == "ref-A" {
+		t.Fatalf("同连接改名并分化 UDP 状态时不得静默继承旧引用: err=%v refs=[%q,%q]", err, ambiguousRenamed[0].CatalogRef, ambiguousRenamed[1].CatalogRef)
+	}
+	// 升级完成（RefVersion >= 2）后，UDP 能力的启用与禁用双向变更对称处理，不再触发历史兼容继承。
+	upgradedRaw := sub.MarshalParsedNodes(ambiguousNext) // ambiguousNext[0]: DisableUDP=true (ref-A, v2), [1]: DisableUDP=false (ref-B, v2)
+	refB := ambiguousNext[1].CatalogRef
+	toggled := []sub.ProxyNodeIR{
+		{Name: "A", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: false},
+		{Name: "B", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: true},
+	}
+	if err := retainExternalRefs(upgradedRaw, toggled); err != nil || toggled[0].CatalogRef == "ref-A" || toggled[0].CatalogRef == refB || toggled[1].CatalogRef == "ref-A" || toggled[1].CatalogRef == refB {
+		t.Fatalf("升级完成后 UDP 状态双向变更应一致分配新引用: err=%v refs=[%q,%q] old=[ref-A,%q]", err, toggled[0].CatalogRef, toggled[1].CatalogRef, refB)
+	}
+	singleV2 := sub.MarshalParsedNodes([]sub.ProxyNodeIR{
+		{Name: "Solo", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "solo.invalid", Port: 443, CatalogRef: "ref-solo", RefVersion: externalRefVersionUDP},
+	})
+	soloDisabled := []sub.ProxyNodeIR{
+		{Name: "Solo", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "solo.invalid", Port: 443, DisableUDP: true},
+	}
+	if err := retainExternalRefs(singleV2, soloDisabled); err != nil || soloDisabled[0].CatalogRef == "ref-solo" || soloDisabled[0].CatalogRef == "" {
+		t.Fatalf("已记录 UDP 版本的单节点后续改为禁用 UDP 时不应再触发旧升级兼容: err=%v ref=%q", err, soloDisabled[0].CatalogRef)
 	}
 }

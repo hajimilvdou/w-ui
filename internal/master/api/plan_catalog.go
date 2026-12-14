@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
+	"w-ui/internal/master/sub"
 )
 
 type planCatalogItem struct {
@@ -118,6 +119,9 @@ func planCatalogItems(nodes []store.Node, inbounds []store.Inbound, sources []st
 			return nil, err
 		}
 		for _, pn := range parsed {
+			if !sub.IsProxyProtocol(pn.Protocol) {
+				continue
+			}
 			add(planCatalogItem{
 				Key: pn.NodeKey, DialerKey: pn.DialerKey, Source: "ext", Group: "外链:" + es.Name,
 				Name: pn.Name, Protocol: pn.Protocol, ServerName: es.Name, Multiplier: pn.Multiplier, Tags: tags,

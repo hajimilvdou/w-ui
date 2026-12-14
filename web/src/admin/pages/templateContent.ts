@@ -105,6 +105,16 @@ export function isMrsRule(rule: Pick<CustomRuleProvider, 'format' | 'url'>) {
   }
 }
 
+/** 仅在规则由非 MRS 切换为 MRS（改格式或改 URL）时收敛默认 classical 为 domain，不篡改既有旧 MRS 行的行为。 */
+export function applyCustomRulePatch(rule: CustomRuleProvider, patch: Partial<CustomRuleProvider>): CustomRuleProvider {
+  const next = { ...rule, ...patch }
+  const switchedIntoMrs = ('format' in patch || 'url' in patch) && !isMrsRule(rule) && isMrsRule(next)
+  if (switchedIntoMrs && !('behavior' in patch) && (!next.behavior || next.behavior === 'classical')) {
+    next.behavior = 'domain'
+  }
+  return next
+}
+
 export type TemplatePreview = { preview: string; node_count: number; total_node_count?: number }
 
 /** 切换模板、格式或编辑内容后，取消旧请求，忽略已在途的响应。 */
