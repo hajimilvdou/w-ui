@@ -277,20 +277,32 @@ func TestA04DeleteUserAtomicAndDetachedPushAfterCanceledContext(t *testing.T) {
 
 	// 2. Cancel HTTP request context right after reset-traffic DB update commits -> Agent MUST STILL receive Upsert!
 	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	respDone := make(chan struct{})
 	var cancelArmed atomic.Bool
 	cancelArmed.Store(true)
-	if err := st.DB().Callback().Update().After("gorm:update").Register("test:a04_cancel_after_update", func(tx *gorm.DB) {
+	if err := st.ReadDB().Callback().Query().After("gorm:query").Register("test:a04_wait_canceled_http_ctx", func(tx *gorm.DB) {
 		if tx.Statement != nil && tx.Statement.Table == "users" && cancelArmed.CompareAndSwap(true, false) {
-			cancelReq()
+			select {
+			case <-respDone:
+			case <-time.After(2 * time.Second):
+			}
 		}
 	}); err != nil {
 		t.Fatal(err)
 	}
 	reqReset, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, fmt.Sprintf("%s%s/api/users/%d/reset-traffic", srv.URL, adminPath, u.ID), nil)
 	reqReset.AddCookie(adminCookie)
-	respReset, _ := http.DefaultClient.Do(reqReset)
-	if respReset != nil {
-		_ = respReset.Body.Close()
+	respReset, err := http.DefaultClient.Do(reqReset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, respReset.Body)
+	_ = respReset.Body.Close()
+	cancelReq()
+	close(respDone)
+	if respReset.StatusCode != http.StatusOK {
+		t.Fatalf("A04 failed: reset-traffic expected 200, got %d", respReset.StatusCode)
 	}
 	select {
 	case env := <-frames:
