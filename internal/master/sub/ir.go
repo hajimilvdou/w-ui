@@ -165,7 +165,7 @@ func ParseExternalSubscription(raw string, tags []string, excludeNameRegex strin
 	}
 	// --- 先确定文档类型，说明文字和规则地址不能被误收为代理节点 ---
 	if looksLikeClash(strings.TrimSpace(raw)) {
-		if !readClashProxies(raw, add) {
+		if !readClashProxies(strings.NewReader(raw), add) {
 			return nil, errors.New("外部 Clash 订阅格式或节点参数无效，请检查原文")
 		}
 		return ResolveDialers(out), nil

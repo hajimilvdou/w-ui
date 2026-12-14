@@ -20,6 +20,46 @@ type clashDocument struct {
 	} `yaml:"proxy-groups"`
 }
 
+// --- 以实际导出文档复验，覆盖同名分配、协议别名和双栈展开 ---
+func TestClashVerifiedKeys(t *testing.T) {
+	opts := RenderOptions{Format: FormatClash, AppendMultLabel: true}
+	var nodes []ProxyNodeIR
+	for i, proto := range []string{"vless", "anytls", "vmess", "trojan", "ss2022", "ss", "hysteria2", "socks5", "http"} {
+		node := ProxyNodeIR{NodeKey: proto, Protocol: proto, Name: "demo", Server: "example.invalid", Port: 1001 + i, Multiplier: 2}
+		if proto == "ss2022" {
+			node.Method = "2022-blake3-aes-128-gcm"
+		}
+		nodes = append(nodes, node)
+	}
+	nodes[0].Server, nodes[0].ServerIPv4, nodes[0].ServerIPv6 = "", "v4.invalid", "v6.invalid"
+	other := nodes[1]
+	other.NodeKey, other.IsExternal = "external", true
+	nodes = append(nodes, other)
+	_, body, err := Render(nodes, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := VerifiedClashKeys(body, nodes, opts)
+	if len(keys) != len(nodes)-1 || keys[other.NodeKey] {
+		t.Fatalf("实际匹配的自建入口 %v", keys)
+	}
+	for _, changed := range []string{
+		strings.Replace(string(body), "v6.invalid", "moved.invalid", 1),
+		strings.Replace(string(body), "port: 1001", "port: 4321", 1),
+		strings.Replace(string(body), "type: vless", "type: vmess", 1),
+	} {
+		got := VerifiedClashKeys([]byte(changed), nodes, opts)
+		if got["vless"] || len(got) != len(keys)-1 {
+			t.Fatal("双栈的一个端点不匹配时应只排除对应入口")
+		}
+	}
+	for _, malformed := range []string{"proxies:", "proxies: []", "proxies: [", string(body) + "\n---\nproxies: []"} {
+		if len(VerifiedClashKeys([]byte(malformed), nodes, opts)) != 0 {
+			t.Fatal("空文档或损坏的订阅不能返回有效入口")
+		}
+	}
+}
+
 func parseRenderedClash(t *testing.T, nodes []ProxyNodeIR, options RenderOptions) clashDocument {
 	t.Helper()
 	options.Format = FormatClash

@@ -68,12 +68,12 @@ type clashProxy struct {
 }
 
 // --- 严格拒绝重复键、多个文档和损坏的节点，解析错误可能含凭据，不向调用方返回原文 ---
-func readClashProxies(raw string, add func(ProxyNodeIR)) bool {
+func readClashProxies(raw io.Reader, add func(ProxyNodeIR)) bool {
 	var doc struct {
 		Proxies []*clashProxy
 		Extra   clashExtras `yaml:",inline"`
 	}
-	decoder := yaml.NewDecoder(strings.NewReader(raw))
+	decoder := yaml.NewDecoder(raw)
 	decoder.SetStrict(true)
 	if decoder.Decode(&doc) != nil || decoder.Decode(&ignoredClashValue{}) != io.EOF {
 		return false

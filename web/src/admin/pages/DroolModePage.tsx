@@ -36,6 +36,7 @@ import { useConfirm } from '@shared/ConfirmDialog'
 import { type BatchReply, confirmedUsers, makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
 import { saveWizardRecord, wizardTemplateID } from './drool/wizardRecords'
 import { wizardInboundStep, type WizardInbound } from './drool/wizardInbounds'
+import { verifyWizardClash, wizardPortResult } from './drool/wizardVerify'
 import { wizardChainEntries, wizardLanding } from './drool/wizardChains'
 import { checkWizardPorts, portAllowed, transports, wizardEndpoints, wizardPorts, WizardRequest } from './drool/wizardPorts'
 import { DroolCatIcon } from '@shared/CatArt'
@@ -1085,34 +1086,25 @@ export const DroolModePage: React.FC<{
           if (!mountedRef.current) throw new Error('已离开向导，停止校验')
           const first = memo.usersCreated[0]
           if (!first) throw new Error('未收到已开通的用户信息')
-          const resp = await fetch(`/s/${first.sub_token}?t=clash`, { credentials: 'omit' })
-          if (resp.status === 403) {
-            throw new Error('订阅返回 HTTP 403，未能核验内容，请检查访问策略')
-          }
-          if (!resp.ok) throw new Error(`订阅测试拉取返回 HTTP ${resp.status}`)
-          const txt = await resp.text()
-          if (!/^proxies\s*:/m.test(txt)) throw new Error('订阅内容格式校验未通过')
-          if (memo.createdInbounds[0]) {
-            const firstInb = memo.createdInbounds[0]
-            try {
-              const pChk = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
-                method: 'POST',
-                body: JSON.stringify({
-                  task: 'check_port',
-                  node_id: selectedNodeId,
-                  port: firstInb.ListenPort,
-                  expect_listening: true,
-                  protocol: firstInb.Protocol.toLowerCase() === 'hysteria2' ? 'udp' : 'tcp',
-                }),
-              })
-              setPostPortCheck(pChk?.detail?.port_free
-                ? { status: 'warn', passed: false, message: '端口仍然空闲，请核对配置是否已经生效。' }
-                : pChk)
-            } catch {
-              setPostPortCheck({ status: 'warn', passed: false, message: '未能获取端口检查结果，请在节点管理中核对。' })
-            }
-          }
-          return '首个账号的 Clash 订阅包含代理列表字段'
+          await verifyWizardClash(first.sub_token, memo.planTag, memo.createdInbounds)
+          if (!mountedRef.current) throw new Error('已离开向导，停止校验')
+          const firstInb = memo.createdInbounds[0]
+          const protocol = firstInb.Protocol === 'hysteria2' ? 'udp' : 'tcp'
+          const pChk = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
+            method: 'POST',
+            body: JSON.stringify({
+              task: 'check_port',
+              node_id: selectedNodeId,
+              port: firstInb.ListenPort,
+              expect_listening: true,
+              protocol,
+            }),
+          }).catch(() => null)
+          if (!mountedRef.current) throw new Error('已离开向导，停止校验')
+          const check = wizardPortResult(pChk, firstInb, protocol)
+          setPostPortCheck(check)
+          const summary = `首个账号的 Clash 订阅已包含本次 ${memo.createdInbounds.length} 个入口`
+          return check.passed ? summary : summary + '，首个端口仍需核对'
         }
         throw new Error('无法识别的搭建步骤')
       },
@@ -1132,7 +1124,7 @@ export const DroolModePage: React.FC<{
       }
       resumeRef.current = null
       setExecDone(true)
-      notify('全部搭建完成！你的专属订阅和二维码已经准备好啦')
+      notify('账号已创建，首个账号的 Clash 订阅入口已核对')
       await loadInventory()
     }
     await resumeRef.current()
@@ -1380,7 +1372,7 @@ export const DroolModePage: React.FC<{
       return {
         mood: 'working',
         title: '戴好护目镜全速施工中，请稍等几秒喵～',
-        message: '小喵正在按顺序为你生成密钥证书、下发代理节点、绑定套餐和开通订阅，完成后会自动做一次真实校验！',
+        message: '正在创建节点、绑定套餐和开通订阅，随后会核对首个账号的 Clash 订阅和首个入口的端口。',
       }
     }
     if (execFailedStepId) {
@@ -1395,17 +1387,17 @@ export const DroolModePage: React.FC<{
       if (postPortCheck && !postPortCheck.passed) {
         return {
           mood: 'alert',
-          title: '订阅已生成，但端口连通复验发现一点提醒！',
+          title: '订阅已生成，首个入口的端口仍需核对',
           message: postPortCheck.message,
-          subtext: '请先放行云安全组对应端口，随后即可扫码或一键导入客户端使用。',
+          subtext: '订阅内容校验通过不代表网络可用。请在节点管理中确认配置和运行状态。',
         }
       }
       return {
         mood: 'celebrate',
         title: `大功告成喵！${deliveredUsers.length > 1 ? `全部 ${deliveredUsers.length} 位成员的订阅都已出炉` : '你的专属订阅和二维码已经就绪'}！`,
-        message: '手机直接扫左侧本地离线二维码（零第三方外传，绝对保护隐私），或者点右侧 Clash / Surge / sing-box / 小火箭一键导入按钮立即起飞！',
+        message: '已核对首个账号的 Clash 订阅和首个入口的端口。可扫码或选择客户端导入订阅。',
         subtext: onlyVless
-          ? '小喵贴心提示：本次仅建了 VLESS 节点，Clash / sing-box / 小火箭 / v2rayN 均完美支持；但 Surge 官方不支持 VLESS，如需给 Surge 使用请再加一个 AnyTLS 或 Trojan 节点哦。'
+          ? '本次仅创建了 VLESS 入口，面板的 Surge 订阅会跳过它。'
           : '随时可以点下方按钮跳去「用户管理 / 订阅界面」查看或续期，也能去「节点管理」随时微调。',
       }
     }
@@ -3214,6 +3206,9 @@ export const DroolModePage: React.FC<{
           )}
           {(execDone || execFailedStepId === 'verify_live') && activeUser && (
             <div className="space-y-4" data-delivery-ready={execDone}>
+              {execDone && postPortCheck && !postPortCheck.passed && (
+                <div role="status" className="m-card p-4 text-sm text-amber-600">{postPortCheck.message}</div>
+              )}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 {/* Left: Local Offline SVG QR Code Card */}
                 <div className="lg:col-span-4 m-card p-5 flex flex-col items-center justify-between gap-3">

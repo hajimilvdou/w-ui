@@ -313,6 +313,45 @@ func clashRoutingRules(b *bytes.Buffer, names displayNames, compiled compiledGro
 	return append(rules, "MATCH,"+target(compiled.groups[0].Name))
 }
 
+// VerifiedClashKeys 核对实际生成的 YAML，只返回所有端点都匹配的逻辑节点引用。
+func VerifiedClashKeys(body []byte, nodes []ProxyNodeIR, opts RenderOptions) map[string]bool {
+	type endpoint struct {
+		server, protocol string
+		port             int
+	}
+	actual := make(map[string]endpoint, len(nodes))
+	duplicate := false
+	ok := readClashProxies(bytes.NewReader(body), func(node ProxyNodeIR) {
+		if _, exists := actual[node.Name]; exists {
+			duplicate = true
+		}
+		actual[node.Name] = endpoint{node.Server, node.Protocol, node.Port}
+	})
+	if !ok || duplicate || len(actual) == 0 {
+		return nil
+	}
+	// --- 复用渲染时的名称分配顺序。同名外部节点或双栈的单个副本不能顶替完整入口 ---
+	prepared, names := prepareDisplayNodes(nodes, opts)
+	verified := make(map[string]bool)
+	for _, node := range prepared {
+		endpoints, _ := names.expand(node)
+		if node.NodeKey == "" || node.IsExternal || len(endpoints) == 0 {
+			continue
+		}
+		matched := true
+		for _, ep := range endpoints {
+			if actual[ep.Name] != (endpoint{ep.Server, ep.Protocol, ep.Port}) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			verified[node.NodeKey] = true
+		}
+	}
+	return verified
+}
+
 // writeClashProxyYAML writes deterministic key-ordered Clash/Mihomo YAML for a single proxy endpoint.
 func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 	pType := strings.ToLower(n.Protocol)

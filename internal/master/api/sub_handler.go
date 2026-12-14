@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -134,6 +135,7 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	entries := wizardClashEntries(r.Header.Get("X-WUI-Wizard"), user.Plan.NodeTagsJSON, nodes, opts, body)
 	// --- 大订阅渲染可能跨过有效期边界，写入响应前再核对一次 ---
 	if user.ExpiredAt(time.Now()) || !subscriptionTransportAllowed(ctx, h.store, gateway.RequestIsHTTPS(r)) {
 		gateway.Silent404(w)
@@ -148,8 +150,31 @@ func (h *SubHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Subscription-Userinfo", sub.SubscriptionUserinfoHeader(0, user.TrafficUsedBytes, user.EffectiveTrafficLimit(), expireUnix))
 	w.Header().Set("Profile-Update-Interval", "12")
+	if entries != "" {
+		w.Header().Set("X-WUI-Clash-Entries", entries)
+		w.Header().Set("X-WUI-Clash-Bytes", strconv.Itoa(len(body)))
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+// --- 只有当前向导任务才核对 YAML。回执不包含用户、服务器、入站编号或地址 ---
+func wizardClashEntries(run, tags string, nodes []sub.ProxyNodeIR, opts sub.RenderOptions, body []byte) string {
+	if run == "" || opts.Format != sub.FormatClash || !wizardTag.MatchString(run) || tags != `["`+run+`"]` {
+		return ""
+	}
+	verified := sub.VerifiedClashKeys(body, nodes, opts)
+	var entries []string
+	for _, node := range nodes {
+		if !verified[node.NodeKey] || !strings.HasPrefix(node.NodeKey, "inb:") || node.ID != "inb-"+run+"-"+node.Protocol {
+			continue
+		}
+		switch node.Protocol {
+		case "vless", "vmess", "anytls", "hysteria2", "trojan", "ss", "ss2022", "socks5", "http":
+			entries = append(entries, node.Protocol+":"+strconv.Itoa(node.Port))
+		}
+	}
+	return strings.Join(entries, ",")
 }
 
 // BuildUserNodesIR compiles all authorized self-hosted Xray inbounds, synthesized ChainRoutes
