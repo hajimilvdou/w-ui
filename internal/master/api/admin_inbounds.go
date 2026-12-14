@@ -26,6 +26,23 @@ type wizardInboundSummary struct {
 	Enabled                       bool
 }
 
+// --- 狂暴加速页面仅按服务器读取必要字段，避免传输完整证书和私钥 ---
+type brutalInboundSummary struct {
+	ID         uint                       `json:"ID"`
+	NodeID     uint                       `json:"NodeID"`
+	Tag        string                     `json:"Tag"`
+	Name       string                     `json:"Name"`
+	Protocol   string                     `json:"Protocol"`
+	ListenPort int                        `json:"ListenPort"`
+	Enabled    bool                       `json:"Enabled"`
+	TCPBrutal  protocol.InboundBrutalSpec `json:"tcpBrutal"`
+}
+
+type adminInboundRow struct {
+	store.Inbound
+	EditVersion string `json:",omitempty"`
+}
+
 func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
@@ -33,65 +50,65 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	// ---- Inbounds / Proxy Nodes (节点管理) ----
 	pr.Get("/api/inbounds", func(w http.ResponseWriter, r *http.Request) {
 		db := st.ReadDB().WithContext(r.Context()).Model(&store.Inbound{}).Order("sort_order asc, id asc")
-		var rows any = &[]store.Inbound{}
 		if r.URL.Query().Get("summary") == "1" {
 			nodeID, err := strconv.ParseUint(r.URL.Query().Get("node_id"), 10, 63)
 			if err != nil || nodeID == 0 {
 				writeErr(w, http.StatusBadRequest, "请选择有效的服务器")
 				return
 			}
-			db = db.Where("node_id = ?", nodeID)
-			rows = &[]wizardInboundSummary{}
+			var rows []wizardInboundSummary
+			if err := db.Where("node_id = ?", nodeID).Find(&rows).Error; err != nil {
+				writeErr(w, http.StatusInternalServerError, "读取入站列表失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, rows)
+			return
 		}
-		if err := db.Find(rows).Error; err != nil {
+		if r.URL.Query().Get("view") == "brutal" {
+			nodeID, err := strconv.ParseUint(r.URL.Query().Get("node_id"), 10, 63)
+			if err != nil || nodeID == 0 {
+				writeErr(w, http.StatusBadRequest, "请选择有效的服务器")
+				return
+			}
+			var list []store.Inbound
+			if err := db.Select("id, node_id, tag, name, protocol, listen_port, enabled, settings_json").
+				Where("node_id = ?", nodeID).Find(&list).Error; err != nil {
+				writeErr(w, http.StatusInternalServerError, "读取入站列表失败")
+				return
+			}
+			rows := make([]brutalInboundSummary, len(list))
+			for i, inb := range list {
+				rows[i] = brutalInboundSummary{
+					ID: inb.ID, NodeID: inb.NodeID, Tag: inb.Tag, Name: inb.Name,
+					Protocol: inb.Protocol, ListenPort: inb.ListenPort, Enabled: inb.Enabled,
+					TCPBrutal: protocol.ParseInboundBrutalSpec(json.RawMessage(inb.SettingsJSON)),
+				}
+			}
+			writeJSON(w, http.StatusOK, rows)
+			return
+		}
+		var list []store.Inbound
+		if err := db.Find(&list).Error; err != nil {
 			writeErr(w, http.StatusInternalServerError, "读取入站列表失败")
 			return
+		}
+		rows := make([]adminInboundRow, len(list))
+		for i, inb := range list {
+			rows[i] = adminInboundRow{
+				Inbound:     inb,
+				EditVersion: inboundEditVersion(&inb),
+			}
 		}
 		writeJSON(w, http.StatusOK, rows)
 	})
 
 	pr.Post("/api/inbounds", func(w http.ResponseWriter, r *http.Request) {
-		var payload struct {
-			store.Inbound
-			HopCamel      json.RawMessage `json:"PortHopRange"`
-			HopSnake      json.RawMessage `json:"port_hop_range"`
-			SettingsCamel json.RawMessage `json:"SettingsJSON"`
-			SettingsSnake json.RawMessage `json:"settings_json"`
-			EntryCamel    json.RawMessage `json:"EntryIPMode"`
-			EntrySnake    json.RawMessage `json:"entry_ip_mode"`
-			Enabled       *bool           `json:"Enabled"`
-			AllowCDNSNI   bool            `json:"allow_cdn_sni"`
-		}
-		if err := readJSON(r, &payload); err != nil || payload.NodeID == 0 || payload.ListenPort <= 0 || payload.ListenPort > 65535 {
-			writeErr(w, http.StatusBadRequest, "invalid inbound payload")
+		create, err := readInboundCreate(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		inb := payload.Inbound
-		hop, hopErr := createInboundString(payload.HopCamel, payload.HopSnake, "", protocol.ErrPortHopRange)
-		if hopErr != nil {
-			writeInboundError(w, hopErr)
-			return
-		}
-		inb.PortHopRange, hopErr = normalizePortHopRange(hop)
-		if hopErr != nil {
-			writeInboundError(w, hopErr)
-			return
-		}
-		settings, settingsErr := createInboundString(payload.SettingsCamel, payload.SettingsSnake, "{}", protocol.ErrInboundSettings)
-		if settingsErr == nil {
-			settingsErr = validateSettingsText(settings)
-		}
-		if settingsErr != nil {
-			writeInboundError(w, settingsErr)
-			return
-		}
-		inb.SettingsJSON = settings
-		entry, entryErr := createInboundString(payload.EntryCamel, payload.EntrySnake, "", protocol.ErrEntryListen)
-		if entryErr != nil {
-			writeInboundError(w, entryErr)
-			return
-		}
-		inb.EntryIPMode = entry
+		inb := create.row
 		inb.ID = 0
 		inb.CreatedAt, inb.UpdatedAt = time.Time{}, time.Time{}
 		protoLow := strings.ToLower(strings.TrimSpace(inb.Protocol))
@@ -106,12 +123,8 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 				inb.Protocol = protoLow
 			}
 		}
-		wantEnabled := true
-		if payload.Enabled != nil {
-			wantEnabled = *payload.Enabled
-		}
-		inb.Enabled = wantEnabled
-		if strings.EqualFold(inb.TLSMode, "reality") && strings.TrimSpace(inb.SNIOrDomain) != "" && !payload.AllowCDNSNI {
+		wantEnabled := inb.Enabled
+		if strings.EqualFold(inb.TLSMode, "reality") && strings.TrimSpace(inb.SNIOrDomain) != "" && !create.allowCDN {
 			if risk := checker.CheckDomainCDNRisk(r.Context(), inb.SNIOrDomain); risk.IsCloudflare {
 				ipNote := ""
 				if risk.ResolvedIP != "" {
@@ -157,7 +170,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			overrides = map[string]any{"enabled": false}
 		}
 		var syncIDs []uint
-		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 			if err := createWithOverrides(tx, &inb, overrides); err != nil {
 				return err
 			}
@@ -202,7 +215,8 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if len(edit.fields) == 0 {
+		ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+		if len(edit.fields) == 0 && len(edit.settingsPatch) == 0 && ifMatch == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 			return
 		}
@@ -230,16 +244,57 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		var reloaded store.Inbound
 		var syncIDs []uint
 		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
-			// --- 事务外的检查可能耗时，提交前重新核对归属和最后修改时间 ---
+			// --- 事务外的检查可能耗时，提交前重新核对归属、修改时间与客户端编辑版本 ---
 			var current store.Inbound
-			if err := tx.Select("id, node_id, updated_at, enabled, protocol, listen_port, tls_mode, sni_or_domain, settings_json").First(&current, id).Error; err != nil {
+			if err := tx.First(&current, id).Error; err != nil {
 				return err
 			}
 			if current.NodeID != existing.NodeID || !current.UpdatedAt.Equal(existing.UpdatedAt) {
 				return errInboundChanged
 			}
+			if ifMatch != "" && ifMatch != "*" && ifMatch != fmt.Sprintf("%q", inboundEditVersion(&current)) {
+				return errInboundChanged
+			}
+			updateFields := edit.fields
+			if len(edit.settingsPatch) > 0 {
+				merged, patchErr := applyInboundSettingsPatch(current.SettingsJSON, edit.settingsPatch)
+				if patchErr != nil {
+					return patchErr
+				}
+				edit.row.SettingsJSON = merged
+				updateFields = append(append([]string(nil), updateFields...), "SettingsJSON")
+			}
+			if len(updateFields) == 0 {
+				return nil
+			}
+			changedFields := diffInboundFields(&current, &edit.row, updateFields)
+			checkTLS := sniChanged || edit.has("SettingsJSON") || len(edit.settingsPatch) > 0 ||
+				edit.has("TLSMode") || edit.has("Protocol") || (edit.has("Enabled") && edit.row.Enabled)
+			if len(changedFields) == 0 {
+				// --- 字段归一化后完全一致时，仅在需要补全证书或存在配置冲突时才写入/报错 ---
+				if err := validateInboundPorts(tx, &current); err != nil {
+					return err
+				}
+				if !checkTLS {
+					return nil
+				}
+				candidate := current
+				certChanged, err := hub.EnsureInboundAutoTLS(&candidate, false)
+				if err != nil {
+					return err
+				}
+				if !certChanged {
+					return nil
+				}
+				if err := requireSingleWrite(tx.Model(&candidate).Update("settings_json", candidate.SettingsJSON)); err != nil {
+					return err
+				}
+				var bumpErr error
+				syncIDs, bumpErr = bumpInboundVersions(tx, current.NodeID, current.NodeID, id)
+				return bumpErr
+			}
 			// --- 保留更新前的快照，用于核对节点迁移和链式路由变更 ---
-			result := tx.Model(&store.Inbound{}).Where("id = ?", id).Select(edit.fields).Updates(&edit.row)
+			result := tx.Model(&store.Inbound{}).Where("id = ?", id).Select(changedFields).Updates(&edit.row)
 			if result.Error != nil {
 				return result.Error
 			}
@@ -261,7 +316,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 					return errInboundLinked
 				}
 			}
-			if sniChanged || edit.has("SettingsJSON") || edit.has("TLSMode") || edit.has("Protocol") || (edit.has("Enabled") && reloaded.Enabled) {
+			if checkTLS {
 				changed, err := hub.EnsureInboundAutoTLS(&reloaded, sniChanged)
 				if err != nil {
 					return err

@@ -190,17 +190,28 @@ func TestOfflineConfigAckOrdering(t *testing.T) {
 	}
 	st.LastConfigError = "上次失败"
 	ack("next", 1, true)
-	if st.LastConfigError == "" {
-		t.Error("版本不匹配的回执清除了同步错误")
+	if st.LastConfigError == "" || st.AppliedConfigVersion != 0 {
+		t.Error("版本不匹配的回执清除了同步错误或推进了已应用版本")
 	}
 	// --- 分段重组失败时无法读取版本，仍应按消息编号报告失败 ---
 	ack("next", 0, false)
-	if st.LastConfigError == "" {
-		t.Error("缺少错误详情时应显示默认提示")
+	if st.LastConfigError == "" || st.AppliedConfigVersion != 0 {
+		t.Error("缺少错误详情时应显示默认提示且不能标记已应用")
 	}
 	ack("next", 2, true)
-	if st.LastConfigError == "" {
+	if st.LastConfigError == "" || st.AppliedConfigVersion != 0 {
 		t.Error("重复回执覆盖了已确认的失败")
+	}
+	if _, err := h.configFrame(ac, "applied-v3", &protocol.ConfigSyncPayload{NodeID: 1, Version: 3}); err != nil {
+		t.Fatal(err)
+	}
+	ack("applied-v3", 3, true)
+	if st.LastConfigError != "" || st.AppliedConfigVersion != 3 {
+		t.Fatalf("匹配版本的成功回执应记录已应用版本 3，实际 err=%q ver=%d", st.LastConfigError, st.AppliedConfigVersion)
+	}
+	snap := h.LiveNodeSnapshot(false)[1]
+	if snap == nil || snap.AppliedConfigVersion != 3 {
+		t.Fatalf("节点快照未暴露已应用配置版本: %+v", snap)
 	}
 }
 

@@ -41,18 +41,19 @@ type LiveSpeedPoint struct {
 
 // NodeLiveState holds in-memory telemetry & ring buffers for one node (zero SQLite write churn).
 type NodeLiveState struct {
-	lastSession      uint64 // 断开后保留，防止更早的握手完成初始化后重新接管。
-	Online           bool
-	OfflineSince     *time.Time
-	LastConfigError  string
-	LastTelemetry    protocol.TelemetryPushPayload
-	LastUpdated      time.Time
-	CarrierHistory   map[uint][]float64 // targetID -> last 28 RTT samples (-1 = loss)
-	CarrierHistoryTS map[uint][]int64   // targetID -> last 28 sample unix timestamps
-	activeCarriers   carrierIDs         // 最近一次完整读取的测点集合，受 h.mu 保护
-	SpeedHistory     []LiveSpeedPoint
-	UserSpeeds       map[uint]protocol.UserLiveSpeed
-	userOrder        []uint // 详细快照按原上报顺序重建，避免常驻两份速率数据。
+	lastSession          uint64 // 断开后保留，防止更早的握手完成初始化后重新接管。
+	Online               bool
+	OfflineSince         *time.Time
+	AppliedConfigVersion int64
+	LastConfigError      string
+	LastTelemetry        protocol.TelemetryPushPayload
+	LastUpdated          time.Time
+	CarrierHistory       map[uint][]float64 // targetID -> last 28 RTT samples (-1 = loss)
+	CarrierHistoryTS     map[uint][]int64   // targetID -> last 28 sample unix timestamps
+	activeCarriers       carrierIDs         // 最近一次完整读取的测点集合，受 h.mu 保护
+	SpeedHistory         []LiveSpeedPoint
+	UserSpeeds           map[uint]protocol.UserLiveSpeed
+	userOrder            []uint // 详细快照按原上报顺序重建，避免常驻两份速率数据。
 }
 
 var errAgentRetired = errors.New("Agent 连接已结束")

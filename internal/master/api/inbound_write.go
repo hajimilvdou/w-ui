@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -35,60 +38,179 @@ func normalizePortHopRange(spec string) (string, error) {
 	return fmt.Sprintf("%d-%d", start, end), nil
 }
 
-// --- 创建和编辑接受同样的两种字段名，拒绝相互冲突的重复输入 ---
-func createInboundString(camel, snake json.RawMessage, fallback string, invalid error) (string, error) {
-	if camel != nil && snake != nil {
-		return "", invalid
-	}
-	if camel == nil {
-		camel = snake
-	}
-	if camel == nil {
-		return fallback, nil
-	}
-	var value *string
-	if err := json.Unmarshal(camel, &value); err != nil || value == nil {
-		return "", invalid
-	}
-	return *value, nil
+// --- 数据库只保存对象，结构检查与入口地址族约束分离；旧同步帧 null 兼容不适用于管理接口 ---
+func validateSettingsText(value string) error {
+	_, err := protocol.ValidateInboundSettingsObject(json.RawMessage(value), false)
+	return err
 }
 
-// --- 数据库只保存对象。旧同步帧中的 null 兼容逻辑不适用于管理接口 ---
-func validateSettingsText(value string) error {
-	if !strings.HasPrefix(strings.TrimSpace(value), "{") {
-		return protocol.ErrInboundSettings
+// --- 允许通过受控补丁局部更新的入站配置键，避免前端整段重写导致扩展字段失真 ---
+var allowedSettingsPatchKeys = map[string]struct{}{
+	"tlsCertSource": {},
+	"autoTlsCert":   {},
+	"tlsCertPem":    {},
+	"tlsKeyPem":     {},
+	"certSha256":    {},
+	"certFile":      {},
+	"keyFile":       {},
+	"paddingScheme": {},
+	"obfsPassword":  {},
+	"upMbps":        {},
+	"downMbps":      {},
+	"tcpBrutal":     {},
+}
+
+func isPrivateSettingsKey(key string) bool {
+	norm := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(strings.TrimSpace(key)))
+	switch norm {
+	case "tlskeypem", "privatekey", "keypem", "key":
+		return true
 	}
-	spec := protocol.InboundRuntimeSpec{SettingsJSON: json.RawMessage(value)}
-	return spec.ValidateEntryListen()
+	return strings.HasSuffix(norm, "keypem") || strings.HasSuffix(norm, "privatekey")
+}
+
+// --- 递归写入非私钥字段摘要，避免在版本比较或日志中读取私钥内容 ---
+func writePublicJSONDigest(w io.Writer, raw []byte) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		_, _ = io.WriteString(w, "empty;")
+		return
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if err := protocol.UnmarshalUniqueObject(trimmed, &obj); err != nil {
+			fmt.Fprintf(w, "invalid-obj:%d;", len(trimmed))
+			return
+		}
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		_, _ = io.WriteString(w, "{")
+		for _, k := range keys {
+			fmt.Fprintf(w, "%q:", k)
+			if isPrivateSettingsKey(k) {
+				v := bytes.TrimSpace(obj[k])
+				if len(v) > 0 && !bytes.Equal(v, []byte("null")) && !bytes.Equal(v, []byte(`""`)) {
+					_, _ = io.WriteString(w, "set;")
+				} else {
+					_, _ = io.WriteString(w, "unset;")
+				}
+				continue
+			}
+			writePublicJSONDigest(w, obj[k])
+		}
+		_, _ = io.WriteString(w, "};")
+		return
+	}
+	if trimmed[0] == '[' {
+		var arr []json.RawMessage
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			fmt.Fprintf(w, "invalid-arr:%d;", len(trimmed))
+			return
+		}
+		_, _ = io.WriteString(w, "[")
+		for _, item := range arr {
+			writePublicJSONDigest(w, item)
+		}
+		_, _ = io.WriteString(w, "];")
+		return
+	}
+	_, _ = w.Write(trimmed)
+	_, _ = io.WriteString(w, ";")
+}
+
+// --- 生成入站编辑前置版本摘要，兼容无 If-Match 的旧客户端，同时阻止旧表单覆盖新配置 ---
+func inboundEditVersion(row *store.Inbound) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%d:%d:%d:%t:%d:%d:%s:%s:%s:%s:%s:%s:%s:%s:%s:",
+		row.ID, row.NodeID, row.UpdatedAt.UnixNano(), row.Enabled, row.ListenPort, row.SortOrder,
+		row.Tag, row.Name, row.Protocol, row.PortHopRange, row.TLSMode,
+		row.SNIOrDomain, row.EntryIPMode, row.ExitIPMode, row.TagsJSON)
+	writePublicJSONDigest(h, []byte(row.SettingsJSON))
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func applyInboundSettingsPatch(currentRaw string, patch map[string]json.RawMessage) (string, error) {
+	fields := map[string]json.RawMessage{}
+	trimmed := strings.TrimSpace(currentRaw)
+	if trimmed != "" {
+		if !strings.HasPrefix(trimmed, "{") || protocol.UnmarshalUniqueObject([]byte(trimmed), &fields) != nil {
+			return "", protocol.ErrInboundSettings
+		}
+	}
+	for k, v := range patch {
+		if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			delete(fields, k)
+		} else {
+			fields[k] = v
+		}
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return "", protocol.ErrInboundSettings
+	}
+	next := string(encoded)
+	if err := validateSettingsText(next); err != nil {
+		return "", err
+	}
+	return next, nil
 }
 
 // --- 旧版字段名和下划线写法统一解码，校验、数据库更新和证书处理共用同一份字段清单 ---
 type inboundEdit struct {
-	row      store.Inbound
-	fields   []string
-	allowCDN bool
+	row           store.Inbound
+	fields        []string
+	settingsPatch map[string]json.RawMessage
+	allowCDN      bool
 }
 
 func (edit *inboundEdit) has(field string) bool {
 	return slices.Contains(edit.fields, field)
 }
 
-func readInboundEdit(r *http.Request) (inboundEdit, error) {
+func readInboundFields(r *http.Request, allowSettingsPatch bool) (inboundEdit, error) {
 	var edit inboundEdit
+	var rawPatch json.RawMessage
 	row := &edit.row
-	fields, err := decodeEditFields(r, map[string]any{
+	targets := map[string]any{
 		"NodeID": &row.NodeID, "Tag": &row.Tag, "Name": &row.Name, "Protocol": &row.Protocol,
 		"ListenPort": &row.ListenPort, "PortHopRange": &row.PortHopRange,
 		"TLSMode": &row.TLSMode, "SNIOrDomain": &row.SNIOrDomain,
 		"EntryIPMode": &row.EntryIPMode, "ExitIPMode": &row.ExitIPMode,
 		"TagsJSON": &row.TagsJSON, "SettingsJSON": &row.SettingsJSON,
 		"SortOrder": &row.SortOrder, "Enabled": &row.Enabled, "AllowCDNSNI": &edit.allowCDN,
-	})
+	}
+	if allowSettingsPatch {
+		targets["SettingsPatch"] = &rawPatch
+	}
+	fields, err := decodeEditFields(r, targets)
 	if err != nil {
 		return inboundEdit{}, err
 	}
-	// --- 风险确认仅用于本次请求，不能作为数据库列更新 ---
-	edit.fields = slices.DeleteFunc(fields, func(name string) bool { return name == "AllowCDNSNI" })
+	hasPatch := slices.Contains(fields, "SettingsPatch")
+	// --- 风险确认与局部设置补丁不直接映射数据库列 ---
+	edit.fields = slices.DeleteFunc(fields, func(name string) bool {
+		return name == "AllowCDNSNI" || name == "SettingsPatch"
+	})
+	if hasPatch && edit.has("SettingsJSON") {
+		return inboundEdit{}, protocol.ErrInboundSettings
+	}
+	if hasPatch {
+		var patch map[string]json.RawMessage
+		if err := protocol.UnmarshalUniqueObject(rawPatch, &patch); err != nil {
+			return inboundEdit{}, protocol.ErrInboundSettings
+		}
+		for k := range patch {
+			if _, ok := allowedSettingsPatchKeys[k]; !ok {
+				return inboundEdit{}, protocol.ErrInboundSettings
+			}
+		}
+		if len(patch) > 0 {
+			edit.settingsPatch = patch
+		}
+	}
 	if edit.has("NodeID") && (row.NodeID == 0 || uint64(row.NodeID) >= 1<<53) {
 		return inboundEdit{}, errInboundNode
 	}
@@ -112,6 +234,73 @@ func readInboundEdit(r *http.Request) (inboundEdit, error) {
 		}
 	}
 	return edit, nil
+}
+
+func readInboundEdit(r *http.Request) (inboundEdit, error) {
+	return readInboundFields(r, true)
+}
+
+// --- 创建与编辑复用同一字段解码与别名约束，仅在创建路径补齐默认协议与初始值 ---
+func readInboundCreate(r *http.Request) (inboundEdit, error) {
+	edit, err := readInboundFields(r, false)
+	if err != nil {
+		return inboundEdit{}, err
+	}
+	if !edit.has("NodeID") {
+		return inboundEdit{}, errInboundNode
+	}
+	if !edit.has("ListenPort") {
+		return inboundEdit{}, errInboundPort
+	}
+	if !edit.has("SettingsJSON") {
+		edit.row.SettingsJSON = "{}"
+	}
+	if !edit.has("Enabled") {
+		edit.row.Enabled = true
+	}
+	return edit, nil
+}
+
+// --- 逐列核对归一化后的字段值，区分显式零值改动与无实际变化的重复提交 ---
+func diffInboundFields(current, next *store.Inbound, fields []string) []string {
+	changed := make([]string, 0, len(fields))
+	for _, field := range fields {
+		var differs bool
+		switch field {
+		case "NodeID":
+			differs = current.NodeID != next.NodeID
+		case "Tag":
+			differs = current.Tag != next.Tag
+		case "Name":
+			differs = current.Name != next.Name
+		case "Protocol":
+			differs = current.Protocol != next.Protocol
+		case "ListenPort":
+			differs = current.ListenPort != next.ListenPort
+		case "PortHopRange":
+			differs = current.PortHopRange != next.PortHopRange
+		case "TLSMode":
+			differs = current.TLSMode != next.TLSMode
+		case "SNIOrDomain":
+			differs = current.SNIOrDomain != next.SNIOrDomain
+		case "EntryIPMode":
+			differs = current.EntryIPMode != next.EntryIPMode
+		case "ExitIPMode":
+			differs = current.ExitIPMode != next.ExitIPMode
+		case "TagsJSON":
+			differs = current.TagsJSON != next.TagsJSON
+		case "SettingsJSON":
+			differs = current.SettingsJSON != next.SettingsJSON
+		case "SortOrder":
+			differs = current.SortOrder != next.SortOrder
+		case "Enabled":
+			differs = current.Enabled != next.Enabled
+		}
+		if differs {
+			changed = append(changed, field)
+		}
+	}
+	return changed
 }
 
 func inboundPortSpec(row *store.Inbound) protocol.InboundRuntimeSpec {

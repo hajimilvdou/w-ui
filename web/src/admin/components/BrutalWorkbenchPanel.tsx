@@ -24,15 +24,17 @@ import { useConfirm } from '@shared/ConfirmDialog'
 import { SkinSelect } from '@shared/SkinSelect'
 import {
   BrutalHostStatus,
+  BrutalInboundItem,
   BrutalInstallTask,
   BrutalPortMetric,
   CustomBrutalPort,
   InboundBrutalSpec,
-  InboundModel,
   NodeBrutalConfig,
   NodeSummary,
   ToastFn,
 } from '../types'
+import { createLatestRequestGuard, isTCPProtocol, pollBrutalTask } from '../pages/drool/brutalTask'
+import { normalizeBrutalStrategy } from '../pages/nodes/inboundEdit'
 
 const DEFAULT_BRUTAL_CFG: NodeBrutalConfig = {
   enabled: false,
@@ -64,28 +66,14 @@ function parseOutput(raw: any): any {
   }
 }
 
-function parseInboundBrutal(inb: InboundModel): InboundBrutalSpec {
-  try {
-    const obj = JSON.parse(inb.SettingsJSON || '{}')
-    if (obj?.tcpBrutal && typeof obj.tcpBrutal === 'object') {
-      const rawStrat = String(obj.tcpBrutal.strategy || '').toLowerCase().trim()
-      return {
-        enabled: !!obj.tcpBrutal.enabled,
-        engine: obj.tcpBrutal.engine || '',
-        strategy: !rawStrat || rawStrat === 'inherit' ? '' : rawStrat === 'global_pool' ? 'global_pool' : 'smart_auto',
-        rate_mbps: Number(obj.tcpBrutal.rate_mbps || 0),
-        cwnd_gain: Number(obj.tcpBrutal.cwnd_gain || 0),
-      }
-    }
-  } catch {
-    // ignore malformed json
+function normalizeInboundSpec(spec?: InboundBrutalSpec): InboundBrutalSpec {
+  return {
+    enabled: Boolean(spec?.enabled),
+    engine: spec?.engine || '',
+    strategy: normalizeBrutalStrategy(spec?.strategy),
+    rate_mbps: Number(spec?.rate_mbps || 0),
+    cwnd_gain: Number(spec?.cwnd_gain || 0),
   }
-  return { enabled: false, engine: '', strategy: '', rate_mbps: 0, cwnd_gain: 0 }
-}
-
-function isTCPProtocol(proto: string): boolean {
-  const p = String(proto || '').toLowerCase().trim()
-  return p !== 'hysteria2' && p !== 'hysteria'
 }
 
 export const BrutalWorkbenchPanel: React.FC<{
@@ -121,7 +109,9 @@ export const BrutalWorkbenchPanel: React.FC<{
   const [skylineRedundancy, setSkylineRedundancy] = useState(true)
 
   // Node inbounds for per-port transparent takeover
-  const [inbounds, setInbounds] = useState<InboundModel[]>([])
+  const [inbounds, setInbounds] = useState<BrutalInboundItem[]>([])
+  const [inboundsLoaded, setInboundsLoaded] = useState(false)
+  const [inboundsErr, setInboundsErr] = useState('')
   const [inbDrafts, setInbDrafts] = useState<Record<number, InboundBrutalSpec>>({})
 
   // New custom external port form
@@ -131,7 +121,7 @@ export const BrutalWorkbenchPanel: React.FC<{
   const [newPortRate, setNewPortRate] = useState('0')
   const [newPortProxyProto, setNewPortProxyProto] = useState(false)
 
-  const pollRef = useRef<number | null>(null)
+  const refreshGuardRef = useRef(createLatestRequestGuard())
   const logsEndRef = useRef<HTMLDivElement | null>(null)
   const activeNodeIdRef = useRef(node.id)
   const mountedRef = useRef(true)
@@ -141,12 +131,14 @@ export const BrutalWorkbenchPanel: React.FC<{
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      refreshGuardRef.current.cancel()
     }
   }, [])
 
-  const sendCmd = async (action: string, payload: any = {}) => {
+  const sendCmd = async (action: string, payload: any = {}, signal?: AbortSignal) => {
     const res = await apiFetch(`./api/nodes/${node.id}/cmd`, {
       method: 'POST',
+      signal,
       body: JSON.stringify({ action, payload }),
     })
     if (res?.ok === false) throw new Error(res.error || 'Agent 执行失败')
@@ -155,14 +147,20 @@ export const BrutalWorkbenchPanel: React.FC<{
 
   const refreshAll = async (showSpinner = false) => {
     const targetNodeId = node.id
+    const { id: reqId, signal } = refreshGuardRef.current.begin()
     if (showSpinner) setLoading(true)
     setLoadErr('')
+    setInboundsErr('')
     try {
-      const [hostSt, allInbs] = await Promise.all([
-        sendCmd('brutal_detect', {}) as Promise<BrutalHostStatus>,
-        apiFetch<InboundModel[]>('./api/inbounds').catch(() => [] as InboundModel[]),
+      const [hostRes, inbRes] = await Promise.allSettled([
+        sendCmd('brutal_detect', {}, signal) as Promise<BrutalHostStatus>,
+        apiFetch<BrutalInboundItem[]>(`./api/inbounds?view=brutal&node_id=${targetNodeId}`, { signal }),
       ])
-      if (!mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
+      if (!mountedRef.current || !refreshGuardRef.current.isCurrent(reqId) || activeNodeIdRef.current !== targetNodeId) return
+      if (hostRes.status === 'rejected') {
+        throw hostRes.reason
+      }
+      const hostSt = hostRes.value
       setStatus(hostSt)
       if (hostSt?.active_task && hostSt.active_task.status !== 'idle') {
         setTask(hostSt.active_task)
@@ -180,73 +178,74 @@ export const BrutalWorkbenchPanel: React.FC<{
         if (hostSt.config.skyline_preset) setSkylinePreset(hostSt.config.skyline_preset)
         if (typeof hostSt.config.skyline_redundancy === 'boolean') setSkylineRedundancy(hostSt.config.skyline_redundancy)
       }
-      const mine = (allInbs || []).filter((it) => it.NodeID === targetNodeId)
-      setInbounds(mine)
-      const drafts: Record<number, InboundBrutalSpec> = {}
-      mine.forEach((it) => {
-        drafts[it.ID] = parseInboundBrutal(it)
-      })
-      setInbDrafts(drafts)
+      if (inbRes.status === 'fulfilled') {
+        const mine = Array.isArray(inbRes.value) ? inbRes.value : []
+        setInbounds(mine)
+        setInboundsLoaded(true)
+        setInboundsErr('')
+        const drafts: Record<number, InboundBrutalSpec> = {}
+        mine.forEach((it) => {
+          drafts[it.ID] = normalizeInboundSpec(it.tcpBrutal)
+        })
+        setInbDrafts(drafts)
+      } else {
+        setInboundsLoaded(false)
+        setInboundsErr((inbRes.reason as any)?.message || '读取节点入站列表失败，请重试')
+      }
     } catch (err: any) {
-      if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+      if (mountedRef.current && refreshGuardRef.current.isCurrent(reqId) && activeNodeIdRef.current === targetNodeId) {
         setLoadErr(err.message || '无法读取服务器加速引擎状态')
       }
     } finally {
-      if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+      if (mountedRef.current && refreshGuardRef.current.isCurrent(reqId) && activeNodeIdRef.current === targetNodeId) {
         setLoading(false)
       }
     }
   }
 
   useEffect(() => {
+    setInbounds([])
+    setInbDrafts({})
+    setInboundsLoaded(false)
+    setInboundsErr('')
     refreshAll(true)
     return () => {
-      if (pollRef.current !== null) {
-        window.clearTimeout(pollRef.current)
-        pollRef.current = null
-      }
+      refreshGuardRef.current.cancel()
     }
   }, [node.id])
 
   // Poll live installation progress sequentially while task is running
   useEffect(() => {
-    if (pollRef.current !== null) {
-      window.clearTimeout(pollRef.current)
-      pollRef.current = null
-    }
-    if (!task || task.status !== 'running') return
+    if (!task || task.status !== 'running' || !task.task_id) return
     let active = true
     const targetNodeId = node.id
-    const poll = async () => {
-      if (!active || !mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
-      try {
-        const next: BrutalInstallTask = await sendCmd('brutal_task_status', {})
+    const stop = pollBrutalTask(
+      task.task_id,
+      (signal) => sendCmd('brutal_task_status', {}, signal),
+      async ({ task: next, finished, replaced }) => {
         if (!active || !mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
         setTask(next)
-        if (next && next.status !== 'running') {
-          if (next.status === 'done') {
-            notify(next.stage || '加速引擎操作已完成')
-          } else if (next.status === 'error') {
-            notify('引擎操作失败：' + (next.error || '请查看下方日志'), 'err')
+        if (replaced) {
+          if (next.status !== 'running') {
+            await refreshAll(false)
+            if (active && mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated?.()
           }
-          await refreshAll(false)
-          onUpdated?.()
           return
         }
-      } catch {
-        // retry next tick
-      }
-      if (active && mountedRef.current && activeNodeIdRef.current === targetNodeId) {
-        pollRef.current = window.setTimeout(poll, 1500)
-      }
-    }
-    pollRef.current = window.setTimeout(poll, 1500)
+        if (!finished) return
+        if (next.status === 'done') {
+          notify(next.stage || '加速引擎操作已完成')
+        } else if (next.status === 'error') {
+          notify('引擎操作失败：' + (next.error || '请查看下方日志'), 'err')
+        }
+        await refreshAll(false)
+        if (active && mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated?.()
+      },
+      1500,
+    )
     return () => {
       active = false
-      if (pollRef.current !== null) {
-        window.clearTimeout(pollRef.current)
-        pollRef.current = null
-      }
+      stop()
     }
   }, [task?.status, task?.task_id, node.id])
 
@@ -377,14 +376,14 @@ export const BrutalWorkbenchPanel: React.FC<{
       }
       if (typeof toggleAll === 'boolean') {
         payload.toggle_all_tcp = toggleAll
-      } else {
+      } else if (inboundsLoaded) {
         payload.inbound_overrides = nextInbDrafts
       }
       await apiFetch(`./api/nodes/${node.id}/brutal/config`, {
         method: 'POST',
         body: JSON.stringify(payload),
       })
-      notify('TCP 狂暴加速策略与透明端口配置已保存')
+      notify('TCP 狂暴加速策略与透明端口配置已保存，等待节点同步')
       await refreshAll(false)
       onUpdated?.()
     } catch (err: any) {
@@ -915,7 +914,7 @@ export const BrutalWorkbenchPanel: React.FC<{
               className="px-4 py-2 rounded-xl m-cocoa text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               {busy === 'save' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-              保存策略并热生效
+              保存策略并同步
             </button>
           </div>
 
@@ -981,7 +980,18 @@ export const BrutalWorkbenchPanel: React.FC<{
           </div>
         </div>
 
-        {inbounds.length === 0 ? (
+        {inboundsErr ? (
+          <div className="p-3.5 rounded-xl m-rose-pill text-xs flex items-center justify-between gap-2">
+            <span>{inboundsErr}</span>
+            <button
+              type="button"
+              onClick={() => refreshAll(false)}
+              className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold cursor-pointer shrink-0"
+            >
+              重试
+            </button>
+          </div>
+        ) : inbounds.length === 0 ? (
           <div className="p-4 rounded-xl m-card border m-border text-xs m-muted text-center">
             该服务器尚未创建订阅入站节点，创建 TCP 节点后即可在此一键勾选接管。
           </div>

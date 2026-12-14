@@ -497,3 +497,280 @@ func TestOfflineInboundDeleteRollback(t *testing.T) {
 	send(http.MethodDelete, path, "", http.StatusOK)
 	check(0, 8)
 }
+
+func TestOfflineInboundSettingsPatchAndPrecondition(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	router := chi.NewRouter()
+	registerAdminInboundRoutes(router, AdminDeps{Store: st})
+	doReq := func(method, path, body, ifMatch string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/api/inbounds"+path, strings.NewReader(body))
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
+		}
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s 返回 %d，预期 %d，正文=%s", method, path, rec.Code, want, rec.Body.String())
+		}
+		return rec
+	}
+
+	db := st.DB()
+	node := store.Node{Name: "patch-node", ConfigVersion: 1}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	origSettings := `{"extBigInt":9007199254740993,"unknownExt":{"keep":"yes"},"obfsPassword":"old","tlsCertSource":"custom","autoTlsCert":false,"certFile":"/a.pem","keyFile":"/a.key"}`
+	row := store.Inbound{
+		NodeID: node.ID, Tag: "hy2-patch", Name: "原名称", Protocol: "hysteria2",
+		ListenPort: 8443, TLSMode: "tls", SNIOrDomain: "node.invalid", SettingsJSON: origSettings, Enabled: true,
+	}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 读取完整列表拿到客户端版本摘要
+	var list []struct {
+		store.Inbound
+		EditVersion string
+	}
+	if err := json.Unmarshal(doReq(http.MethodGet, "", "", "", http.StatusOK).Body.Bytes(), &list); err != nil || len(list) != 1 || list[0].EditVersion == "" {
+		t.Fatalf("未返回入站编辑版本: %v", err)
+	}
+	v1 := fmt.Sprintf("%q", list[0].EditVersion)
+	path := fmt.Sprintf("/%d", row.ID)
+
+	// 仅改名不提交 settings：保留大整数、未知扩展和手动证书
+	doReq(http.MethodPut, path, `{"name":"新名称"}`, v1, http.StatusOK)
+	var saved store.Inbound
+	if err := db.First(&saved, row.ID).Error; err != nil || saved.Name != "新名称" || saved.SettingsJSON != origSettings {
+		t.Fatalf("仅改名破坏了原始配置: name=%q settings=%s err=%v", saved.Name, saved.SettingsJSON, err)
+	}
+
+	// 旧窗口仍持有 v1：试图覆盖应返回 409 Conflict
+	doReq(http.MethodPut, path, `{"settings_patch":{"obfsPassword":"stale"}}`, v1, http.StatusConflict)
+
+	// 刷新拿到新版本，用 settings_patch 显式清空 obfsPassword 并更换手动证书，保留 64 位整数与扩展
+	list = nil
+	_ = json.Unmarshal(doReq(http.MethodGet, "", "", "", http.StatusOK).Body.Bytes(), &list)
+	v2 := fmt.Sprintf("%q", list[0].EditVersion)
+	if v2 == v1 {
+		t.Fatal("修改名称后编辑版本未更新")
+	}
+	doReq(http.MethodPut, path, `{"settings_patch":{"obfsPassword":null,"certFile":"/b.pem","keyFile":"/b.key"}}`, v2, http.StatusOK)
+	if err := db.First(&saved, row.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(saved.SettingsJSON, `9007199254740993`) ||
+		!strings.Contains(saved.SettingsJSON, `"unknownExt":{"keep":"yes"}`) ||
+		strings.Contains(saved.SettingsJSON, `"obfsPassword"`) ||
+		!strings.Contains(saved.SettingsJSON, `"/b.pem"`) {
+		t.Fatalf("受控补丁未能保留扩展或执行显式清空: %s", saved.SettingsJSON)
+	}
+
+	// 非法组合与未授权补丁键必须拒绝
+	doReq(http.MethodPut, path, `{"settings_json":"{}","settings_patch":{"obfsPassword":"x"}}`, "", http.StatusBadRequest)
+	doReq(http.MethodPut, path, `{"settings_patch":{"listen":"0.0.0.0"}}`, "", http.StatusBadRequest)
+	doReq(http.MethodPut, path, `{"settings_patch":null}`, "", http.StatusBadRequest)
+
+	// 私钥内容不参与编辑版本摘要比较
+	a := store.Inbound{ID: 9, NodeID: 1, SettingsJSON: `{"tlsCertPem":"CERT-A","tlsKeyPem":"SECRET-KEY-1","streamSettings":{"realitySettings":{"privateKey":"PRIV-1"}}}`}
+	b := store.Inbound{ID: 9, NodeID: 1, SettingsJSON: `{"tlsCertPem":"CERT-A","tlsKeyPem":"SECRET-KEY-2","streamSettings":{"realitySettings":{"privateKey":"PRIV-2"}}}`}
+	if inboundEditVersion(&a) != inboundEditVersion(&b) {
+		t.Fatal("私钥内容不应参与编辑版本比较")
+	}
+	c := store.Inbound{ID: 9, NodeID: 1, SettingsJSON: `{"tlsCertPem":"CERT-B","tlsKeyPem":"SECRET-KEY-2"}`}
+	if inboundEditVersion(&a) == inboundEditVersion(&c) {
+		t.Fatal("证书更换后编辑版本应发生变化")
+	}
+
+	// 损坏 JSON 或重复键存量数据不得静默重建
+	for _, corrupt := range []string{`{broken`, `{"tlsCertSource":"custom","tlsCertSource":"self_signed"}`} {
+		if err := db.Model(&saved).Update("settings_json", corrupt).Error; err != nil {
+			t.Fatal(err)
+		}
+		doReq(http.MethodPut, path, `{"settings_patch":{"upMbps":100}}`, "", http.StatusBadRequest)
+		var after store.Inbound
+		if err := db.First(&after, row.ID).Error; err != nil || after.SettingsJSON != corrupt {
+			t.Fatalf("损坏配置被静默改写: got=%q want=%q", after.SettingsJSON, corrupt)
+		}
+	}
+}
+
+func TestOfflineInboundBrutalView(t *testing.T) {
+	st, send := offlineAdminRouter(t, registerAdminInboundRoutes)
+	db := st.DB()
+	n1, n2 := store.Node{Name: "n1"}, store.Node{Name: "n2"}
+	if err := db.Create(&n1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&n2).Error; err != nil {
+		t.Fatal(err)
+	}
+	rows := []store.Inbound{
+		{
+			NodeID: n1.ID, Tag: "vless-1", Name: "节点A", Protocol: "vless", ListenPort: 443, Enabled: true,
+			SettingsJSON: `{"tlsKeyPem":"TOP-SECRET-KEY","tlsCertPem":"CERT-DATA","tcpBrutal":{"enabled":true,"engine":"brutal","strategy":"inherit","rate_mbps":300,"cwnd_gain":25}}`,
+		},
+		{
+			NodeID: n2.ID, Tag: "vless-2", Name: "节点B", Protocol: "vless", ListenPort: 8443, Enabled: true,
+			SettingsJSON: `{"tlsKeyPem":"OTHER-NODE-KEY"}`,
+		},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	body := send(http.MethodGet, fmt.Sprintf("inbounds?view=brutal&node_id=%d", n1.ID), "", http.StatusOK).Body.String()
+	if strings.Contains(body, "TOP-SECRET-KEY") || strings.Contains(body, "CERT-DATA") || strings.Contains(body, "OTHER-NODE-KEY") {
+		t.Fatalf("brutal 视图泄露了无关证书、私钥或其他服务器入站: %s", body)
+	}
+	var got []brutalInboundSummary
+	if err := json.Unmarshal([]byte(body), &got); err != nil || len(got) != 1 {
+		t.Fatalf("brutal 视图返回条目数异常: len=%d err=%v body=%s", len(got), err, body)
+	}
+	if got[0].ID != rows[0].ID || !got[0].TCPBrutal.Enabled || got[0].TCPBrutal.Strategy != "" || got[0].TCPBrutal.RateMbps != 300 {
+		t.Fatalf("brutal 视图字段或 inherit 策略归一化错误: %+v", got[0])
+	}
+	for _, bad := range []string{"", "0", "-1", "abc"} {
+		send(http.MethodGet, "inbounds?view=brutal&node_id="+bad, "", http.StatusBadRequest)
+	}
+	if empty := strings.TrimSpace(send(http.MethodGet, "inbounds?view=brutal&node_id=999", "", http.StatusOK).Body.String()); empty != "[]" {
+		t.Fatalf("空节点应返回空数组，实际: %s", empty)
+	}
+}
+
+func TestOfflineInboundNoOpEditSkipsWrite(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	db := st.DB()
+
+	var writeCalls int
+	if err := db.Callback().Update().Before("gorm:update").Register("test:count_noop_writes", func(tx *gorm.DB) {
+		if tx.Statement.Table == "inbounds" || tx.Statement.Table == "nodes" {
+			writeCalls++
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	router := chi.NewRouter()
+	registerAdminInboundRoutes(router, AdminDeps{Store: st})
+	doPut := func(id uint, body, ifMatch string, want int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/inbounds/%d", id), strings.NewReader(body))
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
+		}
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("PUT /%d 返回 %d，预期 %d，正文=%s", id, rec.Code, want, rec.Body.String())
+		}
+	}
+
+	node := store.Node{Name: "noop-node", ConfigVersion: 10}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	fixedTS := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	item := store.Inbound{
+		NodeID: node.ID, Tag: "hy2-noop", Name: "原名", Protocol: "offline",
+		ListenPort: 8443, PortHopRange: "20000-20010", TLSMode: "none",
+		SNIOrDomain: "a.invalid", EntryIPMode: "dual_prefer_v4", ExitIPMode: "dual_prefer_v4",
+		TagsJSON: `["tag"]`, SettingsJSON: `{}`, SortOrder: 3, Enabled: true,
+	}
+	if err := db.Create(&item).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&item).UpdateColumn("updated_at", fixedTS).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&item, item.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	ver := fmt.Sprintf("%q", inboundEditVersion(&item))
+
+	// 1. 全量提交归一化后完全相同的值（含带空格和前导零的 port_hop_range）：零写库、UpdatedAt 与版本均不变
+	writeCalls = 0
+	doPut(item.ID, `{"name":"原名","listen_port":8443,"port_hop_range":" 020000 - 20010 ","sni_or_domain":"a.invalid","entry_ip_mode":"dual_prefer_v4","exit_ip_mode":"dual_prefer_v4","tags_json":"[\"tag\"]","settings_json":"{}","sort_order":3,"enabled":true}`, ver, http.StatusOK)
+	var after store.Inbound
+	_ = db.First(&after, item.ID).Error
+	_ = db.First(&node, node.ID).Error
+	if writeCalls != 0 || !after.UpdatedAt.Equal(fixedTS) || node.ConfigVersion != 10 {
+		t.Fatalf("无变化提交不应写库或递增版本: writes=%d updated=%v ver=%d", writeCalls, after.UpdatedAt, node.ConfigVersion)
+	}
+
+	// 2. 即使提交相同值，过期的 If-Match 仍必须返回 409 Conflict
+	doPut(item.ID, `{"name":"原名"}`, `"stale-version"`, http.StatusConflict)
+
+	// 3. 显式 false / 0 / 空字符串必须触发写入与版本递增
+	doPut(item.ID, `{"enabled":false,"sort_order":0,"port_hop_range":"","sni_or_domain":""}`, "", http.StatusOK)
+	_ = db.First(&after, item.ID).Error
+	_ = db.First(&node, node.ID).Error
+	if after.Enabled || after.SortOrder != 0 || after.PortHopRange != "" || after.SNIOrDomain != "" || node.ConfigVersion != 11 {
+		t.Fatalf("显式零值未写入: %+v ver=%d", after, node.ConfigVersion)
+	}
+
+	// 4. 缺失自签证书时，即使提交同值 tls_mode 仍应补全证书并递增版本
+	tlsInb := store.Inbound{
+		NodeID: node.ID, Tag: "missing-cert", Name: "TLS", Protocol: "vless",
+		ListenPort: 9443, TLSMode: "tls", SNIOrDomain: "cert.invalid", SettingsJSON: `{}`, Enabled: true,
+	}
+	if err := db.Create(&tlsInb).Error; err != nil {
+		t.Fatal(err)
+	}
+	doPut(tlsInb.ID, `{"tls_mode":"tls"}`, "", http.StatusOK)
+	_ = db.First(&tlsInb, tlsInb.ID).Error
+	_ = db.First(&node, node.ID).Error
+	if !strings.Contains(tlsInb.SettingsJSON, "certSha256") || node.ConfigVersion != 12 {
+		t.Fatalf("缺失证书时不应跳过补全: settings=%s ver=%d", tlsInb.SettingsJSON, node.ConfigVersion)
+	}
+}
+
+func TestOfflineInboundCreateEditContractParity(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	db := st.DB()
+	node := store.Node{Name: "contract-node", ConfigVersion: 1}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// POST 支持下划线写法与显式 enabled:false，并忽略受保护字段 ID，同时应用协议归一化
+	body := fmt.Sprintf(`{"id":999,"node_id":%d,"tag":"snake-create","protocol":"vless-reality","listen_port":1443,"enabled":false,"port_hop_range":" 0100 - 200 "}`, node.ID)
+	send(http.MethodPost, "", body, http.StatusCreated)
+	var created store.Inbound
+	if err := db.Where("tag = ?", "snake-create").First(&created).Error; err != nil {
+		t.Fatal(err)
+	}
+	if created.ID == 999 || created.Protocol != "vless" || created.TLSMode != "reality" || created.Enabled ||
+		created.PortHopRange != "100-200" || created.EntryIPMode != "dual_prefer_v4" || created.TagsJSON != "[]" {
+		t.Fatalf("POST 契约或协议默认值异常: %+v", created)
+	}
+
+	// POST 重复别名与非法端口/节点必须拒绝
+	for _, bad := range []string{
+		fmt.Sprintf(`{"NodeID":%d,"node_id":%d,"listen_port":1444}`, node.ID, node.ID),
+		fmt.Sprintf(`{"node_id":%d,"ListenPort":1444,"listen_port":1445}`, node.ID),
+		fmt.Sprintf(`{"node_id":%d,"listen_port":1444,"enabled":null}`, node.ID),
+		`{"node_id":0,"listen_port":1444}`,
+		fmt.Sprintf(`{"node_id":%d,"listen_port":70000}`, node.ID),
+	} {
+		send(http.MethodPost, "", bad, http.StatusBadRequest)
+	}
+
+	// PUT 不得套用 POST 的默认 enabled=true 或协议默认值
+	send(http.MethodPut, fmt.Sprintf("/%d", created.ID), `{"name":"保持停用"}`, http.StatusOK)
+	var edited store.Inbound
+	if err := db.First(&edited, created.ID).Error; err != nil || edited.Enabled || edited.Name != "保持停用" {
+		t.Fatalf("PUT 套用了 POST 默认启用值: %+v err=%v", edited, err)
+	}
+}

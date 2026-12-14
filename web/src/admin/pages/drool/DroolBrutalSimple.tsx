@@ -14,7 +14,15 @@ import {
 } from 'lucide-react'
 import { apiFetch } from '@shared/format'
 import { RegionFlag } from '@shared/Flags'
-import { BrutalHostStatus, BrutalInstallTask, InboundBrutalSpec, InboundModel, NodeSummary, ToastFn } from '../../types'
+import { BrutalHostStatus, BrutalInboundItem, BrutalInstallTask, NodeSummary, ToastFn } from '../../types'
+import {
+  buildBrutalOverrides,
+  claimBrutalAutoApply,
+  createLatestRequestGuard,
+  isTCPProtocol,
+  pollBrutalTask,
+  type BrutalAutoApplyIntent,
+} from './brutalTask'
 
 function parseOut(raw: any): any {
   if (typeof raw !== 'string') return raw
@@ -25,29 +33,6 @@ function parseOut(raw: any): any {
   } catch {
     return { output: s }
   }
-}
-
-function isTCPProtocol(proto: string): boolean {
-  const p = String(proto || '').toLowerCase().trim()
-  return p !== 'hysteria2' && p !== 'hysteria'
-}
-
-function parseInboundBrutal(inb: InboundModel): InboundBrutalSpec {
-  try {
-    const obj = JSON.parse(inb.SettingsJSON || '{}')
-    if (obj?.tcpBrutal && typeof obj.tcpBrutal === 'object') {
-      return {
-        enabled: !!obj.tcpBrutal.enabled,
-        engine: obj.tcpBrutal.engine || '',
-        strategy: obj.tcpBrutal.strategy || '',
-        rate_mbps: Number(obj.tcpBrutal.rate_mbps || 0),
-        cwnd_gain: Number(obj.tcpBrutal.cwnd_gain || 0),
-      }
-    }
-  } catch {
-    // ignore malformed json
-  }
-  return { enabled: false, engine: '', strategy: '', rate_mbps: 0, cwnd_gain: 0 }
 }
 
 export const DroolBrutalSimple: React.FC<{
@@ -86,22 +71,38 @@ export const DroolBrutalSimple: React.FC<{
   const [brutalStatus, setBrutalStatus] = useState<BrutalHostStatus | null>(null)
   const [brutalTask, setBrutalTask] = useState<BrutalInstallTask | null>(null)
   const [brutalExtreme, setBrutalExtreme] = useState(false)
-  const [nodeInbounds, setNodeInbounds] = useState<InboundModel[]>([])
+  const [nodeInbounds, setNodeInbounds] = useState<BrutalInboundItem[]>([])
+  const [inboundsLoaded, setInboundsLoaded] = useState(false)
+  const [inboundsErr, setInboundsErr] = useState('')
   const [selectedIds, setSelectedIds] = useState<number[]>([])
-  const pollRef = useRef<number | null>(null)
-  const pendingSelectionRef = useRef<number[] | null>(null)
+  const refreshGuardRef = useRef(createLatestRequestGuard())
+  const localIntentRef = useRef<BrutalAutoApplyIntent | null>(null)
+  const activeNodeIdRef = useRef<number | null>(selectedNode?.id ?? null)
+  const mountedRef = useRef(true)
+  const statusRef = useRef<BrutalHostStatus | null>(null)
+  activeNodeIdRef.current = selectedNode?.id ?? null
+  statusRef.current = brutalStatus
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      refreshGuardRef.current.cancel()
+    }
+  }, [])
 
   const tcpInbounds = useMemo(() => nodeInbounds.filter((inb) => isTCPProtocol(inb.Protocol)), [nodeInbounds])
   const hy2Count = useMemo(() => nodeInbounds.length - tcpInbounds.length, [nodeInbounds, tcpInbounds])
 
   const activeBrutalIds = useMemo(
-    () => tcpInbounds.filter((inb) => parseInboundBrutal(inb).enabled).map((inb) => inb.ID),
+    () => tcpInbounds.filter((inb) => Boolean(inb.tcpBrutal?.enabled)).map((inb) => inb.ID),
     [tcpInbounds],
   )
 
-  const sendCmd = async (nodeId: number, action: string, payload: any = {}) => {
+  const sendCmd = async (nodeId: number, action: string, payload: any = {}, signal?: AbortSignal) => {
     const res = await apiFetch(`./api/nodes/${nodeId}/cmd`, {
       method: 'POST',
+      signal,
       body: JSON.stringify({ action, payload }),
     })
     if (res?.ok === false) throw new Error(res.error || '执行失败')
@@ -109,12 +110,17 @@ export const DroolBrutalSimple: React.FC<{
   }
 
   const refresh = async (nid: number) => {
+    const { id: reqId, signal } = refreshGuardRef.current.begin()
     setLoading(true)
+    setInboundsErr('')
     try {
-      const [bst, allInbs] = await Promise.all([
-        sendCmd(nid, 'brutal_detect', {}).catch(() => null) as Promise<BrutalHostStatus | null>,
-        apiFetch<InboundModel[]>('./api/inbounds').catch(() => [] as InboundModel[]),
+      const [bstRes, inbRes] = await Promise.allSettled([
+        sendCmd(nid, 'brutal_detect', {}, signal) as Promise<BrutalHostStatus | null>,
+        apiFetch<BrutalInboundItem[]>(`./api/inbounds?view=brutal&node_id=${nid}`, { signal }),
       ])
+      if (!mountedRef.current || !refreshGuardRef.current.isCurrent(reqId) || activeNodeIdRef.current !== nid) return
+
+      const bst = bstRes.status === 'fulfilled' ? bstRes.value : null
       setBrutalStatus(bst)
       if (bst?.active_task && bst.active_task.status !== 'idle') {
         setBrutalTask(bst.active_task)
@@ -123,113 +129,138 @@ export const DroolBrutalSimple: React.FC<{
       }
       setBrutalExtreme(bst?.brutal_profile === 'extreme')
 
-      const mine = (allInbs || []).filter((inb) => inb.NodeID === nid)
-      setNodeInbounds(mine)
-      const tcpMine = mine.filter((inb) => isTCPProtocol(inb.Protocol))
-      const currentlyOn = tcpMine.filter((inb) => parseInboundBrutal(inb).enabled).map((inb) => inb.ID)
-      // If user hasn't enabled any node yet, pre-check all TCP nodes for true 1-click beginner flow;
-      // otherwise mirror the live enabled set so user clearly sees what is accelerated.
-      setSelectedIds(currentlyOn.length > 0 ? currentlyOn : tcpMine.map((inb) => inb.ID))
-    } catch {
-      setBrutalStatus(null)
+      if (inbRes.status === 'fulfilled') {
+        const mine = Array.isArray(inbRes.value) ? inbRes.value : []
+        setNodeInbounds(mine)
+        setInboundsLoaded(true)
+        setInboundsErr('')
+        const tcpMine = mine.filter((inb) => isTCPProtocol(inb.Protocol))
+        const currentlyOn = tcpMine.filter((inb) => Boolean(inb.tcpBrutal?.enabled)).map((inb) => inb.ID)
+        // If user hasn't enabled any node yet, pre-check all TCP nodes for true 1-click beginner flow;
+        // otherwise mirror the live enabled set so user clearly sees what is accelerated.
+        setSelectedIds(currentlyOn.length > 0 ? currentlyOn : tcpMine.map((inb) => inb.ID))
+      } else {
+        // 读取失败不能伪装成空入站列表，避免后续提交误关加速。
+        setInboundsLoaded(false)
+        setInboundsErr((inbRes.reason as any)?.message || '读取节点入站列表失败，请点击重试')
+      }
     } finally {
-      setLoading(false)
+      if (mountedRef.current && refreshGuardRef.current.isCurrent(reqId) && activeNodeIdRef.current === nid) {
+        setLoading(false)
+      }
     }
   }
 
   useEffect(() => {
-    if (pollRef.current) {
-      window.clearInterval(pollRef.current)
-      pollRef.current = null
-    }
-    pendingSelectionRef.current = null
+    localIntentRef.current = null
+    setInboundsErr('')
+    setInboundsLoaded(false)
     if (selectedNode && selectedNode.online) {
+      setNodeInbounds([])
+      setSelectedIds([])
       refresh(selectedNode.id)
     } else {
+      refreshGuardRef.current.cancel()
       setBrutalStatus(null)
       setBrutalTask(null)
       setNodeInbounds([])
       setSelectedIds([])
     }
     return () => {
-      if (pollRef.current) window.clearInterval(pollRef.current)
+      refreshGuardRef.current.cancel()
     }
   }, [selectedNode?.id, selectedNode?.online])
 
-  const applySelectionToBackend = async (nid: number, targetIds: number[], extreme: boolean) => {
+  const applySelectionToBackend = async (
+    nid: number,
+    targetIds: number[],
+    extreme: boolean,
+    inboundsSnapshot: BrutalInboundItem[],
+  ) => {
+    const latestStatus = statusRef.current
     const rateMbps =
-      brutalStatus?.config?.total_rate_mbps && brutalStatus.config.total_rate_mbps >= 20
-        ? brutalStatus.config.total_rate_mbps
-        : brutalStatus?.suggested_rate_mbps && brutalStatus.suggested_rate_mbps >= 20
-          ? brutalStatus.suggested_rate_mbps
+      latestStatus?.config?.total_rate_mbps && latestStatus.config.total_rate_mbps >= 20
+        ? latestStatus.config.total_rate_mbps
+        : latestStatus?.suggested_rate_mbps && latestStatus.suggested_rate_mbps >= 20
+          ? latestStatus.suggested_rate_mbps
           : 200
-    const selectedSet = new Set(targetIds)
-    const inboundOverrides: Record<number, InboundBrutalSpec> = {}
-    tcpInbounds.forEach((inb) => {
-      const cur = parseInboundBrutal(inb)
-      inboundOverrides[inb.ID] = {
-        ...cur,
-        enabled: selectedSet.has(inb.ID),
-      }
-    })
+    const tcpSnapshot = inboundsSnapshot.filter((inb) => isTCPProtocol(inb.Protocol))
+    const inboundOverrides = buildBrutalOverrides(inboundsSnapshot, targetIds)
     await apiFetch(`./api/nodes/${nid}/brutal/config`, {
       method: 'POST',
       body: JSON.stringify({
         config: {
-          ...(brutalStatus?.config || {}),
-          enabled: targetIds.length > 0 || (brutalStatus?.config?.custom_ports?.length || 0) > 0,
-          default_engine: brutalStatus?.config?.default_engine || 'brutal',
-          strategy: brutalStatus?.config?.strategy === 'global_pool' ? 'global_pool' : 'smart_auto',
-          auto_protect: brutalStatus?.config?.auto_protect ?? true,
+          ...(latestStatus?.config || {}),
+          enabled: targetIds.length > 0 || (latestStatus?.config?.custom_ports?.length || 0) > 0,
+          default_engine: latestStatus?.config?.default_engine || 'brutal',
+          strategy: latestStatus?.config?.strategy === 'global_pool' ? 'global_pool' : 'smart_auto',
+          auto_protect: latestStatus?.config?.auto_protect ?? true,
           total_rate_mbps: rateMbps,
           cwnd_gain: extreme ? 25 : 20,
-          overbook_pct: brutalStatus?.config?.overbook_pct || 112,
+          overbook_pct: latestStatus?.config?.overbook_pct || 112,
           kernel_profile: extreme ? 'extreme' : 'standard',
         },
-        ...(tcpInbounds.length > 0 ? { inbound_overrides: inboundOverrides } : {}),
+        ...(tcpSnapshot.length > 0 ? { inbound_overrides: inboundOverrides } : {}),
       }),
     })
   }
 
   useEffect(() => {
-    if (pollRef.current) {
-      window.clearInterval(pollRef.current)
-      pollRef.current = null
-    }
-    if (!selectedNode || !brutalTask || brutalTask.status !== 'running') return
-    pollRef.current = window.setInterval(async () => {
-      try {
-        const next: BrutalInstallTask = await sendCmd(selectedNode.id, 'brutal_task_status', {})
+    if (!selectedNode || !brutalTask || brutalTask.status !== 'running' || !brutalTask.task_id) return
+    const targetNodeId = selectedNode.id
+    const expectedTaskId = brutalTask.task_id
+    let active = true
+    const stop = pollBrutalTask(
+      expectedTaskId,
+      (signal) => sendCmd(targetNodeId, 'brutal_task_status', {}, signal),
+      async ({ task: next, finished, replaced }) => {
+        if (!active || !mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
         setBrutalTask(next)
-        if (next && next.status !== 'running') {
-          if (pollRef.current) {
-            window.clearInterval(pollRef.current)
-            pollRef.current = null
+        if (replaced) {
+          localIntentRef.current = null
+          if (next.status !== 'running') {
+            await refresh(targetNodeId)
+            if (active && mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
           }
-          if (next.status === 'done') {
-            const targetIds = pendingSelectionRef.current ?? selectedIds
-            pendingSelectionRef.current = null
-            await applySelectionToBackend(selectedNode.id, targetIds, brutalExtreme)
-            notify(
-              targetIds.length > 0
-                ? `狂暴加速引擎已就绪，已为 ${targetIds.length} 个 TCP 节点开启防丢包加速（客户端零改动）！`
-                : 'TCP Brutal 引擎已安装就绪，后续新建节点即可 1 秒一键开启！',
-            )
-          } else if (next.status === 'error') {
-            pendingSelectionRef.current = null
-            notify('狂暴加速安装未完成：' + (next.error || '请点击专业面板查看日志'), 'err')
-          }
-          refresh(selectedNode.id)
-          onUpdated()
+          return
         }
-      } catch {
-        // retry on next tick
-      }
-    }, 1500)
+        if (!finished) return
+        if (next.status === 'done') {
+          const intent = claimBrutalAutoApply(localIntentRef.current, targetNodeId, next.task_id)
+          if (intent) {
+            localIntentRef.current = null
+            try {
+              await applySelectionToBackend(intent.nodeId, intent.targetIds, intent.extreme, intent.inbounds)
+              if (mountedRef.current) {
+                notify(
+                  intent.targetIds.length > 0
+                    ? `狂暴加速引擎已安装，已保存 ${intent.targetIds.length} 个 TCP 节点加速配置，等待节点同步`
+                    : 'TCP Brutal 引擎已安装，配置已保存并等待节点同步',
+                )
+              }
+            } catch (err: any) {
+              if (mountedRef.current) {
+                notify('狂暴引擎已安装，但保存节点加速配置失败：' + (err?.message || '请重试'), 'err')
+              }
+            }
+          } else {
+            notify('TCP Brutal 后台安装任务已完成')
+          }
+        } else if (next.status === 'error') {
+          localIntentRef.current = null
+          notify('狂暴加速安装未完成：' + (next.error || '请点击专业面板查看日志'), 'err')
+        }
+        if (!active || !mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
+        await refresh(targetNodeId)
+        if (active && mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
+      },
+      1500,
+    )
     return () => {
-      if (pollRef.current) window.clearInterval(pollRef.current)
+      active = false
+      stop()
     }
-  }, [selectedNode?.id, brutalTask?.status, brutalTask?.task_id, brutalExtreme, selectedIds, tcpInbounds])
+  }, [selectedNode?.id, brutalTask?.status, brutalTask?.task_id])
 
   const toggleNodeSelection = (inbId: number) => {
     setSelectedIds((prev) => (prev.includes(inbId) ? prev.filter((id) => id !== inbId) : [...prev, inbId]))
@@ -237,33 +268,61 @@ export const DroolBrutalSimple: React.FC<{
 
   const handleApply = async () => {
     if (!selectedNode) return
+    if (!inboundsLoaded) {
+      notify(inboundsErr || '节点入站列表尚未加载成功，请先刷新重试', 'err')
+      return
+    }
+    const targetNodeId = selectedNode.id
+    const targetIds = [...selectedIds]
+    const extreme = brutalExtreme
+    const inboundsSnapshot = [...nodeInbounds]
     setBusy('apply')
     try {
       const needInstall =
         !brutalStatus?.brutal_loaded ||
-        (brutalExtreme && brutalStatus.brutal_profile !== 'extreme') ||
-        (!brutalExtreme && brutalStatus.brutal_profile === 'extreme')
+        (extreme && brutalStatus.brutal_profile !== 'extreme') ||
+        (!extreme && brutalStatus.brutal_profile === 'extreme')
 
       if (needInstall) {
-        pendingSelectionRef.current = [...selectedIds]
-        const st: BrutalInstallTask = await sendCmd(selectedNode.id, 'brutal_install', {
-          profile: brutalExtreme ? 'extreme' : 'standard',
+        const st: BrutalInstallTask = await sendCmd(targetNodeId, 'brutal_install', {
+          profile: extreme ? 'extreme' : 'standard',
         })
+        if (!mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
+        if (st.status === 'done') {
+          await applySelectionToBackend(targetNodeId, targetIds, extreme, inboundsSnapshot)
+          notify('狂暴加速配置已保存，等待节点同步')
+          await refresh(targetNodeId)
+          onUpdated()
+          return
+        }
+        if (st.status === 'running' && st.task_id) {
+          localIntentRef.current = {
+            nodeId: targetNodeId,
+            taskId: st.task_id,
+            targetIds,
+            extreme,
+            inbounds: inboundsSnapshot,
+            consumed: false,
+          }
+        } else {
+          localIntentRef.current = null
+        }
         setBrutalTask(st)
-        notify('正在后台自动安装 TCP Brutal 引擎，完成后将自动加速已勾选的节点...')
+        notify('正在后台自动安装 TCP Brutal 引擎，完成后将自动保存已勾选节点的加速配置...')
         return
       }
 
-      await applySelectionToBackend(selectedNode.id, selectedIds, brutalExtreme)
+      await applySelectionToBackend(targetNodeId, targetIds, extreme, inboundsSnapshot)
       notify(
-        selectedIds.length > 0
-          ? `已为「${selectedNode.name}」的 ${selectedIds.length} 个 TCP 节点应用狂暴加速（客户端零改动）！`
-          : `已关闭「${selectedNode.name}」全部 TCP 节点的狂暴加速`,
+        targetIds.length > 0
+          ? `已保存「${selectedNode.name}」的 ${targetIds.length} 个 TCP 节点加速配置，等待节点同步`
+          : `已保存关闭「${selectedNode.name}」全部 TCP 节点加速配置，等待节点同步`,
       )
-      await refresh(selectedNode.id)
+      await refresh(targetNodeId)
       onUpdated()
     } catch (err: any) {
-      notify('应用节点狂暴加速失败：' + err.message, 'err')
+      localIntentRef.current = null
+      notify('保存节点狂暴加速配置失败：' + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -285,7 +344,7 @@ export const DroolBrutalSimple: React.FC<{
           toggle_all_tcp: false,
         }),
       })
-      notify(`已关闭「${selectedNode.name}」全部节点的 TCP 狂暴接管，恢复普通 TCP 加速`)
+      notify(`已保存关闭「${selectedNode.name}」全部节点的 TCP 狂暴接管，等待节点同步`)
       await refresh(selectedNode.id)
       onUpdated()
     } catch (err: any) {
@@ -343,7 +402,18 @@ export const DroolBrutalSimple: React.FC<{
           </div>
         </div>
 
-        {tcpInbounds.length === 0 ? (
+        {inboundsErr ? (
+          <div className="p-3.5 rounded-xl m-rose-pill text-xs flex items-center justify-between gap-2">
+            <span>{inboundsErr}</span>
+            <button
+              type="button"
+              onClick={() => refresh(selectedNode.id)}
+              className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold cursor-pointer shrink-0"
+            >
+              重试
+            </button>
+          </div>
+        ) : tcpInbounds.length === 0 ? (
           <div className="p-3.5 rounded-xl m-card border m-border text-xs m-muted leading-relaxed">
             当前服务器暂无 TCP 代理节点（VLESS / AnyTLS / Trojan / VMess / SS 等）。你可以先在下方一键预装 Brutal 引擎，建好节点后在「节点管理」即可 1 秒开关。
           </div>
@@ -351,7 +421,7 @@ export const DroolBrutalSimple: React.FC<{
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {tcpInbounds.map((inb) => {
               const checked = !unsupported && selectedIds.includes(inb.ID)
-              const liveOn = parseInboundBrutal(inb).enabled && engineLoaded
+              const liveOn = Boolean(inb.tcpBrutal?.enabled) && engineLoaded
               return (
                 <button
                   key={inb.ID}
@@ -555,7 +625,7 @@ export const DroolBrutalSimple: React.FC<{
             <button
               type="button"
               data-drool-brutal-apply="true"
-              disabled={!!busy || isInstalling}
+              disabled={!!busy || isInstalling || !inboundsLoaded}
               onClick={handleApply}
               className="px-5 py-2 rounded-xl m-cocoa text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >

@@ -60,6 +60,8 @@ export interface NodeSummary {
   live_up_bps: number
   live_down_bps: number
   agent_version: string
+  config_version?: number
+  applied_config_version?: number
   last_config_error?: string
   last_seen_at: string | null
 }
@@ -78,8 +80,20 @@ export interface InboundModel {
   ExitIPMode: string
   TagsJSON: string
   SettingsJSON: string
+  EditVersion?: string
   SortOrder: number
   Enabled: boolean
+}
+
+export interface BrutalInboundItem {
+  ID: number
+  NodeID: number
+  Tag: string
+  Name: string
+  Protocol: string
+  ListenPort: number
+  Enabled: boolean
+  tcpBrutal: InboundBrutalSpec
 }
 
 export interface ChainRouteModel {

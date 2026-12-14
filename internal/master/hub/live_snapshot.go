@@ -32,7 +32,8 @@ func (h *Hub) updateGlobalSpeedLocked(nowUnix int64) {
 func (st *NodeLiveState) summary(withDetails bool) *NodeLiveState {
 	cp := &NodeLiveState{
 		Online: st.Online, LastUpdated: st.LastUpdated,
-		LastTelemetry: st.LastTelemetry, LastConfigError: st.LastConfigError,
+		AppliedConfigVersion: st.AppliedConfigVersion,
+		LastTelemetry:        st.LastTelemetry, LastConfigError: st.LastConfigError,
 	}
 	if st.OfflineSince != nil {
 		t := *st.OfflineSince

@@ -48,6 +48,9 @@ func (h *Hub) recordConfigAck(ac *agentConn, id string, ack protocol.ConfigAckPa
 	}
 	if st := h.liveStates[ac.nodeID]; st != nil {
 		st.LastConfigError = message
+		if ack.OK {
+			st.AppliedConfigVersion = ack.Version
+		}
 	}
 	h.mu.Unlock()
 	if !ack.OK {

@@ -6,6 +6,13 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { NodeSummary, ToastFn } from '../../types'
 import { CertMetaSummary, DEFAULT_ANYTLS_PADDING, IP_MODE_OPTIONS, ManagedCertItem, TlsCertSource } from './nodeTypes'
 import { TlsCertConfigPanel } from './TlsCertConfigPanel'
+import {
+  buildSniCheckDomains,
+  findFastestSafeSni,
+  findTypedSniResult,
+  parseSniCheckOutput,
+  validateStandardTlsCertInput,
+} from './inboundEdit'
 
 type WizardProto = 'vless' | 'anytls' | 'hysteria2' | 'trojan' | 'vmess' | 'ss2022' | 'socks5' | 'http'
 
@@ -194,7 +201,7 @@ export const AddNodeWizardModal: React.FC<{
   const checkRemoteSNI = async () => {
     if (!nodeId) return
     setCheckingSni(true)
-    const domains = [sni.trim() || 'aws.amazon.com', 'aws.amazon.com', 'learn.microsoft.com', 'addons.mozilla.org', 'www.yahoo.com']
+    const domains = buildSniCheckDomains(sni)
     try {
       const res = await apiFetch(`./api/nodes/${nodeId}/cmd`, {
         method: 'POST',
@@ -204,7 +211,7 @@ export const AddNodeWizardModal: React.FC<{
         }),
       })
       if (res?.ok !== false && res?.output) {
-        setSniCheckRes(typeof res.output === 'string' ? JSON.parse(res.output) : res.output)
+        setSniCheckRes(parseSniCheckOutput(res.output))
         return
       }
       throw new Error(res?.error || 'agent check_sni failed')
@@ -220,16 +227,8 @@ export const AddNodeWizardModal: React.FC<{
     }
   }
 
-  const typedSniRes = useMemo(() => {
-    if (!sniCheckRes) return null
-    const clean = sni.trim().toLowerCase().split(':')[0]
-    return sniCheckRes.find((r: any) => r.domain === clean) || null
-  }, [sniCheckRes, sni])
-
-  const fastestSafeSni = useMemo(() => {
-    if (!sniCheckRes) return null
-    return sniCheckRes.find((r: any) => r.recommended && !r.is_cloudflare) || null
-  }, [sniCheckRes])
+  const typedSniRes = useMemo(() => findTypedSniResult(sniCheckRes, sni), [sniCheckRes, sni])
+  const fastestSafeSni = useMemo(() => findFastestSafeSni(sniCheckRes), [sniCheckRes])
 
   const tlsCertSettingsFields = useMemo(() => {
     if (!usesStandardTls) return {}
@@ -439,19 +438,18 @@ export const AddNodeWizardModal: React.FC<{
       return
     }
     if (usesStandardTls) {
-      if (certSource === 'acme' && (!sni.trim() || !tlsCertPem.trim() || !tlsKeyPem.trim())) {
-        notify('请填写自有域名并点击「一键申请正规证书」；若暂时没有域名可切换为「免域名自签兜底」', 'err')
+      const certErr = validateStandardTlsCertInput({
+        certSource,
+        customInputMode,
+        sni,
+        tlsCertPem,
+        tlsKeyPem,
+        certFile,
+        keyFile,
+      })
+      if (certErr) {
+        notify(certErr, 'err')
         return
-      }
-      if (certSource === 'custom') {
-        if (customInputMode === 'path' && (!certFile.trim() || !keyFile.trim())) {
-          notify('请填写完整的证书链路径 (certFile) 与私钥路径 (keyFile)', 'err')
-          return
-        }
-        if (customInputMode === 'pem' && (!tlsCertPem.trim() || !tlsKeyPem.trim())) {
-          notify('请粘贴完整的证书链 PEM 与私钥 PEM', 'err')
-          return
-        }
       }
     }
     setSaving(true)
@@ -490,7 +488,7 @@ export const AddNodeWizardModal: React.FC<{
           allow_cdn_sni: allowCdnSni,
         }),
       })
-      notify('代理节点已创建并热下发至 Agent')
+      notify('代理节点已创建，等待节点同步')
       onCreated()
     } catch (err: any) {
       notify(err.message, 'err')

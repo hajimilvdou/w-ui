@@ -31,6 +31,7 @@ import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { BrutalHostStatus, ExternalSubModel, InboundModel, NodeSummary, ToastFn } from '../types'
 import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
 import { EditInboundModal } from './nodes/EditInboundModal'
+import { buildInboundBrutalTogglePatch, describeNodeConfigSync, parseInboundSettings } from './nodes/inboundEdit'
 import { AddNodeWizardModal } from './nodes/AddNodeWizardModal'
 import {
   cachedExternalSources, changeExternalSource, createExternalSource, externalInput, externalPreview, loadExternalSources,
@@ -247,9 +248,10 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     try {
       await apiFetch(`./api/inbounds/${inb.ID}`, {
         method: 'PUT',
+        headers: inb.EditVersion ? { 'If-Match': JSON.stringify(inb.EditVersion) } : undefined,
         body: JSON.stringify({ enabled: !inb.Enabled }),
       })
-      notify(inb.Enabled ? '已停用入站节点' : '已启用入站节点')
+      notify(inb.Enabled ? '已保存停用设置，等待节点同步' : '已保存启用设置，等待节点同步')
       loadAll()
     } catch (err: any) {
       notify(err.message, 'err')
@@ -258,14 +260,12 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   const toggleInboundBrutal = async (inb: InboundModel) => {
     const srv = nodeById[inb.NodeID]
-    let curEnabled = false
-    let settings: Record<string, any> = {}
-    try {
-      settings = JSON.parse(inb.SettingsJSON || '{}') as Record<string, any>
-      curEnabled = Boolean(settings?.tcpBrutal?.enabled)
-    } catch {
-      settings = {}
+    const parsed = parseInboundSettings(inb.SettingsJSON)
+    if (!parsed.ok) {
+      notify('当前入站设置 JSON 已损坏，无法切换狂暴加速，请先修复原配置', 'err')
+      return
     }
+    const curEnabled = Boolean(parsed.settings?.tcpBrutal?.enabled)
 
     if (srv && !srv.online) {
       notify(`所属服务器「${srv.name}」当前离线，无法切换节点狂暴加速`, 'err')
@@ -295,28 +295,36 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         }
       } else if (readiness && !readiness.loaded) {
         // Node had stale enabled=true while host kernel isn't loaded: turn it off cleanly AND offer quick hint.
-        const cur = settings.tcpBrutal && typeof settings.tcpBrutal === 'object' ? settings.tcpBrutal : {}
-        settings.tcpBrutal = { ...cur, enabled: false }
+        const built = buildInboundBrutalTogglePatch(inb, false)
+        if (!built.ok) {
+          notify(built.error, 'err')
+          return
+        }
         await apiFetch(`./api/inbounds/${inb.ID}`, {
           method: 'PUT',
-          body: JSON.stringify({ settings_json: JSON.stringify(settings) }),
+          headers: built.headers,
+          body: JSON.stringify(built.patch),
         })
-        notify(`已关闭「${inb.Name}」的狂暴加速标记（如需使用请先点右上角「狂暴加速」为所属服务器安装引擎）`)
+        notify(`已保存关闭「${inb.Name}」狂暴加速标记，等待节点同步（如需使用请先为所属服务器安装引擎）`)
         loadAll()
         return
       }
 
-      const cur = settings.tcpBrutal && typeof settings.tcpBrutal === 'object' ? settings.tcpBrutal : {}
       const nextEnabled = !curEnabled
-      settings.tcpBrutal = { ...cur, enabled: nextEnabled }
+      const built = buildInboundBrutalTogglePatch(inb, nextEnabled)
+      if (!built.ok) {
+        notify(built.error, 'err')
+        return
+      }
       await apiFetch(`./api/inbounds/${inb.ID}`, {
         method: 'PUT',
-        body: JSON.stringify({ settings_json: JSON.stringify(settings) }),
+        headers: built.headers,
+        body: JSON.stringify(built.patch),
       })
       notify(
         nextEnabled
-          ? `「${inb.Name}」已开启 TCP 狂暴加速（客户端零改动，自动继承所属服务器带宽池与防自崩策略）`
-          : `「${inb.Name}」已关闭 TCP 狂暴加速`,
+          ? `已保存开启「${inb.Name}」TCP 狂暴加速，等待节点同步`
+          : `已保存关闭「${inb.Name}」TCP 狂暴加速，等待节点同步`,
       )
       loadAll()
     } catch (err: any) {
@@ -330,7 +338,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     if (!(await confirm({ title: '删除代理节点', message: `确认删除入站节点「${inb.Name}」吗？`, confirmLabel: '确认删除', danger: true }))) return
     try {
       await apiFetch(`./api/inbounds/${inb.ID}`, { method: 'DELETE' })
-      notify('节点已删除并触发 Agent 同步')
+      notify('入站已删除，等待 Agent 同步')
       loadAll()
     } catch (err: any) {
       notify(err.message, 'err')
@@ -652,9 +660,28 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       <div className="text-[10px] font-mono m-muted">{inb.Tag}</div>
                     </td>
                     <td className="py-3 pr-3">
-                      <div className="inline-flex items-center gap-1.5">
+                      <div className="inline-flex items-center gap-1.5 flex-wrap">
                         <RegionFlag code={srv?.region_code} />
                         <span className="font-medium">{srv?.name || `#${inb.NodeID}`}</span>
+                        {srv && (() => {
+                          const sync = describeNodeConfigSync(srv)
+                          const cls =
+                            sync.state === 'error'
+                              ? 'm-rose-pill'
+                              : sync.state === 'applied'
+                                ? 'm-teal-pill'
+                                : sync.state === 'pending'
+                                  ? 'm-amber-pill'
+                                  : 'm-subtle m-muted'
+                          return (
+                            <span
+                              title={sync.detail || sync.label}
+                              className={`px-1.5 py-0.5 rounded-md text-[10px] font-medium ${cls}`}
+                            >
+                              {sync.label}
+                            </span>
+                          )
+                        })()}
                       </div>
                       <div className="text-[10px] font-mono m-muted">
                         {hideAddr ? '***.***.***.***' : srv?.public_host || srv?.public_ipv4 || srv?.public_ipv6 || '自动'}
