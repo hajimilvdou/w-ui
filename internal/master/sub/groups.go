@@ -116,12 +116,27 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	targets["DIRECT"] = "DIRECT"
 	targets["REJECT"] = "REJECT"
 	groups := make([]GroupSpec, len(specs))
+	groupIndex := make(map[string]int, len(specs))
+	hasProxy := make([]bool, len(specs))
 	compiled := compiledGroups{groups: groups, targets: targets, format: format}
 	for i, g := range specs {
 		g.Name = format.label(g.Name)
+		groupIndex[g.Name] = i
 		delete(targets, g.Name)
 		g.Proxies = nil
 		groups[i] = g
+	}
+	isDirectToken := func(name string) bool {
+		return strings.EqualFold(strings.TrimSpace(name), "DIRECT")
+	}
+	isProxyTarget := func(member string) bool {
+		if member == "" || strings.EqualFold(member, "DIRECT") || strings.EqualFold(member, "REJECT") {
+			return false
+		}
+		if childIdx, ok := groupIndex[member]; ok {
+			return hasProxy[childIdx]
+		}
+		return true
 	}
 	for _, i := range order {
 		g := &groups[i]
@@ -130,12 +145,28 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 			if name != "" && !seen[name] {
 				g.Proxies = append(g.Proxies, name)
 				seen[name] = true
+				if isProxyTarget(name) {
+					hasProxy[i] = true
+				}
 			}
 		}
+		hasNonDirectFixed := false
 		for _, fixed := range specs[i].Proxies {
-			// --- 空订阅不自动加入默认直连，模板中显式配置的直连仍然有效 ---
-			if fixed == "DIRECT" && len(opts.Groups) == 0 && len(nodes) == 0 {
-				continue
+			if !isDirectToken(fixed) && !strings.EqualFold(strings.TrimSpace(fixed), "REJECT") {
+				hasNonDirectFixed = true
+				break
+			}
+		}
+		// --- 只要策略组声明了代理匹配或非直连成员，就不允许在零代理时静默退化为仅 DIRECT ---
+		expectsProxy := specs[i].IncludeAll || specs[i].Filter != "" || specs[i].IncludeType != "" || specs[i].OnlySelfHost || specs[i].OnlyExternal || hasNonDirectFixed
+		deferDirect := false
+		for _, fixed := range specs[i].Proxies {
+			if isDirectToken(fixed) {
+				if expectsProxy {
+					// 将手动备选 DIRECT 延后到真实节点之后，防止子组被筛空后 DIRECT 顶到首位成为默认出口
+					deferDirect = true
+					continue
+				}
 			}
 			member := compiled.lookup(fixed)
 			// sing-box 的 reject 只能用作路由动作，不能用作出站标签。
@@ -145,6 +176,12 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 			add(member)
 		}
 		matchGroupNodes(*g, nodes, add)
+		if deferDirect && hasProxy[i] {
+			add(compiled.lookup("DIRECT"))
+		}
+		if expectsProxy && !hasProxy[i] {
+			g.Proxies = nil
+		}
 		if len(g.Proxies) > 0 {
 			targets[g.Name] = g.Name
 		}

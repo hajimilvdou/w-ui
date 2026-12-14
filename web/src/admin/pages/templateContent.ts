@@ -91,7 +91,7 @@ export function ruleFormatSelection(format?: string) {
   }
 }
 
-export type TemplatePreview = { preview: string; node_count: number }
+export type TemplatePreview = { preview: string; node_count: number; total_node_count?: number }
 
 /** 切换模板、格式或编辑内容后，取消旧请求，忽略已在途的响应。 */
 export function schedulePreview(

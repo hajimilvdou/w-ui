@@ -80,6 +80,32 @@ func TestGroupUnusableMembers(t *testing.T) {
 	if _, body, err = Render(nil, RenderOptions{Format: FormatSingBox, Groups: []GroupSpec{{Name: "main", Proxies: []string{"DIRECT"}}}}); err != nil || !strings.Contains(string(body), `"default": "direct"`) {
 		t.Fatal("未保留手动选择的直连策略")
 	}
+
+	// P0-01: 内置 MetaCubeX 主组声明了 IncludeAll + [自动选择, DIRECT]：
+	// 1) Surge 跳过全部 VLESS 后零可用代理时，主组必须变为 REJECT，绝不能只剩 DIRECT；
+	// 2) sing-box 零可用代理时必须返回 ErrNoGroupMembers；
+	// 3) 仅剩被自动选择排除的“测试-01”节点时，真实节点必须排在 DIRECT 之前。
+	metaGroups := []GroupSpec{
+		{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"自动选择", "DIRECT"}},
+		{Name: "自动选择", Type: "url-test", IncludeAll: true, ExcludeFilter: "测试|过期|到期"},
+		{Name: "AI 服务", Type: "select", IncludeAll: true, Proxies: []string{"节点选择", "自动选择"}},
+	}
+	vlessOnly := []ProxyNodeIR{{Name: "JP-VLESS", Protocol: "vless", Server: "vless.invalid", Port: 443, UUID: "u"}}
+	if _, body, err = Render(vlessOnly, RenderOptions{Format: FormatSurge, Groups: metaGroups}); err != nil || !strings.Contains(string(body), "节点选择 = select, REJECT\n") || strings.Contains(string(body), "节点选择 = select, DIRECT") {
+		t.Fatalf("P0-01 失败: Surge 剔除全部 VLESS 后主组退化为直连:\n%s", string(body))
+	}
+	if _, body, err = Render(nil, RenderOptions{Format: FormatSingBox, Groups: metaGroups}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
+		t.Fatalf("P0-01 失败: sing-box 内置模板零代理不应退化为 direct: err=%v\n%s", err, string(body))
+	}
+	testNodeOnly := []ProxyNodeIR{{Name: "测试-01", Protocol: "trojan", Server: "tr.invalid", Port: 443, Password: "p"}}
+	if _, body, err = Render(testNodeOnly, RenderOptions{Format: FormatClash, Groups: metaGroups}); err != nil {
+		t.Fatal(err)
+	} else {
+		wantOrder := "  - name: \"节点选择\"\n    type: select\n    proxies:\n      - \"测试-01\"\n      - \"DIRECT\""
+		if !strings.Contains(string(body), wantOrder) {
+			t.Fatalf("P0-01 失败: 仅剩测试节点时 DIRECT 不应顶到主组首位:\n%s", string(body))
+		}
+	}
 }
 
 func TestGroupInvalidReferences(t *testing.T) {

@@ -107,12 +107,30 @@ func TestCustomRuleFormats(t *testing.T) {
 	}
 	for _, rule := range []CustomRuleProvider{
 		{URL: "invalid private-value"},
+		{URL: "https://user:private-value@rules.invalid/a.yaml"},
 		{URL: base + "private-value", Format: "unknown"},
 		{URL: base + "private-value", Behavior: "unknown"},
+		{URL: base + "private-value.mrs", Behavior: "classical"},
+		{URL: base + "private-value", Format: "mrs", Behavior: "classical"},
 	} {
 		_, body, err := Render(nil, RenderOptions{Format: FormatClash, CustomRules: []CustomRuleProvider{rule}})
 		if err == nil || len(body) != 0 || strings.Contains(err.Error(), "private-value") {
-			t.Fatal("异常规则未被拦截或错误信息包含地址")
+			t.Fatalf("异常规则未被拦截或错误信息包含地址: %+v err=%v", rule, err)
+		}
+	}
+	// MRS 缺省 behavior 时自动收敛为 domain
+	if got, err := (CustomRuleProvider{URL: base + "auto.mrs"}).normalize(0); err != nil || got.Format != "mrs" || got.Behavior != "domain" {
+		t.Fatalf("MRS 缺省行为应收敛为 domain: %+v err=%v", got, err)
+	}
+	// CDNMirror 校验：允许内置预设与安全 HTTPS 前缀，拒绝凭据/明文/查询串
+	for _, valid := range []string{"", MirrorFastlyJSDelivr, MirrorGitHubRaw, "https://gh-proxy.example.com/"} {
+		if err := ValidateCDNMirror(valid); err != nil {
+			t.Errorf("合法镜像被误拒 %q: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"http://mirror.invalid/", "https://u:p@mirror.invalid/", "https://mirror.invalid/?k=1", "javascript:alert(1)", "https://mirror.invalid/\nbad"} {
+		if err := ValidateCDNMirror(invalid); err == nil {
+			t.Errorf("非法镜像未被拦截 %q", invalid)
 		}
 	}
 }

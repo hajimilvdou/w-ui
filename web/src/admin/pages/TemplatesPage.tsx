@@ -281,7 +281,16 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   }
 
   const updateCustomRule = (idx: number, patch: Partial<CustomRuleProvider>) => {
-    setCustomRules((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)))
+    setCustomRules((prev) => prev.map((r, i) => {
+      if (i !== idx) return r
+      const next = { ...r, ...patch }
+      const fmt = (next.format || '').trim().toLowerCase()
+      const looksMrs = fmt === 'mrs' || ((fmt === '' || fmt === 'yaml') && /\.mrs(?:[?#]|$)/i.test((next.url || '').trim()))
+      if (looksMrs && (!next.behavior || next.behavior === 'classical')) {
+        next.behavior = 'domain'
+      }
+      return next
+    }))
   }
 
   return (
@@ -546,18 +555,27 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     />
                   </div>
                   <div className="col-span-3">
-                    <SkinSelect
-                      ariaLabel="Mihomo 匹配类型"
-                      value={cr.behavior || 'classical'}
-                      onChange={(v) => updateCustomRule(idx, { behavior: v })}
-                      options={[
-                        { value: 'classical', label: 'classical' },
-                        { value: 'domain', label: 'domain' },
-                        { value: 'ipcidr', label: 'ipcidr' },
-                      ]}
-                      size="sm"
-                      className="w-full"
-                    />
+                    {(() => {
+                      const fmt = (cr.format || '').trim().toLowerCase()
+                      const isMrs = fmt === 'mrs' || ((fmt === '' || fmt === 'yaml') && /\.mrs(?:[?#]|$)/i.test((cr.url || '').trim()))
+                      return (
+                        <SkinSelect
+                          ariaLabel="Mihomo 匹配类型"
+                          value={isMrs && (!cr.behavior || cr.behavior === 'classical') ? 'domain' : (cr.behavior || 'classical')}
+                          onChange={(v) => updateCustomRule(idx, { behavior: v })}
+                          options={isMrs ? [
+                            { value: 'domain', label: 'domain' },
+                            { value: 'ipcidr', label: 'ipcidr' },
+                          ] : [
+                            { value: 'classical', label: 'classical' },
+                            { value: 'domain', label: 'domain' },
+                            { value: 'ipcidr', label: 'ipcidr' },
+                          ]}
+                          size="sm"
+                          className="w-full"
+                        />
+                      )
+                    })()}
                   </div>
                   <input
                     className="col-span-4 m-input text-[11px]"
@@ -693,7 +711,11 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               <div>
                 <div className="text-sm font-semibold">实时订阅编译预览</div>
                 <div className="text-[11px] m-muted">
-                  {needsRepair ? '等待修复模板' : previewError ? '预览失败' : preview ? `已编译 ${preview.node_count} 个节点` : '正在生成预览…'}
+                  {needsRepair ? '等待修复模板' : previewError ? '预览失败' : preview
+                    ? (preview.total_node_count != null && preview.total_node_count !== preview.node_count
+                      ? `已编译 ${preview.node_count} / ${preview.total_node_count} 个兼容节点`
+                      : `已编译 ${preview.node_count} 个节点`)
+                    : '正在生成预览…'}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-1">

@@ -182,6 +182,9 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 
 	b.WriteString("proxies:\n")
 	for _, node := range prepared {
+		if !FormatClash.supportsNode(&node) {
+			continue
+		}
 		endpoints, needFB := names.expand(node)
 		if len(endpoints) == 0 {
 			continue
@@ -292,6 +295,9 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		b.WriteString("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve\n")
 		b.WriteString("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n")
 		b.WriteString("  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve\n")
+		b.WriteString("  - IP-CIDR6,::1/128,DIRECT,no-resolve\n")
+		b.WriteString("  - IP-CIDR6,fc00::/7,DIRECT,no-resolve\n")
+		b.WriteString("  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n")
 	}
 	// --- YAML 以整条规则为一个标量，字段内的引号会成为目标名称的一部分 ---
 	for _, rule := range rules {
@@ -392,7 +398,11 @@ func writeClashProxyYAML(b *bytes.Buffer, n ProxyNodeIR, skipValidCAPin bool) {
 	writeQuotedLine(b, "    server: ", n.Server)
 	writeIntLine(b, "    port: ", n.Port)
 	if pType != "http" {
-		b.WriteString("    udp: true\n")
+		if n.DisableUDP {
+			b.WriteString("    udp: false\n")
+		} else {
+			b.WriteString("    udp: true\n")
+		}
 	}
 	if n.DialerProxy != "" {
 		writeQuotedLine(b, "    dialer-proxy: ", n.DialerProxy)

@@ -148,6 +148,10 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 	}
 	quicEmitted := !blockQUIC
 	for _, rs := range sbSets {
+		if hardened && rs.ResolveBefore {
+			// --- sing-box 1.12+ 的 CIDR 规则集不会自动触发域名解析；在已知海外域名规则之后插入 resolve 使未知国内域名可命中 geoip-cn ---
+			routeRules = append(routeRules, map[string]any{"action": "resolve"})
+		}
 		source := buildMirrorURL(opts.CDNMirror, rs.Owner, rs.Repo, rs.Branch, rs.Path)
 		addSet(rs.Tag, "binary", source, compiled.target(rs.Role, ""), 0)
 		if !quicEmitted && rs.BlockQUICAfter {

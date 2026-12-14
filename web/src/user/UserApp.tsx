@@ -898,11 +898,12 @@ const UserPortalInner: React.FC = () => {
                 <span className="text-sm font-bold flex items-center gap-1.5">
                   <ShieldCheck size={15} /> 安全防泄露使用建议（校园网 / 公共 Wi-Fi 必看）
                 </span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">已内置防 DNS 泄露配置</span>
+                <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">Mihomo / sing-box / Surge 内置规则与加密 DNS</span>
               </div>
               <div className="m-muted leading-relaxed space-y-1.5">
-                <p>1. <strong>强烈建议开启客户端 TUN（虚拟网卡）模式</strong>：不要仅使用“系统代理”，否则命令行、部分桌面软件、UDP 与系统 DNS 会绕过代理明文发出；订阅中已为您预置防泄露 TUN 参数，开启即生效。</p>
-                <p>2. <strong>禁止开启“允许局域网连接”</strong>：保持仅本机回环监听，避免同网段设备扫描到本地代理端口；请勿在校园网内直连运行 BT/P2P 下载。</p>
+                <p>1. <strong>建议开启客户端 TUN（虚拟网卡）模式</strong>：Mihomo 订阅默认不强行改写整机路由（<code>tun.enable: false</code>），sing-box 订阅由客户端宿主提供入站；仅用“系统代理”时，命令行、部分桌面软件、UDP 与系统 DNS 可能绕过代理。</p>
+                <p>2. <strong>区分客户端格式</strong>：Shadowrocket / v2rayNG 等纯节点导入（Base64）只含节点列表，不含本面板的分流规则与 DNS 策略，请在对应客户端内开启本地分流规则。</p>
+                <p>3. <strong>禁止开启“允许局域网连接”</strong>：保持仅本机回环监听，避免同网段设备扫描到本地代理端口；请勿在校园网内直连运行 BT/P2P 下载。</p>
                 {profile.sub_url.startsWith('http://') && (
                   <p className="p-2.5 rounded-xl m-amber-pill">
                     提示：当前订阅链接为明文 <code>http://</code>，校园网/公共网络环境下建议请管理员为面板开启 HTTPS 后再更新订阅。

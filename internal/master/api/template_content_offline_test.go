@@ -35,6 +35,8 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 		{"CustomRulesJSON", "custom_rules", `[{"url":"rules.invalid/file.yaml"}]`},
 		{"CustomRulesJSON", "custom_rules", `[{"url":"https://rules.invalid/one","format":"unsupported"}]`},
 		{"CustomRulesJSON", "custom_rules", `[{"url":"https://rules.invalid/two","behavior":"invalid"}]`},
+		{"CustomRulesJSON", "custom_rules", `[{"url":"https://rules.invalid/three.mrs","behavior":"classical"}]`},
+		{"CustomRulesJSON", "custom_rules", `[{"url":"https://user:pass@rules.invalid/four.yaml"}]`},
 	} {
 		body, err := json.Marshal(map[string]string{"Name": "changed", tc.column: tc.value})
 		if err != nil {
@@ -44,6 +46,8 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 		send(http.MethodPut, path, string(body), 400)
 		send(http.MethodPost, "templates/preview", fmt.Sprintf(`{"%s":%s}`, tc.preview, tc.value), 400)
 	}
+	send(http.MethodPut, path, `{"cdn_mirror":"http://mirror.invalid/"}`, 400)
+	send(http.MethodPost, "templates/preview", `{"cdn_mirror":"https://user:pass@mirror.invalid/"}`, 400)
 	send(http.MethodPut, path, `{"groups_spec_json":"["}`, 400)
 	send(http.MethodPut, path, `{"user_visible":false,"is_builtin":true}`, 200)
 	var got store.SubTemplate

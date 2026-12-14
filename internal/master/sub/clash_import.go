@@ -29,7 +29,7 @@ type clashExtras map[string]ignoredClashValue
 type clashProxy struct {
 	Name, Type, Server, Port                       string
 	UUID, Password, Username, Cipher, Method, Flow string
-	TLS, Network, SNI, ServerName                  string
+	TLS, UDP, Network, SNI, ServerName             string
 	Path, Host, Ports, Obfs, Up, Down              string
 	ALPN                                           []string
 	AlterID                                        string `yaml:"alterId"`
@@ -107,9 +107,10 @@ func (p *clashProxy) node(index int) (ProxyNodeIR, bool) {
 		return ProxyNodeIR{}, false
 	}
 	tls, validTLS := subscriptionFlag(p.TLS)
+	udp, validUDP := subscriptionFlag(p.UDP)
 	skip, validSkip := subscriptionFlag(p.SkipVerify)
 	upgrade, validUpgrade := subscriptionFlag(p.WS.Upgrade)
-	if !validTLS || !validSkip || !validUpgrade {
+	if !validTLS || !validUDP || !validSkip || !validUpgrade {
 		return ProxyNodeIR{}, false
 	}
 	n := ProxyNodeIR{
@@ -139,6 +140,7 @@ func (p *clashProxy) node(index int) (ProxyNodeIR, bool) {
 		ALPN:           p.ALPN,
 		TLS:            tls || protocol == "trojan" || protocol == "hysteria2" || protocol == "anytls",
 		SkipCertVerify: skip,
+		DisableUDP:     strings.TrimSpace(p.UDP) != "" && !udp,
 	}
 	switch n.Network {
 	case "ws", "httpupgrade":

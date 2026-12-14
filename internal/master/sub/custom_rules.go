@@ -12,8 +12,9 @@ import (
 func (rule CustomRuleProvider) normalize(index int) (CustomRuleProvider, error) {
 	rule.URL = strings.TrimSpace(rule.URL)
 	u, err := url.Parse(rule.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.IndexFunc(rule.URL, unicode.IsSpace) >= 0 {
-		return CustomRuleProvider{}, fmt.Errorf("第 %d 条自定义规则需要有效的 HTTP 或 HTTPS 地址", index+1)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
+		strings.IndexFunc(rule.URL, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return CustomRuleProvider{}, fmt.Errorf("第 %d 条自定义规则需要不含凭据的有效 HTTP 或 HTTPS 地址", index+1)
 	}
 	rule.Name = sanitizeRuleKey(rule.Name, fmt.Sprintf("custom_%d", index+1))
 	rule.Format = strings.ToLower(strings.TrimSpace(rule.Format))
@@ -41,9 +42,17 @@ func (rule CustomRuleProvider) normalize(index int) (CustomRuleProvider, error) 
 		if rule.Format == "yml" {
 			rule.Format = "yaml"
 		}
-		rule.Behavior = firstNonEmpty(strings.ToLower(rule.Behavior), "classical")
+		defaultBehavior := "classical"
+		if rule.Format == "mrs" {
+			defaultBehavior = "domain"
+		}
+		rule.Behavior = firstNonEmpty(strings.ToLower(strings.TrimSpace(rule.Behavior)), defaultBehavior)
 		switch rule.Behavior {
-		case "domain", "ipcidr", "classical":
+		case "domain", "ipcidr":
+		case "classical":
+			if rule.Format == "mrs" {
+				return CustomRuleProvider{}, fmt.Errorf("第 %d 条自定义规则使用 MRS 格式时，匹配类型只能是 domain 或 ipcidr", index+1)
+			}
 		default:
 			return CustomRuleProvider{}, fmt.Errorf("第 %d 条自定义规则的匹配类型无效", index+1)
 		}

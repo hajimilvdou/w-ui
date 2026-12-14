@@ -1,9 +1,12 @@
 package sub
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // Upstream GitHub high-star continuously-maintained rule-set identifiers.
@@ -65,7 +68,7 @@ func UpstreamRuleSources() []RuleSourceInfo {
 			FormatLabel: "Clash YAML / sing-box .srs",
 			UpdateFreq:  "已于 2026-11 归档只读（兼容保留）",
 			Description: "历史高星细粒度分流规则库（OpenAI / Claude / Gemini / Netflix / Disney+ / YouTube / Spotify / Telegram / ChinaMax）；上游已归档停更，仅作存量模板兼容保留，新建建议选 MetaCubeX。",
-			RuleCount:   14,
+			RuleCount:   18,
 		},
 		{
 			ID:          RuleSourceLoyalsoldier,
@@ -106,6 +109,23 @@ type singRuleSetSpec struct {
 	Role           string // reject | direct | ai | streaming | telegram | proxy
 	NoResolve      bool
 	BlockQUICAfter bool
+	ResolveBefore  bool // 在该 IP 规则集前触发一次路由 resolve，避免未知域名跳过 geoip-cn
+}
+
+// ValidateCDNMirror 校验自定义 GitHub 镜像前缀：仅允许内置预设或不含凭据/查询串的 HTTPS 前缀。
+func ValidateCDNMirror(mirror string) error {
+	m := strings.TrimSpace(mirror)
+	if m == "" || m == MirrorFastlyJSDelivr || m == MirrorGitHubRaw {
+		return nil
+	}
+	if strings.IndexFunc(m, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return errors.New("规则集加速镜像地址不能包含空白或控制字符")
+	}
+	u, err := url.Parse(m)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("自定义规则集加速镜像必须是有效的 HTTPS 前缀且不能包含凭据或查询参数")
+	}
+	return nil
 }
 
 // buildMirrorURL transforms (owner, repo, branch, path) using the user's chosen GitHub CDN mirror.
@@ -177,14 +197,19 @@ func clashProvidersForSource(source string, custom []CustomRuleProvider) []clash
 		}
 
 	case RuleSourceBlackmatrix7:
+		// --- 按上游目录说明补齐域名分片、经典规则及 Netflix IP 分片 ---
 		list = []clashRuleProviderSpec{
 			{Key: "bm7_ads", Behavior: "domain", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/AdvertisingLite/AdvertisingLite_Domain.yaml", Role: "reject"},
+			{Key: "bm7_ads_classical", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/AdvertisingLite/AdvertisingLite.yaml", Role: "reject"},
+			{Key: "bm7_apple_domain", Behavior: "domain", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Apple/Apple_Domain.yaml", Role: "direct"},
 			{Key: "bm7_apple", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Apple/Apple.yaml", Role: "direct"},
-			{Key: "bm7_cn_domain", Behavior: "domain", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/ChinaMax/ChinaMax_Domain.yaml", Role: "direct", BlockQUICAfter: true},
+			{Key: "bm7_cn_domain", Behavior: "domain", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/ChinaMax/ChinaMax_Domain.yaml", Role: "direct"},
+			{Key: "bm7_cn_classical", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/ChinaMax/ChinaMax.yaml", Role: "direct", BlockQUICAfter: true},
 			{Key: "bm7_openai", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/OpenAI/OpenAI.yaml", Role: "ai"},
 			{Key: "bm7_claude", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Claude/Claude.yaml", Role: "ai"},
 			{Key: "bm7_gemini", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Gemini/Gemini.yaml", Role: "ai"},
 			{Key: "bm7_netflix", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Netflix/Netflix.yaml", Role: "streaming"},
+			{Key: "bm7_netflix_ip", Behavior: "ipcidr", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Netflix/Netflix_IP.yaml", Role: "streaming", NoResolve: true},
 			{Key: "bm7_disney", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Disney/Disney.yaml", Role: "streaming"},
 			{Key: "bm7_youtube", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/YouTube/YouTube.yaml", Role: "streaming"},
 			{Key: "bm7_spotify", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Spotify/Spotify.yaml", Role: "streaming"},
@@ -262,7 +287,7 @@ func singBoxRuleSets() []singRuleSetSpec {
 		{Tag: "geosite-github", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/github.srs", Role: "proxy"},
 		{Tag: "geosite-google", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/google.srs", Role: "proxy"},
 		{Tag: "geosite-noncn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/geolocation-!cn.srs", Role: "proxy"},
-		{Tag: "geoip-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geoip/cn.srs", Role: "direct"},
+		{Tag: "geoip-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geoip/cn.srs", Role: "direct", ResolveBefore: true},
 	}
 }
 
@@ -272,6 +297,7 @@ type surgeRuleSetSpec struct {
 	Branch         string
 	Path           string
 	Role           string // reject | direct | ai | streaming | telegram | proxy
+	DomainSet      bool   // true 时输出 DOMAIN-SET（纯域名表），false 时输出 RULE-SET
 	NoResolve      bool
 	BlockQUICAfter bool
 }
@@ -280,11 +306,14 @@ type surgeRuleSetSpec struct {
 // 仅在模板显式指定 blackmatrix7 时保留历史只读归档源以兼容旧配置。
 func surgeRuleSets(source string) []surgeRuleSetSpec {
 	if strings.EqualFold(strings.TrimSpace(source), RuleSourceBlackmatrix7) {
+		// --- 按 blackmatrix7/ios_rule_script 上游目录结构配对 DOMAIN-SET 与 RULE-SET，移除不存在的 ChinaMax_IP.list ---
 		return []surgeRuleSetSpec{
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/AdvertisingLite/AdvertisingLite_Domain.list", Role: "reject", DomainSet: true},
 			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/AdvertisingLite/AdvertisingLite.list", Role: "reject"},
 			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Lan/Lan.list", Role: "direct", NoResolve: true},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Apple/Apple_Domain.list", Role: "direct", DomainSet: true},
 			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Apple/Apple.list", Role: "direct"},
-			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/ChinaMax/ChinaMax_Domain.list", Role: "direct", BlockQUICAfter: true},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/ChinaMax/ChinaMax_Domain.list", Role: "direct", DomainSet: true, BlockQUICAfter: true},
 			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/OpenAI/OpenAI.list", Role: "ai"},
 			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Claude/Claude.list", Role: "ai"},
 			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Gemini/Gemini.list", Role: "ai"},
@@ -295,7 +324,7 @@ func surgeRuleSets(source string) []surgeRuleSetSpec {
 			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Telegram/Telegram.list", Role: "telegram"},
 			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/GitHub/GitHub.list", Role: "proxy"},
 			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Google/Google.list", Role: "proxy"},
-			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/ChinaMax/ChinaMax_IP.list", Role: "direct"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/ChinaMax/ChinaMax.list", Role: "direct"},
 		}
 	}
 	return []surgeRuleSetSpec{

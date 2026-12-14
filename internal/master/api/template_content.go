@@ -53,6 +53,9 @@ func readTemplateFields(r *http.Request) (store.SubTemplate, []string, error) {
 	if tpl.CustomRulesJSON == "" {
 		tpl.CustomRulesJSON = "[]"
 	}
+	if err := sub.ValidateCDNMirror(tpl.CDNMirror); err != nil {
+		return tpl, nil, err
+	}
 	// --- 仅校验，不重新编码，保留其他版本添加的字段 ---
 	_, err = decodeTemplateContent([]byte(tpl.GroupsSpecJSON), []byte(tpl.CustomRulesJSON))
 	return tpl, fields, err

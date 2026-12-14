@@ -306,6 +306,10 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "invalid payload")
 			return
 		}
+		if err := sub.ValidateCDNMirror(req.CDNMirror); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		content, err := decodeTemplateContent(req.Groups, req.CustomRules)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -339,7 +343,11 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"node_count": len(nodes), "preview": string(body)})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"node_count":       sub.CountSupportedNodes(nodes, format),
+			"total_node_count": len(nodes),
+			"preview":          string(body),
+		})
 	})
 
 }

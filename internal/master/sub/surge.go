@@ -16,6 +16,26 @@ func isSurgeSupportedProtocol(proto string) bool {
 	}
 }
 
+// isSurgeSupportedNode 同时核对协议与传输层能力，避免将 Surge 未实现的传输（如 gRPC/XHTTP/HTTPUpgrade 或 Trojan REALITY）静默降级为裸 TCP。
+func isSurgeSupportedNode(n *ProxyNodeIR) bool {
+	if n == nil || !isSurgeSupportedProtocol(n.Protocol) {
+		return false
+	}
+	proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+	netType := strings.ToLower(strings.TrimSpace(n.Network))
+	switch proto {
+	case "trojan":
+		if n.RealityPubKey != "" {
+			return false
+		}
+		return netType == "" || netType == "tcp" || netType == "ws"
+	case "vmess":
+		return netType == "" || netType == "tcp" || netType == "ws"
+	default:
+		return true
+	}
+}
+
 func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	var b bytes.Buffer
 	b.Grow(4096 + len(nodes)*256)
@@ -26,7 +46,7 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	b.WriteString("[General]\n")
 	b.WriteString("loglevel = notify\n")
 	b.WriteString("bypass-system = true\n")
-	b.WriteString("skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10, localhost, *.local, *.lan, *.arpa, *.edu.cn\n")
+	b.WriteString("skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10, ::1/128, fc00::/7, fe80::/10, localhost, *.local, *.lan, *.arpa, *.edu.cn\n")
 	if hardened {
 		b.WriteString("dns-server = 223.5.5.5, 119.29.29.29\n")
 		b.WriteString("encrypted-dns-server = https://223.5.5.5/dns-query, https://1.12.12.12/dns-query\n")
@@ -135,7 +155,9 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	for _, rs := range surgeRuleSets(opts.RuleSource) {
 		u := buildMirrorURL(opts.CDNMirror, rs.Owner, rs.Repo, rs.Branch, rs.Path)
 		target := compiled.target(rs.Role, "")
-		if rs.NoResolve {
+		if rs.DomainSet {
+			b.WriteString(fmt.Sprintf("DOMAIN-SET,%s,%s\n", u, target))
+		} else if rs.NoResolve {
 			b.WriteString(fmt.Sprintf("RULE-SET,%s,%s,no-resolve\n", u, target))
 		} else {
 			b.WriteString(fmt.Sprintf("RULE-SET,%s,%s\n", u, target))
@@ -232,8 +254,12 @@ func formatSurgeProxyLine(n ProxyNodeIR, skipValidCAPin bool) (string, bool) {
 		}
 
 	case "ss":
+		udpFlag := "udp-relay=true"
+		if n.DisableUDP {
+			udpFlag = "udp-relay=false"
+		}
 		parts = append(parts, "ss", n.Server, strconv.Itoa(n.Port),
-			"encrypt-method="+n.Method, "password="+n.Password, "udp-relay=true")
+			"encrypt-method="+n.Method, "password="+n.Password, udpFlag)
 
 	case "socks5":
 		kind := "socks5"
@@ -247,7 +273,11 @@ func formatSurgeProxyLine(n ProxyNodeIR, skipValidCAPin bool) (string, bool) {
 		if n.Password != "" {
 			parts = append(parts, "password="+n.Password)
 		}
-		parts = append(parts, "udp-relay=true")
+		if n.DisableUDP {
+			parts = append(parts, "udp-relay=false")
+		} else {
+			parts = append(parts, "udp-relay=true")
+		}
 		if n.TLS && n.SkipCertVerify {
 			parts = append(parts, "skip-cert-verify=true")
 		}

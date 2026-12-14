@@ -1444,9 +1444,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="text-base font-bold">多客户端自适应说明</div>
               <div className="text-xs m-muted leading-relaxed space-y-2.5">
                 <p>同一个订阅地址 <code>/s/&lt;token&gt;</code> 会根据客户端 User-Agent 或 <code>?t=</code>（兼容 <code>?target=</code>）参数自动编译对应配置：</p>
-                <p>• <strong>Clash / Mihomo</strong>：输出完整防泄露 YAML + 加密 DoH 分流 + 代理内拉取规则集 + 链式 dialer-proxy。</p>
-                <p>• <strong>sing-box</strong>：输出 1.11+ JSON 配置，内置加密分流 DNS、<code>sniff</code> 与 AnyTLS / Hysteria2 / REALITY。</p>
-                <p>• <strong>Shadowrocket / v2rayN / Surge</strong>：自动输出对应原生防泄露配置与流量到期 Header。</p>
+                <p>• <strong>Clash / Mihomo</strong>：输出完整 YAML、加密 DoH 分流、代理内拉取规则集与链式 dialer-proxy；默认 <code>tun.enable: false</code>，整机接管需在客户端开启 TUN。</p>
+                <p>• <strong>sing-box（1.12–1.14）</strong>：输出分类型加密 DNS、<code>sniff</code>、<code>cache_file</code> 与远程 <code>.srs</code> 规则集（不含入站 <code>inbounds</code>，由 SFA / SFI / SFM 等客户端宿主接管流量，暂跳过 XHTTP）。</p>
+                <p>• <strong>Surge</strong>：输出托管 CONF、加密 DoH 与内置规则集（暂跳过 VLESS 与非 TCP/WS 传输的 Trojan/VMess）。</p>
+                <p>• <strong>Shadowrocket / v2rayN / Base64</strong>：仅输出节点链接与流量到期 Header，不包含服务端下发的分流规则或 DNS 策略，需依赖客户端本地规则。</p>
               </div>
             </div>
           </div>

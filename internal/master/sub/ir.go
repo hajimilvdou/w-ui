@@ -50,6 +50,7 @@ type ProxyNodeIR struct {
 	SkipCertVerify bool                 `json:"skip_cert_verify,omitempty"`
 	IsValidCACert  bool                 `json:"is_valid_ca_cert,omitempty"` // When true, do not pin cert SHA256
 	PinSHA256      string               `json:"pin_sha256,omitempty"`
+	DisableUDP     bool                 `json:"disable_udp,omitempty"`  // 外部订阅显式声明 udp: false 时保留禁用状态
 	DialerProxy    string               `json:"dialer_proxy,omitempty"` // Optional client-side front hop (Clash dialer-proxy / sing-box detour)
 	// --- 只在本次订阅中使用目录引用，名称、倍率与展示顺序都不参与授权 ---
 	NodeKey    string   `json:"-"`

@@ -353,7 +353,7 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 		},
 	}
 
-	// 1. Mihomo: nameserver-policy 仅绑定 domain 类型直连规则集，且保留国内 QUIC、cn_ip 放末尾兜底。
+	// 1. Mihomo: nameserver-policy 仅绑定 domain 类型直连规则集，含 IPv6 私网保护，且保留国内 QUIC、cn_ip 放末尾兜底。
 	_, clashBytes, err := Render(nodes, RenderOptions{Format: FormatClash, RuleSource: RuleSourceMetaCubeX})
 	if err != nil {
 		t.Fatalf("render clash failed: %v", err)
@@ -369,6 +369,9 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 		`"localhost.work.weixin.qq.com"`,
 		`"+.push.apple.com"`,
 		`"+.market.xiaomi.com"`,
+		"IP-CIDR6,::1/128,DIRECT,no-resolve",
+		"IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+		"IP-CIDR6,fe80::/10,DIRECT,no-resolve",
 		"geo/geosite/microsoft@cn.mrs",
 		"geo/geosite/steam@cn.mrs",
 		"geo/geosite/google-cn.mrs",
@@ -380,16 +383,22 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 	if strings.Contains(clashStr, "RULE-SET,mcx_cn_ip,DIRECT,no-resolve") {
 		t.Fatal("mcx_cn_ip 末尾兜底规则不应加 no-resolve，否则未收录国内站会绕海外代理")
 	}
-	// blackmatrix7 的 bm7_apple 是 classical，不得写入 nameserver-policy。
+	// blackmatrix7 的 bm7_apple 是 classical，不得写入 nameserver-policy，但 bm7_apple_domain 应写入并补全分片。
 	_, bm7Clash, err := Render(nodes, RenderOptions{Format: FormatClash, RuleSource: RuleSourceBlackmatrix7})
 	if err != nil {
 		t.Fatalf("render blackmatrix7 clash failed: %v", err)
 	}
-	if strings.Contains(string(bm7Clash), `"rule-set:bm7_apple"`) || !strings.Contains(string(bm7Clash), `"rule-set:bm7_cn_domain"`) {
-		t.Fatalf("blackmatrix7 nameserver-policy 应只引用 domain 规则集:\n%s", string(bm7Clash))
+	bm7Str := string(bm7Clash)
+	if strings.Contains(bm7Str, `"rule-set:bm7_apple":`) || !strings.Contains(bm7Str, `"rule-set:bm7_apple_domain":`) || !strings.Contains(bm7Str, `"rule-set:bm7_cn_domain":`) {
+		t.Fatalf("blackmatrix7 nameserver-policy 应只引用 domain 规则集:\n%s", bm7Str)
+	}
+	for _, want := range []string{"Apple_Domain.yaml", "AdvertisingLite.yaml", "ChinaMax.yaml", "Netflix_IP.yaml"} {
+		if !strings.Contains(bm7Str, want) {
+			t.Fatalf("blackmatrix7 Clash 缺少上游配对分片 %s", want)
+		}
 	}
 
-	// 2. sing-box 1.12+/1.14 规范：无旧版 address / rcode:// / outbound: any / domain_strategy。
+	// 2. sing-box 1.12+/1.14 规范：无旧版 address / rcode:// / outbound: any / domain_strategy，且 geoip-cn 前带 resolve。
 	_, sbBytes, err := Render(nodes, RenderOptions{Format: FormatSingBox})
 	if err != nil {
 		t.Fatalf("render sing-box failed: %v", err)
@@ -412,6 +421,7 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 		`"domain_resolver":`,
 		`"strategy": "prefer_ipv6"`,
 		`"cache_file":`,
+		`"action": "resolve"`,
 		`"geosite-microsoft-cn"`,
 		`"geosite-steam-cn"`,
 		`"geosite-google-cn"`,
@@ -420,8 +430,14 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 			t.Fatalf("sing-box 1.12+ 配置缺少 %s:\n%s", want, sbStr)
 		}
 	}
+	nonCNRulePos := strings.LastIndex(sbStr, `"rule_set": "geosite-noncn"`)
+	resolvePos := strings.Index(sbStr, `"action": "resolve"`)
+	geoIPCNRulePos := strings.LastIndex(sbStr, `"rule_set": "geoip-cn"`)
+	if !(nonCNRulePos > 0 && resolvePos > nonCNRulePos && geoIPCNRulePos > resolvePos) {
+		t.Fatalf("sing-box action:resolve 必须位于 geosite-noncn 之后、geoip-cn 之前")
+	}
 
-	// 3. Surge 默认使用每日更新的 MetaCubeX，仅在显式指定 blackmatrix7 时回退归档源。
+	// 3. Surge 默认使用每日更新的 MetaCubeX；显式指定 blackmatrix7 时使用正确 DOMAIN-SET/RULE-SET 且移除 404 的 ChinaMax_IP.list。
 	_, surgeDefault, err := Render(nodes, RenderOptions{Format: FormatSurge})
 	if err != nil {
 		t.Fatalf("render default surge failed: %v", err)
@@ -429,6 +445,9 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 	sd := string(surgeDefault)
 	if strings.Contains(sd, "blackmatrix7/ios_rule_script") {
 		t.Fatalf("默认 Surge 不应再指向已归档的 blackmatrix7 仓库:\n%s", sd)
+	}
+	if !strings.Contains(sd, "::1/128, fc00::/7, fe80::/10") {
+		t.Fatalf("Surge skip-proxy 缺少 IPv6 私网段:\n%s", sd)
 	}
 	googleCNPos := strings.Index(sd, "google-cn.list,DIRECT")
 	quicPos := strings.Index(sd, "AND,((PROTOCOL,UDP), (DEST-PORT,443)),REJECT-NO-DROP")
@@ -440,7 +459,66 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 	}
 
 	_, surgeLegacy, err := Render(nodes, RenderOptions{Format: FormatSurge, RuleSource: RuleSourceBlackmatrix7})
-	if err != nil || !strings.Contains(string(surgeLegacy), "blackmatrix7/ios_rule_script@master/rule/Surge/OpenAI/OpenAI.list") {
-		t.Fatalf("显式指定 blackmatrix7 时应保持历史 Surge 兼容: err=%v\n%s", err, string(surgeLegacy))
+	if err != nil {
+		t.Fatalf("render legacy surge failed: %v", err)
+	}
+	sl := string(surgeLegacy)
+	for _, want := range []string{
+		"DOMAIN-SET,https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Surge/ChinaMax/ChinaMax_Domain.list,DIRECT",
+		"DOMAIN-SET,https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Surge/AdvertisingLite/AdvertisingLite_Domain.list,REJECT",
+		"DOMAIN-SET,https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Surge/Apple/Apple_Domain.list,DIRECT",
+		"RULE-SET,https://fastly.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Surge/ChinaMax/ChinaMax.list,DIRECT",
+		"blackmatrix7/ios_rule_script@master/rule/Surge/OpenAI/OpenAI.list",
+	} {
+		if !strings.Contains(sl, want) {
+			t.Fatalf("blackmatrix7 Surge 缺少 %q:\n%s", want, sl)
+		}
+	}
+	if strings.Contains(sl, "ChinaMax_IP.list") {
+		t.Fatalf("blackmatrix7 Surge 不应再引用不存在的 ChinaMax_IP.list:\n%s", sl)
+	}
+
+	// 4. P1-07 协议/传输过滤与外部 udp: false 保留。
+	mixed := []ProxyNodeIR{
+		{Name: "VLESS-XHTTP", Protocol: "vless", Network: "xhttp", Path: "/xh", Server: "x.invalid", Port: 443, UUID: "u", TLS: true},
+		{Name: "Trojan-gRPC", Protocol: "trojan", Network: "grpc", ServiceName: "svc", Server: "g.invalid", Port: 443, Password: "p", TLS: true},
+		{Name: "Trojan-REALITY", Protocol: "trojan", Network: "tcp", Server: "r.invalid", Port: 443, Password: "p", TLS: true, RealityPubKey: "pbk"},
+		{Name: "SS-NoUDP", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "s.invalid", Port: 443, DisableUDP: true},
+	}
+	if got := CountSupportedNodes(mixed, FormatSingBox); got != 3 {
+		t.Fatalf("sing-box 应跳过 XHTTP 节点，预期 3 个兼容节点，实际 %d", got)
+	}
+	if got := CountSupportedNodes(mixed, FormatSurge); got != 1 {
+		t.Fatalf("Surge 应跳过 VLESS/Trojan-gRPC/Trojan-REALITY，预期 1 个兼容节点，实际 %d", got)
+	}
+	_, sbMixed, err := Render(mixed, RenderOptions{Format: FormatSingBox})
+	if err != nil || strings.Contains(string(sbMixed), "VLESS-XHTTP") {
+		t.Fatalf("sing-box 不应输出不支持的 XHTTP 节点: err=%v\n%s", err, string(sbMixed))
+	}
+	_, clashMixed, err := Render(mixed, RenderOptions{Format: FormatClash})
+	if err != nil || !strings.Contains(string(clashMixed), "udp: false") || !strings.Contains(string(clashMixed), "VLESS-XHTTP") {
+		t.Fatalf("Mihomo 应保留 VLESS-XHTTP 与 udp: false: err=%v\n%s", err, string(clashMixed))
+	}
+	_, surgeMixed, err := Render(mixed, RenderOptions{Format: FormatSurge})
+	if err != nil || !strings.Contains(string(surgeMixed), "udp-relay=false") || strings.Contains(string(surgeMixed), "Trojan-gRPC") || strings.Contains(string(surgeMixed), "Trojan-REALITY") {
+		t.Fatalf("Surge 应保留 udp-relay=false 并过滤不支持的 Trojan 传输: err=%v\n%s", err, string(surgeMixed))
+	}
+	// Clash 导入保留 udp: false
+	imported := ParseURILines("proxies:\n  - { name: Ext-NoUDP, type: ss, server: s.invalid, port: 443, cipher: aes-256-gcm, password: p, udp: false }\n", nil, "")
+	if len(imported) != 1 || !imported[0].DisableUDP {
+		t.Fatalf("Clash 导入未保留 udp: false: %+v", imported)
+	}
+
+	// 5. P2-04 地区边界正则：匹配 US-01/US01/[LA]，不得误匹配 London-Plus。
+	usFilter := `美国|(^|[^a-z])(us|la|vmiss)([^a-z]|$)|洛杉矶|America`
+	regionNodes := []ProxyNodeIR{
+		{Name: "London-Plus", Protocol: "http", Server: "uk.invalid", Port: 80},
+		{Name: "US-01", Protocol: "http", Server: "us1.invalid", Port: 80},
+		{Name: "LA02", Protocol: "http", Server: "la2.invalid", Port: 80},
+	}
+	var matched []string
+	matchGroupNodes(GroupSpec{IncludeAll: true, Filter: usFilter}, regionNodes, func(name string) { matched = append(matched, name) })
+	if len(matched) != 2 || matched[0] != "US-01" || matched[1] != "LA02" {
+		t.Fatalf("地区正则边界误匹配: %v", matched)
 	}
 }

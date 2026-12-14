@@ -6,16 +6,51 @@ func (n *ProxyNodeIR) requiresDialer() bool {
 	return n.DialerKey != "" || n.DialerProxy != ""
 }
 
-// --- 节点和链路入口按相同条件检查，不能把要求 TLS 的 SOCKS 降级成普通连接 ---
+// --- 节点和链路入口按协议与传输层共同检查，不能把核心不支持的传输或 TLS SOCKS 降级成普通连接 ---
 func (format ClientFormat) supportsNode(n *ProxyNodeIR) bool {
+	proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+	netType := strings.ToLower(strings.TrimSpace(n.Network))
 	switch format {
 	case FormatSurge:
-		return isSurgeSupportedProtocol(n.Protocol)
-	case FormatSingBox, FormatURI:
-		return !n.TLS || !(strings.EqualFold(n.Protocol, "socks") || strings.EqualFold(n.Protocol, "socks5"))
+		return isSurgeSupportedNode(n)
+	case FormatSingBox:
+		if n.TLS && (proto == "socks" || proto == "socks5") {
+			return false
+		}
+		// sing-box 暂不支持 XHTTP 传输层，避免静默回退为裸 TCP
+		if netType == "xhttp" {
+			return false
+		}
+		return true
+	case FormatClash:
+		// Mihomo 仅对 VLESS 支持 XHTTP 传输层
+		if netType == "xhttp" && proto != "vless" {
+			return false
+		}
+		return true
+	case FormatURI:
+		return !n.TLS || !(proto == "socks" || proto == "socks5")
 	default:
 		return true
 	}
+}
+
+// CountSupportedNodes 返回按目标格式过滤协议、传输层与链路依赖后实际可导出的逻辑节点数量。
+func CountSupportedNodes(nodes []ProxyNodeIR, format ClientFormat) int {
+	if len(nodes) == 0 {
+		return 0
+	}
+	prepared, names := prepareDisplayNodes(nodes, RenderOptions{Format: format})
+	count := 0
+	for i := range prepared {
+		if !format.supportsNode(&prepared[i]) {
+			continue
+		}
+		if endpoints, _ := names.expand(prepared[i]); len(endpoints) > 0 {
+			count++
+		}
+	}
+	return count
 }
 
 // ResolveDialers 原地绑定当前列表中的前置节点，移除依赖缺失、重名不明或成环的链路。
