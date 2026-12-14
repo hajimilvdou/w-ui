@@ -64,7 +64,13 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		wantReset := p.MonthlyResetEnabled
-		permanent := slices.Contains(fields, "DefaultExpireDays") && p.DefaultExpireDays == 0
+		wizard := r.URL.Query().Get("wizard") == "1"
+		hasExpiry := slices.Contains(fields, "DefaultExpireDays")
+		if wizard && (!wizardPlanTags(p.NodeTagsJSON) || !hasExpiry) {
+			writeErr(w, http.StatusBadRequest, "请提供向导任务标签和套餐有效期")
+			return
+		}
+		permanent := hasExpiry && p.DefaultExpireDays == 0
 		if p.TrafficCalcMode == "" {
 			p.TrafficCalcMode = "both"
 		}
@@ -103,14 +109,33 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		if permanent {
 			overrides["default_expire_days"] = 0
 		}
+		var reused bool
 		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 			if err := validateTemplateRefs(tx, p.DefaultTemplateID, p.ClientTemplatesJSON); err != nil {
 				return err
 			}
+			if wizard {
+				saved, err := savedWizardPlan(tx, p)
+				if err != nil {
+					return err
+				}
+				if saved.ID != 0 {
+					p, reused = saved, true
+					return nil
+				}
+			}
 			return createWithOverrides(tx, &p, overrides)
 		})
+		if errors.Is(err, errWizardRecordChanged) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		if err != nil {
 			writePlanError(w, err)
+			return
+		}
+		if reused {
+			writeJSON(w, http.StatusOK, p)
 			return
 		}
 		p.MonthlyResetEnabled = wantReset
@@ -211,7 +236,27 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		if !wantVisible {
 			overrides = map[string]any{"user_visible": false}
 		}
-		if err := createWithOverrides(st.DB().WithContext(r.Context()), &tpl, overrides); err != nil {
+		db := st.DB().WithContext(r.Context())
+		if r.URL.Query().Get("wizard") == "1" {
+			if !wizardTemplateName(tpl.Name) {
+				writeErr(w, http.StatusBadRequest, "模板名称缺少向导任务标识")
+				return
+			}
+			saved, err := savedWizardTemplate(db, tpl)
+			if errors.Is(err, errWizardRecordChanged) {
+				writeErr(w, http.StatusConflict, err.Error())
+				return
+			}
+			if err != nil {
+				writeTemplateError(w, err)
+				return
+			}
+			if saved.ID != 0 {
+				writeJSON(w, http.StatusOK, saved)
+				return
+			}
+		}
+		if err := createWithOverrides(db, &tpl, overrides); err != nil {
 			writeTemplateError(w, err)
 			return
 		}

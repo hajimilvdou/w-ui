@@ -17,6 +17,10 @@ import (
 
 type subscriptionFetcher func(context.Context, string, string) (string, error)
 
+const externalParsedCount = `CASE WHEN json_valid(parsed_nodes_json) THEN
+	CASE WHEN json_type(parsed_nodes_json) = 'array' THEN json_array_length(parsed_nodes_json) END
+	END AS parsed_count`
+
 func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptionFetcher) {
 	// --- 预览与写入共用过滤规则，预览允许返回空列表 ---
 	parse := func(ctx context.Context, raw string, tags []string) ([]sub.ProxyNodeIR, error) {
@@ -80,10 +84,7 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 				SourceType  string
 				ParsedCount *int
 			}
-			const fields = `id, name, source_type,
-				CASE WHEN json_valid(parsed_nodes_json) THEN
-					CASE WHEN json_type(parsed_nodes_json) = 'array' THEN json_array_length(parsed_nodes_json) END
-				END AS parsed_count`
+			const fields = `id, name, source_type, ` + externalParsedCount
 			if err := db.Model(&store.ExternalSub{}).Select(fields).Find(&list).Error; err != nil {
 				writeErr(w, http.StatusInternalServerError, "读取外部订阅列表失败")
 				return
@@ -153,11 +154,32 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 			TagsJSON:   string(tagsB),
 			Enabled:    true,
 		}
+		db := st.DB().WithContext(r.Context())
+		summary := r.URL.Query().Get("summary") == "1"
+		if r.URL.Query().Get("wizard") == "1" {
+			if !summary || len(req.Tags) == 0 || !wizardTag.MatchString(req.Tags[0]) {
+				writeErr(w, http.StatusBadRequest, "请使用向导任务标签和摘要回执")
+				return
+			}
+			id, count, err := savedWizardSource(db, es)
+			if errors.Is(err, errWizardRecordChanged) {
+				writeErr(w, http.StatusConflict, err.Error())
+				return
+			}
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "无法核对已保存的外部订阅")
+				return
+			}
+			if id != 0 {
+				writeJSON(w, http.StatusOK, externalCreateReply(store.ExternalSub{ID: id}, count, true))
+				return
+			}
+		}
 		count := prepare(w, r.Context(), &es, req.Tags)
 		if count == 0 {
 			return
 		}
-		if err := requireSingleWrite(st.DB().WithContext(r.Context()).Create(&es)); err != nil {
+		if err := requireSingleWrite(db.Create(&es)); err != nil {
 			if errors.Is(err, gorm.ErrDuplicatedKey) || strings.Contains(err.Error(), "UNIQUE constraint") {
 				writeErr(w, http.StatusBadRequest, "外部订阅名称已存在")
 			} else {
@@ -165,13 +187,7 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 			}
 			return
 		}
-		reply := map[string]any{"parsed_count": count}
-		if r.URL.Query().Get("summary") == "1" {
-			reply["external_sub"] = map[string]uint{"ID": es.ID}
-		} else {
-			reply["external_sub"] = es
-		}
-		writeJSON(w, http.StatusCreated, reply)
+		writeJSON(w, http.StatusCreated, externalCreateReply(es, count, summary))
 	})
 	pr.Post("/api/external-subs/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
@@ -221,4 +237,12 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+}
+
+func externalCreateReply(es store.ExternalSub, count int, summary bool) map[string]any {
+	reply := map[string]any{"parsed_count": count, "external_sub": es}
+	if summary {
+		reply["external_sub"] = map[string]uint{"ID": es.ID}
+	}
+	return reply
 }

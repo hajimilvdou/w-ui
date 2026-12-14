@@ -77,14 +77,20 @@ function parsedCount(reply: { parsed_count: number }) {
   return reply.parsed_count
 }
 
-/** 普通导入与向导共用创建回执，成功后使预加载的旧列表失效。 */
-export async function createExternalSource(input: ExternalInput) {
-  const reply = await apiFetch<{ external_sub: { ID: number }; parsed_count: number }>(externalSummaryURL, {
-    method: 'POST', body: JSON.stringify(input),
-  })
-  clearSwrCache(affectedLists)
-  createdID(reply?.external_sub, '外部订阅')
-  return parsedCount(reply)
+/** 向导重试使用同一任务标签，丢失回执时也应清除可能过期的摘要。 */
+export async function createExternalSource(input: ExternalInput, options?: { wizard: boolean }) {
+  const path = options?.wizard ? externalSummaryURL + '&wizard=1' : externalSummaryURL
+  let invalidate = options?.wizard
+  try {
+    const reply = await apiFetch<{ external_sub: { ID: number }; parsed_count: number }>(path, {
+      method: 'POST', body: JSON.stringify(input),
+    })
+    invalidate = true
+    createdID(reply?.external_sub, '外部订阅')
+    return parsedCount(reply)
+  } finally {
+    if (invalidate) clearSwrCache(affectedLists)
+  }
 }
 
 /** 同步与删除均需服务端明确确认，避免将无效回包展示为成功。 */

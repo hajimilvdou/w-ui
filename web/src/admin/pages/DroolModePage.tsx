@@ -33,7 +33,8 @@ import {
 } from 'lucide-react'
 import { apiFetch, copyToClipboard, downloadBlob, formatBytes } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
-import { type BatchReply, confirmedUsers, createdID, makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
+import { type BatchReply, confirmedUsers, makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
+import { saveWizardRecord, wizardTemplateID } from './drool/wizardRecords'
 import { wizardInboundStep, type WizardInbound } from './drool/wizardInbounds'
 import { wizardChainEntries, wizardLanding } from './drool/wizardChains'
 import { checkWizardPorts, portAllowed, transports, wizardEndpoints, wizardPorts, WizardRequest } from './drool/wizardPorts'
@@ -1017,65 +1018,44 @@ export const DroolModePage: React.FC<{
               source_type: isUrl ? 'sub_url' : 'manual_uri',
               url_or_uri: raw,
               tags: [memo.planTag, '外部'],
-            })
+            }, { wizard: true })
             setExistingExtSubNames(names => [...names, uniqueExtName])
             return `已去噪混编 ${count} 个外部节点`
           } else {
             throw new Error('缺少外部订阅地址')
           }
         } else if (st.id === 'create_plan') {
+          memo.templateId ||= wizardTemplateID(templates, ruleSource)
           if (!memo.templateId) {
-            const existingTpl =
-              templates.find((t) => t.RuleSource === ruleSource && (!t.ClientFamily || t.ClientFamily === 'clash')) ||
-              templates.find((t) => t.RuleSource === ruleSource)
-            if (existingTpl) {
-              memo.templateId = existingTpl.ID
-            } else {
-              const tplLabel =
-                ruleSource === 'blackmatrix7'
-                  ? 'blackmatrix7 精细分流'
-                  : ruleSource === 'loyalsoldier'
-                    ? 'Loyalsoldier 经典分流'
-                    : 'MetaCubeX 官方分流'
-              const createdTpl = await apiFetch<SubTemplateModel>('./api/templates', {
-                method: 'POST',
-                body: JSON.stringify({
-                  Name: `${tplLabel} (${memo.planTag})`,
-                  ClientFamily: 'clash',
-                  RuleSource: ruleSource,
-                  CDNMirror: 'fastly_jsdelivr',
-                  UserVisible: true,
-                  GroupsSpecJSON: JSON.stringify([
-                    { name: '节点选择', type: 'select', include_all: true, proxies: ['自动选择', 'DIRECT'] },
-                    { name: '自动选择', type: 'url-test', include_all: true, url: 'https://cp.cloudflare.com/generate_204', interval: 300, tolerance: 50 },
-                  ]),
-                }),
-              })
-              memo.templateId = createdID(createdTpl, '模板')
-            }
-          }
-
-          let createdPlanName = planName.trim() || '流口水向导套餐'
-          if (!memo.planId) {
-            createdPlanName = makeUniqueName(createdPlanName, existingPlanNames)
-            const createdPlan = await apiFetch<{ ID: number; Name: string }>('./api/plans', {
-              method: 'POST',
-              body: JSON.stringify({
-                Name: createdPlanName,
-                Description: `由流口水模式自动生成 (${selectedProtos.map((p) => p.toUpperCase()).join('/')})`,
-                ...distribution.fields,
-                ResetMode: 'fixed_day',
-                ResetDay: 1,
-                MaxConnections: maxConnections > 0 ? maxConnections : 0,
-                MaxOnlineIPs: maxOnlineIPs > 0 ? maxOnlineIPs : 0,
-                DefaultExpireDays: expireDays > 0 ? expireDays : 0,
-                DefaultTemplateID: memo.templateId,
-                NodeTagsJSON: JSON.stringify([memo.planTag]),
-              }),
+            const tplLabel = ruleSource === 'blackmatrix7' ? 'blackmatrix7 精细分流'
+              : ruleSource === 'loyalsoldier' ? 'Loyalsoldier 经典分流' : 'MetaCubeX 官方分流'
+            memo.templateId = await saveWizardRecord('templates', {
+              Name: `${tplLabel} (${memo.planTag})`,
+              ClientFamily: 'clash',
+              RuleSource: ruleSource,
+              CDNMirror: 'fastly_jsdelivr',
+              UserVisible: true,
+              GroupsSpecJSON: JSON.stringify([
+                { name: '节点选择', type: 'select', include_all: true, proxies: ['自动选择', 'DIRECT'] },
+                { name: '自动选择', type: 'url-test', include_all: true, url: 'https://cp.cloudflare.com/generate_204', interval: 300, tolerance: 50 },
+              ]),
             })
-            memo.planId = createdID(createdPlan, '套餐')
-            createdPlanName = createdPlan.Name || createdPlanName
           }
+          if (!mountedRef.current) throw new Error('已离开向导，停止创建套餐')
+          const createdPlanName = makeUniqueName(planName.trim() || '流口水向导套餐', existingPlanNames)
+          memo.planId = await saveWizardRecord('plans', {
+            Name: createdPlanName,
+            Description: `由流口水模式自动生成 (${selectedProtos.map((p) => p.toUpperCase()).join('/')})`,
+            ...distribution.fields,
+            ResetMode: 'fixed_day',
+            ResetDay: 1,
+            MaxConnections: maxConnections > 0 ? maxConnections : 0,
+            MaxOnlineIPs: maxOnlineIPs > 0 ? maxOnlineIPs : 0,
+            DefaultExpireDays: expireDays > 0 ? expireDays : 0,
+            DefaultTemplateID: memo.templateId,
+            NodeTagsJSON: JSON.stringify([memo.planTag]),
+          })
+          setExistingPlanNames(names => [...names, createdPlanName])
           return `已建套餐「${createdPlanName}」(${distribution.fields.TrafficLimitBytes ? `${trafficGB}GB` : '不限流量'} · ${distribution.fields.SpeedLimitKbps ? `${speedMbps}Mbps` : '不限速'})`
         } else if (st.id === 'create_users') {
           if (memo.usersCreated.length === 0) {
