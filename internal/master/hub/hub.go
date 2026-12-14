@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"w-ui/internal/billing"
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 )
@@ -1291,7 +1292,7 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 	}
 	if len(allow) > 0 {
 		rule := nodeQuotaRule(&user.Plan, acl, node.TrafficMultiplier, inbounds)
-		setQuotaThreshold(&policy, &user, node.TrafficMultiplier, rule, now)
+		setQuotaThreshold(&policy, &user, billing.NewQuotaScale(node.TrafficMultiplier), rule, now)
 		if err := add(protocol.UserDeltaUpsert, allow); err != nil {
 			return nil, err
 		}

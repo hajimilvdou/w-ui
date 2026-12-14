@@ -111,8 +111,8 @@ func userPolicy(u *store.User, enabled bool) protocol.UserPolicy {
 	return policy
 }
 
-func setQuotaThreshold(policy *protocol.UserPolicy, u *store.User, mult float64, rule *protocol.QuotaRule, now time.Time) {
-	policy.QuotaRemainingBytes = store.ComputeQuotaRemainingBytes(u, mult, now)
+func setQuotaThreshold(policy *protocol.UserPolicy, u *store.User, scale billing.QuotaScale, rule *protocol.QuotaRule, now time.Time) {
+	policy.QuotaRemainingBytes = u.QuotaThreshold(scale, now)
 	if rule != nil && u.EffectiveTrafficLimit() > 0 {
 		policy.QuotaRule = rule
 		policy.QuotaBilledBytes = u.QuotaBalanceAdjustment(policy.QuotaRemainingBytes)
@@ -203,6 +203,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	userSlots := make([]int, len(users))
 	plans := make(map[uint]*planProjection, 8)
 	blocked := make([]string, 0)
+	scale := billing.NewQuotaScale(node.TrafficMultiplier)
 	for i := range users {
 		u := &users[i]
 		proxyEnabled := u.ProxyEnabledAt(now)
@@ -232,7 +233,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			blocked = append(blocked, u.UUID)
 		}
 		policy := userPolicy(u, proxyEnabled)
-		setQuotaThreshold(&policy, u, node.TrafficMultiplier, rule, now)
+		setQuotaThreshold(&policy, u, scale, rule, now)
 		userPolicies = append(userPolicies, policy)
 	}
 	if len(landingBridgeInbs) > 0 {

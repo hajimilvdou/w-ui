@@ -43,6 +43,34 @@ func TestChargeDecimalParity(t *testing.T) {
 	}
 }
 
+// --- 反算保持旧协议的四舍五入约定，覆盖非二进制小数和超过浮点精度的整数 ---
+func TestQuotaScaleDecimalParity(t *testing.T) {
+	for _, mult := range []float64{0.29, 0.56, 1, 1.12, 1.5, 2, 1e-24, 1e24, math.SmallestNonzeroFloat64, math.MaxFloat64} {
+		scale := NewQuotaScale(mult)
+		rate, ok := new(big.Rat).SetString(strconv.FormatFloat(mult, 'g', -1, 64))
+		if !ok {
+			t.Fatal(mult)
+		}
+		for _, mode := range []string{"both", "double_2x", "up_only", "down_only"} {
+			for _, balance := range []int64{1, 7, 14, 17, 101, 1<<53 + 1, math.MaxInt64} {
+				raw := new(big.Rat).Quo(big.NewRat(balance, 1), rate)
+				if mode == "double_2x" {
+					raw.Quo(raw, big.NewRat(2, 1))
+				}
+				raw.Add(raw, big.NewRat(1, 2))
+				rounded := new(big.Int).Quo(raw.Num(), raw.Denom())
+				want := int64(math.MaxInt64)
+				if rounded.IsInt64() {
+					want = max(1, rounded.Int64())
+				}
+				if got := scale.RawBytes(balance, mode); got != want {
+					t.Fatalf("%s 余额 %d 倍率 %g，实际 %d，期望 %d", mode, balance, mult, got, want)
+				}
+			}
+		}
+	}
+}
+
 func BenchmarkChargeDecimal(b *testing.B) {
 	rates := make(Rates)
 	b.ReportAllocs()

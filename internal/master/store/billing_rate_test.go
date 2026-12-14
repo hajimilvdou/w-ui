@@ -19,6 +19,31 @@ func TestBillingRateQuotaThreshold(t *testing.T) {
 	}
 }
 
+// --- 原始阈值只控制提前上报，实际余额始终是未折算的计费字节 ---
+func TestBillingQuotaDecimalThreshold(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		mode          string
+		mult          float64
+		balance, want int64
+	}{
+		{"both", 0.56, 7, 13},
+		{"down_only", 1.12, 14, 13},
+		{"up_only", 1.36, 17, 13},
+		{"double_2x", 0.56, 14, 13},
+		{"double_2x", 1.5, 700, 233},
+		{"both", 2, 1<<53 + 1, 1<<52 + 1},
+		{"both", 0.5, math.MaxInt64 / 2, math.MaxInt64 - 1},
+		{"double_2x", 1, math.MaxInt64 - 2, 1<<62 - 1},
+	} {
+		u := User{Enabled: true, Plan: Plan{TrafficLimitBytes: tc.balance, TrafficCalcMode: tc.mode}}
+		raw := ComputeQuotaRemainingBytes(&u, tc.mult, now)
+		if raw != tc.want || u.QuotaBalanceAdjustment(raw) != tc.balance {
+			t.Errorf("%s 剩余 %d 字节，倍率 %g，原始阈值 %d，期望 %d", tc.mode, tc.balance, tc.mult, raw, tc.want)
+		}
+	}
+}
+
 func TestBillingRateDecimal(t *testing.T) {
 	st, report := billingFixtureAt(t, 1, ":memory:")
 	db := st.DB()

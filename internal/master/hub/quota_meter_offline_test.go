@@ -130,6 +130,32 @@ func TestOfflineQuotaMeter(t *testing.T) {
 		t.Fatal("免费服务器的收费入站未提前上报")
 	}
 
+	// --- 切换为小数倍率后，全量、增量和重放回执应同时保留两种余额 ---
+	if err := st.DB().Model(&node).Update("traffic_multiplier", 0.56).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Model(&user).Update("traffic_used_bytes", 93).Error; err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = BuildNodeConfig(t.Context(), st, node.ID)
+	if err != nil || len(cfg.Users) != 1 {
+		t.Fatalf("小数倍率全量配置异常 %v", err)
+	}
+	frames, err = h.buildCurrentUserDelta(t.Context(), &agentConn{nodeID: node.ID}, user.ID, user.UUID, false)
+	var updated protocol.UserDeltaPayload
+	if err != nil || len(frames) != 1 || json.Unmarshal(frames[0].Payload, &updated) != nil || updated.Action != protocol.UserDeltaUpsert {
+		t.Fatalf("小数倍率用户增量异常 %v", err)
+	}
+	res, err = st.IngestTrafficReport(t.Context(), report, time.Now())
+	if err != nil || !res.Duplicate || res.QuotaRemaining[user.ID] != 13 || res.QuotaBilled[user.ID] != 7 {
+		t.Fatalf("重放应保留 7 字节余额和 13 字节原始阈值 %v", err)
+	}
+	for _, p := range []protocol.UserPolicy{cfg.Users[0], updated.User} {
+		if p.QuotaRemainingBytes != res.QuotaRemaining[user.ID] || p.QuotaBilledBytes != res.QuotaBilled[user.ID] {
+			t.Fatal("配置和回执的额度换算不一致")
+		}
+	}
+
 	// --- 额度耗尽时增量会回退为全量，兼容旧节点的内联规则 ---
 	create(&store.User{Username: "another", UUID: t.Name() + "-2", SubToken: t.Name() + "-2", PlanID: plan.ID})
 	if err := st.DB().Model(&user).Update("traffic_used_bytes", 100).Error; err != nil {

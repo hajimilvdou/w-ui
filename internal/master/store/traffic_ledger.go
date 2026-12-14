@@ -70,9 +70,13 @@ func (u *User) QuotaBalanceAdjustment(raw int64) int64 {
 	return 0
 }
 
-// ComputeQuotaRemainingBytes calculates the raw-equivalent local byte threshold before a user hits their quota on nodeMult.
-// Returns 0 for unlimited (or 0x free node), -1 if already exhausted, or >=1 positive byte threshold.
+// ComputeQuotaRemainingBytes 用于单用户换算，批量生成配置时复用同一节点的倍率。
 func ComputeQuotaRemainingBytes(u *User, nodeMult float64, now time.Time) int64 {
+	return u.QuotaThreshold(billing.NewQuotaScale(nodeMult), now)
+}
+
+// QuotaThreshold 返回原始字节上报阈值，零表示不限或免费，负值表示已阻断。
+func (u *User) QuotaThreshold(scale billing.QuotaScale, now time.Time) int64 {
 	if u == nil {
 		return 0
 	}
@@ -80,28 +84,10 @@ func ComputeQuotaRemainingBytes(u *User, nodeMult float64, now time.Time) int64 
 	if limit <= 0 {
 		return 0
 	}
-	if u.IsBlockedAt(now) || u.TrafficUsedBytes >= limit {
+	if u.IsBlockedAt(now) {
 		return -1
 	}
-	scale := billing.NodeMultiplier(nodeMult)
-	if scale == 0 {
-		return 0
-	}
-	if u.Plan.TrafficCalcMode == "double_2x" {
-		scale *= 2.0
-	}
-	if scale == 1 {
-		return limit - u.TrafficUsedBytes
-	}
-	rounded := math.Round(float64(limit-u.TrafficUsedBytes) / scale)
-	if rounded >= math.MaxInt64 {
-		return math.MaxInt64
-	}
-	raw := int64(rounded)
-	if raw < 1 {
-		raw = 1
-	}
-	return raw
+	return scale.RawBytes(limit-u.TrafficUsedBytes, u.Plan.TrafficCalcMode)
 }
 
 // ParseNodeTrafficMode 统一网卡计费口径。无效值读取时兼容旧账本，写入时由调用方拒绝。
@@ -426,6 +412,7 @@ func (result *IngestTrafficResult) loadQuotaAck(tx *gorm.DB, now time.Time, node
 	defer rows.Close()
 
 	result.BlockedClients = make([]string, 0)
+	scale := billing.NewQuotaScale(nodeMult)
 	var u User
 	for rows.Next() {
 		if err := rows.Scan(&u.ID, &u.UUID, &u.Username, &u.Enabled, &u.ExpireAt, &u.PlanID, &u.TrafficUsedBytes, &u.TrafficLimitOverride,
@@ -438,7 +425,7 @@ func (result *IngestTrafficResult) loadQuotaAck(tx *gorm.DB, now time.Time, node
 				result.NewlyBlockedUsers = append(result.NewlyBlockedUsers, u)
 			}
 		}
-		rem := ComputeQuotaRemainingBytes(&u, nodeMult, now)
+		rem := u.QuotaThreshold(scale, now)
 		if rem != 0 {
 			if result.QuotaRemaining == nil {
 				result.QuotaRemaining = make(map[uint]int64)
