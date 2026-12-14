@@ -1,10 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, GitFork, Globe, Layers, Plus, Server, Trash2, X } from 'lucide-react'
-import { apiFetch } from '@shared/format'
+import { cachedChains, changeChainRoute, createChainRoute, loadChains } from './chainRoutes'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
-import { fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
+import { fetchSwr, readSwrCache } from '@shared/swrCache'
 import { ChainRouteModel, InboundModel, NodeSummary, ToastFn } from '../types'
 
 type ChainType = 'node_to_node' | 'node_to_socks5' | 'node_to_http'
@@ -74,10 +74,13 @@ function parseExternalProxyLine(raw: string): {
 
 export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
-  const [chains, setChains] = useState<ChainRouteModel[]>(() => readSwrCache<ChainRouteModel[]>('./api/chains') || [])
+  const [chains, setChains] = useState(cachedChains)
   const [nodes, setNodes] = useState<NodeSummary[]>(() => readSwrCache<NodeSummary[]>('./api/nodes') || [])
   const [inbounds, setInbounds] = useState<InboundModel[]>(() => readSwrCache<InboundModel[]>('./api/inbounds') || [])
-  const [loaded, setLoaded] = useState<boolean>(() => hasSwrCache('./api/chains'))
+  const [phase, setPhase] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [pendingID, setPendingID] = useState<number | null>(null)
+  const mounted = useRef(false)
+  const activeLoad = useRef<AbortController | null>(null)
   const [modalOpen, setModalOpen] = useState(false)
   const [saving, setSaving] = useState(false)
 
@@ -94,25 +97,37 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [hideLanding, setHideLanding] = useState(false)
 
   const load = async () => {
+    activeLoad.current?.abort()
+    const controller = new AbortController()
+    activeLoad.current = controller
+    const { signal } = controller
+    setPhase('loading')
     try {
       const [cs, ns, inbs] = await Promise.all([
-        fetchSwr<ChainRouteModel[]>('./api/chains'),
-        fetchSwr<NodeSummary[]>('./api/nodes'),
-        fetchSwr<InboundModel[]>('./api/inbounds'),
+        loadChains(signal),
+        fetchSwr<NodeSummary[]>('./api/nodes', { signal }),
+        fetchSwr<InboundModel[]>('./api/inbounds', { signal }),
       ])
-      setChains(cs || [])
-      setNodes(ns || [])
-      setInbounds(inbs || [])
+      if (signal.aborted) return
+      if (!Array.isArray(ns) || !Array.isArray(inbs)) throw new Error('节点列表不完整')
+      setChains(cs)
+      setNodes(ns)
+      setInbounds(inbs)
+      setPhase('ready')
     } catch (err: any) {
-      if (err?.name === 'AbortError') return
-      notify(err.message, 'err')
-    } finally {
-      setLoaded(true)
+      if (signal.aborted) return
+      setPhase('failed')
+      notify(err.message || '链式路由加载失败', 'err')
     }
   }
 
   useEffect(() => {
-    load()
+    mounted.current = true
+    void load()
+    return () => {
+      mounted.current = false
+      activeLoad.current?.abort()
+    }
   }, [])
 
   const nodeMap = useMemo(() => {
@@ -139,6 +154,12 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     }
   }
 
+  const inboundOptions = useMemo(() => inbounds.map(i => ({
+    value: i.ID,
+    label: `[${nodeMap[i.NodeID]?.name || `#${i.NodeID}`}] ${i.Name} (${i.Protocol.toUpperCase()} :${i.ListenPort})${i.Enabled ? '' : ' · 已停用'}`,
+    disabled: !i.Enabled,
+  })), [inbounds, nodeMap])
+
   const resetForm = () => {
     setName('')
     setChainType('node_to_node')
@@ -160,104 +181,58 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   const createChain = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (saving) return
-    const tInb = inbMap[transitInbID]
-    if (!name.trim() || !tInb) {
-      notify('请填写合成节点名称并选择前置入口节点', 'err')
+    if (saving || phase !== 'ready') return
+    const entry = inbMap[transitInbID]
+    if (!name.trim() || !entry?.Enabled) {
+      notify('请填写名称并选择已启用的前置入口', 'err')
       return
     }
+    const landing = inbMap[landingInbID]
     if (chainType === 'node_to_node') {
-      const lInb = inbMap[landingInbID]
-      if (!lInb) {
-        notify('请选择后置落地出口节点', 'err')
+      if (!landing?.Enabled || landing.ID === entry.ID) {
+        notify('请选择已启用且不同于入口的落地入站', 'err')
         return
       }
-      if (lInb.ID === tInb.ID) {
-        notify('前置入口节点与后置落地节点不能相同', 'err')
-        return
-      }
-      setSaving(true)
-      try {
-        await apiFetch('./api/chains', {
-          method: 'POST',
-          body: JSON.stringify({
-            Name: name.trim(),
-            ChainType: 'node_to_node',
-            DeliveryMode: deliveryMode,
-            TransitNodeID: tInb.NodeID,
-            TransitInboundID: tInb.ID,
-            LandingNodeID: lInb.NodeID,
-            LandingInboundID: lInb.ID,
-            HideLandingNode: hideLanding,
-            Enabled: true,
-          }),
-        })
-        notify('两节点链式合成已创建并实时同步至中转与落地节点')
-        resetAndReload()
-      } catch (err: any) {
-        notify(err.message, 'err')
-      } finally {
-        setSaving(false)
-      }
-      return
-    }
-
-    if (!exitHost.trim() || !exitPort || exitPort <= 0 || exitPort > 65535) {
-      notify('请填写有效的外部 SOCKS5 / HTTP 落地代理地址与端口', 'err')
+    } else if (!exitHost.trim() || !Number.isInteger(exitPort) || exitPort < 1 || exitPort > 65535) {
+      notify('请填写有效的外部落地地址与端口', 'err')
       return
     }
     setSaving(true)
     try {
-      await apiFetch('./api/chains', {
-        method: 'POST',
-        body: JSON.stringify({
-          Name: name.trim(),
-          ChainType: chainType,
-          DeliveryMode: deliveryMode,
-          TransitNodeID: tInb.NodeID,
-          TransitInboundID: tInb.ID,
-          ExitHost: exitHost.trim(),
-          ExitPort: Number(exitPort),
-          ExitUsername: exitUsername.trim(),
-          ExitPassword: exitPassword,
-          Enabled: true,
-        }),
+      await createChainRoute({
+        Name: name.trim(), ChainType: chainType, DeliveryMode: deliveryMode, Enabled: true,
+        TransitNodeID: entry.NodeID, TransitInboundID: entry.ID,
+        ...(chainType === 'node_to_node'
+          ? { LandingNodeID: landing.NodeID, LandingInboundID: landing.ID, HideLandingNode: hideLanding }
+          : { ExitHost: exitHost.trim(), ExitPort: exitPort, ExitUsername: exitUsername.trim(), ExitPassword: exitPassword }),
       })
-      notify(`节点 + ${chainType === 'node_to_http' ? 'HTTP' : 'SOCKS5'} 链式合成已创建并同步`)
-      resetAndReload()
+      if (!mounted.current) return
+      closeModal()
+      notify('链式路由已创建')
+      await load()
     } catch (err: any) {
-      notify(err.message, 'err')
+      if (mounted.current) notify(err.message || '创建链式路由失败', 'err')
     } finally {
-      setSaving(false)
+      if (mounted.current) setSaving(false)
     }
   }
 
-  const resetAndReload = () => {
-    closeModal()
-    load()
-  }
-
-  const toggleEnabled = async (ch: ChainRouteModel) => {
+  const changeChain = async (ch: ChainRouteModel, enabled: boolean | null) => {
+    if (pendingID !== null || phase !== 'ready') return
+    setPendingID(ch.ID)
     try {
-      await apiFetch(`./api/chains/${ch.ID}`, {
-        method: 'PUT',
-        body: JSON.stringify({ enabled: !ch.Enabled }),
-      })
-      notify(ch.Enabled ? '已暂停链式转发' : '已启用链式转发并热同步')
-      load()
+      if (enabled === null) {
+        const ok = await confirm({ title: '删除链式路由', message: `确认删除「${ch.Name}」？此操作会影响使用该链路的用户。`, confirmLabel: '确认删除', danger: true })
+        if (!ok || !mounted.current) return
+      }
+      await changeChainRoute(ch.ID, enabled)
+      if (!mounted.current) return
+      notify(enabled === null ? '链式路由已删除' : enabled ? '已保存启用设置' : '已保存暂停设置')
+      await load()
     } catch (err: any) {
-      notify(err.message, 'err')
-    }
-  }
-
-  const removeChain = async (ch: ChainRouteModel) => {
-    if (!(await confirm({ title: '删除链式合成路由', message: `确认删除链式合成路由「${ch.Name}」并恢复直连？`, confirmLabel: '确认删除', danger: true }))) return
-    try {
-      await apiFetch(`./api/chains/${ch.ID}`, { method: 'DELETE' })
-      notify('链式合成路由已删除并恢复直连')
-      load()
-    } catch (err: any) {
-      notify(err.message, 'err')
+      if (mounted.current) notify(err.message || '链式路由操作失败', 'err')
+    } finally {
+      if (mounted.current) setPendingID(null)
     }
   }
 
@@ -281,14 +256,20 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             resetForm()
             setModalOpen(true)
           }}
-          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium cursor-pointer"
+          disabled={phase !== 'ready' || pendingID !== null || saving}
+          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium cursor-pointer disabled:opacity-50"
         >
           <Plus className="w-3.5 h-3.5" />
           新建链式合成节点
         </button>
       </div>
 
-      {!loaded && chains.length === 0 ? (
+      {phase === 'failed' ? (
+        <div role="alert" className="m-card p-4 text-xs flex items-center justify-between gap-2">
+          <span>路由或节点列表未能完整加载，请重新加载后再操作。</span>
+          <button type="button" className="underline" onClick={load}>重新加载</button>
+        </div>
+      ) : phase === 'loading' && chains.length === 0 ? (
         <CardGridSkeleton count={2} cols={2} />
       ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -319,15 +300,18 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
                     <button
-                      onClick={() => toggleEnabled(ch)}
+                      disabled={phase !== 'ready' || pendingID !== null}
+                      onClick={() => changeChain(ch, !ch.Enabled)}
                       className={`px-2 py-1 rounded-lg text-[10px] font-medium cursor-pointer ${
                         ch.Enabled ? 'm-teal-pill' : 'm-subtle m-muted'
                       }`}
                     >
-                      {ch.Enabled ? '运行中' : '已暂停'}
+                      {pendingID === ch.ID ? '处理中…' : ch.Enabled ? '已启用' : '已暂停'}
                     </button>
                     <button
-                      onClick={() => removeChain(ch)}
+                      aria-label={`删除路由 ${ch.Name}`}
+                      disabled={phase !== 'ready' || pendingID !== null}
+                      onClick={() => changeChain(ch, null)}
                       className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -354,7 +338,7 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                           {ch.ExitHost}:{ch.ExitPort}
                         </div>
                         <div className="text-[11px] m-muted truncate">
-                          {ch.ExitUsername ? `账号认证: ${ch.ExitUsername}` : '无账密认证'}
+                          {ch.HasAuth ? '已配置账密认证' : '无账密认证'}
                         </div>
                       </>
                     ) : (
@@ -378,6 +362,7 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4">
           <form
             onSubmit={createChain}
+            inert={saving}
             data-chain-modal="true"
             className="m-card w-full max-w-3xl h-[min(86vh,760px)] flex flex-col overflow-hidden text-[13px]"
           >
@@ -438,13 +423,13 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               <label className="block m-muted mb-1">选择前置入口节点（第一跳 · 客户端直接连接）</label>
               <SkinSelect
                 value={transitInbID}
-                onChange={(v) => setTransitInbID(Number(v))}
+                onChange={(v) => {
+                  setTransitInbID(Number(v))
+                  if (Number(v) === landingInbID) setLandingInbID(0)
+                }}
                 options={[
                   { value: 0, label: '请选择前置节点...' },
-                  ...inbounds.map((i) => ({
-                    value: i.ID,
-                    label: `[${nodeMap[i.NodeID]?.name || `#${i.NodeID}`}] ${i.Name} (${i.Protocol.toUpperCase()} :${i.ListenPort})`,
-                  })),
+                  ...inboundOptions,
                 ]}
                 className="w-full"
                 testId="chain-transit"
@@ -460,10 +445,7 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     onChange={(v) => setLandingInbID(Number(v))}
                     options={[
                       { value: 0, label: '请选择落地节点...' },
-                      ...inbounds.map((i) => ({
-                        value: i.ID,
-                        label: `[${nodeMap[i.NodeID]?.name || `#${i.NodeID}`}] ${i.Name} (${i.Protocol.toUpperCase()} :${i.ListenPort})`,
-                      })),
+                      ...inboundOptions.map(i => i.value === transitInbID ? { ...i, disabled: true } : i),
                     ]}
                     className="w-full"
                     testId="chain-landing"
@@ -475,7 +457,7 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     checked={hideLanding}
                     onChange={(e) => setHideLanding(e.target.checked)}
                   />
-                  <span>订阅中隐藏原始落地节点（好友只看到合成后的单个节点）</span>
+                  <span>自动分配时隐藏原始落地节点，手选套餐仍会单独下发已勾选的落地节点。</span>
                 </label>
               </div>
             ) : (

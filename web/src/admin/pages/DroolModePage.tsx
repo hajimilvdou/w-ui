@@ -42,6 +42,7 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { InboundModel, NodeSummary, SubTemplateModel, ToastFn } from '../types'
 import { cachedExternalSources, createExternalSource, loadExternalSources } from './nodes/externalSources'
+import { cachedChains, createChainRoute, loadChains } from './chainRoutes'
 import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
 import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
 import { DroolTcpFitSimple } from './drool/DroolTcpFitSimple'
@@ -106,7 +107,7 @@ export const DroolModePage: React.FC<{
   const [existingInbounds, setExistingInbounds] = useState<InboundModel[]>(() => readSwrCache<InboundModel[]>('./api/inbounds') || [])
   const [templates, setTemplates] = useState<SubTemplateModel[]>(() => readSwrCache<SubTemplateModel[]>('./api/templates') || [])
   const [existingPlanNames, setExistingPlanNames] = useState<string[]>(() => (readSwrCache<Array<{ Name?: string }>>('./api/plans') || []).map((p) => p.Name || '').filter(Boolean))
-  const [existingChainNames, setExistingChainNames] = useState<string[]>(() => (readSwrCache<Array<{ Name?: string }>>('./api/chains') || []).map((c) => c.Name || '').filter(Boolean))
+  const [existingChainNames, setExistingChainNames] = useState<string[]>(() => cachedChains().map(c => c.Name))
   const [existingExtSubNames, setExistingExtSubNames] = useState<string[]>(() => cachedExternalSources().map(e => e.Name))
   const [loadingInit, setLoadingInit] = useState<boolean>(() => !hasSwrCache('./api/nodes'))
 
@@ -224,7 +225,7 @@ export const DroolModePage: React.FC<{
         fetchSwr<InboundModel[]>('./api/inbounds'),
         fetchSwr<SubTemplateModel[]>('./api/templates'),
         fetchSwr<Array<{ Name?: string }>>('./api/plans').catch(() => []),
-        fetchSwr<Array<{ Name?: string }>>('./api/chains').catch(() => []),
+        loadChains().catch(() => cachedChains()),
         loadExternalSources().catch(() => cachedExternalSources()),
       ])
       if (!mountedRef.current) return
@@ -233,7 +234,7 @@ export const DroolModePage: React.FC<{
       setExistingInbounds(inbs || [])
       setTemplates(tpls || [])
       setExistingPlanNames((plans || []).map((p) => p.Name || '').filter(Boolean))
-      setExistingChainNames((chains || []).map((c) => c.Name || '').filter(Boolean))
+      setExistingChainNames(chains.map(c => c.Name))
       setExistingExtSubNames(exts.map(e => e.Name))
       setSelectedNodeId((prev) => {
         if (prev && list.some((n) => n.id === prev)) return prev
@@ -1034,22 +1035,13 @@ export const DroolModePage: React.FC<{
               const parsed = parseExternalProxyURI(chainExtUri)
               if (!parsed) throw new Error('外部代理链接格式无法解析，请检查 socks5:// 或 http:// 地址')
               const uniqueChainName = makeUniqueName(chainDisplayName.trim() || `${transit.Name}-家宽出口`, existingChainNames)
-              const chain = await apiFetch<{ ID: number }>('./api/chains', {
-                method: 'POST',
-                body: JSON.stringify({
-                  Name: uniqueChainName,
-                  ChainType: parsed.type,
-                  DeliveryMode: 'server_xray',
-                  TransitNodeID: selectedNodeId,
-                  TransitInboundID: transit.ID,
-                  ExitHost: parsed.host,
-                  ExitPort: parsed.port,
-                  ExitUsername: parsed.username,
-                  ExitPassword: parsed.password,
-                  Enabled: true,
-                }),
+              await createChainRoute({
+                Name: uniqueChainName, ChainType: parsed.type, DeliveryMode: 'server_xray',
+                TransitNodeID: selectedNodeId, TransitInboundID: transit.ID,
+                ExitHost: parsed.host, ExitPort: parsed.port,
+                ExitUsername: parsed.username, ExitPassword: parsed.password, Enabled: true,
               })
-              createdID(chain, '链式路由')
+              setExistingChainNames(names => [...names, uniqueChainName])
               return `已合成单节点「${uniqueChainName}」→ ${parsed.host}:${parsed.port}`
             } else {
               if (!chainTargetNodeId) throw new Error('请选择第 2 台落地服务器')
@@ -1093,21 +1085,13 @@ export const DroolModePage: React.FC<{
                 memo.landingInboundId = landingId
               }
               const uniqueChainName = makeUniqueName(chainDisplayName.trim() || '两机中转专线', existingChainNames)
-              const chain = await apiFetch<{ ID: number }>('./api/chains', {
-                method: 'POST',
-                body: JSON.stringify({
-                  Name: uniqueChainName,
-                  ChainType: 'node_to_node',
-                  DeliveryMode: 'server_xray',
-                  TransitNodeID: selectedNodeId,
-                  TransitInboundID: transit.ID,
-                  LandingNodeID: chainTargetNodeId,
-                  LandingInboundID: landingId,
-                  HideLandingNode: true,
-                  Enabled: true,
-                }),
+              await createChainRoute({
+                Name: uniqueChainName, ChainType: 'node_to_node', DeliveryMode: 'server_xray',
+                TransitNodeID: selectedNodeId, TransitInboundID: transit.ID,
+                LandingNodeID: chainTargetNodeId, LandingInboundID: landingId,
+                HideLandingNode: true, Enabled: true,
               })
-              createdID(chain, '链式路由')
+              setExistingChainNames(names => [...names, uniqueChainName])
               return `两机级联「${uniqueChainName}」合成完成，客户端直连 1 个入口即可走落地出口`
             }
           } else {

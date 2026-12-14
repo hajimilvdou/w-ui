@@ -39,6 +39,11 @@ func decodeEditFields(r *http.Request, targets map[string]any) ([]string, error)
 	if err != nil {
 		return nil, err
 	}
+	return decodeEditValues(values, targets)
+}
+
+// --- 允许在事务外读取请求体，在事务内将字段合并到最新的记录副本 ---
+func decodeEditValues(values map[string]json.RawMessage, targets map[string]any) ([]string, error) {
 	fields := make([]string, 0, len(values))
 	for name, dest := range targets {
 		value, ok := values[strings.ToLower(name)]

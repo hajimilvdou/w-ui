@@ -93,8 +93,7 @@ export interface ChainRouteModel {
   LandingInboundID: number
   ExitHost: string
   ExitPort: number
-  ExitUsername: string
-  ExitPassword: string
+  HasAuth: boolean
   HideLandingNode: boolean
   Enabled: boolean
 }

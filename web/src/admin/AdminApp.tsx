@@ -36,6 +36,7 @@ import {
 } from '@shared/themes'
 import { AdminAuthStatus, InboundModel } from './types'
 import { externalSummaryURL } from './pages/nodes/externalSources'
+import { chainSummaryURL } from './pages/chainRoutes'
 import { CommandPalette, CommandPaletteTarget } from './components/CommandPalette'
 import type { SettingsSubTab } from './pages/SettingsPage'
 
@@ -76,10 +77,10 @@ const NAV_PREFETCH_APIS: Record<NavID | 'drool', string[]> = {
   users: ['./api/users', './api/plans'],
   plans: ['./api/plans', './api/templates', './api/plans/catalog'],
   certs: ['./api/certs', './api/dns-providers', './api/settings'],
-  chains: ['./api/chains', './api/nodes', './api/inbounds'],
+  chains: [chainSummaryURL, './api/nodes', './api/inbounds'],
   templates: ['./api/templates', './api/templates/rule-sources'],
   settings: ['./api/settings', './api/probe-skins', './api/probe-targets', './api/system/version'],
-  drool: ['./api/nodes', './api/inbounds', './api/templates', './api/plans', './api/chains', externalSummaryURL],
+  drool: ['./api/nodes', './api/inbounds', './api/templates', './api/plans', chainSummaryURL, externalSummaryURL],
 }
 
 const preloadedChunks = new Set<string>()
