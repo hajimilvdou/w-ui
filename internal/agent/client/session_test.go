@@ -402,6 +402,98 @@ func twoBillingBatches(t *testing.T) *SnapshotStore {
 	return store
 }
 
+// --- 首次读盘和回执超时后的读盘都可能失败，恢复不能依赖新的计费通知 ---
+func TestReplayBillingReadRetry(t *testing.T) {
+	for _, firstRead := range []bool{true, false} {
+		name := "等待回执"
+		if firstRead {
+			name = "首次读取"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := twoBillingBatches(t)
+			blocker := filepath.Join(store.dataDir, deferredTrafficFileName)
+			block := func() {
+				t.Helper()
+				if err := os.Mkdir(blocker, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if firstRead {
+				block()
+			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var sent []string
+				go replayBilling(ctx, store, nil, func(env *protocol.Envelope) error {
+					sent = append(sent, env.ID)
+					return nil
+				})
+				synctest.Wait()
+				var want []string
+				if !firstRead {
+					want = []string{"first", "second"}
+					block()
+					time.Sleep(replayRetryDelay)
+					synctest.Wait()
+				}
+				if err := os.Remove(blocker); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(replayRetryDelay - time.Second)
+				synctest.Wait()
+				if !slices.Equal(sent, want) {
+					t.Fatalf("读盘失败时跳过队首或提前发送 %v", sent)
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				want = append(want, "first")
+				if firstRead {
+					want = append(want, "second")
+				}
+				if !slices.Equal(sent, want) {
+					t.Fatalf("读盘恢复后重放 %v，期望 %v", sent, want)
+				}
+			})
+		})
+	}
+}
+
+// --- 模拟索引读取成功后首批内容暂时无法核对，后续批次不能抢先发送 ---
+func TestReplayBillingPayloadRetry(t *testing.T) {
+	store := twoBillingBatches(t)
+	index, err := store.replayIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := slices.Clone(index)
+	stale[0].digest[0] ^= 1
+	synctest.Test(t, func(t *testing.T) {
+		var window replayWindow
+		var sent []string
+		send := func(env *protocol.Envelope) error {
+			sent = append(sent, env.ID)
+			return nil
+		}
+		deadline := time.Now().Add(replayRetryDelay)
+		window.sendPending(t.Context(), store, stale, send)
+		time.Sleep(time.Second)
+		window.sendPending(t.Context(), store, stale, send)
+		if window.retryAt != deadline || len(sent) != 0 {
+			t.Fatal("读盘重试被其他通知推迟，或错误跳过队首")
+		}
+		time.Sleep(time.Until(deadline))
+		window.flushPendingTraffic(t.Context(), store, send)
+		if !slices.Equal(sent, []string{"first", "second"}) || window.retryAt != time.Now().Add(replayRetryDelay) {
+			t.Fatal("恢复后应顺序重放并重新等待回执")
+		}
+		window.sendPending(t.Context(), store, nil, send)
+		if !window.retryAt.IsZero() {
+			t.Fatal("清空队列后不应继续重试")
+		}
+	})
+}
+
 func TestReplayBillingSilentRetry(t *testing.T) {
 	store := twoBillingBatches(t)
 	synctest.Test(t, func(t *testing.T) {

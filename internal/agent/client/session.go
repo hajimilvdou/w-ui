@@ -182,14 +182,14 @@ func replayBilling(ctx context.Context, store *SnapshotStore, ready <-chan struc
 	default:
 	}
 	var window replayWindow
-	// --- 每个会话只用一个定时器。队首变更或成功重发后才延后期限 ---
+	// --- 队首回执和读盘重试共用一个定时器，普通通知不推迟已有期限 ---
 	retry := time.NewTimer(replayRetryDelay)
 	retry.Stop()
 	defer retry.Stop()
 	for ctx.Err() == nil {
 		previous := window.retryAt
 		window.flushPendingTraffic(ctx, store, send)
-		if window.sent[0].id == "" {
+		if window.retryAt.IsZero() {
 			retry.Stop()
 		} else if window.retryAt != previous {
 			retry.Reset(time.Until(window.retryAt))
@@ -214,6 +214,14 @@ type replayWindow struct {
 	retryAt time.Time
 }
 
+// --- 首次读盘可能尚无已发记录，回执超时也可能已经消耗了定时器事件 ---
+func (w *replayWindow) retryRead() {
+	now := time.Now()
+	if !w.retryAt.After(now) {
+		w.retryAt = now.Add(replayRetryDelay)
+	}
+}
+
 func (w *replayWindow) flushPendingTraffic(ctx context.Context, store *SnapshotStore, send func(*protocol.Envelope) error) {
 	if ctx.Err() != nil {
 		return
@@ -221,6 +229,7 @@ func (w *replayWindow) flushPendingTraffic(ctx context.Context, store *SnapshotS
 	batches, err := store.replayIndex()
 	if err != nil {
 		log.Printf("[agent] 读取待重放的计费队列失败: %v", err)
+		w.retryRead()
 		return
 	}
 	w.sendPending(ctx, store, batches, send)
@@ -242,14 +251,17 @@ func replayPrefix(batches []trafficRecord) (prefix []trafficRecord, canAppend bo
 func (w *replayWindow) sendPending(ctx context.Context, store *SnapshotStore, batches []trafficRecord, send func(*protocol.Envelope) error) {
 	// --- 回执可合并或乱序，按持久化顺序保留未确认记录，重连不继承旧窗口 ---
 	batches, _ = replayPrefix(batches)
-	if len(batches) > 0 && w.sent[0].id != batches[0].id {
-		w.retryAt = time.Now().Add(replayRetryDelay)
-	}
 	var next [replayWindowSize]trafficRecord
 	for i, b := range batches {
 		if pos := trafficBatchIndex(w.sent[:], b.id); pos >= 0 {
 			next[i] = w.sent[pos]
 		}
+	}
+	if len(batches) == 0 {
+		w.retryAt = time.Time{}
+	} else if next[0].id != "" && w.sent[0].id != next[0].id {
+		// --- 已发出的后续批次接替队首，从现在起重新等待回执 ---
+		w.retryAt = time.Now().Add(replayRetryDelay)
 	}
 	w.sent = next
 	for i, b := range batches {
@@ -270,6 +282,7 @@ func (w *replayWindow) sendPending(ctx context.Context, store *SnapshotStore, ba
 		if err != nil {
 			// --- 不跳过失败批次，否则主控会把较早的序号判为重复 ---
 			log.Printf("[agent] 读取待重放的计费批次失败: %v", err)
+			w.retryRead()
 			return
 		}
 		if payload == nil {
@@ -280,6 +293,10 @@ func (w *replayWindow) sendPending(ctx context.Context, store *SnapshotStore, ba
 		}
 		env := &protocol.Envelope{Type: protocol.MsgTrafficReport, ID: b.id, Timestamp: time.Now().Unix(), Payload: payload}
 		if err := send(env); err != nil {
+			// --- 发送失败由连接层处理，不延续读盘重试 ---
+			if i == 0 {
+				w.retryAt = time.Time{}
+			}
 			return
 		}
 		w.sent[i] = b
