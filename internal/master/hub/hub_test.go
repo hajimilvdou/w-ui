@@ -31,6 +31,23 @@ func freePort(t *testing.T) int {
 	return p
 }
 
+func startTestRunner(t *testing.T, ctx context.Context, cancel context.CancelFunc, runner *agentclient.Runner) func() {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = runner.Run(ctx)
+	}()
+	return func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("timed out waiting for agent runner to exit")
+		}
+	}
+}
+
 func TestMasterHubAgentEndToEndRegistrationTelemetryAndCommands(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -102,7 +119,7 @@ func TestMasterHubAgentEndToEndRegistrationTelemetryAndCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = runner.Run(ctx) }()
+	defer startTestRunner(t, ctx, cancel, runner)()
 
 	// Wait up to 6s for Agent to register, connect WSS, boot Xray, and send telemetry.
 	deadline := time.Now().Add(6 * time.Second)
@@ -247,7 +264,7 @@ func TestProbeCarrierHistoryTimestampsAndHydration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = runner.Run(ctx) }()
+	defer startTestRunner(t, ctx, cancel, runner)()
 
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) && !h.IsNodeOnline(node.ID) {
@@ -460,6 +477,3 @@ func TestConcurrentAgentRegistrationConsumesTokenOnce(t *testing.T) {
 		t.Fatalf("DB secret mismatch with winning response: db=%q resp=%q", reloaded.Secret, winningSecret)
 	}
 }
-
-
-
