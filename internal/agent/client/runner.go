@@ -1,20 +1,16 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -330,20 +326,12 @@ func (r *Runner) registerOnce(ctx context.Context, wsURL, installToken string) (
 	if err != nil {
 		return nil, err
 	}
-	switch u.Scheme {
-	case "wss":
-		u.Scheme = "https"
-	case "ws":
-		u.Scheme = "http"
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/register"
-
 	hostName, _ := os.Hostname()
 	ds := checker.ProbeDualStackEgress(ctx, 2*time.Second)
 	pubIPs := checker.DetectPublicIPs(ctx)
 	cc := checker.DetectCountryCode(ctx)
 
-	body, _ := json.Marshal(protocol.RegisterRequest{
+	return postRegistration(ctx, masterHTTPClient(), *u, protocol.RegisterRequest{
 		InstallToken: installToken,
 		Hostname:     hostName,
 		OS:           runtime.GOOS,
@@ -355,51 +343,10 @@ func (r *Runner) registerOnce(ctx context.Context, wsURL, installToken string) (
 		CountryCode:  cc,
 		AgentVersion: r.cfg.AgentVersion,
 	})
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := masterHTTPClient().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("agent register request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("agent register rejected with status %d", resp.StatusCode)
-	}
-	var regResp protocol.RegisterResponse
-	if err := json.NewDecoder(resp.Body).Decode(&regResp); err != nil {
-		return nil, err
-	}
-	return &AuthCredentials{
-		NodeID:     regResp.NodeID,
-		NodeSecret: regResp.NodeSecret,
-		MasterWS:   wsURL,
-	}, nil
 }
 
 func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
-	now := time.Now().UTC().Unix()
-	sig := protocol.SignHandshake(creds.NodeID, now, creds.NodeSecret)
-	headers := http.Header{}
-	headers.Set(protocol.HeaderNodeID, strconv.FormatUint(uint64(creds.NodeID), 10))
-	headers.Set(protocol.HeaderTimestamp, strconv.FormatInt(now, 10))
-	headers.Set(protocol.HeaderSignature, sig)
-	headers.Set(protocol.HeaderQuotaGroups, "1")
-	headers.Set(protocol.HeaderInboundGroups, "1")
-	headers.Set(protocol.HeaderConfigParts, "1")
-	headers.Set(protocol.HeaderTrafficParts, "1")
-	headers.Set(protocol.HeaderLiveSpeeds, "1")
-
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	conn, response, err := websocket.Dial(dialCtx, creds.MasterWS, &websocket.DialOptions{
-		HTTPClient: masterHTTPClient(),
-		HTTPHeader: headers,
-	})
-	cancel()
+	conn, headers, err := dialMaster(ctx, masterHTTPClient(), creds)
 	if err != nil {
 		return err
 	}
@@ -407,10 +354,13 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 
 	session := newControlSession(ctx, func(wc context.Context, env *protocol.Envelope) error {
-		return wsjson.Write(wc, conn, env)
+		if err := wsjson.Write(wc, conn, env); err != nil {
+			return &masterIOError{"写入主控消息失败", err}
+		}
+		return nil
 	})
-	session.trafficParts = response.Header.Get(protocol.HeaderTrafficParts) == "1"
-	session.liveSpeeds = response.Header.Get(protocol.HeaderLiveSpeeds) == "1"
+	session.trafficParts = headers.Get(protocol.HeaderTrafficParts) == "1"
+	session.liveSpeeds = headers.Get(protocol.HeaderLiveSpeeds) == "1"
 	defer session.stop()
 	r.billingOnline.Store(true)
 	defer r.billingOnline.Store(false)
@@ -423,7 +373,7 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 		err := wsjson.Read(readCtx, conn, &env)
 		finish()
 		if err != nil {
-			session.cancel(err)
+			session.cancel(&masterIOError{"读取主控消息失败", err})
 			return context.Cause(session.ctx)
 		}
 		if frame := session.receive(&env); frame != nil {

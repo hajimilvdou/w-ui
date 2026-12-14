@@ -51,7 +51,8 @@ func main() {
 		log.Fatalf("failed to initialize w-ui-agent: %v", err)
 	}
 
-	log.Printf("w-ui-agent %s starting (data_dir=%s, master=%q, monitor_only=%v)", version.Version, *dataDir, *masterURL, *monitorOnly)
+	// --- 主控地址可能包含访问凭据，启动日志只记录版本和运行模式 ---
+	log.Printf("w-ui-agent %s starting (monitor_only=%v)", version.Version, *monitorOnly)
 	// --- 正常取消可以退出，停机落盘错误仍须报告 ---
 	if err := runner.Run(ctx); err != nil && err != ctx.Err() {
 		log.Fatalf("w-ui-agent exited with error: %v", err)

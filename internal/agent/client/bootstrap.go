@@ -5,12 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 )
 
 const (
@@ -18,16 +16,6 @@ const (
 	authFileLimit     = 64 << 10
 	bootstrapFileName = "w-ui-install.token"
 )
-
-// --- 注册正文含一次性令牌，握手头含签名。两者只发给配置的主控端点 ---
-func masterHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
 
 // --- 令牌和长期凭据只从私有普通文件读取，错误信息不包含文件内容 ---
 func privateFileInfo(path string) (os.FileInfo, error) {
