@@ -114,6 +114,7 @@ func TestOfflinePlanPolicyRepair(t *testing.T) {
 		InvalidNodeTags      bool
 		InvalidNodeOverrides bool
 		NodeRepairVersion    string
+		NodePolicyVersion    string
 	}
 	list := func() []row {
 		t.Helper()
@@ -153,4 +154,29 @@ func TestOfflinePlanPolicyRepair(t *testing.T) {
 	if fixed.InvalidNodeTags || fixed.InvalidNodeOverrides || fixed.NodeOverridesJSON != selected || fixed.Name != "renamed" {
 		t.Fatal("修复后原有选择被覆盖")
 	}
+	// --- 两页同时编辑正常套餐，后保存的旧别名草稿不能恢复已撤销的节点 ---
+	if fixed.NodePolicyVersion == "" {
+		t.Fatal("正常套餐缺少节点编辑版本")
+	}
+	version = `"` + fixed.NodePolicyVersion + `"`
+	const removeAll = `{"explicit_selection":true,"selected_keys":[]}`
+	send(http.MethodPut, "plans/1", `{"NodeOverridesJSON":"{\"explicit_selection\":true,\"selected_keys\":[]}"}`, 200)
+	if err := st.DB().Model(&fixed.Plan).UpdateColumn("updated_at", fixed.UpdatedAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	stale, err := json.Marshal(map[string]string{"Name": "stale", "NodeOverridesJSON": selected})
+	if err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, "plans/1", string(stale), 412)
+	cleared := list()[0]
+	if cleared.NodeOverridesJSON != removeAll || cleared.Name != fixed.Name || cleared.NodePolicyVersion == fixed.NodePolicyVersion {
+		t.Fatal("过期草稿改写了节点或套餐名称")
+	}
+	version = `"` + cleared.NodePolicyVersion + `"`
+	send(http.MethodPut, "plans/1", `{"UsePlanNodeNames":true}`, 200)
+	if err := st.DB().Model(&cleared.Plan).UpdateColumn("updated_at", cleared.UpdatedAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodPut, "plans/1", `{"UsePlanNodeNames":false}`, 412)
 }

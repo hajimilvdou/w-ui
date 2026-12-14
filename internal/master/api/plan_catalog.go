@@ -12,23 +12,27 @@ import (
 )
 
 type planCatalogItem struct {
-	Key        string   `json:"key"`
-	DialerKey  string   `json:"dialer_key,omitempty"`
-	Source     string   `json:"source"`
-	Group      string   `json:"group"`
-	Name       string   `json:"name"`
-	Protocol   string   `json:"protocol"`
-	ServerName string   `json:"server_name"`
-	Multiplier float64  `json:"multiplier"`
-	Tags       []string `json:"tags"`
+	Key           string   `json:"key"`
+	DialerKey     string   `json:"dialer_key,omitempty"`
+	HiddenLanding bool     `json:"hidden_landing,omitempty"`
+	Source        string   `json:"source"`
+	Group         string   `json:"group"`
+	Name          string   `json:"name"`
+	Protocol      string   `json:"protocol"`
+	ServerName    string   `json:"server_name"`
+	Multiplier    float64  `json:"multiplier"`
+	Tags          []string `json:"tags"`
 }
 
 // --- 套餐选择器仅展示链路摘要，不读取或返回出口凭据 ---
 type planCatalogChain struct {
-	ID           uint
-	Name         string
-	ChainType    string
-	DeliveryMode string
+	ID               uint
+	Name             string
+	ChainType        string
+	DeliveryMode     string
+	Enabled          bool `json:"-"`
+	HideLandingNode  bool `json:"-"`
+	LandingInboundID uint `json:"-"`
 }
 
 func planCatalogHandler(st *store.Store) http.HandlerFunc {
@@ -50,13 +54,14 @@ func planCatalogHandler(st *store.Store) http.HandlerFunc {
 				Order("id asc").Find(&sources).Error; err != nil {
 				return err
 			}
-			return tx.Model(&store.ChainRoute{}).Select("ID", "Name", "ChainType", "DeliveryMode").Order("id asc").Find(&chains).Error
+			return tx.Model(&store.ChainRoute{}).Select("ID", "Name", "ChainType", "DeliveryMode",
+				"Enabled", "HideLandingNode", "LandingInboundID").Order("id asc").Find(&chains).Error
 		})
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "读取套餐节点目录失败，请重试")
 			return
 		}
-		items, err := planCatalogItems(nodes, inbounds, sources)
+		items, err := planCatalogItems(nodes, inbounds, sources, chains)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "套餐节点目录数据异常，请检查节点和订阅配置")
 			return
@@ -66,7 +71,14 @@ func planCatalogHandler(st *store.Store) http.HandlerFunc {
 }
 
 // --- 在读事务结束后解析订阅，避免大列表长时间占用数据库连接 ---
-func planCatalogItems(nodes []store.Node, inbounds []store.Inbound, sources []store.ExternalSub) ([]planCatalogItem, error) {
+func planCatalogItems(nodes []store.Node, inbounds []store.Inbound, sources []store.ExternalSub, chains []planCatalogChain) ([]planCatalogItem, error) {
+	// --- 同一个落地可被多条链引用，停用其中一条不能取消其他链的隐藏标记 ---
+	hidden := make(map[uint]bool)
+	for _, chain := range chains {
+		if chain.Enabled && chain.HideLandingNode && chain.LandingInboundID != 0 {
+			hidden[chain.LandingInboundID] = true
+		}
+	}
 	nodeMap := make(map[uint]*store.Node, len(nodes))
 	for i := range nodes {
 		nodeMap[nodes[i].ID] = &nodes[i]
@@ -92,7 +104,8 @@ func planCatalogItems(nodes []store.Node, inbounds []store.Inbound, sources []st
 		}
 		add(planCatalogItem{
 			Key: fmt.Sprintf("inb:%d", inb.ID), Source: "self", Group: srv.Name,
-			Name: inb.Name, Protocol: inb.Protocol, ServerName: srv.Name, Multiplier: srv.TrafficMultiplier, Tags: tags,
+			HiddenLanding: hidden[inb.ID],
+			Name:          inb.Name, Protocol: inb.Protocol, ServerName: srv.Name, Multiplier: srv.TrafficMultiplier, Tags: tags,
 		})
 	}
 	for _, es := range sources {

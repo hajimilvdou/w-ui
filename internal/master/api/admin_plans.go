@@ -22,6 +22,7 @@ type adminPlanRow struct {
 	InvalidNodeTags      bool   `json:",omitempty"`
 	InvalidNodeOverrides bool   `json:",omitempty"`
 	NodeRepairVersion    string `json:",omitempty"`
+	NodePolicyVersion    string `json:",omitempty"`
 }
 
 func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
@@ -45,7 +46,9 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			_, overrideErr := overrides.NodePolicy()
 			rows[i] = adminPlanRow{Plan: p, InvalidNodeTags: tagErr != nil, InvalidNodeOverrides: overrideErr != nil}
 			if tagErr != nil || overrideErr != nil {
-				rows[i].NodeRepairVersion = nodeRepairVersion(&p)
+				rows[i].NodeRepairVersion = planNodeVersion(&p)
+			} else {
+				rows[i].NodePolicyVersion = planNodeVersion(&p)
 			}
 		}
 		writeJSON(w, http.StatusOK, rows)

@@ -131,6 +131,7 @@ export interface PlanModel {
   InvalidNodeTags?: boolean
   InvalidNodeOverrides?: boolean
   NodeRepairVersion?: string
+  NodePolicyVersion?: string
 }
 
 export interface UserSummary {

@@ -191,10 +191,10 @@ func validatePlanExtras(p store.Plan, fields []string) error {
 
 var errPlanChanged = errors.New("套餐已被修改，请重新加载后再保存")
 
-// --- 相邻写入可能共享时间戳，修复版本还要包含两个权限字段的原值 ---
-func nodeRepairVersion(p *store.Plan) string {
+// --- 普通编辑与修复共用版本校验。相邻写入可能共享时间戳，还要比较节点配置原值 ---
+func planNodeVersion(p *store.Plan) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%d:%d:%d:%s%s", p.ID, p.UpdatedAt.UnixNano(), len(p.NodeTagsJSON), p.NodeTagsJSON, p.NodeOverridesJSON)
+	fmt.Fprintf(h, "%d:%d:%t:%d:%s%s", p.ID, p.UpdatedAt.UnixNano(), p.UsePlanNodeNames, len(p.NodeTagsJSON), p.NodeTagsJSON, p.NodeOverridesJSON)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
@@ -205,13 +205,13 @@ func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string, ifMatch 
 		var existing store.Plan
 		query := tx.Select("id")
 		if ifMatch != "" {
-			query = tx.Select("id", "updated_at", "node_tags_json", "node_overrides_json")
+			query = tx.Select("id", "updated_at", "use_plan_node_names", "node_tags_json", "node_overrides_json")
 		}
 		if err := query.First(&existing, id).Error; err != nil {
 			return err
 		}
-		// --- 在同一事务内检查编辑快照，避免旧页面覆盖已修复的权限 ---
-		if ifMatch != "" && ifMatch != "*" && ifMatch != fmt.Sprintf("%q", nodeRepairVersion(&existing)) {
+		// --- 在同一事务内检查编辑快照，避免旧页面覆盖已更新的权限 ---
+		if ifMatch != "" && ifMatch != "*" && ifMatch != fmt.Sprintf("%q", planNodeVersion(&existing)) {
 			return errPlanChanged
 		}
 		if len(fields) == 0 {

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { changedFields } from '../src/admin/pages/planLimits.ts'
-import { NodeInputError, nodeRepairFields, planNodeDraft, planNodeFields, planNodeSelection, planNodeSummary, planPolicyView, validPlanCatalog } from '../src/admin/pages/planNodes.ts'
+import {
+  NodeInputError, nodeEditHeaders, nodeRepairFields, nodeSelectionChange,
+  planNodeDraft, planNodeFields, planNodeSelection, planNodeSummary, planPolicyView, validPlanCatalog,
+} from '../src/admin/pages/planNodes.ts'
 
 const catalog = [
   { key: 'inb:1', server_name: 'First', tags: [' Blue '] },
@@ -130,6 +133,39 @@ test('自动套餐尊重标签和来源名，目录变化不会变成手选模�
   assert.deepEqual(planNodeFields(saved).selected_keys, [])
   assert.equal(planNodeFields(saved).explicit_selection, false)
   assert.deepEqual(planNodeDraft({}, [], catalog).selectedKeys, catalog.map((n) => n.key))
+})
+
+test('自动分配修改别名、切换手选与恢复自动分配分别保留原有授权语义', () => {
+  const nodes = [{ ...catalog[0], hidden_landing: true }, catalog[1]]
+  const index = new Map(nodes.map(node => [node.key, node]))
+  const auto = planNodeDraft({}, [], nodes)
+  const aliases = { ...auto, nodeItems: { 'inb:1': { alias: 'demo' } } }
+  assert.deepEqual(nodeSelectionChange(auto, aliases, index, false), { switching: false, warning: '' })
+  const sorted = { ...aliases, explicitNodeSelection: true, selectedKeys: [...aliases.selectedKeys].reverse() }
+  const change = nodeSelectionChange(auto, sorted, index, false)
+  assert.equal(change.switching, true)
+  assert.match(change.warning, /1 个隐藏落地/)
+  assert.equal(nodeSelectionChange(auto, { ...sorted, selectedKeys: [catalog[1].key] }, index, false).warning, '')
+  assert.deepEqual(nodeSelectionChange(sorted, sorted, index, false), { switching: false, warning: '' })
+  assert.match(nodeSelectionChange(sorted, sorted, index, true).warning, /隐藏落地/)
+  const restored = { ...sorted, explicitNodeSelection: false, selectedKeys: auto.selectedKeys }
+  assert.deepEqual(planNodeFields(restored), planNodeFields(aliases))
+  assert.deepEqual(planNodeFields(restored).selected_keys, [])
+  assert.equal(planNodeFields(restored).items['inb:1'].alias, 'demo')
+})
+
+test('只在编辑现有套餐的节点配置时带上版本，禁止无版本覆盖', () => {
+  const version = 'a'.repeat(64)
+  const current = { NodePolicyVersion: version }
+  const headers = { 'If-Match': JSON.stringify(version) }
+  for (const update of [{ NodeOverridesJSON: '{}' }, { NodeTagsJSON: '[]' }, { UsePlanNodeNames: false }]) {
+    assert.deepEqual(nodeEditHeaders(current, update), headers)
+    assert.deepEqual(nodeEditHeaders({ NodeRepairVersion: version }, update), headers)
+    assert.equal(nodeEditHeaders(null, update), undefined)
+    assert.throws(() => nodeEditHeaders({}, update), /版本/)
+    assert.throws(() => nodeEditHeaders({ NodePolicyVersion: '*' }, update), /版本/)
+  }
+  assert.equal(nodeEditHeaders({}, { Name: 'new' }), undefined)
 })
 
 test('显式全不选不能恢复成全选', () => {

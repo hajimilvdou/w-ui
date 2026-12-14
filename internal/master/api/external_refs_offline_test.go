@@ -167,7 +167,7 @@ func TestOfflineExternalDialerCatalog(t *testing.T) {
 		{Name: "single", Server: "single.invalid", Port: 80, Protocol: "http"},
 	}
 	source := store.ExternalSub{ID: 1, TagsJSON: "[]", ParsedNodesJSON: sub.MarshalParsedNodes(broken)}
-	items, err := planCatalogItems(nil, nil, []store.ExternalSub{source})
+	items, err := planCatalogItems(nil, nil, []store.ExternalSub{source}, nil)
 	if err != nil || len(items) != 1 || items[0].Key != "ext:1:2" {
 		t.Fatal("目录应排除旧缓存中的失效链路，并保留其他节点的历史位置")
 	}

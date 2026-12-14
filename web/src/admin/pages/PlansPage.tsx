@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { apiFetch, formatBytes } from '@shared/format'
+import { ApiHTTPError, apiFetch, formatBytes } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
@@ -19,7 +19,10 @@ import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, SubTemplateModel, ToastFn } from '../types'
 import { changedFields, planCount, PlanInputError, planCountFields, planLimitDraft, planLimitFields, type PlanCountDraft } from './planLimits'
 import { forwardInputs, forwardSelection, planExtraFields, readForwardQuota, readPlanExtras, throttleInputs, type PlanExtras } from './planExtras'
-import { NodeInputError, nodeNumberFields, nodeRepairFields, planNodeDraft, planNodeFields, planNodeSelection, planNodeSummary, planPolicyView, validPlanCatalog } from './planNodes'
+import {
+  NodeInputError, nodeEditHeaders, nodeNumberFields, nodeRepairFields, nodeSelectionChange,
+  planNodeDraft, planNodeFields, planNodeSelection, planNodeSummary, planPolicyView, validPlanCatalog,
+} from './planNodes'
 import type { CatalogNodeItem, NodeOverrideDraft, PlanCatalog } from './planNodes'
 
 type SectionID = 'basic' | 'template' | 'cycle' | 'limits' | 'forward' | 'nodes'
@@ -311,7 +314,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             setCreating(false)
             setEditing(null)
           }}
-          onSaved={() => {
+          onReload={() => {
             setCreating(false)
             setEditing(null)
             clearSwrCache(['./api/plans', './api/users'])
@@ -415,8 +418,8 @@ const PlanEditorModal: React.FC<{
   chains: PlanCatalog['chains']
   notify: ToastFn
   onClose: () => void
-  onSaved: () => void
-}> = ({ plan, templates, catalogNodes, catalogIndex, chains, notify, onClose, onSaved }) => {
+  onReload: () => void
+}> = ({ plan, templates, catalogNodes, catalogIndex, chains, notify, onClose, onReload }) => {
   const confirm = useConfirm()
   const [initialDraft] = useState(() => buildInitialDraft(plan, catalogNodes))
   const [draft, setDraft] = useState<PlanDraft>(initialDraft)
@@ -424,6 +427,7 @@ const PlanEditorModal: React.FC<{
   const { issue, replaceSelection } = useMemo(() => planPolicyView(plan), [plan])
   const [section, setSection] = useState<SectionID>(issue ? 'nodes' : 'basic')
   const [saving, setSaving] = useState(false)
+  const [conflict, setConflict] = useState(false)
   const writing = useRef(false)
 
   // Node tab local UI state
@@ -502,6 +506,8 @@ const PlanEditorModal: React.FC<{
     () => planNodeSelection(selection, catalogIndex), [selection, catalogIndex],
   )
   const allSelected = selectedCount === catalogNodes.length
+  const { switching, warning } = useMemo(() => nodeSelectionChange(initialDraft, draft, catalogIndex, draft.repairing),
+    [initialDraft, draft.explicitNodeSelection, draft.selectedKeys, draft.repairing, catalogIndex])
   const expireLabel = EXPIRE_ACTION_OPTIONS.find(option => option.value === draft.expireAction)?.label ?? '未知到期策略'
   const expireDays = planCount(draft.expireDays)
   const maxConns = planCount(draft.maxConns)
@@ -670,15 +676,20 @@ const PlanEditorModal: React.FC<{
         notify('当前套餐没有待保存的修改')
         return
       }
-      if (draft.repairing && !(await confirm({
-        title: '确认修复套餐节点权限？',
-        message: `保存后按手选列表授权，${readyCount} 个节点的前置条件已满足${blocked.size ? `，${blocked.size} 个因缺少前置不会下发` : ''}${missingCount ? `，另有 ${missingCount} 个不在目录中` : ''}。此改动将影响套餐内所有用户。`,
-        confirmLabel: '确认修复',
-        danger: true,
-      }))) return
+      const headers = nodeEditHeaders(plan, payload)
+      if (draft.repairing || (plan && switching) || warning) {
+        const impact = switching ? '保存后将固定当前名单，不再按标签或来源自动加入新节点。' : ''
+        const counts = `${readyCount} 个节点的前置条件已满足${blocked.size ? `，${blocked.size} 个缺少前置` : ''}${missingCount ? `，另有 ${missingCount} 个不在目录中` : ''}。`
+        if (!(await confirm({
+          title: draft.repairing ? '确认修复套餐节点权限？' : '确认手动分配节点？',
+          message: impact + warning + counts + (plan ? '此改动将影响套餐内所有用户。' : ''),
+          confirmLabel: draft.repairing ? '确认修复' : '确认分配',
+          danger: true,
+        }))) return
+      }
       const reply = await apiFetch<{ ID?: number; ok?: boolean }>(plan ? `./api/plans/${plan.ID}` : './api/plans', {
         method: plan ? 'PUT' : 'POST',
-        headers: draft.repairing ? { 'If-Match': JSON.stringify(plan?.NodeRepairVersion) } : undefined,
+        headers,
         body,
       })
       const confirmed = plan ? reply?.ok === true : Number.isSafeInteger(reply?.ID) && (reply.ID ?? 0) > 0
@@ -686,8 +697,12 @@ const PlanEditorModal: React.FC<{
         throw new Error('未收到套餐保存确认，请刷新核对')
       }
       notify(draft.repairing ? '套餐节点权限已修复' : plan ? '套餐模板已保存' : '套餐模板创建成功')
-      onSaved()
+      onReload()
     } catch (err: any) {
+      if (err instanceof ApiHTTPError && err.status === 412) {
+        setConflict(true)
+        return
+      }
       if (err instanceof PlanInputError) setSection(err.section)
       if (err instanceof NodeInputError) locateNode(err.key)
       notify(err.message, 'err')
@@ -1293,6 +1308,21 @@ const PlanEditorModal: React.FC<{
                   </div>
                 )}
               <fieldset className="space-y-3.5 min-w-0 disabled:opacity-60" disabled={Boolean(issue && !draft.repairing)}>
+                <div className="text-xs space-y-1" role="status">
+                  {switching ? (
+                    <div className="m-amber-pill rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+                      <span>已切换为手选，保存后新节点不会自动加入。</span>
+                      <button type="button" className="underline" onClick={() => patch({
+                        explicitNodeSelection: false, selectedKeys: initialDraft.selectedKeys,
+                      })}>恢复自动分配</button>
+                    </div>
+                  ) : (
+                    <p className="m-muted">{draft.explicitNodeSelection
+                      ? '手动分配，按勾选名单及顺序下发。'
+                      : '自动分配，勾选或调整顺序将切换为手选。只改别名或倍率会保留自动分配。'}</p>
+                  )}
+                  {warning && <p className="m-amber-pill rounded-xl p-3">{warning}</p>}
+                </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-sm font-bold">节点</div>
                   <div className="flex flex-wrap items-center gap-3">
@@ -1459,6 +1489,9 @@ const PlanEditorModal: React.FC<{
                                   >
                                     {item.source === 'self' ? '自建' : '外链'}
                                   </span>
+                                  {item.hidden_landing && (
+                                    <span className="m-amber-pill rounded px-1 shrink-0">自动时隐藏</span>
+                                  )}
                                   <span className="px-1.5 py-0.2 rounded text-[9px] font-mono m-violet-pill shrink-0">
                                     {item.protocol}
                                   </span>
@@ -1512,6 +1545,15 @@ const PlanEditorModal: React.FC<{
             )}
           </div>
         </div>
+
+        {conflict && (
+          <div role="alert" className="mx-6 mb-2 m-amber-pill rounded-xl p-3 text-xs flex flex-wrap gap-2 justify-between">
+            <span>套餐已被其他操作修改，本次未保存。草稿仍保留在这里。</span>
+            <button type="button" className="underline" onClick={async () => {
+              if (await confirm({ title: '重新加载套餐列表？', message: '当前草稿将被丢弃。', confirmLabel: '丢弃并重新加载', danger: true })) onReload()
+            }}>重新加载</button>
+          </div>
+        )}
 
         {/* Bottom Sticky Footer matching Screenshot 3–8 */}
         <div className="px-6 py-3.5 border-t m-border flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">

@@ -5,6 +5,7 @@ import { planCount, PlanInputError } from './planLimits.ts'
 export interface CatalogNodeItem {
   key: string
   dialer_key?: string
+  hidden_landing?: boolean
   source: 'self' | 'ext'
   group: string
   name: string
@@ -79,6 +80,7 @@ export function validPlanCatalog(data: PlanCatalog | undefined): data is PlanCat
   const byKey = new Map<string, CatalogNodeItem>()
   for (const node of data.nodes) {
     if (typeof node?.key !== 'string' || !node.key || byKey.has(node.key) || typeof node.name !== 'string' ||
+        (node.hidden_landing !== undefined && typeof node.hidden_landing !== 'boolean') ||
         typeof node.server_name !== 'string' || typeof node.protocol !== 'string' ||
         (node.tags != null && (!Array.isArray(node.tags) || !node.tags.every((tag) => typeof tag === 'string')))) return false
     if (node.dialer_key !== undefined) {
@@ -200,6 +202,31 @@ export function planNodeDraft(doc: NodeOverridesDoc, tags: string[], catalog: Ca
     : taggedNodes(tags, catalog).map((item) => item.key)
   const nodeItems: Record<string, NodeOverrideDraft> = { ...doc.items }
   return { explicitNodeSelection, selectedKeys, nodeItems }
+}
+
+type NodeChoice = Pick<ReturnType<typeof planNodeDraft>, 'explicitNodeSelection' | 'selectedKeys'>
+
+/** 显式名单会独立下发已选的隐藏落地，只有首次单独下发或修复时需要提醒。 */
+export function nodeSelectionChange(initial: NodeChoice, draft: NodeChoice, index: NodeIndex, repairing: boolean) {
+  const switching = draft.explicitNodeSelection && !initial.explicitNodeSelection
+  if (!draft.explicitNodeSelection) return { switching, warning: '' }
+  const previous = new Set(switching || repairing ? [] : initial.selectedKeys)
+  let revealed = 0
+  for (const key of draft.selectedKeys) {
+    if (!previous.has(key) && index.get(key)?.hidden_landing) revealed++
+  }
+  const warning = revealed ? `有 ${revealed} 个隐藏落地节点将作为独立节点下发。` : ''
+  return { switching, warning }
+}
+
+/** 创建和普通资料更新无需节点版本。原有套餐的节点配置按打开时的快照提交。 */
+export function nodeEditHeaders(plan: PlanModel | null, fields: Record<string, unknown>) {
+  if (!plan || !['NodeTagsJSON', 'NodeOverridesJSON', 'UsePlanNodeNames'].some(key => Object.hasOwn(fields, key))) {
+    return undefined
+  }
+  const version = plan.NodePolicyVersion ?? plan.NodeRepairVersion
+  if (!version || !/^[a-f0-9]{64}$/.test(version)) throw new Error('缺少有效的节点配置版本，请重新加载套餐')
+  return { 'If-Match': JSON.stringify(version) }
 }
 
 /** 保存时不按目录裁剪。暂时停用的节点仍属于原套餐，只有管理员可移除。 */

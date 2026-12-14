@@ -96,6 +96,18 @@ func TestOfflinePlanCatalogProjection(t *testing.T) {
 	if len(result.Chains) != 1 || len(result.Chains[0]) != 4 || result.Chains[0]["ID"] != float64(chain.ID) || result.Chains[0]["Name"] != chain.Name || result.Chains[0]["ChainType"] != chain.ChainType || result.Chains[0]["DeliveryMode"] != chain.DeliveryMode {
 		t.Fatal("转发链目录应只返回编辑套餐所需的四个字段")
 	}
+	// --- 只有启用并隐藏落地的链路影响自动分配，停用后立即移除提示 ---
+	for _, enabled := range []bool{true, false} {
+		if err := st.DB().Model(&chain).Updates(map[string]any{
+			"enabled": enabled, "hide_landing_node": true, "landing_inbound_id": inb.ID,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		body := send(http.MethodGet, path, "", 200).Body.String()
+		if strings.Contains(body, `"hidden_landing":true`) != enabled || strings.Contains(body, "LandingInboundID") {
+			t.Fatal("目录应仅标记自动分配时隐藏的落地节点")
+		}
+	}
 	if err := st.DB().Model(&node).Update("traffic_multiplier", 0).Error; err != nil {
 		t.Fatal(err)
 	}
