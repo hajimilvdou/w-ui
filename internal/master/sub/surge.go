@@ -26,7 +26,7 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	b.WriteString("[General]\n")
 	b.WriteString("loglevel = notify\n")
 	b.WriteString("bypass-system = true\n")
-	b.WriteString("skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10, localhost, *.local, *.edu.cn\n")
+	b.WriteString("skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10, localhost, *.local, *.lan, *.arpa, *.edu.cn\n")
 	if hardened {
 		b.WriteString("dns-server = 223.5.5.5, 119.29.29.29\n")
 		b.WriteString("encrypted-dns-server = https://223.5.5.5/dns-query, https://1.12.12.12/dns-query\n")
@@ -132,7 +132,7 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	primaryGroup := groups[0].Name
 	b.WriteString("\n[Rule]\n")
 	quicEmitted := opts.DisableBlockQUIC
-	for _, rs := range surgeRuleSets() {
+	for _, rs := range surgeRuleSets(opts.RuleSource) {
 		u := buildMirrorURL(opts.CDNMirror, rs.Owner, rs.Repo, rs.Branch, rs.Path)
 		target := compiled.target(rs.Role, "")
 		if rs.NoResolve {
@@ -140,7 +140,7 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		} else {
 			b.WriteString(fmt.Sprintf("RULE-SET,%s,%s\n", u, target))
 		}
-		if !quicEmitted && strings.Contains(rs.Path, "/Lan/") {
+		if !quicEmitted && rs.BlockQUICAfter {
 			b.WriteString("AND,((PROTOCOL,UDP), (DEST-PORT,443)),REJECT-NO-DROP\n")
 			quicEmitted = true
 		}

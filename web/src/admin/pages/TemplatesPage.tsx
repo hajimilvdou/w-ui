@@ -510,7 +510,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 </button>
               </div>
               <p className="text-[11px] m-muted">
-                Mihomo 和 sing-box 在基础保护规则之后优先匹配兼容的自定义规则。Surge 仅使用内置规则。规则地址会随订阅发送，请勿填写私人凭据。
+                Mihomo 和 sing-box 在基础保护规则之后优先匹配兼容的自定义规则。Surge 默认使用 MetaCubeX 每日规则集（仅在选择 blackmatrix7 时回退至归档源），暂不加载自定义规则。规则地址会随订阅发送，请勿填写私人凭据。
               </p>
               {customRules.map((cr, idx) => (
                 <div key={idx} className="p-3 rounded-xl m-subtle grid grid-cols-12 gap-2 items-center">

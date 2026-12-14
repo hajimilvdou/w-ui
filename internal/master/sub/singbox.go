@@ -9,6 +9,9 @@ import (
 )
 
 func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
+	hardened := !opts.DisableHardenedSecurity
+	blockQUIC := !opts.DisableBlockQUIC
+
 	prepared, names := prepareDisplayNodes(nodes, opts)
 	nodeOutbounds := make([]map[string]any, 0, len(prepared)+4)
 	logicalNodes := make([]ProxyNodeIR, 0, len(prepared))
@@ -26,7 +29,7 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 		if needFB {
 			members := make([]string, 0, len(endpoints))
 			for _, ep := range endpoints {
-				nodeOutbounds = append(nodeOutbounds, buildSingBoxOutbound(ep))
+				nodeOutbounds = append(nodeOutbounds, buildSingBoxOutbound(ep, hardened))
 				members = append(members, ep.Name)
 			}
 			// Sing-box urltest fallback group preserving V4/V6 priority.
@@ -39,7 +42,7 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 				"tolerance": 200,
 			})
 		} else if len(endpoints) == 1 {
-			nodeOutbounds = append(nodeOutbounds, buildSingBoxOutbound(endpoints[0]))
+			nodeOutbounds = append(nodeOutbounds, buildSingBoxOutbound(endpoints[0], hardened))
 		}
 	}
 
@@ -90,9 +93,7 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 	)
 	allOutbounds = append(allOutbounds, nodeOutbounds...)
 
-	// Modern sing-box remote binary .srs rule_set (MetaCubeX/meta-rules-dat@sing, daily auto-updated).
-	hardened := !opts.DisableHardenedSecurity
-	blockQUIC := !opts.DisableBlockQUIC
+	// Modern sing-box 1.12+/1.14 remote binary .srs rule_set (MetaCubeX/meta-rules-dat@sing).
 	sbSets := singBoxRuleSets()
 	ruleSets := make([]map[string]any, 0, len(sbSets)+len(opts.CustomRules))
 	routeRules := make([]map[string]any, 0, len(sbSets)+len(opts.CustomRules)+6)
@@ -102,9 +103,6 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 	routeRules = append(routeRules, map[string]any{"protocol": "dns", "action": "hijack-dns"})
 	if hardened {
 		routeRules = append(routeRules, map[string]any{"ip_is_private": true, "outbound": "direct"})
-	}
-	if blockQUIC {
-		routeRules = append(routeRules, map[string]any{"protocol": "quic", "action": "reject"})
 	}
 	appendSingBoxRoute := func(tag, target string) {
 		if strings.EqualFold(target, "REJECT") {
@@ -122,7 +120,7 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 			"outbound": target,
 		})
 	}
-	// --- 保留嗅探、DNS 和网络保护规则的顺序，之后先匹配自定义规则 ---
+	// --- 保留嗅探、DNS 和私网保护规则的顺序，之后先匹配自定义规则，再按国内直连 -> 海外 QUIC 拦截 -> 海外代理 -> CN IP 兜底 ---
 	addSet := func(tag, format, source, target string, seconds int) {
 		interval := "1d"
 		if seconds > 0 {
@@ -148,43 +146,69 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 			addSet(name, cr.Format, cr.URL, compiled.target("custom", cr.TargetGroup), cr.Interval)
 		}
 	}
+	quicEmitted := !blockQUIC
 	for _, rs := range sbSets {
 		source := buildMirrorURL(opts.CDNMirror, rs.Owner, rs.Repo, rs.Branch, rs.Path)
 		addSet(rs.Tag, "binary", source, compiled.target(rs.Role, ""), 0)
+		if !quicEmitted && rs.BlockQUICAfter {
+			routeRules = append(routeRules, map[string]any{"protocol": "quic", "action": "reject"})
+			quicEmitted = true
+		}
+	}
+	if !quicEmitted {
+		routeRules = append(routeRules, map[string]any{"protocol": "quic", "action": "reject"})
 	}
 
+	routeDoc := map[string]any{
+		"rule_set":              ruleSets,
+		"rules":                 routeRules,
+		"final":                 primaryGroup,
+		"auto_detect_interface": true,
+	}
 	doc := map[string]any{
 		"log":       map[string]any{"level": "warn"},
 		"outbounds": allOutbounds,
-		"route": map[string]any{
-			"rule_set":              ruleSets,
-			"rules":                 routeRules,
-			"final":                 primaryGroup,
-			"auto_detect_interface": true,
+		"route":     routeDoc,
+		"experimental": map[string]any{
+			"cache_file": map[string]any{
+				"enabled": true,
+			},
 		},
 	}
 	if hardened {
+		// --- sing-box 1.12+/1.14 规范：显式 type/server DNS + action: reject + route.default_domain_resolver ---
+		routeDoc["default_domain_resolver"] = "dns-direct"
 		doc["dns"] = map[string]any{
 			"servers": []map[string]any{
 				{
-					"tag":     "dns-remote",
-					"address": "https://1.1.1.1/dns-query",
-					"detour":  primaryGroup,
+					"tag":         "dns-remote",
+					"type":        "https",
+					"server":      "1.1.1.1",
+					"server_port": 443,
+					"path":        "/dns-query",
+					"detour":      primaryGroup,
 				},
 				{
-					"tag":     "dns-direct",
-					"address": "https://223.5.5.5/dns-query",
-					"detour":  "direct",
-				},
-				{
-					"tag":     "dns-block",
-					"address": "rcode://refused",
+					"tag":         "dns-direct",
+					"type":        "https",
+					"server":      "223.5.5.5",
+					"server_port": 443,
+					"path":        "/dns-query",
 				},
 			},
 			"rules": []map[string]any{
-				{"outbound": "any", "server": "dns-direct"},
-				{"rule_set": "geosite-ads", "server": "dns-block"},
-				{"rule_set": []string{"geosite-private", "geosite-cn", "geosite-apple-cn"}, "server": "dns-direct"},
+				{"rule_set": "geosite-ads", "action": "reject"},
+				{
+					"rule_set": []string{
+						"geosite-private",
+						"geosite-apple-cn",
+						"geosite-microsoft-cn",
+						"geosite-steam-cn",
+						"geosite-google-cn",
+						"geosite-cn",
+					},
+					"server": "dns-direct",
+				},
 			},
 			"final":             "dns-remote",
 			"independent_cache": true,
@@ -193,7 +217,7 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 	return json.MarshalIndent(doc, "", "  ")
 }
 
-func buildSingBoxOutbound(n ProxyNodeIR) map[string]any {
+func buildSingBoxOutbound(n ProxyNodeIR, hardened bool) map[string]any {
 	pType := strings.ToLower(n.Protocol)
 	if pType == "ss2022" || pType == "ss" || pType == "shadowsocks" {
 		pType = "shadowsocks"
@@ -211,7 +235,14 @@ func buildSingBoxOutbound(n ProxyNodeIR) map[string]any {
 		ob["detour"] = n.DialerProxy
 	}
 	if ds := singBoxDomainStrategy(n.EntryIPMode); ds != "" && n.Server != n.ServerIPv4 && n.Server != n.ServerIPv6 {
-		ob["domain_strategy"] = ds
+		if hardened {
+			ob["domain_resolver"] = map[string]any{
+				"server":   "dns-direct",
+				"strategy": ds,
+			}
+		} else {
+			ob["domain_strategy"] = ds
+		}
 	}
 	switch pType {
 	case "anytls":

@@ -57,6 +57,7 @@ func writeMbpsQuotedLine(b *bytes.Buffer, prefix string, mbps int) {
 func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	hardened := !opts.DisableHardenedSecurity
 	blockQUIC := !opts.DisableBlockQUIC
+	providers := clashProvidersForSource(opts.RuleSource, opts.CustomRules)
 
 	var b bytes.Buffer
 	b.Grow(4096 + len(nodes)*512)
@@ -123,17 +124,37 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		b.WriteString("    \"+.edu.cn\":\n")
 		b.WriteString("      - https://223.5.5.5/dns-query\n")
 		b.WriteString("      - https://1.12.12.12/dns-query\n")
+		// --- 关联内置直连域名规则集，避免国内 .com/.net 站点发往海外 DoH 导致 CDN 绕路 ---
+		for _, rp := range providers {
+			if rp.Role == "direct" && rp.Behavior == "domain" && rp.DirectURL == "" {
+				b.WriteString("    \"rule-set:" + rp.Key + "\":\n")
+				b.WriteString("      - https://223.5.5.5/dns-query\n")
+				b.WriteString("      - https://1.12.12.12/dns-query\n")
+			}
+		}
 		b.WriteString("  fake-ip-filter:\n")
 		b.WriteString("    - \"*.lan\"\n")
 		b.WriteString("    - \"*.local\"\n")
 		b.WriteString("    - \"*.arpa\"\n")
 		b.WriteString("    - \"localhost.ptlogin2.qq.com\"\n")
+		b.WriteString("    - \"localhost.sec.qq.com\"\n")
+		b.WriteString("    - \"localhost.work.weixin.qq.com\"\n")
 		b.WriteString("    - \"+.msftconnecttest.com\"\n")
 		b.WriteString("    - \"+.msftncsi.com\"\n")
+		b.WriteString("    - \"+.push.apple.com\"\n")
+		b.WriteString("    - \"+.market.xiaomi.com\"\n")
+		b.WriteString("    - \"+.pool.ntp.org\"\n")
 		b.WriteString("    - \"time.*.com\"\n")
+		b.WriteString("    - \"time.*.gov\"\n")
+		b.WriteString("    - \"time.*.apple.com\"\n")
+		b.WriteString("    - \"time-ios.apple.com\"\n")
 		b.WriteString("    - \"ntp.*.com\"\n")
 		b.WriteString("    - \"+.stun.*.*\"\n")
 		b.WriteString("    - \"+.stun.*.*.*\"\n")
+		b.WriteString("    - \"+.battlenet.com.cn\"\n")
+		b.WriteString("    - \"+.xboxlive.com\"\n")
+		b.WriteString("    - \"+.nintendo.net\"\n")
+		b.WriteString("    - \"+.playstation.net\"\n")
 		b.WriteString("    - \"+.edu.cn\"\n\n")
 	} else {
 		b.WriteString("dns:\n")
@@ -231,8 +252,7 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	}
 
 	// Emit upstream continuously-updated GitHub rule-providers + RULE-SET routing rules.
-	providers := clashProvidersForSource(opts.RuleSource, opts.CustomRules)
-	rules := clashRoutingRules(&b, names, compiled, providers)
+	rules := clashRoutingRules(&b, names, compiled, providers, blockQUIC)
 	b.WriteString("\nrule-providers:\n")
 	for _, rp := range providers {
 		rpURL := rp.DirectURL
@@ -273,9 +293,6 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 		b.WriteString("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n")
 		b.WriteString("  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve\n")
 	}
-	if blockQUIC {
-		b.WriteString("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n")
-	}
 	// --- YAML 以整条规则为一个标量，字段内的引号会成为目标名称的一部分 ---
 	for _, rule := range rules {
 		writeQuotedLine(&b, "  - ", rule)
@@ -286,7 +303,7 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 
 // clashRoutingRules 在策略组段结束前，为包含规则分隔符的目标生成唯一的单成员组。
 // 引用同一目标的多条规则复用一个组，节点名、过滤条件和前置链路保持原样。
-func clashRoutingRules(b *bytes.Buffer, names displayNames, compiled compiledGroups, providers []clashRuleProviderSpec) []string {
+func clashRoutingRules(b *bytes.Buffer, names displayNames, compiled compiledGroups, providers []clashRuleProviderSpec, blockQUIC bool) []string {
 	aliases := make(map[string]string)
 	target := func(name string) string {
 		if !strings.ContainsAny(name, ",\r\n") {
@@ -302,13 +319,22 @@ func clashRoutingRules(b *bytes.Buffer, names displayNames, compiled compiledGro
 		writeQuotedLine(b, "      - ", name)
 		return alias
 	}
-	rules := make([]string, 0, len(providers)+1)
+	rules := make([]string, 0, len(providers)+2)
+	quicEmitted := !blockQUIC
 	for _, rp := range providers {
 		rule := "RULE-SET," + rp.Key + "," + target(compiled.target(rp.Role, rp.CustomDest))
 		if rp.NoResolve {
 			rule += ",no-resolve"
 		}
 		rules = append(rules, rule)
+		// --- 将 UDP/443 拦截放在国内直连域名段之后，放行国内 QUIC 同时促使海外流量回退 TCP ---
+		if !quicEmitted && rp.BlockQUICAfter {
+			rules = append(rules, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
+			quicEmitted = true
+		}
+	}
+	if !quicEmitted {
+		rules = append(rules, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
 	}
 	return append(rules, "MATCH,"+target(compiled.groups[0].Name))
 }

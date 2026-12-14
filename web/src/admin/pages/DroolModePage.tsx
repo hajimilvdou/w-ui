@@ -3026,7 +3026,7 @@ export const DroolModePage: React.FC<{
                 <div className="flex flex-wrap gap-2">
                   {[
                     { id: 'metacubex_official', label: 'MetaCubeX 官方二进制规则（推荐）' },
-                    { id: 'blackmatrix7', label: 'blackmatrix7 精细分流' },
+                    { id: 'blackmatrix7', label: 'blackmatrix7 精细分流（已归档）' },
                     { id: 'loyalsoldier', label: 'Loyalsoldier 经典规则' },
                   ].map((r) => (
                     <button

@@ -51,20 +51,20 @@ func UpstreamRuleSources() []RuleSourceInfo {
 			Repo:        "MetaCubeX/meta-rules-dat",
 			RepoURL:     "https://github.com/MetaCubeX/meta-rules-dat",
 			SingBoxRepo: "MetaCubeX/meta-rules-dat (@sing .srs)",
-			FormatLabel: "Mihomo .mrs / sing-box .srs",
+			FormatLabel: "Mihomo .mrs / sing-box .srs / Surge .list",
 			UpdateFreq:  "GitHub Actions 每日自动构建",
-			Description: "Mihomo 与 sing-box 官方二进制规则库，体积极小、零解析卡顿；覆盖广告拦截、AI 全家桶 (OpenAI/Claude/Gemini)、流媒体、Telegram、GitHub、国内直连。",
-			RuleCount:   15,
+			Description: "Mihomo、sing-box 与 Surge 统一推荐的官方规则库，体积小、零解析卡顿；覆盖广告拦截、CN 细分直连（Apple/Microsoft/Steam/Google CN）、AI（OpenAI/Claude/Gemini）、流媒体、Telegram 与兜底分流。",
+			RuleCount:   18,
 		},
 		{
 			ID:          RuleSourceBlackmatrix7,
-			Name:        "blackmatrix7/ios_rule_script 精细分流",
+			Name:        "blackmatrix7/ios_rule_script 精细分流（已归档）",
 			Repo:        "blackmatrix7/ios_rule_script",
 			RepoURL:     "https://github.com/blackmatrix7/ios_rule_script",
 			SingBoxRepo: "MetaCubeX/meta-rules-dat (@sing .srs)",
 			FormatLabel: "Clash YAML / sing-box .srs",
-			UpdateFreq:  "高频持续维护",
-			Description: "高星全场景细粒度分流规则库，独立拆分 OpenAI / Claude / Gemini / Netflix / Disney+ / YouTube / Spotify / Telegram / ChinaMax。",
+			UpdateFreq:  "已于 2026-11 归档只读（兼容保留）",
+			Description: "历史高星细粒度分流规则库（OpenAI / Claude / Gemini / Netflix / Disney+ / YouTube / Spotify / Telegram / ChinaMax）；上游已归档停更，仅作存量模板兼容保留，新建建议选 MetaCubeX。",
 			RuleCount:   14,
 		},
 		{
@@ -75,35 +75,37 @@ func UpstreamRuleSources() []RuleSourceInfo {
 			SingBoxRepo: "MetaCubeX/meta-rules-dat (@sing .srs)",
 			FormatLabel: "Clash YAML / sing-box .srs",
 			UpdateFreq:  "每日自动更新 (release 分支)",
-			Description: "久经考验的国内外经典精准分流（reject / private / apple / icloud / google / proxy / direct / gfw / telegramcidr / cncidr / lancidr）。",
+			Description: "经典国内外 YAML 精准分流（reject / private / apple / icloud / google / proxy / direct / gfw / telegramcidr / cncidr / lancidr）；未独立拆分 AI/流媒体，低内存设备建议选 MetaCubeX 二进制规则。",
 			RuleCount:   12,
 		},
 	}
 }
 
 type clashRuleProviderSpec struct {
-	Key        string
-	Behavior   string // domain | ipcidr | classical
-	Format     string // mrs | yaml
-	Owner      string
-	Repo       string
-	Branch     string
-	Path       string
-	DirectURL  string // Optional override for custom providers
-	Role       string // reject | direct | ai | streaming | telegram | proxy | custom
-	CustomDest string // Used when Role == "custom"
-	NoResolve  bool
-	Interval   int
+	Key            string
+	Behavior       string // domain | ipcidr | classical
+	Format         string // mrs | yaml
+	Owner          string
+	Repo           string
+	Branch         string
+	Path           string
+	DirectURL      string // Optional override for custom providers
+	Role           string // reject | direct | ai | streaming | telegram | proxy | custom
+	CustomDest     string // Used when Role == "custom"
+	NoResolve      bool
+	Interval       int
+	BlockQUICAfter bool // 在国内直连域名段结束后插入非 CN 的 QUIC 拦截规则
 }
 
 type singRuleSetSpec struct {
-	Tag       string
-	Owner     string
-	Repo      string
-	Branch    string
-	Path      string
-	Role      string // reject | direct | ai | streaming | telegram | proxy
-	NoResolve bool
+	Tag            string
+	Owner          string
+	Repo           string
+	Branch         string
+	Path           string
+	Role           string // reject | direct | ai | streaming | telegram | proxy
+	NoResolve      bool
+	BlockQUICAfter bool
 }
 
 // buildMirrorURL transforms (owner, repo, branch, path) using the user's chosen GitHub CDN mirror.
@@ -158,24 +160,27 @@ func clashProvidersForSource(source string, custom []CustomRuleProvider) []clash
 	var list []clashRuleProviderSpec
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case RuleSourceLoyalsoldier:
+		// --- 先匹配广告与国内/私网直连域名，再拦截海外 QUIC 与代理域名，最后用 CN IP 兜底 ---
 		list = []clashRuleProviderSpec{
 			{Key: "ls_reject", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "reject.txt", Role: "reject"},
 			{Key: "ls_private", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "private.txt", Role: "direct"},
 			{Key: "ls_lancidr", Behavior: "ipcidr", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "lancidr.txt", Role: "direct", NoResolve: true},
 			{Key: "ls_icloud", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "icloud.txt", Role: "direct"},
 			{Key: "ls_apple", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "apple.txt", Role: "direct"},
-			{Key: "ls_google", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "google.txt", Role: "proxy"},
+			{Key: "ls_direct", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "direct.txt", Role: "direct", BlockQUICAfter: true},
 			{Key: "ls_telegramcidr", Behavior: "ipcidr", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "telegramcidr.txt", Role: "telegram", NoResolve: true},
+			{Key: "ls_google", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "google.txt", Role: "proxy"},
 			{Key: "ls_proxy", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "proxy.txt", Role: "proxy"},
 			{Key: "ls_gfw", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "gfw.txt", Role: "proxy"},
 			{Key: "ls_tld_not_cn", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "tld-not-cn.txt", Role: "proxy"},
-			{Key: "ls_direct", Behavior: "domain", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "direct.txt", Role: "direct"},
-			{Key: "ls_cncidr", Behavior: "ipcidr", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "cncidr.txt", Role: "direct", NoResolve: true},
+			{Key: "ls_cncidr", Behavior: "ipcidr", Format: "yaml", Owner: "Loyalsoldier", Repo: "clash-rules", Branch: "release", Path: "cncidr.txt", Role: "direct"},
 		}
 
 	case RuleSourceBlackmatrix7:
 		list = []clashRuleProviderSpec{
 			{Key: "bm7_ads", Behavior: "domain", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/AdvertisingLite/AdvertisingLite_Domain.yaml", Role: "reject"},
+			{Key: "bm7_apple", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Apple/Apple.yaml", Role: "direct"},
+			{Key: "bm7_cn_domain", Behavior: "domain", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/ChinaMax/ChinaMax_Domain.yaml", Role: "direct", BlockQUICAfter: true},
 			{Key: "bm7_openai", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/OpenAI/OpenAI.yaml", Role: "ai"},
 			{Key: "bm7_claude", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Claude/Claude.yaml", Role: "ai"},
 			{Key: "bm7_gemini", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Gemini/Gemini.yaml", Role: "ai"},
@@ -186,16 +191,20 @@ func clashProvidersForSource(source string, custom []CustomRuleProvider) []clash
 			{Key: "bm7_telegram", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Telegram/Telegram.yaml", Role: "telegram"},
 			{Key: "bm7_github", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/GitHub/GitHub.yaml", Role: "proxy"},
 			{Key: "bm7_google", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Google/Google.yaml", Role: "proxy"},
-			{Key: "bm7_apple", Behavior: "classical", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/Apple/Apple.yaml", Role: "direct"},
-			{Key: "bm7_cn_domain", Behavior: "domain", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/ChinaMax/ChinaMax_Domain.yaml", Role: "direct"},
-			{Key: "bm7_cn_ip", Behavior: "ipcidr", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/ChinaMax/ChinaMax_IP.yaml", Role: "direct", NoResolve: true},
+			{Key: "bm7_cn_ip", Behavior: "ipcidr", Format: "yaml", Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Clash/ChinaMax/ChinaMax_IP.yaml", Role: "direct"},
 		}
 
 	default: // RuleSourceMetaCubeX (official .mrs binary)
+		// --- 顺序：广告/私网 -> CN 细分与国内域名(直连，放行国内 QUIC) -> 海外 QUIC 拦截 -> 专用/海外域名 -> 末尾 CN IP 兜底 ---
 		list = []clashRuleProviderSpec{
 			{Key: "mcx_ads", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/category-ads-all.mrs", Role: "reject"},
 			{Key: "mcx_private_domain", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/private.mrs", Role: "direct"},
 			{Key: "mcx_private_ip", Behavior: "ipcidr", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geoip/private.mrs", Role: "direct", NoResolve: true},
+			{Key: "mcx_apple_cn", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/apple-cn.mrs", Role: "direct"},
+			{Key: "mcx_microsoft_cn", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/microsoft@cn.mrs", Role: "direct"},
+			{Key: "mcx_steam_cn", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/steam@cn.mrs", Role: "direct"},
+			{Key: "mcx_google_cn", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/google-cn.mrs", Role: "direct"},
+			{Key: "mcx_cn_domain", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/cn.mrs", Role: "direct", BlockQUICAfter: true},
 			{Key: "mcx_ai", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/category-ai-!cn.mrs", Role: "ai"},
 			{Key: "mcx_youtube", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/youtube.mrs", Role: "streaming"},
 			{Key: "mcx_netflix", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/netflix.mrs", Role: "streaming"},
@@ -204,10 +213,8 @@ func clashProvidersForSource(source string, custom []CustomRuleProvider) []clash
 			{Key: "mcx_telegram_ip", Behavior: "ipcidr", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geoip/telegram.mrs", Role: "telegram", NoResolve: true},
 			{Key: "mcx_github", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/github.mrs", Role: "proxy"},
 			{Key: "mcx_google", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/google.mrs", Role: "proxy"},
-			{Key: "mcx_apple_cn", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/apple-cn.mrs", Role: "direct"},
-			{Key: "mcx_cn_domain", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/cn.mrs", Role: "direct"},
-			{Key: "mcx_cn_ip", Behavior: "ipcidr", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geoip/cn.mrs", Role: "direct", NoResolve: true},
 			{Key: "mcx_geolocation_noncn", Behavior: "domain", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/geolocation-!cn.mrs", Role: "proxy"},
+			{Key: "mcx_cn_ip", Behavior: "ipcidr", Format: "mrs", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geoip/cn.mrs", Role: "direct"},
 		}
 	}
 
@@ -236,10 +243,16 @@ func clashProvidersForSource(source string, custom []CustomRuleProvider) []clash
 }
 
 func singBoxRuleSets() []singRuleSetSpec {
+	// --- geoip-cn 必须置于 geosite-noncn 之后，避免海外域名在命中域名规则前提前触发 IP 解析 ---
 	return []singRuleSetSpec{
 		{Tag: "geosite-ads", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/category-ads-all.srs", Role: "reject"},
 		{Tag: "geosite-private", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/private.srs", Role: "direct"},
 		{Tag: "geoip-private", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geoip/private.srs", Role: "direct"},
+		{Tag: "geosite-apple-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/apple-cn.srs", Role: "direct"},
+		{Tag: "geosite-microsoft-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/microsoft@cn.srs", Role: "direct"},
+		{Tag: "geosite-steam-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/steam@cn.srs", Role: "direct"},
+		{Tag: "geosite-google-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/google-cn.srs", Role: "direct"},
+		{Tag: "geosite-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/cn.srs", Role: "direct", BlockQUICAfter: true},
 		{Tag: "geosite-ai", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/category-ai-!cn.srs", Role: "ai"},
 		{Tag: "geosite-youtube", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/youtube.srs", Role: "streaming"},
 		{Tag: "geosite-netflix", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/netflix.srs", Role: "streaming"},
@@ -248,40 +261,60 @@ func singBoxRuleSets() []singRuleSetSpec {
 		{Tag: "geoip-telegram", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geoip/telegram.srs", Role: "telegram"},
 		{Tag: "geosite-github", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/github.srs", Role: "proxy"},
 		{Tag: "geosite-google", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/google.srs", Role: "proxy"},
-		{Tag: "geosite-apple-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/apple-cn.srs", Role: "direct"},
-		{Tag: "geosite-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/cn.srs", Role: "direct"},
-		{Tag: "geoip-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geoip/cn.srs", Role: "direct"},
 		{Tag: "geosite-noncn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geosite/geolocation-!cn.srs", Role: "proxy"},
+		{Tag: "geoip-cn", Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "sing", Path: "geo/geoip/cn.srs", Role: "direct"},
 	}
 }
 
 type surgeRuleSetSpec struct {
-	Owner     string
-	Repo      string
-	Branch    string
-	Path      string
-	Role      string // reject | direct | ai | streaming | telegram | proxy
-	NoResolve bool
+	Owner          string
+	Repo           string
+	Branch         string
+	Path           string
+	Role           string // reject | direct | ai | streaming | telegram | proxy
+	NoResolve      bool
+	BlockQUICAfter bool
 }
 
-// surgeRuleSets returns continuously-updated blackmatrix7/ios_rule_script Surge .list URLs.
-func surgeRuleSets() []surgeRuleSetSpec {
+// surgeRuleSets 默认使用每日持续构建的 MetaCubeX 规则集（轻量组合 + Surge 内置 GEOIP,CN）；
+// 仅在模板显式指定 blackmatrix7 时保留历史只读归档源以兼容旧配置。
+func surgeRuleSets(source string) []surgeRuleSetSpec {
+	if strings.EqualFold(strings.TrimSpace(source), RuleSourceBlackmatrix7) {
+		return []surgeRuleSetSpec{
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/AdvertisingLite/AdvertisingLite.list", Role: "reject"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Lan/Lan.list", Role: "direct", NoResolve: true},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Apple/Apple.list", Role: "direct"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/ChinaMax/ChinaMax_Domain.list", Role: "direct", BlockQUICAfter: true},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/OpenAI/OpenAI.list", Role: "ai"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Claude/Claude.list", Role: "ai"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Gemini/Gemini.list", Role: "ai"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Netflix/Netflix.list", Role: "streaming"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Disney/Disney.list", Role: "streaming"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/YouTube/YouTube.list", Role: "streaming"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Spotify/Spotify.list", Role: "streaming"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Telegram/Telegram.list", Role: "telegram"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/GitHub/GitHub.list", Role: "proxy"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Google/Google.list", Role: "proxy"},
+			{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/ChinaMax/ChinaMax_IP.list", Role: "direct"},
+		}
+	}
 	return []surgeRuleSetSpec{
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/AdvertisingLite/AdvertisingLite.list", Role: "reject"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Lan/Lan.list", Role: "direct", NoResolve: true},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/OpenAI/OpenAI.list", Role: "ai"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Claude/Claude.list", Role: "ai"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Gemini/Gemini.list", Role: "ai"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Netflix/Netflix.list", Role: "streaming"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Disney/Disney.list", Role: "streaming"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/YouTube/YouTube.list", Role: "streaming"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Spotify/Spotify.list", Role: "streaming"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Telegram/Telegram.list", Role: "telegram"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/GitHub/GitHub.list", Role: "proxy"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Google/Google.list", Role: "proxy"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/Apple/Apple.list", Role: "direct"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/ChinaMax/ChinaMax_Domain.list", Role: "direct"},
-		{Owner: "blackmatrix7", Repo: "ios_rule_script", Branch: "master", Path: "rule/Surge/ChinaMax/ChinaMax_IP.list", Role: "direct", NoResolve: true},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/category-ads-all.list", Role: "reject"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/private.list", Role: "direct"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geoip/classical/private.list", Role: "direct", NoResolve: true},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/apple-cn.list", Role: "direct"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/microsoft@cn.list", Role: "direct"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/steam@cn.list", Role: "direct"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/google-cn.list", Role: "direct", BlockQUICAfter: true},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/category-ai-!cn.list", Role: "ai"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/youtube.list", Role: "streaming"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/netflix.list", Role: "streaming"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/disney.list", Role: "streaming"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/telegram.list", Role: "telegram"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geoip/classical/telegram.list", Role: "telegram", NoResolve: true},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/github.list", Role: "proxy"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/google.list", Role: "proxy"},
+		{Owner: "MetaCubeX", Repo: "meta-rules-dat", Branch: "meta", Path: "geo/geosite/classical/geolocation-!cn.list", Role: "proxy"},
 	}
 }
 

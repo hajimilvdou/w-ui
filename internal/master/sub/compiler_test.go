@@ -2,6 +2,7 @@ package sub
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -336,3 +337,110 @@ func TestHardenedAntiLeakSubscriptionsAndOptOut(t *testing.T) {
 	}
 }
 
+func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
+	nodes := []ProxyNodeIR{
+		{
+			Name:        "JP-Domain-Dual",
+			Protocol:    "trojan",
+			Server:      "jp.example.com",
+			ServerIPv4:  "198.51.100.10",
+			ServerIPv6:  "2001:db8::10",
+			EntryIPMode: protocol.IPModeDualPreferV6,
+			Port:        443,
+			Password:    "secret-password",
+			TLS:         true,
+			SNI:         "jp.example.com",
+		},
+	}
+
+	// 1. Mihomo: nameserver-policy 仅绑定 domain 类型直连规则集，且保留国内 QUIC、cn_ip 放末尾兜底。
+	_, clashBytes, err := Render(nodes, RenderOptions{Format: FormatClash, RuleSource: RuleSourceMetaCubeX})
+	if err != nil {
+		t.Fatalf("render clash failed: %v", err)
+	}
+	clashStr := string(clashBytes)
+	for _, want := range []string{
+		`"rule-set:mcx_private_domain":`,
+		`"rule-set:mcx_apple_cn":`,
+		`"rule-set:mcx_microsoft_cn":`,
+		`"rule-set:mcx_steam_cn":`,
+		`"rule-set:mcx_google_cn":`,
+		`"rule-set:mcx_cn_domain":`,
+		`"localhost.work.weixin.qq.com"`,
+		`"+.push.apple.com"`,
+		`"+.market.xiaomi.com"`,
+		"geo/geosite/microsoft@cn.mrs",
+		"geo/geosite/steam@cn.mrs",
+		"geo/geosite/google-cn.mrs",
+	} {
+		if !strings.Contains(clashStr, want) {
+			t.Fatalf("Mihomo CN YAML missing %q", want)
+		}
+	}
+	if strings.Contains(clashStr, "RULE-SET,mcx_cn_ip,DIRECT,no-resolve") {
+		t.Fatal("mcx_cn_ip 末尾兜底规则不应加 no-resolve，否则未收录国内站会绕海外代理")
+	}
+	// blackmatrix7 的 bm7_apple 是 classical，不得写入 nameserver-policy。
+	_, bm7Clash, err := Render(nodes, RenderOptions{Format: FormatClash, RuleSource: RuleSourceBlackmatrix7})
+	if err != nil {
+		t.Fatalf("render blackmatrix7 clash failed: %v", err)
+	}
+	if strings.Contains(string(bm7Clash), `"rule-set:bm7_apple"`) || !strings.Contains(string(bm7Clash), `"rule-set:bm7_cn_domain"`) {
+		t.Fatalf("blackmatrix7 nameserver-policy 应只引用 domain 规则集:\n%s", string(bm7Clash))
+	}
+
+	// 2. sing-box 1.12+/1.14 规范：无旧版 address / rcode:// / outbound: any / domain_strategy。
+	_, sbBytes, err := Render(nodes, RenderOptions{Format: FormatSingBox})
+	if err != nil {
+		t.Fatalf("render sing-box failed: %v", err)
+	}
+	var sb map[string]any
+	if err := json.Unmarshal(sbBytes, &sb); err != nil {
+		t.Fatalf("invalid sing-box JSON: %v", err)
+	}
+	sbStr := string(sbBytes)
+	for _, forbidden := range []string{`"address":`, `rcode://`, `"outbound": "any"`, `"domain_strategy":`, `"detour": "direct"`} {
+		if strings.Contains(sbStr, forbidden) {
+			t.Fatalf("sing-box 1.12+ 配置仍包含已弃用字段 %s:\n%s", forbidden, sbStr)
+		}
+	}
+	for _, want := range []string{
+		`"type": "https"`,
+		`"server": "1.1.1.1"`,
+		`"server": "223.5.5.5"`,
+		`"default_domain_resolver": "dns-direct"`,
+		`"domain_resolver":`,
+		`"strategy": "prefer_ipv6"`,
+		`"cache_file":`,
+		`"geosite-microsoft-cn"`,
+		`"geosite-steam-cn"`,
+		`"geosite-google-cn"`,
+	} {
+		if !strings.Contains(sbStr, want) {
+			t.Fatalf("sing-box 1.12+ 配置缺少 %s:\n%s", want, sbStr)
+		}
+	}
+
+	// 3. Surge 默认使用每日更新的 MetaCubeX，仅在显式指定 blackmatrix7 时回退归档源。
+	_, surgeDefault, err := Render(nodes, RenderOptions{Format: FormatSurge})
+	if err != nil {
+		t.Fatalf("render default surge failed: %v", err)
+	}
+	sd := string(surgeDefault)
+	if strings.Contains(sd, "blackmatrix7/ios_rule_script") {
+		t.Fatalf("默认 Surge 不应再指向已归档的 blackmatrix7 仓库:\n%s", sd)
+	}
+	googleCNPos := strings.Index(sd, "google-cn.list,DIRECT")
+	quicPos := strings.Index(sd, "AND,((PROTOCOL,UDP), (DEST-PORT,443)),REJECT-NO-DROP")
+	aiPos := strings.Index(sd, "category-ai-!cn.list")
+	nonCNPos := strings.Index(sd, "geolocation-!cn.list")
+	geoIPPos := strings.Index(sd, "GEOIP,CN,DIRECT")
+	if !(googleCNPos > 0 && quicPos > googleCNPos && aiPos > quicPos && nonCNPos > aiPos && geoIPPos > nonCNPos) {
+		t.Fatalf("Surge 规则顺序异常:\n%s", sd)
+	}
+
+	_, surgeLegacy, err := Render(nodes, RenderOptions{Format: FormatSurge, RuleSource: RuleSourceBlackmatrix7})
+	if err != nil || !strings.Contains(string(surgeLegacy), "blackmatrix7/ios_rule_script@master/rule/Surge/OpenAI/OpenAI.list") {
+		t.Fatalf("显式指定 blackmatrix7 时应保持历史 Surge 兼容: err=%v\n%s", err, string(surgeLegacy))
+	}
+}

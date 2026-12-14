@@ -32,7 +32,7 @@ func TestCustomRuleRendering(t *testing.T) {
 		}
 	}
 	last := -1
-	for _, part := range []string{"DST-PORT,443", "RULE-SET,mcx_ai_2,REJECT", "RULE-SET,mcx_ai_3,DIRECT,no-resolve", "RULE-SET,mcx_ai_2_2,节点选择", "RULE-SET,mcx_ads,REJECT"} {
+	for _, part := range []string{"IP-CIDR,100.64.0.0/10,DIRECT,no-resolve", "RULE-SET,mcx_ai_2,REJECT", "RULE-SET,mcx_ai_3,DIRECT,no-resolve", "RULE-SET,mcx_ai_2_2,节点选择", "RULE-SET,mcx_ads,REJECT", "RULE-SET,mcx_cn_domain,DIRECT", "DST-PORT,443", "RULE-SET,mcx_ai,节点选择", "RULE-SET,mcx_geolocation_noncn,节点选择", "RULE-SET,mcx_cn_ip,DIRECT"} {
 		pos := strings.Index(clash, part)
 		if pos <= last {
 			t.Errorf("Clash 规则缺失或顺序错误 %s", part)
@@ -46,6 +46,7 @@ func TestCustomRuleRendering(t *testing.T) {
 	type route struct {
 		Set                        string `json:"rule_set"`
 		Action, Outbound, Protocol string
+		IPPrivate                  bool `json:"ip_is_private"`
 	}
 	var doc struct {
 		Route struct {
@@ -72,8 +73,16 @@ func TestCustomRuleRendering(t *testing.T) {
 	}
 	routes := doc.Route.Rules
 	start := slices.IndexFunc(routes, func(r route) bool { return r.Set != "" })
-	if start < 1 || len(routes) < start+3 || routes[start-1].Protocol != "quic" || routes[start].Set != sets[0].Tag || routes[start].Outbound != "direct" || routes[start+1].Set != sets[1].Tag || routes[start+1].Action != "reject" || routes[start+2].Set != "geosite-ads" {
+	if start < 1 || len(routes) < start+3 || !routes[start-1].IPPrivate || routes[start].Set != sets[0].Tag || routes[start].Outbound != "direct" || routes[start+1].Set != sets[1].Tag || routes[start+1].Action != "reject" || routes[start+2].Set != "geosite-ads" {
 		t.Fatal("sing-box 自定义规则未排在保护规则后、内置规则前")
+	}
+	cnIdx := slices.IndexFunc(routes, func(r route) bool { return r.Set == "geosite-cn" })
+	quicIdx := slices.IndexFunc(routes, func(r route) bool { return r.Protocol == "quic" && r.Action == "reject" })
+	aiIdx := slices.IndexFunc(routes, func(r route) bool { return r.Set == "geosite-ai" })
+	nonCNIdx := slices.IndexFunc(routes, func(r route) bool { return r.Set == "geosite-noncn" })
+	cnIPIdx := slices.IndexFunc(routes, func(r route) bool { return r.Set == "geoip-cn" })
+	if !(cnIdx > start+2 && quicIdx > cnIdx && aiIdx > quicIdx && nonCNIdx > aiIdx && cnIPIdx > nonCNIdx) {
+		t.Fatalf("sing-box CN/QUIC/GeoIP 规则顺序错误: cn=%d quic=%d ai=%d noncn=%d cnip=%d", cnIdx, quicIdx, aiIdx, nonCNIdx, cnIPIdx)
 	}
 	if !slices.Equal(original, rules) {
 		t.Fatal("渲染修改了原始模板")

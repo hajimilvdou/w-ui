@@ -220,7 +220,7 @@ func TestRenderAndParseAllEightProtocols(t *testing.T) {
 		"US-HTTP = http, 1.2.3.4, 18080",
 		"[Proxy Group]",
 		"[Rule]",
-		"rule/Surge/OpenAI/OpenAI.list",
+		"MetaCubeX/meta-rules-dat@meta/geo/geosite/classical/category-ai-!cn.list",
 		"FINAL,节点选择,dns-failed",
 	} {
 		if !strings.Contains(surgeStr, want) {
