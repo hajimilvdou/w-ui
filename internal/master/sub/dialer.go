@@ -6,9 +6,25 @@ func (n *ProxyNodeIR) requiresDialer() bool {
 	return n.DialerKey != "" || n.DialerProxy != ""
 }
 
-// --- 节点和链路入口按协议与传输层共同检查，不能把核心不支持的传输或 TLS SOCKS 降级成普通连接 ---
+// isProxyProtocol 只允许真正的代理协议，阻止外部订阅把 direct / reject / 未知出站混充为代理节点。
+func isProxyProtocol(proto string) bool {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "vless", "vmess", "trojan", "anytls", "hysteria2", "ss", "ss2022", "shadowsocks", "socks", "socks5", "http":
+		return true
+	default:
+		return false
+	}
+}
+
+// --- 节点和链路入口按协议与传输层共同检查，不能把非代理出站、核心不支持的传输或 TLS SOCKS 降级成普通连接 ---
 func (format ClientFormat) supportsNode(n *ProxyNodeIR) bool {
+	if n == nil {
+		return false
+	}
 	proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+	if !isProxyProtocol(proto) {
+		return false
+	}
 	netType := strings.ToLower(strings.TrimSpace(n.Network))
 	switch format {
 	case FormatSurge:
@@ -17,17 +33,22 @@ func (format ClientFormat) supportsNode(n *ProxyNodeIR) bool {
 		if n.TLS && (proto == "socks" || proto == "socks5") {
 			return false
 		}
-		// sing-box 暂不支持 XHTTP 传输层，避免静默回退为裸 TCP
-		if netType == "xhttp" {
+		switch netType {
+		case "", "tcp", "ws", "httpupgrade", "grpc":
+			return true
+		default:
 			return false
 		}
-		return true
 	case FormatClash:
-		// Mihomo 仅对 VLESS 支持 XHTTP 传输层
-		if netType == "xhttp" && proto != "vless" {
+		switch netType {
+		case "", "tcp", "ws", "httpupgrade", "grpc":
+			return true
+		case "xhttp":
+			// Mihomo 仅对 VLESS 支持 XHTTP 传输层
+			return proto == "vless"
+		default:
 			return false
 		}
-		return true
 	case FormatURI:
 		return !n.TLS || !(proto == "socks" || proto == "socks5")
 	default:
@@ -44,6 +65,10 @@ func CountSupportedNodes(nodes []ProxyNodeIR, format ClientFormat) int {
 	count := 0
 	for i := range prepared {
 		if !format.supportsNode(&prepared[i]) {
+			continue
+		}
+		// Base64 纯链接格式跳过依赖前置链路的节点，计数与实际导出链接保持一致
+		if format == FormatURI && prepared[i].requiresDialer() {
 			continue
 		}
 		if endpoints, _ := names.expand(prepared[i]); len(endpoints) > 0 {

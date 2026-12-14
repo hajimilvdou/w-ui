@@ -492,8 +492,16 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 		t.Fatalf("Surge 应跳过 VLESS/Trojan-gRPC/Trojan-REALITY，预期 1 个兼容节点，实际 %d", got)
 	}
 	_, sbMixed, err := Render(mixed, RenderOptions{Format: FormatSingBox})
-	if err != nil || strings.Contains(string(sbMixed), "VLESS-XHTTP") {
-		t.Fatalf("sing-box 不应输出不支持的 XHTTP 节点: err=%v\n%s", err, string(sbMixed))
+	if err != nil || strings.Contains(string(sbMixed), "VLESS-XHTTP") || !strings.Contains(string(sbMixed), `"network": "tcp"`) {
+		t.Fatalf("sing-box 应跳过 XHTTP 并对 DisableUDP 节点写出 network=tcp: err=%v\n%s", err, string(sbMixed))
+	}
+	// P2-05: Base64 格式计数必须排除依赖前置的链式节点
+	chainedURI := []ProxyNodeIR{
+		{Name: "Entry", Protocol: "http", Server: "e.invalid", Port: 80},
+		{Name: "Exit", Protocol: "http", Server: "x.invalid", Port: 80, DialerProxy: "Entry"},
+	}
+	if got := CountSupportedNodes(chainedURI, FormatURI); got != 1 {
+		t.Fatalf("FormatURI 计数应排除链式下游节点，预期 1，实际 %d", got)
 	}
 	_, clashMixed, err := Render(mixed, RenderOptions{Format: FormatClash})
 	if err != nil || !strings.Contains(string(clashMixed), "udp: false") || !strings.Contains(string(clashMixed), "VLESS-XHTTP") {

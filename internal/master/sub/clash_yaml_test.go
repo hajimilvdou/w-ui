@@ -1,6 +1,7 @@
 package sub
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -133,15 +134,32 @@ func TestClashRuleDelimiters(t *testing.T) {
 }
 
 func TestClashTokenScalars(t *testing.T) {
-	// --- 外部来源的动态值只能占用一个标量，不能改变文档的字段边界 ---
+	// --- 底层写出函数必须把动态文本限制在单个标量内，且顶层 Render 会拦截非白名单协议/传输 ---
 	nodes := []ProxyNodeIR{
 		{Name: "first", Protocol: "vmess", Network: "ws\n    note: sample", Server: "one.invalid", Port: 80},
 		{Name: "second", Protocol: "http # note", Server: "two.invalid", Port: 80},
 		{Name: "third", Protocol: "vless", Network: "off", Server: "three.invalid", Port: 80},
 	}
-	doc := parseRenderedClash(t, nodes, RenderOptions{})
+	var b bytes.Buffer
+	b.WriteString("proxies:\n")
+	for _, n := range nodes {
+		writeClashProxyYAML(&b, n, true)
+	}
+	var doc clashDocument
+	var raw map[string]any
+	if err := yaml.UnmarshalStrict(b.Bytes(), &raw); err != nil {
+		t.Fatalf("YAML 结构异常或字段重复 %v", err)
+	}
+	if err := yaml.Unmarshal(b.Bytes(), &doc); err != nil {
+		t.Fatalf("订阅不是有效的 YAML 文档 %v", err)
+	}
 	if len(doc.Proxies) != 3 || doc.Proxies[0]["network"] != nodes[0].Network || doc.Proxies[0]["note"] != nil || doc.Proxies[1]["type"] != nodes[1].Protocol || doc.Proxies[2]["network"] != "off" {
 		t.Fatal("动态字段未按单个文本值写出")
+	}
+	// 顶层 Render 必须过滤非法协议和不支持的传输
+	rendered := parseRenderedClash(t, nodes, RenderOptions{})
+	if len(rendered.Proxies) != 0 {
+		t.Fatalf("Render 不应输出非白名单协议或不支持传输的节点，得到 %d 个", len(rendered.Proxies))
 	}
 }
 

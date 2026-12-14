@@ -189,4 +189,24 @@ func TestOfflineExternalConnectionChange(t *testing.T) {
 	if _, err := externalCatalogNodes(`[{"catalog_ref":"0"},{}]`); err == nil {
 		t.Fatal("新旧标识混存时不应退回按位置绑定")
 	}
+
+	// 新 P1 (4.2): 旧缓存未解析 udp: false，升级后首次重同步出 DisableUDP=true 且其余连接参数/父链完全一致时，
+	// 必须保留原 CatalogRef 及下游链路引用，不得静默丢失手选授权。
+	legacyFront := sub.ProxyNodeIR{Name: "HK-01", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "hk.invalid", Port: 443, CatalogRef: "ref-front"}
+	legacyExit := sub.ProxyNodeIR{Name: "US-Exit", Protocol: "socks5", Server: "us.invalid", Port: 1080, DialerProxy: "HK-01", CatalogRef: "ref-exit"}
+	legacyRaw := sub.MarshalParsedNodes([]sub.ProxyNodeIR{legacyFront, legacyExit})
+	resynced := []sub.ProxyNodeIR{
+		{Name: "HK-01", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "hk.invalid", Port: 443, DisableUDP: true},
+		{Name: "US-Exit", Protocol: "socks5", Server: "us.invalid", Port: 1080, DialerProxy: "HK-01", DisableUDP: true},
+	}
+	if err := retainExternalRefs(legacyRaw, resynced); err != nil || resynced[0].CatalogRef != "ref-front" || resynced[1].CatalogRef != "ref-exit" {
+		t.Fatalf("仅因升级新增 DisableUDP=true 时不应丢失原有 CatalogRef: err=%v refs=[%q,%q]", err, resynced[0].CatalogRef, resynced[1].CatalogRef)
+	}
+	// 但若同时改了端口，仍必须分配新引用，不得冒领旧授权。
+	mutated := []sub.ProxyNodeIR{
+		{Name: "HK-01", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "hk.invalid", Port: 8443, DisableUDP: true},
+	}
+	if err := retainExternalRefs(legacyRaw, mutated); err != nil || mutated[0].CatalogRef == "ref-front" || mutated[0].CatalogRef == "" {
+		t.Fatalf("连接端口已变化时不应借由 DisableUDP 兼容路径继承旧引用: err=%v ref=%q", err, mutated[0].CatalogRef)
+	}
 }

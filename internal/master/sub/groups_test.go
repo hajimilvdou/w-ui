@@ -106,6 +106,43 @@ func TestGroupUnusableMembers(t *testing.T) {
 			t.Fatalf("P0-01 失败: 仅剩测试节点时 DIRECT 不应顶到主组首位:\n%s", string(body))
 		}
 	}
+
+	// 新 P0 (3.1): 外部订阅中伪装成普通名称的 type: direct / reject 节点，无论导入阶段还是旧缓存直接进入 Render，
+	// 都不得混充代理节点或满足 hasProxy。
+	directYAML := "proxies:\n  - { name: US-VIP, type: direct, server: 1.2.3.4, port: 443 }\n  - { name: Drop-Node, type: reject, server: 1.2.3.4, port: 443 }\n"
+	if imported := ParseURILines(directYAML, nil, ""); len(imported) != 0 {
+		t.Fatalf("外部导入不应接受 direct/reject 非代理出站: %+v", imported)
+	}
+	cachedDirect := []ProxyNodeIR{{Name: "US-VIP", Protocol: "direct", Server: "1.2.3.4", Port: 443}}
+	if _, body, err = Render(cachedDirect, RenderOptions{Format: FormatClash, Groups: metaGroups}); err != nil || strings.Contains(string(body), "US-VIP") || !strings.Contains(string(body), "      - \"REJECT\"") {
+		t.Fatalf("Mihomo 渲染不应将旧缓存 direct 节点当作代理: err=%v\n%s", err, string(body))
+	}
+	if _, body, err = Render(cachedDirect, RenderOptions{Format: FormatSingBox, Groups: metaGroups}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
+		t.Fatalf("sing-box 不应将旧缓存 direct 节点当作代理: err=%v\n%s", err, string(body))
+	}
+
+	// 新 P1 (3.3): 嵌套纯直连子组在首选代理组筛空后，不得顶到主组默认首位；当所有代理子组都空时，主组必须拒绝或报错。
+	nestedGroups := []GroupSpec{
+		{Name: "主组", Type: "select", Proxies: []string{"首选组", "本地直连组", "备用代理组"}},
+		{Name: "首选组", Type: "url-test", IncludeAll: true, Filter: "日本"},
+		{Name: "本地直连组", Type: "select", Proxies: []string{"DIRECT"}},
+		{Name: "备用代理组", Type: "select", IncludeAll: true, Filter: "美国"},
+	}
+	usOnly := []ProxyNodeIR{{Name: "美国-01", Protocol: "trojan", Server: "us.invalid", Port: 443, Password: "p"}}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: nestedGroups}); err != nil {
+		t.Fatal(err)
+	} else {
+		wantNested := "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"备用代理组\"\n      - \"本地直连组\""
+		if !strings.Contains(string(body), wantNested) {
+			t.Fatalf("嵌套纯直连子组不应顶到代理主组默认首位:\n%s", string(body))
+		}
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatSingBox, Groups: nestedGroups}); err != nil || !strings.Contains(string(body), `"default": "备用代理组"`) {
+		t.Fatalf("sing-box 嵌套纯直连子组不应成为默认出口: err=%v\n%s", err, string(body))
+	}
+	if _, body, err = Render(nil, RenderOptions{Format: FormatSingBox, Groups: nestedGroups}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
+		t.Fatalf("所有代理子组都为空时，嵌套纯直连子组不应让代理主组通过校验: err=%v", err)
+	}
 }
 
 func TestGroupInvalidReferences(t *testing.T) {

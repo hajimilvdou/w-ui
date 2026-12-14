@@ -91,6 +91,20 @@ export function ruleFormatSelection(format?: string) {
   }
 }
 
+/** 与后端 path.Ext(u.Path) 保持一致，仅按 URL 路径后缀识别 MRS，不把查询参数误判为格式。 */
+export function isMrsRule(rule: Pick<CustomRuleProvider, 'format' | 'url'>) {
+  const fmt = (rule.format ?? '').trim().toLowerCase()
+  if (fmt === 'mrs') return true
+  if (fmt !== '' && fmt !== 'yaml') return false
+  const raw = (rule.url ?? '').trim()
+  if (!raw) return false
+  try {
+    return new URL(raw).pathname.toLowerCase().endsWith('.mrs')
+  } catch {
+    return false
+  }
+}
+
 export type TemplatePreview = { preview: string; node_count: number; total_node_count?: number }
 
 /** 切换模板、格式或编辑内容后，取消旧请求，忽略已在途的响应。 */

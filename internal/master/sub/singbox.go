@@ -249,6 +249,12 @@ func buildSingBoxOutbound(n ProxyNodeIR, hardened bool) map[string]any {
 		}
 	}
 	switch pType {
+	case "vless", "vmess", "trojan", "shadowsocks", "socks", "hysteria2":
+		if n.DisableUDP {
+			ob["network"] = "tcp"
+		}
+	}
+	switch pType {
 	case "anytls":
 		ob["password"] = n.Password
 		ob["idle_session_check_interval"] = "30s"

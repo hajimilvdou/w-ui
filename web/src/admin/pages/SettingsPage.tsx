@@ -1220,7 +1220,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">默认开启 · 校园网推荐</span>
                   </div>
                   <div className="text-xs m-muted mt-0.5 leading-relaxed">
-                    Clash/Mihomo 自动启用 <code>respect-rules</code> + 纯 IP 加密 DoH 国内外严格隔离、<code>sniffer</code> 域名嗅探、规则集走加密代理下载、<code>bind-address: 127.0.0.1</code>、<code>global-client-fingerprint: chrome</code> 与预置 <code>strict-route</code> TUN 参数；sing-box 补全加密分流 DNS 与 <code>sniff</code>；Surge 禁用系统明文 DNS 并在 UDP 不支持时拒绝回退直连
+                    Clash/Mihomo 启用 <code>respect-rules</code> + 按规则分流的纯 IP 加密 DoH、<code>sniffer</code> 域名嗅探、规则集走主组下载、<code>bind-address: 127.0.0.1</code>、<code>global-client-fingerprint: chrome</code> 与预置 TUN 参数（默认 <code>tun.enable: false</code>）；sing-box 补全分类型加密 DNS、<code>sniff</code> 与末尾 <code>resolve</code>；Surge 禁用系统默认 DNS 并在 UDP 不支持时拒绝（Base64 仅下发节点，不受此开关控制）
                   </div>
                 </div>
               </label>
@@ -1237,7 +1237,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">默认开启</span>
                   </div>
                   <div className="text-xs m-muted mt-0.5 leading-relaxed">
-                    强制浏览器平滑回落至加密代理隧道内的 TCP/443，避免校园网 DPI 捕获 QUIC 明文特征或触发运营商 UDP 限速
+                    在国内直连域名段之后对海外目标拦截 UDP/443（Mihomo/Surge）或已嗅探的 QUIC（sing-box），促使海外浏览回落至代理隧道内的 TCP/443；未命中前置直连域名的纯 IP UDP/443 在 Mihomo/Surge 中同样会被拦截
                   </div>
                 </div>
               </label>
@@ -1425,7 +1425,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
               <div className="text-xs m-muted leading-relaxed space-y-1.5 pt-1">
                 <p>• <strong>服务端加密</strong>：面板 TLS 1.2+/1.3 强前向安全套件 + 正式域名 HSTS，节点自动强推 TLS 1.2+ / REALITY + 后量子抗干扰。</p>
-                <p>• <strong>客户端补齐</strong>：订阅已预置防泄露 DNS 与 TUN 安全参数，但仍需提醒用户在客户端内开启 <strong>TUN 模式</strong>。</p>
+                <p>• <strong>客户端补齐</strong>：Mihomo / sing-box / Surge 订阅已预置加密 DNS 参数（Base64 仅含节点），整机流量接管仍需在客户端内开启 <strong>TUN 模式</strong>并确认实际生效配置。</p>
               </div>
               <SubIPCertWarningModal
                 open={ipCertModalOpen}

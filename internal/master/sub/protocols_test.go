@@ -209,7 +209,7 @@ func TestRenderAndParseAllEightProtocols(t *testing.T) {
 		"[General]",
 		"[Proxy]",
 		"US-AnyTLS = anytls, 1.2.3.4, 8443",
-		"# [Surge 不支持 VLESS 协议，已跳过] US-VLESS-HU",
+		"# [本导出器暂跳过 VLESS（兼容 Surge 5/旧版），建议开启 AnyTLS / Hysteria2 / Trojan / VMess / SS] US-VLESS-HU",
 		"US-Trojan = trojan, 1.2.3.4, 8444",
 		"US-VMess-CF = vmess, 1.2.3.4, 8445",
 		"US-Hy2-Sal = hysteria2, 1.2.3.4, 8446",

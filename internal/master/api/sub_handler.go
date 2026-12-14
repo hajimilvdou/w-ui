@@ -722,6 +722,9 @@ func applySubscriptionTemplate(tx *gorm.DB, user *store.User, opts *sub.RenderOp
 		opts.RuleSource = tpl.RuleSource
 	}
 	if tpl.CDNMirror != "" {
+		if err := sub.ValidateCDNMirror(tpl.CDNMirror); err != nil {
+			return fmt.Errorf("订阅模板 %d 镜像配置无效: %w", tpl.ID, err)
+		}
 		opts.CDNMirror = tpl.CDNMirror
 	}
 	return nil

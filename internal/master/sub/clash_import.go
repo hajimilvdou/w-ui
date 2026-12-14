@@ -82,6 +82,14 @@ func readClashProxies(raw io.Reader, add func(ProxyNodeIR)) bool {
 		if proxy == nil {
 			return false
 		}
+		proto := strings.ToLower(strings.TrimSpace(proxy.Type))
+		if proto == "" {
+			return false
+		}
+		// --- 跳过非代理出站（如 direct / reject / dns）及未支持协议，不让它们混入代理节点目录 ---
+		if !isProxyProtocol(proto) {
+			continue
+		}
 		node, ok := proxy.node(i + 1)
 		if !ok {
 			return false

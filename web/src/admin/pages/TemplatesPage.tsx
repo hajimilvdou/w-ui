@@ -6,7 +6,7 @@ import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { CustomRuleProvider, GroupSpec, RuleSourceInfo, SubTemplateModel, ToastFn } from '../types'
-import { groupReferences, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
+import { groupReferences, isMrsRule, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
 
 const DEFAULT_GROUP: GroupSpec = {
   name: '自动测速',
@@ -284,9 +284,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     setCustomRules((prev) => prev.map((r, i) => {
       if (i !== idx) return r
       const next = { ...r, ...patch }
-      const fmt = (next.format || '').trim().toLowerCase()
-      const looksMrs = fmt === 'mrs' || ((fmt === '' || fmt === 'yaml') && /\.mrs(?:[?#]|$)/i.test((next.url || '').trim()))
-      if (looksMrs && (!next.behavior || next.behavior === 'classical')) {
+      if (isMrsRule(next) && (!next.behavior || next.behavior === 'classical')) {
         next.behavior = 'domain'
       }
       return next
@@ -556,14 +554,16 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   </div>
                   <div className="col-span-3">
                     {(() => {
-                      const fmt = (cr.format || '').trim().toLowerCase()
-                      const isMrs = fmt === 'mrs' || ((fmt === '' || fmt === 'yaml') && /\.mrs(?:[?#]|$)/i.test((cr.url || '').trim()))
+                      const isMrs = isMrsRule(cr)
+                      const currentBehavior = cr.behavior || (isMrs ? 'domain' : 'classical')
+                      const invalidLegacyMrs = isMrs && currentBehavior === 'classical'
                       return (
                         <SkinSelect
                           ariaLabel="Mihomo 匹配类型"
-                          value={isMrs && (!cr.behavior || cr.behavior === 'classical') ? 'domain' : (cr.behavior || 'classical')}
+                          value={currentBehavior}
                           onChange={(v) => updateCustomRule(idx, { behavior: v })}
                           options={isMrs ? [
+                            ...(invalidLegacyMrs ? [{ value: 'classical', label: 'classical（MRS 无效，请改选）' }] : []),
                             { value: 'domain', label: 'domain' },
                             { value: 'ipcidr', label: 'ipcidr' },
                           ] : [

@@ -96,9 +96,13 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		return compiledGroups{}, err
 	}
 	targets := make(map[string]string, len(nodes)+len(specs))
+	nonProxyNode := make(map[string]bool)
 	// --- 倍率会改变显示名。原名仅在唯一且节点实际可用时生效 ---
 	for i := range nodes {
 		name := nodes[i].Name
+		if nodes[i].Protocol != "" && !isProxyProtocol(nodes[i].Protocol) {
+			nonProxyNode[name] = true
+		}
 		if source := names.sources[name]; source != "" {
 			if _, exists := targets[source]; exists {
 				targets[source] = ""
@@ -130,7 +134,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		return strings.EqualFold(strings.TrimSpace(name), "DIRECT")
 	}
 	isProxyTarget := func(member string) bool {
-		if member == "" || strings.EqualFold(member, "DIRECT") || strings.EqualFold(member, "REJECT") {
+		if member == "" || strings.EqualFold(member, "DIRECT") || strings.EqualFold(member, "REJECT") || nonProxyNode[member] {
 			return false
 		}
 		if childIdx, ok := groupIndex[member]; ok {
@@ -152,32 +156,37 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		}
 		hasNonDirectFixed := false
 		for _, fixed := range specs[i].Proxies {
-			if !isDirectToken(fixed) && !strings.EqualFold(strings.TrimSpace(fixed), "REJECT") {
-				hasNonDirectFixed = true
-				break
+			if isDirectToken(fixed) || strings.EqualFold(strings.TrimSpace(fixed), "REJECT") {
+				continue
 			}
+			// 引用显式纯直连子组不算“要求代理”
+			if childIdx, ok := groupIndex[format.label(fixed)]; ok && !hasProxy[childIdx] && len(groups[childIdx].Proxies) > 0 {
+				continue
+			}
+			hasNonDirectFixed = true
+			break
 		}
-		// --- 只要策略组声明了代理匹配或非直连成员，就不允许在零代理时静默退化为仅 DIRECT ---
+		// --- 只要策略组声明了代理匹配或非直连成员，就不允许在零代理时静默退化为仅直连，也不允许直连分支排到代理之前 ---
 		expectsProxy := specs[i].IncludeAll || specs[i].Filter != "" || specs[i].IncludeType != "" || specs[i].OnlySelfHost || specs[i].OnlyExternal || hasNonDirectFixed
-		deferDirect := false
+		var deferredNonProxy []string
 		for _, fixed := range specs[i].Proxies {
-			if isDirectToken(fixed) {
-				if expectsProxy {
-					// 将手动备选 DIRECT 延后到真实节点之后，防止子组被筛空后 DIRECT 顶到首位成为默认出口
-					deferDirect = true
-					continue
-				}
-			}
 			member := compiled.lookup(fixed)
 			// sing-box 的 reject 只能用作路由动作，不能用作出站标签。
 			if format == FormatSingBox && member == "REJECT" {
 				continue
 			}
+			if expectsProxy && member != "" && !isProxyTarget(member) {
+				// 将字面 DIRECT 与嵌套纯直连子组延后到真实代理之后，防止首选代理组被筛空后默认走直连
+				deferredNonProxy = append(deferredNonProxy, member)
+				continue
+			}
 			add(member)
 		}
 		matchGroupNodes(*g, nodes, add)
-		if deferDirect && hasProxy[i] {
-			add(compiled.lookup("DIRECT"))
+		if hasProxy[i] {
+			for _, member := range deferredNonProxy {
+				add(member)
+			}
 		}
 		if expectsProxy && !hasProxy[i] {
 			g.Proxies = nil

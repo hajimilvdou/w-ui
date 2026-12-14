@@ -90,6 +90,60 @@ func TestOfflineTemplateContentRead(t *testing.T) {
 			t.Fatal("repaired template not applied")
 		}
 	}
+	// 新 P1 (4.3): 旧库中若留有非法 HTTP/含凭据镜像，订阅读取必须同样拒绝（503），不得静默下发。
+	if err := f.st.DB().Model(&f.tpl).Update("cdn_mirror", "http://user:secret@mirror.invalid/").Error; err != nil {
+		t.Fatal(err)
+	}
+	if resp := f.pull("clash"); resp.Code != http.StatusServiceUnavailable || strings.Contains(resp.Body.String(), "secret") {
+		t.Fatalf("非法存量镜像未被订阅读取拦截或泄露凭据: code=%d", resp.Code)
+	}
+	if err := f.st.DB().Model(&f.tpl).Update("cdn_mirror", "fastly_jsdelivr").Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOfflineBuiltinRegionTemplateMatching(t *testing.T) {
+	// P2-04: 直接读取真实 store.Open 初始化的内置模板，核对地区正则边界（USA/JPN 命中，London-Plus 不误入美国）。
+	f := newSubscriptionFixture(t)
+	var tpl store.SubTemplate
+	if err := f.st.DB().Where("is_builtin = ? AND rule_source = ?", true, "blackmatrix7").First(&tpl).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.DB().Model(&f.plan).Update("default_template_id", tpl.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		tag, name string
+		port      int
+	}{
+		{"inb-plus", "London-Plus", 24001},
+		{"inb-usa", "USA-01", 24002},
+		{"inb-jpn", "JPN-Tokyo", 24003},
+	} {
+		if err := f.st.DB().Create(&store.Inbound{
+			NodeID: f.inbound.NodeID, Tag: item.tag, Name: item.name, Protocol: "trojan", ListenPort: item.port, Enabled: true,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp := f.pull("clash")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.Code)
+	}
+	body := resp.Body.String()
+	jpIdx := strings.Index(body, `name: "日本节点"`)
+	usIdx := strings.Index(body, `name: "美国节点"`)
+	rpIdx := strings.Index(body, "\nrule-providers:")
+	if jpIdx < 0 || usIdx <= jpIdx || rpIdx <= usIdx {
+		t.Fatalf("missing region groups in Clash YAML:\n%s", body)
+	}
+	usSection := body[usIdx:rpIdx]
+	if !strings.Contains(usSection, `"USA-01"`) || strings.Contains(usSection, `"London-Plus"`) {
+		t.Fatalf("美国节点分组边界异常:\n%s", usSection)
+	}
+	if !strings.Contains(body[jpIdx:usIdx], `"JPN-Tokyo"`) {
+		t.Fatalf("日本节点分组未命中 JPN-Tokyo:\n%s", body[jpIdx:usIdx])
+	}
 }
 
 func TestOfflineTemplateEmptyRegions(t *testing.T) {

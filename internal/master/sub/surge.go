@@ -73,7 +73,7 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 	for _, node := range prepared {
 		pType := strings.ToLower(node.Protocol)
 		if pType == "vless" {
-			b.WriteString(fmt.Sprintf("# [Surge 不支持 VLESS 协议，已跳过] %s (建议开启 AnyTLS / Hysteria2 / Trojan / VMess / SS)\n", node.Name))
+			b.WriteString(fmt.Sprintf("# [本导出器暂跳过 VLESS（兼容 Surge 5/旧版），建议开启 AnyTLS / Hysteria2 / Trojan / VMess / SS] %s\n", node.Name))
 			continue
 		}
 

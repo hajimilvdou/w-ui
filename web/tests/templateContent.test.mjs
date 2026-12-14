@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  groupReferences, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft,
+  groupReferences, isMrsRule, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft,
 } from '../src/admin/pages/templateContent.ts'
 
 test('损坏列表保留原文，未损坏的另一项仍能载入', () => {
@@ -94,4 +94,12 @@ test('取消已发出的预览后，晚到的成功或失败响应均不得覆�
   await done.promise
   stop()
   assert.deepEqual(events, ['current'])
+})
+
+test('isMrsRule 仅按 URL 路径后缀或显式 mrs 格式判定，不把查询参数误判为 MRS', () => {
+  assert.equal(isMrsRule({ format: 'mrs', url: 'https://rules.invalid/any' }), true)
+  assert.equal(isMrsRule({ format: '', url: 'https://rules.invalid/cn.mrs?rev=1' }), true)
+  assert.equal(isMrsRule({ format: 'yaml', url: 'https://rules.invalid/cn.MRS#frag' }), true)
+  assert.equal(isMrsRule({ format: '', url: 'https://rules.invalid/rules?file=cn.mrs' }), false)
+  assert.equal(isMrsRule({ format: 'yml', url: 'https://rules.invalid/cn.mrs' }), false)
 })
