@@ -83,8 +83,38 @@ func (s *SnapshotStore) checkpointHeadLocked(queue []trafficRecord) ([]trafficRe
 	return queue[1:], nil
 }
 
+// --- 主控按节点和启动标识记录最高序号。旧队列缺少启动标识时只校验批次编号 ---
+type trafficStream struct {
+	nodeID uint
+	bootID string
+}
+
+func streamOf(batch *protocol.TrafficReportPayload) trafficStream {
+	return trafficStream{nodeID: batch.NodeID, bootID: batch.XrayBootID}
+}
+
+func (stream trafficStream) checkSequence(seq, previous int64) error {
+	if stream.bootID != "" && seq <= previous {
+		return errors.New("同次启动的计费批次序号未递增")
+	}
+	return nil
+}
+
+// --- 索引已按启动标识校验过顺序，追加时只需回查最近一批 ---
+func checkTrafficTail(queue []trafficRecord, batch *protocol.TrafficReportPayload) error {
+	stream := streamOf(batch)
+	for i := len(queue) - 1; i >= 0; i-- {
+		if queue[i].stream == stream {
+			return stream.checkSequence(batch.Seq, queue[i].seq)
+		}
+	}
+	return nil
+}
+
 type trafficRecord struct {
 	id         string
+	stream     trafficStream
+	seq        int64
 	offset     int64
 	size       int
 	digest     [sha256.Size]byte
@@ -94,7 +124,8 @@ type trafficRecord struct {
 
 func newTrafficRecord(batch *protocol.TrafficReportPayload, offset int64, data []byte) trafficRecord {
 	return trafficRecord{
-		id: batch.BatchID, offset: offset, size: len(data), digest: sha256.Sum256(data),
+		id: batch.BatchID, stream: streamOf(batch), seq: batch.Seq,
+		offset: offset, size: len(data), digest: sha256.Sum256(data),
 		canonical: true, replayable: hasReplayIdentity(batch),
 	}
 }
@@ -215,6 +246,8 @@ func (s *SnapshotStore) scanTrafficQueue(path string) ([]trafficRecord, error) {
 		return nil, errors.New("计费队列必须是 JSON 数组")
 	}
 	records := make([]trafficRecord, 0)
+	ids := make(map[string]struct{})
+	lastSeq := make(map[trafficStream]int64)
 	var raw json.RawMessage
 	for dec.More() {
 		if err := dec.Decode(&raw); err != nil {
@@ -230,6 +263,15 @@ func (s *SnapshotStore) scanTrafficQueue(path string) ([]trafficRecord, error) {
 		if !hasBatchIdentity(&batch) {
 			return nil, fmt.Errorf("计费队列第 %d 项缺少标识或序号", len(records)+1)
 		}
+		if _, exists := ids[batch.BatchID]; exists {
+			return nil, fmt.Errorf("计费队列第 %d 项批次标识重复", len(records)+1)
+		}
+		stream := streamOf(&batch)
+		if err := stream.checkSequence(batch.Seq, lastSeq[stream]); err != nil {
+			return nil, fmt.Errorf("计费队列第 %d 项: %w", len(records)+1, err)
+		}
+		ids[batch.BatchID] = struct{}{}
+		lastSeq[stream] = batch.Seq
 		canonical, err := json.Marshal(batch)
 		if err != nil {
 			return nil, err
@@ -316,7 +358,12 @@ func (s *SnapshotStore) pendingQuotaDeltas() ([][]protocol.UserTrafficDelta, err
 func (s *SnapshotStore) replayIndex() ([]trafficRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pendingIndexLocked()
+	queue, err := s.pendingIndexLocked()
+	if err == nil && len(queue) >= maxPendingBatches {
+		// --- 满队列暂不能合并重试批次，也要在发送队首前确认顺序 ---
+		_, err = s.readDeferredTraffic(filepath.Join(s.dataDir, deferredTrafficFileName), s.queue.records)
+	}
+	return queue, err
 }
 
 // --- 发送不持锁。前一批发送期间可能收到回执，必须按新位置读取 ---

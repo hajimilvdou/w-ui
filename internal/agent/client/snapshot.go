@@ -257,6 +257,18 @@ func checkTrafficRetry(stored, batch *protocol.TrafficReportPayload) error {
 	return nil
 }
 
+// --- 主文件可能还保留已确认的前缀。先核对同一批次的内容，再校验新批次顺序 ---
+func (s *SnapshotStore) checkTrafficAppend(records []trafficRecord, batch *protocol.TrafficReportPayload) (duplicate bool, err error) {
+	if i := trafficBatchIndex(records, batch.BatchID); i >= 0 {
+		var stored protocol.TrafficReportPayload
+		if err := s.decodeTrafficLocked(records[i], &stored); err != nil {
+			return false, err
+		}
+		return true, checkTrafficRetry(&stored, batch)
+	}
+	return false, checkTrafficTail(records, batch)
+}
+
 func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload, mode queueMode) error {
 	if err := s.checkNode(batch.NodeID); err != nil {
 		return err
@@ -271,12 +283,8 @@ func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload,
 	if err != nil {
 		return err
 	}
-	if i := trafficBatchIndex(queue, batch.BatchID); i >= 0 {
-		var stored protocol.TrafficReportPayload
-		if err := s.decodeTrafficLocked(queue[i], &stored); err != nil {
-			return err
-		}
-		return checkTrafficRetry(&stored, &batch)
+	if duplicate, err := s.checkTrafficAppend(s.queue.records, &batch); err != nil || duplicate {
+		return err
 	}
 	if len(queue) >= maxPendingBatches {
 		if mode == queueRegular {
@@ -286,7 +294,7 @@ func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload,
 			return errors.New("待恢复的计费批次标识不完整")
 		}
 		path := filepath.Join(s.dataDir, deferredTrafficFileName)
-		retry, err := s.readDeferredTraffic(path, queue)
+		retry, err := s.readDeferredTraffic(path, s.queue.records)
 		if err != nil {
 			return err
 		}
@@ -300,6 +308,9 @@ func (s *SnapshotStore) enqueueTrafficBatch(batch protocol.TrafficReportPayload,
 			// --- 先原子提交旧重试批次，再替换重试位。中断后由批次标识去重 ---
 			add, err := encodeTraffic(retry)
 			if err != nil {
+				return err
+			}
+			if err := checkTrafficTail([]trafficRecord{add.record}, &batch); err != nil {
 				return err
 			}
 			if _, err := s.rewriteTrafficLocked(queue, -1, add); err != nil {
@@ -429,7 +440,7 @@ func notifyBilling(ready chan<- struct{}) {
 }
 
 // --- 主队列已写入、重试文件尚未清理时崩溃。先核对两份数据，再处理本次回执 ---
-func (s *SnapshotStore) readDeferredTraffic(path string, queue []trafficRecord) (*protocol.TrafficReportPayload, error) {
+func (s *SnapshotStore) readDeferredTraffic(path string, records []trafficRecord) (*protocol.TrafficReportPayload, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -444,14 +455,11 @@ func (s *SnapshotStore) readDeferredTraffic(path string, queue []trafficRecord) 
 	if err := s.checkNode(retry.NodeID); err != nil {
 		return nil, err
 	}
-	if i := trafficBatchIndex(queue, retry.BatchID); i >= 0 {
-		var stored protocol.TrafficReportPayload
-		if err := s.decodeTrafficLocked(queue[i], &stored); err != nil {
-			return nil, err
-		}
-		if err := checkTrafficRetry(&stored, &retry); err != nil {
-			return nil, fmt.Errorf("计费重试批次与主队列冲突，已保留原文件: %w", err)
-		}
+	duplicate, err := s.checkTrafficAppend(records, &retry)
+	if err != nil {
+		return nil, fmt.Errorf("计费重试批次与主队列冲突，已保留原文件: %w", err)
+	}
+	if duplicate {
 		return nil, os.Remove(path)
 	}
 	return &retry, nil
@@ -460,7 +468,7 @@ func (s *SnapshotStore) readDeferredTraffic(path string, queue []trafficRecord) 
 // --- 确认旧批次和补入重试批次共用一次原子替换。ackIndex 为 -1 表示只做恢复 ---
 func (s *SnapshotStore) commitTrafficLocked(queue []trafficRecord, ackIndex int) ([]trafficRecord, error) {
 	path := filepath.Join(s.dataDir, deferredTrafficFileName)
-	retry, err := s.readDeferredTraffic(path, queue)
+	retry, err := s.readDeferredTraffic(path, s.queue.records)
 	if err != nil || (ackIndex < 0 && retry == nil) {
 		return queue, err
 	}

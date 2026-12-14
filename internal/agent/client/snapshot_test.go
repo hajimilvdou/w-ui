@@ -421,6 +421,118 @@ func TestSnapshotStorePreservesIncompatibleQueue(t *testing.T) {
 	}
 }
 
+func TestSnapshotTrafficOrderReplay(t *testing.T) {
+	first := protocol.TrafficReportPayload{NodeID: 7, XrayBootID: "a", Seq: 3, BatchID: "first"}
+	restart := protocol.TrafficReportPayload{NodeID: 7, XrayBootID: "b", Seq: 1, BatchID: "restart"}
+	for _, last := range []protocol.TrafficReportPayload{
+		{NodeID: 7, XrayBootID: "b", Seq: 2, BatchID: "first", ProxyBytes: 10},
+		{NodeID: 7, XrayBootID: "a", Seq: 3, BatchID: "equal"},
+		{NodeID: 7, XrayBootID: "a", Seq: 2, BatchID: "older"},
+	} {
+		t.Run(last.BatchID, func(t *testing.T) {
+			dir := queueTestDir(t)
+			store := openOfflineStore(t, dir)
+			if err := store.writePendingLocked([]protocol.TrafficReportPayload{first, restart, last}); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, pendingTrafficFileName)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store = openOfflineStore(t, dir)
+			new(replayWindow).flushPendingTraffic(t.Context(), store, func(*protocol.Envelope) error {
+				t.Fatal("发现冲突前已发送计费批次")
+				return nil
+			})
+			if err := store.AckTrafficBatch(first.BatchID); err == nil {
+				t.Fatal("冲突队列仍可确认")
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+				t.Fatal("冲突队列原件被修改")
+			}
+		})
+	}
+}
+
+func TestSnapshotTrafficOrderEnqueue(t *testing.T) {
+	dir := queueTestDir(t)
+	store := openOfflineStore(t, dir)
+	valid := []protocol.TrafficReportPayload{
+		{NodeID: 7, XrayBootID: "a", Seq: 3, BatchID: "first"},
+		{NodeID: 7, XrayBootID: "b", Seq: 1, BatchID: "restart"},
+		{NodeID: 7, XrayBootID: "a", Seq: 5, BatchID: "gap"},
+	}
+	for _, batch := range valid {
+		if err := store.EnqueueTrafficBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.EnqueueTrafficBatch(valid[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnqueueTrafficBatch(protocol.TrafficReportPayload{NodeID: 7, XrayBootID: "a", Seq: 4, BatchID: "late"}); err == nil {
+		t.Fatal("允许向队尾追加倒序批次")
+	}
+	checkRestartedQueue(t, dir, valid)
+}
+
+func TestSnapshotTrafficOrderCheckpoint(t *testing.T) {
+	store, queue := checkpointQueue(t)
+	if err := store.AckTrafficBatch(queue[0].BatchID); err != nil {
+		t.Fatal(err)
+	}
+	store = checkRestartedQueue(t, store.dataDir, queue[1:])
+	if err := store.EnqueueTrafficBatch(queue[0]); err != nil {
+		t.Fatalf("已确认的原批次应可安全重试: %v", err)
+	}
+	conflict := queue[0]
+	conflict.Seq = queue[len(queue)-1].Seq + 1
+	if err := store.EnqueueTrafficBatch(conflict); err == nil {
+		t.Fatal("允许复用进度文件已确认的批次标识")
+	}
+	checkRestartedQueue(t, store.dataDir, queue[1:])
+}
+
+func TestSnapshotTrafficOrderDeferred(t *testing.T) {
+	dir := queueTestDir(t)
+	store := fullTrafficQueue(t, dir)
+	retry := protocol.TrafficReportPayload{NodeID: 7, XrayBootID: "older", Seq: maxPendingBatches + 2, BatchID: "retry"}
+	if err := store.enqueueTrafficBatch(retry, queueDrained); err != nil {
+		t.Fatal(err)
+	}
+	last := retry
+	last.Seq--
+	last.BatchID = "last"
+	if err := store.enqueueTrafficBatch(last, queueShutdown); err == nil {
+		t.Fatal("停机批次序号早于重试批次却写入成功")
+	}
+	if got, err := store.PendingTrafficBatches(); err != nil || len(got) != maxPendingBatches {
+		t.Fatalf("冲突时不应提前合并重试批次: %v", err)
+	}
+
+	// --- 模拟重启时重试文件与主队列末批序号冲突 ---
+	last.Seq--
+	data, err := json.Marshal(last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, deferredTrafficFileName)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store = openOfflineStore(t, dir)
+	if _, err := store.replayIndex(); err == nil {
+		t.Fatal("满队列重放前未检查重试文件")
+	}
+	if err := store.AckTrafficBatch("1"); err == nil {
+		t.Fatal("冲突重试批次被并入主队列")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+		t.Fatal("冲突重试文件未保留")
+	}
+}
+
 func TestSnapshotTrafficIndexFileChanges(t *testing.T) {
 	store, err := NewSnapshotStore(queueTestDir(t))
 	if err != nil {
