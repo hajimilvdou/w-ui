@@ -416,10 +416,14 @@ func staticAuthProtocol(p string) bool {
 
 // applyManagerChange 让单用户增量和完整配置差异共用同一条执行路径。
 func applyManagerChange(ctx context.Context, managers []proxy.UserManager, spec protocol.InboundRuntimeSpec, u protocol.UserPolicy) error {
+	return applyManagerChangeWithSpec(ctx, managers, parseInboundAccountSpec(spec), u)
+}
+
+func applyManagerChangeWithSpec(ctx context.Context, managers []proxy.UserManager, acctSpec inboundAccountSpec, u protocol.UserPolicy) error {
 	var mem *xprotocol.MemoryUser
 	var err error
 	if u.Enabled {
-		mem, err = buildMemoryUser(spec, u)
+		mem, err = acctSpec.buildMemoryUser(u)
 		if err != nil {
 			return err
 		}
@@ -625,11 +629,12 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 			return fallback(newInb.Tag, err)
 		}
 
+		acctSpec := parseInboundAccountSpec(newInb)
 		for key := range oldSet {
 			if _, keep := next.uuids[key]; keep {
 				continue
 			}
-			if err := applyManagerChange(ctx, managers, newInb, protocol.UserPolicy{UUID: key}); err != nil {
+			if err := applyManagerChangeWithSpec(ctx, managers, acctSpec, protocol.UserPolicy{UUID: key}); err != nil {
 				return fallback(newInb.Tag, err)
 			}
 		}
@@ -637,7 +642,7 @@ func (e *Engine) ApplyConfigHot(ctx context.Context, cfg *protocol.ConfigSyncPay
 			if _, exists := oldSet[user.UUID]; exists {
 				continue
 			}
-			if err := applyManagerChange(ctx, managers, newInb, *user); err != nil {
+			if err := applyManagerChangeWithSpec(ctx, managers, acctSpec, *user); err != nil {
 				return fallback(newInb.Tag, err)
 			}
 		}
@@ -718,10 +723,18 @@ func proxyTopologyMatches(a, b *protocol.ConfigSyncPayload) bool {
 	if a.MonitorOnly != b.MonitorOnly || len(a.Inbounds) != len(b.Inbounds) || len(a.ChainOutbounds) != len(b.ChainOutbounds) {
 		return false
 	}
-	ca, _ := json.Marshal(a.ChainOutbounds)
-	cb, _ := json.Marshal(b.ChainOutbounds)
-	if !bytes.Equal(ca, cb) {
-		return false
+	// --- 直接按字段比对链式出站，避免序列化分配，并防止 nil 与空切片误触发全量重启 ---
+	for i := range a.ChainOutbounds {
+		ca, cb := a.ChainOutbounds[i], b.ChainOutbounds[i]
+		if ca.RouteID != cb.RouteID ||
+			ca.TransitInboundTag != cb.TransitInboundTag ||
+			ca.OutboundTag != cb.OutboundTag ||
+			ca.Protocol != cb.Protocol ||
+			ca.TargetHost != cb.TargetHost ||
+			ca.TargetPort != cb.TargetPort ||
+			!bytes.Equal(ca.SettingsJSON, cb.SettingsJSON) {
+			return false
+		}
 	}
 	for i := range a.Inbounds {
 		ia, ib := a.Inbounds[i], b.Inbounds[i]
@@ -798,16 +811,43 @@ func (e *Engine) ActiveStats(includeUserSpeeds bool) core.RuntimeStats {
 	return stats
 }
 
-func buildMemoryUser(sp protocol.InboundRuntimeSpec, u protocol.UserPolicy) (*xprotocol.MemoryUser, error) {
-	extra := map[string]any{}
-	if len(sp.SettingsJSON) > 0 {
-		_ = json.Unmarshal(sp.SettingsJSON, &extra)
+// --- 热更新批量加人时按入站预解析账号参数，避免每用户重复解析整段含证书的 SettingsJSON ---
+type inboundAccountSpec struct {
+	rawProto string
+	proto    string
+	flow     string
+	method   string
+}
+
+func parseInboundAccountSpec(sp protocol.InboundRuntimeSpec) inboundAccountSpec {
+	spec := inboundAccountSpec{
+		rawProto: sp.Protocol,
+		proto:    strings.ToLower(strings.TrimSpace(sp.Protocol)),
 	}
+	switch spec.proto {
+	case "vless", "ss2022", "shadowsocks2022", "shadowsocks", "ss":
+		if len(sp.SettingsJSON) > 0 {
+			var opts struct {
+				Flow   string `json:"flow"`
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(sp.SettingsJSON, &opts)
+			spec.flow = opts.Flow
+			spec.method = opts.Method
+		}
+	}
+	return spec
+}
+
+func buildMemoryUser(sp protocol.InboundRuntimeSpec, u protocol.UserPolicy) (*xprotocol.MemoryUser, error) {
+	return parseInboundAccountSpec(sp).buildMemoryUser(u)
+}
+
+func (s inboundAccountSpec) buildMemoryUser(u protocol.UserPolicy) (*xprotocol.MemoryUser, error) {
 	var acct serial.TypedMessage
-	switch strings.ToLower(strings.TrimSpace(sp.Protocol)) {
+	switch s.proto {
 	case "vless":
-		flow, _ := extra["flow"].(string)
-		a := &vless.Account{Id: u.UUID, Flow: flow}
+		a := &vless.Account{Id: u.UUID, Flow: s.flow}
 		acct = *serial.ToTypedMessage(a)
 	case "trojan":
 		a := &trojan.Account{Password: u.UUID}
@@ -824,7 +864,7 @@ func buildMemoryUser(sp protocol.InboundRuntimeSpec, u protocol.UserPolicy) (*xp
 		a := &hysteriaAccount.Account{Auth: u.UUID}
 		acct = *serial.ToTypedMessage(a)
 	case "ss2022", "shadowsocks2022", "shadowsocks", "ss":
-		method, _ := extra["method"].(string)
+		method := s.method
 		if method == "" {
 			method = "2022-blake3-aes-128-gcm"
 		}
@@ -840,7 +880,7 @@ func buildMemoryUser(sp protocol.InboundRuntimeSpec, u protocol.UserPolicy) (*xp
 			acct = *serial.ToTypedMessage(a)
 		}
 	default:
-		return nil, fmt.Errorf("unsupported hot user protocol %q", sp.Protocol)
+		return nil, fmt.Errorf("unsupported hot user protocol %q", s.rawProto)
 	}
 	pu := &xprotocol.User{
 		Level:   0,

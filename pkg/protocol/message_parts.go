@@ -60,7 +60,7 @@ func (kind MessageType) partType() MessageType {
 	return ""
 }
 
-// --- NewEnvelope 已生成紧凑 JSON。用单字节占位符计算外层开销，避免再次复制正文 ---
+// --- NewEnvelope 已生成紧凑 JSON。常规短报文直接放行，接近上限时再用单字节占位符精确测量 ---
 func (env Envelope) needsParts() bool {
 	if env.Type.partType() == "" {
 		return false
@@ -68,6 +68,10 @@ func (env Envelope) needsParts() bool {
 	size := len(env.Payload)
 	if size > ControlMessageLimit {
 		return true
+	}
+	// 128 字节以内的 ID 即便全部按 \uXXXX 转义，外层信封头仍严格小于 1024 字节。
+	if size <= ControlMessageLimit-1024 && len(env.ID) <= 128 {
+		return false
 	}
 	env.Payload = json.RawMessage("0")
 	header, err := json.Marshal(env)
