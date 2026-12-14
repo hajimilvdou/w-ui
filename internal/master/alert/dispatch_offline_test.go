@@ -1,10 +1,15 @@
 package alert
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -162,5 +167,138 @@ func TestOfflineDispatchChannelIsolation(t *testing.T) {
 	if len(events) != 2 || events[0].Channel != "telegram" || events[0].Status != "failed" ||
 		events[1].Channel != "webhook" || events[1].Status != "sent" {
 		t.Fatal("不同通道的发送结果应分别保存")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestOfflineAlertErrorSanitization(t *testing.T) {
+	const (
+		fakeBotToken   = "FAKE_BOT_TOKEN_1111"
+		fakeHookSecret = "FAKE_WEBHOOK_SECRET_2222"
+		fakeBodySecret = "FAKE_UPSTREAM_BODY_3333"
+		fakeHeaderAuth = "FAKE_HEADER_AUTH_4444"
+	)
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	eng := NewEngine(st, hub.NewHub(st))
+
+	cases := []struct {
+		name     string
+		channel  string
+		rt       roundTripFunc
+		wantPart string
+	}{
+		{
+			name:    "telegram timeout hides bot token url",
+			channel: "telegram",
+			rt: func(r *http.Request) (*http.Response, error) {
+				return nil, context.DeadlineExceeded
+			},
+			wantPart: "请求超时",
+		},
+		{
+			name:    "telegram cancel hides bot token url",
+			channel: "telegram",
+			rt: func(r *http.Request) (*http.Response, error) {
+				return nil, context.Canceled
+			},
+			wantPart: "已取消",
+		},
+		{
+			name:    "webhook 401 hides response body and url secret",
+			channel: "webhook",
+			rt: func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodGet || r.Header.Get("X-Custom") != fakeHeaderAuth {
+					return nil, errors.New("unexpected method or header")
+				}
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Body:       io.NopCloser(strings.NewReader("denied token=" + fakeBodySecret)),
+				}, nil
+			},
+			wantPart: "HTTP 401",
+		},
+		{
+			name:    "telegram 502 hides upstream body",
+			channel: "telegram",
+			rt: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Body:       io.NopCloser(strings.NewReader("<html>" + fakeBodySecret + "</html>")),
+				}, nil
+			},
+			wantPart: "HTTP 502",
+		},
+	}
+
+	cfg := DefaultConfig()
+	cfg.Channels.Telegram = TelegramChannel{
+		Enabled:  true,
+		BotToken: fakeBotToken,
+		ChatID:   "10001",
+		APIBase:  "https://offline.invalid",
+	}
+	cfg.Channels.Webhook = WebhookChannel{
+		Enabled:     true,
+		URL:         "https://offline.invalid/hook?secret=" + fakeHookSecret,
+		Method:      http.MethodGet,
+		HeadersJSON: fmt.Sprintf(`{"X-Custom":%q}`, fakeHeaderAuth),
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng.httpClient.Transport = tc.rt
+			res := eng.SendTest(t.Context(), tc.channel, cfg)
+			if len(res) != 1 || res[0].OK {
+				t.Fatalf("预期单通道失败，实际: %+v", res)
+			}
+			if !strings.Contains(res[0].Error, tc.wantPart) {
+				t.Fatalf("缺少错误类别/状态码 %q，实际: %q", tc.wantPart, res[0].Error)
+			}
+			for _, secret := range []string{fakeBotToken, fakeHookSecret, fakeBodySecret, fakeHeaderAuth, "offline.invalid"} {
+				if strings.Contains(res[0].Error, secret) {
+					t.Fatalf("测试接口错误泄露敏感片段 %q: %s", secret, res[0].Error)
+				}
+			}
+		})
+	}
+
+	// 同时验证后台 dispatchAll 写入日志与告警事件表均不含敏感信息
+	eng.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       io.NopCloser(strings.NewReader("rate limit " + fakeBodySecret)),
+		}, nil
+	})
+	eng.dispatchAll(t.Context(), cfg.Channels, Notification{
+		NodeID: 1, NodeName: "n1", RuleType: "offline", Severity: "critical", Title: "T", Message: "M", Time: time.Now().UTC(),
+	})
+
+	var events []store.AlertEvent
+	if err := st.ReadDB().Find(&events).Error; err != nil || len(events) == 0 {
+		t.Fatalf("读取告警事件失败: %v", err)
+	}
+	logs := logBuf.String()
+	for _, secret := range []string{fakeBotToken, fakeHookSecret, fakeBodySecret, fakeHeaderAuth, "offline.invalid"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("日志泄露敏感片段 %q:\n%s", secret, logs)
+		}
+		for _, ev := range events {
+			if strings.Contains(ev.Error, secret) {
+				t.Fatalf("事件表泄露敏感片段 %q: %s", secret, ev.Error)
+			}
+		}
 	}
 }

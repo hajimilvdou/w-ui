@@ -95,6 +95,25 @@ type AdminDeps struct {
 	AlertEngine       *alert.Engine
 	DataDir           string
 	RequestHotRestart func(execPath string)
+	certIssuer        certIssuer
+	now               func() time.Time
+}
+
+func (d AdminDeps) effectiveCertIssuer() certIssuer {
+	if d.certIssuer != nil {
+		return d.certIssuer
+	}
+	if d.TLS != nil {
+		return d.TLS
+	}
+	return nil
+}
+
+func (d AdminDeps) currentTime() time.Time {
+	if d.now != nil {
+		return d.now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // NewAdminRouter constructs the complete W-UI Admin REST API mounted under /{AdminPath}/api/*.

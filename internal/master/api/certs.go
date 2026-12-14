@@ -31,76 +31,57 @@ func AutoRenewExpiringCerts(ctx context.Context, st *store.Store, tlsMgr *gatewa
 	if st == nil || tlsMgr == nil {
 		return
 	}
+	autoRenewExpiringCertsWithIssuer(ctx, st, tlsMgr, func() {
+		SyncCustomCertsToTLS(ctx, st, tlsMgr)
+	}, h, time.Now().UTC())
+}
+
+func autoRenewExpiringCertsWithIssuer(ctx context.Context, st *store.Store, issuer certIssuer, onSynced func(), h *hub.Hub, now time.Time) {
+	if st == nil || issuer == nil {
+		return
+	}
 	var rows []store.ManagedCertificate
 	if err := st.DB().WithContext(ctx).
 		Where("auto_renew = ? AND challenge_type <> ?", true, "upload").
 		Find(&rows).Error; err != nil {
 		return
 	}
-	now := time.Now().UTC()
 	for i := range rows {
 		cert := rows[i]
 		if cert.NotAfter != nil && cert.NotAfter.Sub(now) > 30*24*time.Hour {
 			continue
 		}
-		var sans []string
-		_ = json.Unmarshal([]byte(cert.SANsJSON), &sans)
-		if len(sans) == 0 {
-			sans = []string{cert.Domain}
-		}
-		var provType string
-		creds := map[string]string{}
-		if cert.ChallengeType == "dns01" {
-			if cert.DNSProviderID > 0 {
-				var prov store.DNSProvider
-				if err := st.DB().WithContext(ctx).First(&prov, cert.DNSProviderID).Error; err == nil {
-					provType = prov.ProviderType
-					_ = json.Unmarshal([]byte(prov.CredentialsJSON), &creds)
-				}
-			}
-			if provType == "" {
-				if cf := strings.TrimSpace(st.GetSetting(ctx, store.SettingCFToken, "")); cf != "" {
-					provType = "cloudflare"
-					creds["api_token"] = cf
-				}
-			}
-		}
-
-		issueCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
-		certPEM, keyPEM, shaHex, _, err := tlsMgr.IssueCertWithOptions(issueCtx, gateway.IssueCertOptions{
-			Domains:         sans,
-			Email:           cert.Email,
-			CAProvider:      cert.CAProvider,
-			ChallengeType:   cert.ChallengeType,
-			DNSProviderType: provType,
-			DNSCredentials:  creds,
-		})
-		cancel()
+		opts, err := buildCertRenewOptions(ctx, st.DB(), st, &cert)
 		if err != nil {
-			log.Printf("[certs] auto-renew failed for %s: %v", cert.Domain, err)
+			safeMsg := safeCertIssueError(err)
+			log.Printf("[certs] 证书 %d (%s) 自动续期准备失败: %s", cert.ID, cert.Domain, safeMsg)
 			recordRenewalFailure(ctx, st, &cert, err)
 			continue
 		}
-		_, issuer, _, nextSans, nb, na, _, _ := gateway.ParseCertFullMeta([]byte(certPEM))
-		if len(nextSans) > 0 {
-			if b, merr := json.Marshal(nextSans); merr == nil {
-				cert.SANsJSON = string(b)
-			}
+
+		issueCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+		certPEM, keyPEM, shaHex, _, err := issuer.IssueCertWithOptions(issueCtx, opts)
+		cancel()
+		if err != nil {
+			safeMsg := safeCertIssueError(err)
+			log.Printf("[certs] 证书 %d (%s) 自动续期失败: %s", cert.ID, cert.Domain, safeMsg)
+			recordRenewalFailure(ctx, st, &cert, err)
+			continue
 		}
-		nbCopy, naCopy := nb, na
-		cert.CertPEM = certPEM
-		cert.KeyPEM = keyPEM
-		cert.Issuer = issuer
-		cert.SHA256 = shaHex
-		cert.NotBefore = &nbCopy
-		cert.NotAfter = &naCopy
-		cert.Status = "active"
-		cert.LastError = ""
+		na, _, err := applyRenewedCertMeta(&cert, certPEM, keyPEM, shaHex)
+		if err != nil {
+			safeMsg := safeCertIssueError(err)
+			log.Printf("[certs] 证书 %d (%s) 续期结果解析失败: %s", cert.ID, cert.Domain, safeMsg)
+			recordRenewalFailure(ctx, st, &cert, err)
+			continue
+		}
 		if err := saveCertRenewal(st.DB().WithContext(ctx), &cert); err != nil {
 			log.Printf("[certs] 证书 %d 续期结果未保存，已取消部署", cert.ID)
 			continue
 		}
-		SyncCustomCertsToTLS(ctx, st, tlsMgr)
+		if onSynced != nil {
+			onSynced()
+		}
 		if cert.AutoDeploy {
 			if _, err := deployCertToMatchingInbounds(ctx, st, h, cert.ID); err != nil {
 				log.Printf("[certs] 证书 %d 已续期，入站更新失败，请重试部署", cert.ID)
@@ -151,25 +132,32 @@ func maskSecret(s string) string {
 	return s[:4] + "****" + s[len(s)-4:]
 }
 
+func domainPatternMatches(pattern, target string) bool {
+	d := strings.ToLower(strings.TrimSpace(pattern))
+	if d == "" {
+		return false
+	}
+	if d == target {
+		return true
+	}
+	if strings.HasPrefix(d, "*.") {
+		suffix := d[1:] // ".example.com"
+		return strings.HasSuffix(target, suffix) && !strings.Contains(strings.TrimSuffix(target, suffix), ".")
+	}
+	return false
+}
+
 func certCoversDomain(certDomain string, sans []string, target string) bool {
 	target = strings.ToLower(strings.TrimSpace(target))
 	if target == "" {
 		return false
 	}
-	all := append([]string{certDomain}, sans...)
-	for _, d := range all {
-		d = strings.ToLower(strings.TrimSpace(d))
-		if d == "" {
-			continue
-		}
-		if d == target {
+	if domainPatternMatches(certDomain, target) {
+		return true
+	}
+	for _, d := range sans {
+		if domainPatternMatches(d, target) {
 			return true
-		}
-		if strings.HasPrefix(d, "*.") {
-			suffix := d[1:] // ".example.com"
-			if strings.HasSuffix(target, suffix) && !strings.Contains(strings.TrimSuffix(target, suffix), ".") {
-				return true
-			}
 		}
 	}
 	return false
@@ -187,23 +175,36 @@ func decodeMaybeBase64PEM(raw string) string {
 }
 
 func upsertManagedCert(ctx context.Context, st *store.Store, tlsMgr *gateway.TLSManager, cert *store.ManagedCertificate) error {
-	db := st.DB().WithContext(ctx)
-	var existing store.ManagedCertificate
-	err := db.Select("id", "created_at").Where("domain = ?", cert.Domain).First(&existing).Error
-	switch {
-	case err == nil:
-		cert.ID, cert.CreatedAt = existing.ID, existing.CreatedAt
-		err = requireSingleWrite(db.Select("*").Updates(cert))
-	case errors.Is(err, gorm.ErrRecordNotFound):
-		// --- 新建时显式保留关闭自动续期的选择，避免模型默认值覆盖 ---
-		renew := cert.AutoRenew
-		var overrides map[string]any
-		if !renew {
-			overrides = map[string]any{"auto_renew": false}
+	err := st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if cert.DNSProviderID > 0 {
+			var prov store.DNSProvider
+			if err := tx.Select("id").First(&prov, cert.DNSProviderID).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errDNSProviderMissing
+				}
+				return err
+			}
 		}
-		err = createWithOverrides(db, cert, overrides)
-		cert.AutoRenew = renew
-	}
+		var existing store.ManagedCertificate
+		err := tx.Select("id", "created_at").Where("domain = ?", cert.Domain).First(&existing).Error
+		switch {
+		case err == nil:
+			cert.ID, cert.CreatedAt = existing.ID, existing.CreatedAt
+			return requireSingleWrite(tx.Select("*").Updates(cert))
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			// --- 新建时显式保留关闭自动续期的选择，避免模型默认值覆盖 ---
+			renew := cert.AutoRenew
+			var overrides map[string]any
+			if !renew {
+				overrides = map[string]any{"auto_renew": false}
+			}
+			err = createWithOverrides(tx, cert, overrides)
+			cert.AutoRenew = renew
+			return err
+		default:
+			return err
+		}
+	})
 	if err != nil {
 		return err
 	}
@@ -387,33 +388,15 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 		}
 		probeDom := strings.ToLower(strings.TrimSpace(st.GetSetting(ctx, store.SettingProbeDomain, "")))
 		panelDom := strings.ToLower(strings.TrimSpace(st.GetSetting(ctx, store.SettingPanelDomain, "")))
+		now := deps.currentTime()
+		nodeIndex := buildCertNodeIndex(inbounds)
 
 		out := make([]map[string]any, 0, len(rows))
 		for _, row := range rows {
 			var sans []string
 			_ = json.Unmarshal([]byte(row.SANsJSON), &sans)
-			daysLeft := 0
-			notAfterStr := ""
-			if row.NotAfter != nil {
-				daysLeft = int(time.Until(*row.NotAfter).Hours() / 24)
-				notAfterStr = row.NotAfter.Format("2006-01-02")
-			}
-			status := row.Status
-			if row.NotAfter != nil {
-				if daysLeft <= 0 {
-					status = "expired"
-				} else if daysLeft <= 15 {
-					status = "expiring"
-				} else if status == "" {
-					status = "active"
-				}
-			}
-			boundNodes := make(map[uint]struct{})
-			for _, inb := range inbounds {
-				if matchesCertInbound(inb, row.Domain, sans) {
-					boundNodes[inb.NodeID] = struct{}{}
-				}
-			}
+			status, daysLeft, notAfterStr := certExpiryState(row.NotAfter, row.Status, now)
+			boundNodes := nodeIndex.countBoundNodes(row.Domain, sans)
 			boundPanel := (probeDom != "" && certCoversDomain(row.Domain, sans, probeDom)) ||
 				(panelDom != "" && certCoversDomain(row.Domain, sans, panelDom))
 
@@ -435,7 +418,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 				"days_left":         daysLeft,
 				"status":            status,
 				"last_error":        row.LastError,
-				"bound_nodes":       len(boundNodes),
+				"bound_nodes":       boundNodes,
 				"bound_panel":       boundPanel,
 				"created_at":        row.CreatedAt,
 			})
@@ -647,7 +630,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			DNSCredentials:  creds,
 		})
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeErr(w, http.StatusBadRequest, safeCertIssueError(err))
 			return
 		}
 
@@ -680,6 +663,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			Status:          "active",
 		}
 		if err := upsertManagedCert(ctx, st, deps.TLS, &rec); err != nil {
+			if errors.Is(err, errDNSProviderMissing) {
+				writeErr(w, http.StatusConflict, err.Error())
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, "保存证书失败")
 			return
 		}
@@ -784,7 +771,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			certPEM, keyPEM, shaHex, summary, err = deps.TLS.IssueDomainCertPEM(issueCtx, dom, cfToken)
 		}
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeErr(w, http.StatusBadRequest, safeCertIssueError(err))
 			return
 		}
 
@@ -812,6 +799,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			Status:        "active",
 		}
 		if err := upsertManagedCert(ctx, st, deps.TLS, &rec); err != nil {
+			if errors.Is(err, errDNSProviderMissing) {
+				writeErr(w, http.StatusConflict, err.Error())
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, "保存证书失败")
 			return
 		}
@@ -947,7 +938,8 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 	})
 
 	pr.Post("/api/certs/{id}/renew", func(w http.ResponseWriter, r *http.Request) {
-		if deps.TLS == nil {
+		issuer := deps.effectiveCertIssuer()
+		if issuer == nil {
 			writeErr(w, http.StatusServiceUnavailable, "TLS 证书引擎未初始化")
 			return
 		}
@@ -962,58 +954,27 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "手动上传的证书不支持 ACME 自动续期，请重新上传新版 PEM")
 			return
 		}
-		var sans []string
-		_ = json.Unmarshal([]byte(cert.SANsJSON), &sans)
-		if len(sans) == 0 {
-			sans = []string{cert.Domain}
-		}
-		var provType string
-		creds := map[string]string{}
-		if cert.ChallengeType == "dns01" {
-			if cert.DNSProviderID > 0 {
-				var prov store.DNSProvider
-				if err := st.ReadDB().WithContext(ctx).First(&prov, cert.DNSProviderID).Error; err == nil {
-					provType = prov.ProviderType
-					_ = json.Unmarshal([]byte(prov.CredentialsJSON), &creds)
-				}
-			}
-			if provType == "" {
-				if cf := strings.TrimSpace(st.GetSetting(ctx, store.SettingCFToken, "")); cf != "" {
-					provType = "cloudflare"
-					creds["api_token"] = cf
-				}
-			}
+		opts, err := buildCertRenewOptions(ctx, st.ReadDB(), st, &cert)
+		if err != nil {
+			recordRenewalFailure(ctx, st, &cert, err)
+			writeErr(w, http.StatusBadRequest, safeCertIssueError(err))
+			return
 		}
 
 		issueCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 		defer cancel()
-		certPEM, keyPEM, shaHex, _, err := deps.TLS.IssueCertWithOptions(issueCtx, gateway.IssueCertOptions{
-			Domains:         sans,
-			Email:           cert.Email,
-			CAProvider:      cert.CAProvider,
-			ChallengeType:   cert.ChallengeType,
-			DNSProviderType: provType,
-			DNSCredentials:  creds,
-		})
+		certPEM, keyPEM, shaHex, _, err := issuer.IssueCertWithOptions(issueCtx, opts)
 		if err != nil {
 			recordRenewalFailure(ctx, st, &cert, err)
-			writeErr(w, http.StatusBadRequest, err.Error())
+			writeErr(w, http.StatusBadRequest, safeCertIssueError(err))
 			return
 		}
-		_, issuer, _, nextSans, nb, na, daysLeft, _ := gateway.ParseCertFullMeta([]byte(certPEM))
-		if len(nextSans) > 0 {
-			b, _ := json.Marshal(nextSans)
-			cert.SANsJSON = string(b)
+		na, daysLeft, err := applyRenewedCertMeta(&cert, certPEM, keyPEM, shaHex)
+		if err != nil {
+			recordRenewalFailure(ctx, st, &cert, err)
+			writeErr(w, http.StatusBadRequest, safeCertIssueError(err))
+			return
 		}
-		nbCopy, naCopy := nb, na
-		cert.CertPEM = certPEM
-		cert.KeyPEM = keyPEM
-		cert.Issuer = issuer
-		cert.SHA256 = shaHex
-		cert.NotBefore = &nbCopy
-		cert.NotAfter = &naCopy
-		cert.Status = "active"
-		cert.LastError = ""
 		if err := saveCertRenewal(st.DB().WithContext(ctx), &cert); err != nil {
 			writeErr(w, http.StatusInternalServerError, "未能保存续期结果，请刷新证书列表")
 			return
@@ -1095,7 +1056,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 	pr.Get("/api/dns-providers", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var list []store.DNSProvider
-		_ = st.ReadDB().WithContext(ctx).Order("id asc").Find(&list).Error
+		if err := st.ReadDB().WithContext(ctx).Order("id asc").Find(&list).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取 DNS 提供商列表失败")
+			return
+		}
 		out := make([]map[string]any, 0, len(list))
 		for _, p := range list {
 			rawCreds := map[string]string{}
@@ -1217,14 +1181,18 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 	pr.Delete("/api/dns-providers/{id}", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		id := parseID(chi.URLParam(r, "id"))
-		var refCnt int64
-		_ = st.ReadDB().WithContext(ctx).Model(&store.ManagedCertificate{}).Where("dns_provider_id = ?", id).Count(&refCnt).Error
-		if refCnt > 0 {
-			writeErr(w, http.StatusConflict, fmt.Sprintf("仍有 %d 张证书关联此 DNS 提供商，请先删除或修改相关证书后再删除", refCnt))
-			return
+		err := deleteDNSProviderTx(st.DB().WithContext(ctx), id)
+		var inUse dnsProviderInUseError
+		switch {
+		case err == nil:
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			writeErr(w, http.StatusNotFound, "DNS 提供商不存在")
+		case errors.As(err, &inUse):
+			writeErr(w, http.StatusConflict, inUse.Error())
+		default:
+			writeErr(w, http.StatusInternalServerError, "删除 DNS 提供商失败")
 		}
-		_ = st.DB().WithContext(ctx).Delete(&store.DNSProvider{}, id).Error
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
 	// ---- Live Domain DNS Verification (for guided IP -> Domain HTTPS switch) ----

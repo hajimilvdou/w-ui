@@ -153,12 +153,31 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 && v <= 500 {
 			limit = v
 		}
-		var events []store.AlertEvent
-		_ = st.ReadDB().WithContext(r.Context()).Order("created_at desc, id desc").Limit(limit).Find(&events).Error
+		events := make([]store.AlertEvent, 0)
+		if err := st.ReadDB().WithContext(r.Context()).Order("created_at desc, id desc").Limit(limit).Find(&events).Error; err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取告警记录失败")
+			return
+		}
 		writeJSON(w, http.StatusOK, events)
 	})
 	pr.Delete("/api/alerts/events", func(w http.ResponseWriter, r *http.Request) {
-		_ = st.DB().WithContext(r.Context()).Where("1=1").Delete(&store.AlertEvent{}).Error
+		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("1=1").Delete(&store.AlertEvent{}).Error; err != nil {
+				return err
+			}
+			var left int64
+			if err := tx.Model(&store.AlertEvent{}).Count(&left).Error; err != nil {
+				return err
+			}
+			if left > 0 {
+				return errors.New("alert events not fully cleared")
+			}
+			return nil
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "清空告警记录失败")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 

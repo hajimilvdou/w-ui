@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"w-ui/internal/master/hub"
@@ -652,29 +653,104 @@ func (e *Engine) sendChannel(ctx context.Context, name string, chs AlertChannels
 	}
 }
 
-func (e *Engine) postJSON(ctx context.Context, endpoint string, body any, headers map[string]string) error {
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return err
+// --- 通知错误对外仅暴露通道、操作、状态码与失败类别，屏蔽请求地址、凭据与对端正文 ---
+type alertChannelError struct {
+	channel    string
+	op         string
+	statusCode int
+	category   string
+	cause      error
+}
+
+func (e *alertChannelError) Unwrap() error { return e.cause }
+
+func (e *alertChannelError) Error() string {
+	if e.statusCode > 0 {
+		if e.category != "" {
+			return fmt.Sprintf("%s %s失败：HTTP %d（%s）", e.channel, e.op, e.statusCode, e.category)
+		}
+		return fmt.Sprintf("%s %s失败：HTTP %d", e.channel, e.op, e.statusCode)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
-	if err != nil {
-		return err
+	if e.category != "" {
+		return fmt.Sprintf("%s %s失败（%s）", e.channel, e.op, e.category)
 	}
-	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	return fmt.Sprintf("%s %s失败", e.channel, e.op)
+}
+
+func classifyTransportError(err error) string {
+	var cert *tls.CertificateVerificationError
+	var dns *net.DNSError
+	var network net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "已取消"
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &network) && network.Timeout()):
+		return "请求超时"
+	case errors.As(err, &cert):
+		return "TLS 证书验证失败"
+	case errors.As(err, &dns):
+		return "域名解析失败"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "连接被拒绝"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "连接提前关闭"
+	default:
+		return "网络传输失败"
+	}
+}
+
+func classifyHTTPStatus(code int) string {
+	switch {
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		return "鉴权或权限被拒绝"
+	case code == http.StatusNotFound:
+		return "接口地址无效"
+	case code == http.StatusTooManyRequests:
+		return "触发对端限流"
+	case code >= 400 && code < 500:
+		return "请求被对端拒绝"
+	case code >= 500 && code < 600:
+		return "对端服务异常"
+	default:
+		return "对端返回非成功状态"
+	}
+}
+
+func (e *Engine) doHTTPRequest(ctx context.Context, channel, method, endpoint string, body io.Reader, contentType string, headers map[string]string) error {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return &alertChannelError{channel: channel, op: "构造请求", category: "请求地址或参数无效", cause: err}
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return err
+		return &alertChannelError{channel: channel, op: "发送通知", category: classifyTransportError(err), cause: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	// 丢弃有限正文以复用连接，严禁将对端响应正文写入日志、事件表或接口响应。
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return &alertChannelError{
+			channel:    channel,
+			op:         "发送通知",
+			statusCode: resp.StatusCode,
+			category:   classifyHTTPStatus(resp.StatusCode),
+		}
 	}
 	return nil
+}
+
+func (e *Engine) postJSON(ctx context.Context, channel, endpoint string, body any, headers map[string]string) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return &alertChannelError{channel: channel, op: "编码通知内容", category: "数据序列化失败", cause: err}
+	}
+	return e.doHTTPRequest(ctx, channel, http.MethodPost, endpoint, bytes.NewReader(raw), "application/json; charset=utf-8", headers)
 }
 
 func (e *Engine) sendTelegram(ctx context.Context, cfg TelegramChannel, n Notification) error {
@@ -687,7 +763,7 @@ func (e *Engine) sendTelegram(ctx context.Context, cfg TelegramChannel, n Notifi
 	}
 	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", base, strings.TrimSpace(cfg.BotToken))
 	text := fmt.Sprintf("%s\n\n%s\n时间: %s", n.Title, n.Message, n.Time.Local().Format("2006-01-02 15:04:05"))
-	return e.postJSON(ctx, endpoint, map[string]any{
+	return e.postJSON(ctx, "telegram", endpoint, map[string]any{
 		"chat_id": strings.TrimSpace(cfg.ChatID),
 		"text":    text,
 	}, nil)
@@ -776,26 +852,11 @@ func (e *Engine) sendWebhook(ctx context.Context, cfg WebhookChannel, n Notifica
 			bodyReader = bytes.NewReader(raw)
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
-	if err != nil {
-		return err
-	}
+	contentType := ""
 	if method != http.MethodGet {
-		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		contentType = "application/json; charset=utf-8"
 	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
-	}
-	return nil
+	return e.doHTTPRequest(ctx, "webhook", method, endpoint, bodyReader, contentType, headers)
 }
 
 func (e *Engine) sendBark(ctx context.Context, cfg BarkChannel, n Notification) error {
@@ -815,14 +876,14 @@ func (e *Engine) sendBark(ctx context.Context, cfg BarkChannel, n Notification) 
 	if strings.TrimSpace(cfg.Sound) != "" {
 		payload["sound"] = strings.TrimSpace(cfg.Sound)
 	}
-	return e.postJSON(ctx, base+"/push", payload, nil)
+	return e.postJSON(ctx, "bark", base+"/push", payload, nil)
 }
 
 func (e *Engine) sendWeCom(ctx context.Context, cfg WeComChannel, n Notification) error {
 	if strings.TrimSpace(cfg.WebhookURL) == "" {
 		return errors.New("wecom webhook_url required")
 	}
-	return e.postJSON(ctx, strings.TrimSpace(cfg.WebhookURL), map[string]any{
+	return e.postJSON(ctx, "wecom", strings.TrimSpace(cfg.WebhookURL), map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]string{
 			"content": fmt.Sprintf("### %s\n%s\n> 时间：%s", n.Title, n.Message, n.Time.Local().Format("2006-01-02 15:04:05")),
@@ -846,7 +907,7 @@ func (e *Engine) sendFeishu(ctx context.Context, cfg FeishuChannel, n Notificati
 		payload["timestamp"] = ts
 		payload["sign"] = base64.StdEncoding.EncodeToString(mac.Sum(nil))
 	}
-	return e.postJSON(ctx, strings.TrimSpace(cfg.WebhookURL), payload, nil)
+	return e.postJSON(ctx, "feishu", strings.TrimSpace(cfg.WebhookURL), payload, nil)
 }
 
 func (e *Engine) sendDingTalk(ctx context.Context, cfg DingTalkChannel, n Notification) error {
@@ -865,7 +926,7 @@ func (e *Engine) sendDingTalk(ctx context.Context, cfg DingTalkChannel, n Notifi
 		}
 		endpoint = fmt.Sprintf("%s%stimestamp=%s&sign=%s", endpoint, sep, ts, sign)
 	}
-	return e.postJSON(ctx, endpoint, map[string]any{
+	return e.postJSON(ctx, "dingtalk", endpoint, map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]string{
 			"title": n.Title,
@@ -924,17 +985,17 @@ func (e *Engine) sendSMTP(ctx context.Context, cfg SMTPChannel, n Notification) 
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
-		return err
+		return &alertChannelError{channel: "smtp", op: "连接服务器", category: classifyTransportError(err), cause: err}
 	}
 	defer func() { _ = conn.Close() }()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
 	if err := conn.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
-		return err
+		return &alertChannelError{channel: "smtp", op: "设置超时", category: "连接状态异常", cause: err}
 	}
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
-		return err
+		return &alertChannelError{channel: "smtp", op: "握手", category: classifyTransportError(err), cause: err}
 	}
 	defer func() {
 		_ = c.Quit()
@@ -943,7 +1004,7 @@ func (e *Engine) sendSMTP(ctx context.Context, cfg SMTPChannel, n Notification) 
 	if !(cfg.UseTLS && port == 465) {
 		if ok, _ := c.Extension("STARTTLS"); ok {
 			if err := c.StartTLS(tlsCfg); err != nil {
-				return err
+				return &alertChannelError{channel: "smtp", op: "启用 TLS", category: classifyTransportError(err), cause: err}
 			}
 		} else if cfg.UseTLS {
 			return errors.New("smtp server does not support STARTTLS")
@@ -951,23 +1012,26 @@ func (e *Engine) sendSMTP(ctx context.Context, cfg SMTPChannel, n Notification) 
 	}
 	if auth != nil {
 		if err := c.Auth(auth); err != nil {
-			return err
+			return &alertChannelError{channel: "smtp", op: "身份认证", category: "用户名或密码被拒绝", cause: err}
 		}
 	}
 	if err := c.Mail(from); err != nil {
-		return err
+		return &alertChannelError{channel: "smtp", op: "提交发件人", category: "发件人地址被拒绝", cause: err}
 	}
 	for _, r := range rcpts {
 		if err := c.Rcpt(r); err != nil {
-			return err
+			return &alertChannelError{channel: "smtp", op: "提交收件人", category: "收件人地址被拒绝", cause: err}
 		}
 	}
 	w, err := c.Data()
 	if err != nil {
-		return err
+		return &alertChannelError{channel: "smtp", op: "发送正文", category: "邮件服务拒绝正文", cause: err}
 	}
 	if _, err := w.Write([]byte(msg)); err != nil {
-		return err
+		return &alertChannelError{channel: "smtp", op: "写入正文", category: classifyTransportError(err), cause: err}
 	}
-	return w.Close()
+	if err := w.Close(); err != nil {
+		return &alertChannelError{channel: "smtp", op: "完成投递", category: "邮件投递被拒绝", cause: err}
+	}
+	return nil
 }

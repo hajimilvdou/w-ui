@@ -43,6 +43,7 @@ import {
   ToggleSwitch,
 } from './certs/certTypes'
 import { ApplyCertModal, DNSProviderModal, UploadCertModal } from './certs/CertModals'
+import { formatCertExpiryBadge } from './certs/certExpiry'
 
 type CertListResp = {
   certs?: ManagedCertRow[]
@@ -580,8 +581,7 @@ export const CertificatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 <tbody className="divide-y m-border">
                   {certs.map((c) => {
                     const isWildcard = c.domain.startsWith('*.') || c.include_wildcard || (c.sans || []).some((s) => s.startsWith('*.'))
-                    const daysCls =
-                      c.days_left <= 7 ? 'bg-red-500/15 text-red-600' : c.days_left <= 25 ? 'm-amber-pill' : 'm-teal-pill'
+                    const expiryBadge = formatCertExpiryBadge(c)
                     return (
                       <tr key={c.id} className="hover:bg-black/[0.015] transition">
                         <td className="py-3.5 pr-4">
@@ -626,8 +626,8 @@ export const CertificatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         </td>
                         <td className="py-3.5 pr-4">
                           <div className="flex items-center gap-2">
-                            <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${daysCls}`}>
-                              {c.days_left > 0 ? `剩余 ${c.days_left} 天` : '已过期'}
+                            <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${expiryBadge.className}`}>
+                              {expiryBadge.label}
                             </span>
                             <span className="text-xs font-mono m-muted">{c.not_after || '-'}</span>
                           </div>

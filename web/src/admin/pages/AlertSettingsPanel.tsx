@@ -108,17 +108,24 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
   const loadAll = async () => {
     setLoading(true)
     try {
-      const [c, evs] = await Promise.all([
+      const [cfgRes, evRes] = await Promise.allSettled([
         fetchSwr<AlertConfig>('./api/alerts/config'),
         fetchSwr<AlertEvent[]>('./api/alerts/events?limit=80'),
       ])
-      setCfg(c)
-      setExpiryInput((c.rules.expiry_warn_days || [7, 3, 1]).join(','))
-      setSubExpiryInput((c.rules.sub_expiry_warn_days || [7, 3, 1]).join(','))
-      setEvents(evs || [])
-    } catch (err: any) {
-      if (err?.name === 'AbortError') return
-      notify(err.message, 'err')
+      if (cfgRes.status === 'fulfilled') {
+        const c = cfgRes.value
+        setCfg(c)
+        setExpiryInput((c.rules.expiry_warn_days || [7, 3, 1]).join(','))
+        setSubExpiryInput((c.rules.sub_expiry_warn_days || [7, 3, 1]).join(','))
+      } else if ((cfgRes.reason as any)?.name !== 'AbortError') {
+        notify((cfgRes.reason as any)?.message || '读取告警配置失败', 'err')
+      }
+      if (evRes.status === 'fulfilled') {
+        setEvents(evRes.value || [])
+      } else if ((evRes.reason as any)?.name !== 'AbortError') {
+        // 读取历史记录失败时保留界面已有列表，不伪装为空列表。
+        notify((evRes.reason as any)?.message || '读取告警记录失败', 'err')
+      }
     } finally {
       setLoading(false)
     }
@@ -144,6 +151,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
     try {
       await apiFetch('./api/alerts/events', { method: 'DELETE' })
       setEvents([])
+      writeSwrCache('./api/alerts/events?limit=80', [])
       notify('告警历史日志已清空')
     } catch (err: any) {
       notify(err.message, 'err')
