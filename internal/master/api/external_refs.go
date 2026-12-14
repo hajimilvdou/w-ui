@@ -125,16 +125,26 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 	if len(before) == 0 || len(after) == 0 {
 		return nil
 	}
-	// --- 统计忽略 DisableUDP 后的基础连接出现次数：当同连接同时存在多条仅 UDP 状态不同的候选时，必须按名称消歧，禁止新节点抢走旧同名节点引用 ---
-	baseCount := make(map[[sha256.Size]byte]int, len(after))
-	for _, i := range after {
-		cand := next[i]
-		cand.DisableUDP = false
-		baseKey, err := externalIdentity(cand)
+	// --- 同时统计前后两侧忽略 DisableUDP 后的基础连接出现次数：无论是一变二还是二变一，只要任一侧同连接不唯一就必须按唯一名称核对，避免跨记录转移手选引用 ---
+	baseIdentity := func(n sub.ProxyNodeIR) ([sha256.Size]byte, error) {
+		n.DisableUDP = false
+		return externalIdentity(n)
+	}
+	beforeBaseCount := make(map[[sha256.Size]byte]int, len(before))
+	for _, i := range before {
+		baseKey, err := baseIdentity(old[i])
 		if err != nil {
 			return err
 		}
-		baseCount[baseKey]++
+		beforeBaseCount[baseKey]++
+	}
+	afterBaseCount := make(map[[sha256.Size]byte]int, len(after))
+	for _, i := range after {
+		baseKey, err := baseIdentity(next[i])
+		if err != nil {
+			return err
+		}
+		afterBaseCount[baseKey]++
 	}
 	claimedOld := make(map[int]bool, len(before))
 	matchPass := func(ignoreUDPUpgrade bool) error {
@@ -152,9 +162,7 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 				return err
 			}
 			if groups[key] == nil {
-				base := old[i]
-				base.DisableUDP = false
-				baseKey, err := externalIdentity(base)
+				baseKey, err := baseIdentity(old[i])
 				if err != nil {
 					return err
 				}
@@ -182,23 +190,26 @@ func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) err
 			if len(g.after) == 0 {
 				continue
 			}
-			if len(g.before) == 1 && len(g.after) == 1 && baseCount[g.baseKey] == 1 {
+			if len(g.before) == 1 && len(g.after) == 1 && beforeBaseCount[g.baseKey] == 1 && afterBaseCount[g.baseKey] == 1 {
 				next[g.after[0]].CatalogRef = old[g.before[0]].CatalogRef
 				claimedOld[g.before[0]] = true
 				continue
 			}
-			// --- 重复连接或同连接 UDP 分化时按同名逐个匹配，每个历史引用最多认领一次 ---
-			refs := make(map[string][]int, len(g.before))
+			// --- 重复连接或同连接 UDP 分化/缩减时仅允许同名且两侧名称唯一的记录继承，禁止按数组顺序盲配 ---
+			beforeByName := make(map[string][]int, len(g.before))
 			for _, i := range g.before {
-				refs[old[i].Name] = append(refs[old[i].Name], i)
+				beforeByName[old[i].Name] = append(beforeByName[old[i].Name], i)
 			}
+			afterByName := make(map[string][]int, len(g.after))
 			for _, i := range g.after {
-				name := next[i].Name
-				if list := refs[name]; len(list) > 0 {
-					oldIdx := list[0]
-					next[i].CatalogRef = old[oldIdx].CatalogRef
+				afterByName[next[i].Name] = append(afterByName[next[i].Name], i)
+			}
+			for name, afterList := range afterByName {
+				beforeList := beforeByName[name]
+				if len(beforeList) == 1 && len(afterList) == 1 {
+					oldIdx := beforeList[0]
+					next[afterList[0]].CatalogRef = old[oldIdx].CatalogRef
 					claimedOld[oldIdx] = true
-					refs[name] = list[1:]
 				}
 			}
 		}

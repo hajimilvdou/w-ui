@@ -141,6 +141,9 @@ func renderSurgeConf(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 				line += fmt.Sprintf(", tolerance=%d", tol)
 			}
 		}
+		if g.Hidden {
+			line += ", hidden=true"
+		}
 		b.WriteString(line + "\n")
 	}
 

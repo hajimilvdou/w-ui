@@ -168,7 +168,7 @@ func resolveRoleTarget(role, customDest string, groups []GroupSpec) string {
 	}
 	if pattern := roleGroups[role]; pattern != nil {
 		for _, g := range groups {
-			if pattern.MatchString(g.Name) {
+			if !g.Hidden && pattern.MatchString(g.Name) {
 				return g.Name
 			}
 		}

@@ -32,6 +32,7 @@ type GroupSpec struct {
 	URL           string   `json:"url,omitempty"`
 	Interval      int      `json:"interval,omitempty"`
 	Tolerance     int      `json:"tolerance,omitempty"`
+	Hidden        bool     `json:"-"` // 编译器生成的内部组（如自动组的仅代理副本），不持久化到模板 JSON
 }
 
 // RenderOptions configures subscription rendering behavior.
@@ -170,14 +171,31 @@ func displayNodeName(n ProxyNodeIR, appendMult bool) string {
 	return name
 }
 
+// isReservedPolicyName 统一各格式不可被真实节点或自定义策略组占用的内置保留名（不区分大小写）。
+func isReservedPolicyName(format ClientFormat, name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "DIRECT", "REJECT":
+		return true
+	case "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE":
+		return format == FormatClash
+	case "REJECT-TINYGIF", "REJECT-NO-DROP":
+		return format == FormatSurge
+	}
+	return false
+}
+
 // --- 单次渲染共享同一张名称表，优先保留策略组，其次是逻辑节点，最后是双栈端点 ---
 type displayNames struct {
+	format    ClientFormat
 	used      map[string]int
 	sources   map[string]string
 	endpoints []string
 }
 
 func (names displayNames) claim(name string) string {
+	if names.format.usesGroups() && isReservedPolicyName(names.format, name) && names.used[name] == 0 {
+		names.used[name] = 1
+	}
 	return claimUnique(names.used, name, "%s (%d)")
 }
 
@@ -210,7 +228,7 @@ func (names *displayNames) expand(node ProxyNodeIR) ([]ProxyNodeIR, bool) {
 
 func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR, displayNames) {
 	used := make(map[string]int, len(nodes)+len(opts.Groups))
-	names := displayNames{used: used}
+	names := displayNames{format: opts.Format, used: used}
 	if opts.Format.usesGroups() {
 		used["DIRECT"], used["REJECT"] = 1, 1
 		if opts.Format == FormatSingBox {

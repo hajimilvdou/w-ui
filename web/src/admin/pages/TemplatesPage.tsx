@@ -650,7 +650,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     </button>
                   </div>
                   <label className="block space-y-1 text-[11px] m-muted">
-                    <span>固定成员（每行一个组名或节点名，按顺序优先选择）</span>
+                    <span>固定成员（每行一个组名或节点名，按顺序优先选择；代理手选组会将默认直连延后，自动组剔除直连分支）</span>
                     <textarea
                       className="m-input w-full font-mono text-[11px]"
                       style={{ background: 'var(--m-card)' }}

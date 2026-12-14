@@ -383,7 +383,7 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 	if strings.Contains(clashStr, "RULE-SET,mcx_cn_ip,DIRECT,no-resolve") {
 		t.Fatal("mcx_cn_ip 末尾兜底规则不应加 no-resolve，否则未收录国内站会绕海外代理")
 	}
-	// 第三轮 P0: Mihomo 业务代理规则后应紧跟同集 UDP 拒绝，最终 MATCH 后应紧跟 NETWORK,UDP,REJECT 防止不支持 UDP 时落回内建 DIRECT。
+	// 第三轮 P0: Mihomo 业务代理规则后应紧跟同集 UDP 拒绝，最终 MATCH 前应补 NETWORK,UDP 兜底拒绝防止不支持 UDP 时落回内建 DIRECT。
 	for _, want := range []string{
 		"\"RULE-SET,mcx_ai,节点选择\"\n  - \"AND,((NETWORK,UDP),(RULE-SET,mcx_ai)),REJECT\"",
 		"\"RULE-SET,mcx_telegram_ip,节点选择,no-resolve\"\n  - \"AND,((NETWORK,UDP),(RULE-SET,mcx_telegram_ip,no-resolve)),REJECT\"",
@@ -402,6 +402,51 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 	} {
 		if strings.Contains(clashStr, forbidden) {
 			t.Fatalf("直连或拒绝规则不应生成额外 UDP 拦截 %q", forbidden)
+		}
+	}
+	// 第四轮 P0 (3.2) & P2 (6.4): 真实代理节点命名为保留字大小写变体（Direct / Reject / PASS 等）时，
+	// 必须自动重命名并始终按真实代理识别，绝不能因此丢失业务规则与末尾 UDP 保护。
+	for _, tc := range []struct {
+		name      string
+		mult      float64
+		appendLbl bool
+		wantNode  string
+	}{
+		{name: "Direct", wantNode: "Direct (2)"},
+		{name: "DIRECT", wantNode: "DIRECT (2)"},
+		{name: "Reject", wantNode: "Reject (2)"},
+		{name: "PASS", wantNode: "PASS (2)"},
+		{name: "Direct", mult: 2.0, appendLbl: true, wantNode: "Direct [×2]"},
+	} {
+		singleNoUDP := []ProxyNodeIR{{
+			Name: tc.name, Protocol: "ss", Method: "aes-256-gcm", Password: "p",
+			Server: "edge.invalid", Port: 443, DisableUDP: true, Multiplier: tc.mult,
+		}}
+		_, gotBytes, err := Render(singleNoUDP, RenderOptions{
+			Format:          FormatClash,
+			AppendMultLabel: tc.appendLbl,
+			Groups: []GroupSpec{
+				{Name: "节点选择", Type: "select", IncludeAll: true, Proxies: []string{"DIRECT"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("render reserved-variant node %q failed: %v", tc.name, err)
+		}
+		got := string(gotBytes)
+		for _, want := range []string{
+			"  - name: \"" + tc.wantNode + "\"\n",
+			"      - \"" + tc.wantNode + "\"\n",
+			"\"RULE-SET,mcx_ai,节点选择\"\n  - \"AND,((NETWORK,UDP),(RULE-SET,mcx_ai)),REJECT\"",
+			"\"NETWORK,UDP,节点选择\"\n  - \"NETWORK,UDP,REJECT\"\n  - \"MATCH,节点选择\"\n",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("保留字变体节点 %q (mult=%.1f) 缺少预期代理成员或 UDP 保护 %q:\n%s", tc.name, tc.mult, want, got)
+			}
+		}
+	}
+	for _, reserved := range []string{"Direct", "Reject", "REJECT-DROP", "COMPATIBLE", "PASS", "PASS-RULE"} {
+		if err := ValidateGroups([]GroupSpec{{Name: reserved, Type: "select", IncludeAll: true}}); err == nil {
+			t.Fatalf("ValidateGroups 应拒绝内置保留策略组名 %q", reserved)
 		}
 	}
 	// 纯直连主组 / 空代理退化主组不需要额外的 NETWORK,UDP 代理兜底行，避免冗余规则。

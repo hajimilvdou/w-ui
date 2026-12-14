@@ -144,34 +144,61 @@ func TestGroupUnusableMembers(t *testing.T) {
 		t.Fatalf("所有代理子组都为空时，嵌套纯直连子组不应让代理主组通过校验: err=%v", err)
 	}
 
-	// 第三轮 P1 (4.2): 显式排在首位的 REJECT 或纯拒绝子组不得被延后到代理节点之后。
+	// 第三轮 P1 (4.2) & 第四轮 P1 (4.2): 显式排在首位的 REJECT、纯拒绝子组与“先 REJECT 后 DIRECT”的混合子组
+	// 在手选父组中保留原顺序；而“先 DIRECT 后 REJECT”的默认直连子组必须延后并在零代理时剔除。
 	rejectFirstGroups := []GroupSpec{
 		{Name: "默认拦截", Type: "select", Proxies: []string{"REJECT", "美国-01"}},
 		{Name: "经子组拦截", Type: "select", Proxies: []string{"纯拒子组", "美国-01"}},
+		{Name: "拒优先混合", Type: "select", Proxies: []string{"先拒后直", "美国-01"}},
+		{Name: "直优先混合", Type: "select", Proxies: []string{"先直后拒", "美国-01"}},
 		{Name: "拒或直连", Type: "select", Proxies: []string{"纯拒子组", "DIRECT"}},
 		{Name: "纯拒子组", Type: "select", Proxies: []string{"REJECT"}},
+		{Name: "先拒后直", Type: "select", Proxies: []string{"REJECT", "DIRECT"}},
+		{Name: "先直后拒", Type: "select", Proxies: []string{"DIRECT", "REJECT"}},
 	}
 	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: rejectFirstGroups}); err != nil {
 		t.Fatal(err)
 	} else {
 		s := string(body)
-		if !strings.Contains(s, "  - name: \"默认拦截\"\n    type: select\n    proxies:\n      - \"REJECT\"\n      - \"美国-01\"") ||
-			!strings.Contains(s, "  - name: \"经子组拦截\"\n    type: select\n    proxies:\n      - \"纯拒子组\"\n      - \"美国-01\"") ||
-			!strings.Contains(s, "  - name: \"拒或直连\"\n    type: select\n    proxies:\n      - \"纯拒子组\"\n      - \"DIRECT\"") {
-			t.Fatalf("显式排首位的 REJECT 或纯拒绝子组被意外后移或丢失直连备选:\n%s", s)
+		for _, want := range []string{
+			"  - name: \"默认拦截\"\n    type: select\n    proxies:\n      - \"REJECT\"\n      - \"美国-01\"",
+			"  - name: \"经子组拦截\"\n    type: select\n    proxies:\n      - \"纯拒子组\"\n      - \"美国-01\"",
+			"  - name: \"拒优先混合\"\n    type: select\n    proxies:\n      - \"先拒后直\"\n      - \"美国-01\"",
+			"  - name: \"直优先混合\"\n    type: select\n    proxies:\n      - \"美国-01\"\n      - \"先直后拒\"",
+			"  - name: \"拒或直连\"\n    type: select\n    proxies:\n      - \"纯拒子组\"\n      - \"DIRECT\"",
+		} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("REJECT / 混合子组顺序不符合预期，缺少:\n%s\n实际输出:\n%s", want, s)
+			}
 		}
 	}
 	if _, body, err = Render(usOnly, RenderOptions{Format: FormatSurge, Groups: rejectFirstGroups}); err != nil ||
-		!strings.Contains(string(body), "默认拦截 = select, REJECT, 美国-01\n") {
-		t.Fatalf("Surge 显式排首位的 REJECT 被意外后移: err=%v\n%s", err, string(body))
+		!strings.Contains(string(body), "默认拦截 = select, REJECT, 美国-01\n") ||
+		!strings.Contains(string(body), "拒优先混合 = select, 先拒后直, 美国-01\n") ||
+		!strings.Contains(string(body), "直优先混合 = select, 美国-01, 先直后拒\n") {
+		t.Fatalf("Surge 显式 REJECT / 混合子组顺序不符合预期: err=%v\n%s", err, string(body))
+	}
+	// 默认直连子组（先直后拒）在代理全部筛空时不得让主组退化成直连。
+	directFirstEmpty := []GroupSpec{
+		{Name: "主组", Type: "select", Filter: "日本", Proxies: []string{"先直后拒"}},
+		{Name: "先直后拒", Type: "select", Proxies: []string{"DIRECT", "REJECT"}},
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: directFirstEmpty}); err != nil ||
+		!strings.Contains(string(body), "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"REJECT\"\n") {
+		t.Fatalf("零代理时先直后拒子组不应保留在主组中: err=%v\n%s", err, string(body))
 	}
 
-	// 第三轮 P1 (4.1): 自动调度组（url-test / fallback / load-balance）要求代理时必须剔除直连分支，避免测速/回退/UDP 自动走直连。
+	// 第三轮 P1 (4.1) & 第四轮 P1 (4.1): 自动调度组（url-test / fallback / load-balance）要求代理时
+	// 不仅剔除字面 DIRECT 与纯直连/含直连无代理子组，还对嵌套混合手选子组（含两级以上）生成隐藏的 [仅代理] 副本，
+	// 使自动组任何可达路径都不含 DIRECT，同时保留原手选子组的手动直连能力。
 	autoWithDirect := []GroupSpec{
-		{Name: "主手选", Type: "select", IncludeAll: true, Proxies: []string{"自动测速", "故障回退", "负载均衡", "DIRECT"}},
-		{Name: "自动测速", Type: "url-test", IncludeAll: true, Proxies: []string{"DIRECT", "本地直连组"}},
-		{Name: "故障回退", Type: "fallback", IncludeAll: true, Proxies: []string{"DIRECT", "本地直连组"}},
-		{Name: "负载均衡", Type: "load-balance", IncludeAll: true, Proxies: []string{"DIRECT"}},
+		{Name: "主手选", Type: "select", IncludeAll: true, Proxies: []string{"自动测速", "故障回退", "负载均衡", "一层混合手选", "DIRECT"}},
+		{Name: "自动测速", Type: "url-test", IncludeAll: true, Proxies: []string{"DIRECT", "本地直连组", "先拒后直", "一层混合手选"}},
+		{Name: "故障回退", Type: "fallback", IncludeAll: true, Proxies: []string{"DIRECT", "本地直连组", "一层混合手选"}},
+		{Name: "负载均衡", Type: "load-balance", IncludeAll: true, Proxies: []string{"DIRECT", "二层混合手选"}},
+		{Name: "一层混合手选", Type: "select", Proxies: []string{"二层混合手选", "DIRECT"}},
+		{Name: "二层混合手选", Type: "select", Proxies: []string{"美国-01", "DIRECT"}},
+		{Name: "先拒后直", Type: "select", Proxies: []string{"REJECT", "DIRECT"}},
 		{Name: "本地直连组", Type: "select", Proxies: []string{"DIRECT"}},
 	}
 	if _, body, err = Render(usOnly, RenderOptions{Format: FormatClash, Groups: autoWithDirect}); err != nil {
@@ -188,10 +215,26 @@ func TestGroupUnusableMembers(t *testing.T) {
 			if end > 0 {
 				chunk = s[idx : idx+1+end]
 			}
-			if strings.Contains(chunk, `"DIRECT"`) || strings.Contains(chunk, `"本地直连组"`) {
-				t.Fatalf("自动调度组 %s 不应保留直连分支:\n%s", autoName, chunk)
+			for _, forbidden := range []string{`"DIRECT"`, `"本地直连组"`, `"先拒后直"`, `"一层混合手选"`, `"二层混合手选"`} {
+				if strings.Contains(chunk, forbidden) {
+					t.Fatalf("自动调度组 %s 不应直接引用含直连路径的成员 %s:\n%s", autoName, forbidden, chunk)
+				}
 			}
 		}
+		for _, want := range []string{
+			"  - name: \"一层混合手选\"\n    type: select\n    proxies:\n      - \"二层混合手选\"\n      - \"DIRECT\"",
+			"  - name: \"一层混合手选 [仅代理]\"\n    type: select\n    hidden: true\n    proxies:\n      - \"二层混合手选 [仅代理]\"\n",
+			"  - name: \"二层混合手选 [仅代理]\"\n    type: select\n    hidden: true\n    proxies:\n      - \"美国-01\"\n",
+		} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("Clash 未按预期生成嵌套混合子组的隐藏仅代理副本或破坏原手选组，缺少:\n%s\n实际输出:\n%s", want, s)
+			}
+		}
+	}
+	if _, body, err = Render(usOnly, RenderOptions{Format: FormatSurge, Groups: autoWithDirect}); err != nil ||
+		!strings.Contains(string(body), "二层混合手选 [仅代理] = select, 美国-01, hidden=true\n") ||
+		!strings.Contains(string(body), "一层混合手选 [仅代理] = select, 二层混合手选 [仅代理], hidden=true\n") {
+		t.Fatalf("Surge 未为自动组生成隐藏的仅代理子组副本: err=%v\n%s", err, string(body))
 	}
 	if _, body, err = Render(usOnly, RenderOptions{Format: FormatSingBox, Groups: autoWithDirect}); err != nil {
 		t.Fatal(err)
@@ -205,10 +248,33 @@ func TestGroupUnusableMembers(t *testing.T) {
 		if err := json.Unmarshal(body, &sb); err != nil {
 			t.Fatal(err)
 		}
+		byTag := make(map[string][]string, len(sb.Outbounds))
 		for _, ob := range sb.Outbounds {
-			if ob.Tag == "自动测速" && (slices.Contains(ob.Outbounds, "direct") || slices.Contains(ob.Outbounds, "本地直连组")) {
-				t.Fatalf("sing-box 自动测速组不应包含直连分支: %+v", ob.Outbounds)
+			byTag[ob.Tag] = ob.Outbounds
+		}
+		var reachesDirect func(tag string, visited map[string]bool) bool
+		reachesDirect = func(tag string, visited map[string]bool) bool {
+			if tag == "direct" {
+				return true
 			}
+			if visited[tag] {
+				return false
+			}
+			visited[tag] = true
+			for _, m := range byTag[tag] {
+				if reachesDirect(m, visited) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, autoTag := range []string{"自动测速", "故障回退", "负载均衡"} {
+			if reachesDirect(autoTag, map[string]bool{}) {
+				t.Fatalf("sing-box 自动组 %s 仍存在可达 direct 的嵌套路径: %+v", autoTag, byTag)
+			}
+		}
+		if !slices.Contains(byTag["一层混合手选"], "direct") {
+			t.Fatalf("原手选子组的一层手动直连选项不应被破坏: %+v", byTag["一层混合手选"])
 		}
 	}
 }

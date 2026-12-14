@@ -249,4 +249,45 @@ func TestOfflineExternalConnectionChange(t *testing.T) {
 	if err := retainExternalRefs(singleV2, soloDisabled); err != nil || soloDisabled[0].CatalogRef == "ref-solo" || soloDisabled[0].CatalogRef == "" {
 		t.Fatalf("已记录 UDP 版本的单节点后续改为禁用 UDP 时不应再触发旧升级兼容: err=%v ref=%q", err, soloDisabled[0].CatalogRef)
 	}
+
+	// 第四轮 P1 (5.1): 两侧对称检测同连接“二变一”缩减与同名重复项，禁止跨记录转移手选引用及下游引用。
+	twoWithChildren := sub.MarshalParsedNodes([]sub.ProxyNodeIR{
+		{Name: "A", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: true, CatalogRef: "ref-A", RefVersion: externalRefVersionUDP},
+		{Name: "B", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: false, CatalogRef: "ref-B", RefVersion: externalRefVersionUDP},
+		{Name: "Exit-B", Protocol: "socks5", Server: "exit.invalid", Port: 1080, DialerProxy: "B", CatalogRef: "ref-exit-B", RefVersion: externalRefVersionUDP},
+	})
+	// 二变一：仅剩 A 且状态改为允许 UDP -> 新 A 与其下游不得冒领旧 B 及 Exit-B 的引用。
+	shrinkToA := []sub.ProxyNodeIR{
+		{Name: "A", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: false},
+		{Name: "Exit-B", Protocol: "socks5", Server: "exit.invalid", Port: 1080, DialerProxy: "A"},
+	}
+	if err := retainExternalRefs(twoWithChildren, shrinkToA); err != nil || shrinkToA[0].CatalogRef == "ref-A" || shrinkToA[0].CatalogRef == "ref-B" || shrinkToA[1].CatalogRef == "ref-exit-B" {
+		t.Fatalf("二变一且名称与 UDP 状态冲突时新 A 不得继承旧 B 或下游引用: err=%v refs=[%q,%q]", err, shrinkToA[0].CatalogRef, shrinkToA[1].CatalogRef)
+	}
+	// 反向二变一：仅剩 B 且状态改为禁用 UDP -> 新 B 不得冒领旧 A 的引用。
+	shrinkToB := []sub.ProxyNodeIR{
+		{Name: "B", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: true},
+	}
+	if err := retainExternalRefs(twoWithChildren, shrinkToB); err != nil || shrinkToB[0].CatalogRef == "ref-A" || shrinkToB[0].CatalogRef == "ref-B" {
+		t.Fatalf("反向二变一且状态冲突时新 B 不得继承旧 A 的引用: err=%v ref=%q", err, shrinkToB[0].CatalogRef)
+	}
+	// 真正保留 B（名称与状态均匹配）时应正常延续 ref-B 与下游 ref-exit-B。
+	keptB := []sub.ProxyNodeIR{
+		{Name: "B", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "same.invalid", Port: 443, DisableUDP: false},
+		{Name: "Exit-B", Protocol: "socks5", Server: "exit.invalid", Port: 1080, DialerProxy: "B"},
+	}
+	if err := retainExternalRefs(twoWithChildren, keptB); err != nil || keptB[0].CatalogRef != "ref-B" || keptB[1].CatalogRef != "ref-exit-B" {
+		t.Fatalf("二变一中名称与状态均一致的保留项应延续原引用与下游引用: err=%v refs=[%q,%q]", err, keptB[0].CatalogRef, keptB[1].CatalogRef)
+	}
+	// 同连接且完全同名的两条记录缩减为一条时无唯一证据，不得按数组顺序盲配旧引用。
+	dupSameNameOld := sub.MarshalParsedNodes([]sub.ProxyNodeIR{
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443, CatalogRef: "ref-dup-1", RefVersion: externalRefVersionUDP},
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443, CatalogRef: "ref-dup-2", RefVersion: externalRefVersionUDP},
+	})
+	dupSameNameNext := []sub.ProxyNodeIR{
+		{Name: "Dup", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "dup.invalid", Port: 443},
+	}
+	if err := retainExternalRefs(dupSameNameOld, dupSameNameNext); err != nil || dupSameNameNext[0].CatalogRef == "ref-dup-1" || dupSameNameNext[0].CatalogRef == "ref-dup-2" {
+		t.Fatalf("同连接同名重复项缩减时不得按数组顺序任意认领旧引用: err=%v ref=%q", err, dupSameNameNext[0].CatalogRef)
+	}
 }

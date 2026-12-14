@@ -222,6 +222,9 @@ func renderClashYAML(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) {
 			gType = "select"
 		}
 		writeTokenLine(&b, "    type: ", gType)
+		if g.Hidden {
+			b.WriteString("    hidden: true\n")
+		}
 		if gType != "select" {
 			testURL := firstNonEmpty(g.URL, "https://cp.cloudflare.com/generate_204")
 			interval := g.Interval

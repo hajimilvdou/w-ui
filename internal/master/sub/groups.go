@@ -25,7 +25,7 @@ func groupOrder(groups []GroupSpec, format ClientFormat) ([]int, error) {
 		if name == "" {
 			return nil, fmt.Errorf("第 %d 个策略组缺少名称", i+1)
 		}
-		if strings.EqualFold(name, "DIRECT") || strings.EqualFold(name, "REJECT") {
+		if isReservedPolicyName(format, name) {
 			return nil, fmt.Errorf("第 %d 个策略组与内置策略重名", i+1)
 		}
 		if _, exists := byName[name]; exists {
@@ -66,29 +66,37 @@ type compiledGroups struct {
 	targets    map[string]string
 	groupIndex map[string]int
 	hasProxy   []bool
+	proxyNodes map[string]bool
 	format     ClientFormat
 }
 
-// targetHasProxy 判断已解析的规则目标是否包含真实代理（排除 DIRECT、REJECT 与纯直连/纯拒绝策略组）。
+// targetHasProxy 判断已解析的规则目标是否包含真实代理（按实体类型区分策略组、真实代理节点与内置策略，避免名称大小写变体误判）。
 func (c compiledGroups) targetHasProxy(dest string) bool {
-	if dest == "" || strings.EqualFold(dest, "DIRECT") || strings.EqualFold(dest, "REJECT") {
+	if dest == "" {
 		return false
 	}
 	if idx, ok := c.groupIndex[dest]; ok {
 		return c.hasProxy[idx]
+	}
+	if c.proxyNodes[dest] {
+		return true
+	}
+	if strings.EqualFold(dest, "DIRECT") || strings.EqualFold(dest, "REJECT") {
+		return false
 	}
 	return true
 }
 
 func (c compiledGroups) lookup(name string) string {
 	name = c.format.label(name)
-	if c.format == FormatSingBox {
-		switch {
-		case strings.EqualFold(name, "DIRECT"):
+	switch {
+	case strings.EqualFold(name, "DIRECT"):
+		if c.format == FormatSingBox {
 			return "direct"
-		case strings.EqualFold(name, "REJECT"):
-			return "REJECT"
 		}
+		return "DIRECT"
+	case strings.EqualFold(name, "REJECT"):
+		return "REJECT"
 	}
 	return c.targets[name]
 }
@@ -110,13 +118,16 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	}
 	targets := make(map[string]string, len(nodes)+len(specs))
 	nonProxyNode := make(map[string]bool)
-	// --- 倍率会改变显示名。原名仅在唯一且节点实际可用时生效 ---
+	proxyNodes := make(map[string]bool, len(nodes)+len(names.endpoints))
+	// --- 倍率会改变显示名。原名仅在唯一且非保留策略名时生效 ---
 	for i := range nodes {
 		name := nodes[i].Name
 		if nodes[i].Protocol != "" && !isProxyProtocol(nodes[i].Protocol) {
 			nonProxyNode[name] = true
+		} else if name != "" {
+			proxyNodes[name] = true
 		}
-		if source := names.sources[name]; source != "" {
+		if source := names.sources[name]; source != "" && !isReservedPolicyName(format, source) {
 			if _, exists := targets[source]; exists {
 				targets[source] = ""
 			} else {
@@ -129,6 +140,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	}
 	for _, endpoint := range names.endpoints {
 		targets[endpoint] = endpoint
+		proxyNodes[endpoint] = true
 	}
 	targets["DIRECT"] = "DIRECT"
 	targets["REJECT"] = "REJECT"
@@ -136,35 +148,109 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	groupIndex := make(map[string]int, len(specs))
 	hasProxy := make([]bool, len(specs))
 	hasDirect := make([]bool, len(specs))
-	compiled := compiledGroups{groups: groups, targets: targets, groupIndex: groupIndex, hasProxy: hasProxy, format: format}
+	defaultIsDirect := make([]bool, len(specs))
+	compiled := compiledGroups{groups: groups, targets: targets, groupIndex: groupIndex, hasProxy: hasProxy, proxyNodes: proxyNodes, format: format}
 	for i, g := range specs {
 		g.Name = format.label(g.Name)
 		groupIndex[g.Name] = i
 		delete(targets, g.Name)
+		delete(proxyNodes, g.Name)
 		g.Proxies = nil
 		groups[i] = g
 	}
 	isDirectToken := func(name string) bool {
 		return strings.EqualFold(strings.TrimSpace(name), "DIRECT")
 	}
-	isDirectOnlyTarget := func(member string) bool {
-		if strings.EqualFold(member, "DIRECT") {
+	isBuiltinDirect := func(member string) bool {
+		if proxyNodes[member] {
+			return false
+		}
+		if format == FormatSingBox && member == "direct" {
+			return true
+		}
+		return strings.EqualFold(member, "DIRECT")
+	}
+	isBuiltinReject := func(member string) bool {
+		return !proxyNodes[member] && strings.EqualFold(member, "REJECT")
+	}
+	memberDefaultIsDirect := func(member string) bool {
+		if isBuiltinDirect(member) {
 			return true
 		}
 		if childIdx, ok := groupIndex[member]; ok {
-			return !hasProxy[childIdx] && hasDirect[childIdx]
+			return defaultIsDirect[childIdx]
 		}
 		return false
 	}
 	isProxyTarget := func(member string) bool {
-		if member == "" || strings.EqualFold(member, "DIRECT") || strings.EqualFold(member, "REJECT") || nonProxyNode[member] {
+		if member == "" || nonProxyNode[member] {
 			return false
 		}
 		if childIdx, ok := groupIndex[member]; ok {
 			return hasProxy[childIdx]
 		}
+		if proxyNodes[member] {
+			return true
+		}
+		if isBuiltinDirect(member) || isBuiltinReject(member) {
+			return false
+		}
 		return true
 	}
+	isAutoGroupType := func(t string) bool {
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "url-test", "fallback", "load-balance":
+			return true
+		}
+		return false
+	}
+
+	// --- 自动组引用含直连选项的混合子组时，递归生成隐藏的仅代理副本，避免自动调度或历史缓存落回直连，同时不破坏共享手选子组 ---
+	var extraGroups []GroupSpec
+	proxyClone := make(map[int]string)
+	var ensureProxyOnlyClone func(origIdx int) string
+	ensureProxyOnlyClone = func(origIdx int) string {
+		if name, ok := proxyClone[origIdx]; ok {
+			return name
+		}
+		orig := groups[origIdx]
+		clone := GroupSpec{
+			Name:      names.claim(format.label(orig.Name + " [仅代理]")),
+			Type:      orig.Type,
+			URL:       orig.URL,
+			Interval:  orig.Interval,
+			Tolerance: orig.Tolerance,
+			Hidden:    true,
+		}
+		seen := make(map[string]bool, len(orig.Proxies))
+		for _, m := range orig.Proxies {
+			if isBuiltinDirect(m) {
+				continue
+			}
+			if subIdx, ok := groupIndex[m]; ok {
+				if hasDirect[subIdx] {
+					if !hasProxy[subIdx] {
+						continue
+					}
+					m = ensureProxyOnlyClone(subIdx)
+				}
+			}
+			if m != "" && !seen[m] {
+				clone.Proxies = append(clone.Proxies, m)
+				seen[m] = true
+			}
+		}
+		cloneIdx := len(specs) + len(extraGroups)
+		extraGroups = append(extraGroups, clone)
+		groupIndex[clone.Name] = cloneIdx
+		hasProxy = append(hasProxy, true)
+		hasDirect = append(hasDirect, false)
+		defaultIsDirect = append(defaultIsDirect, false)
+		targets[clone.Name] = clone.Name
+		proxyClone[origIdx] = clone.Name
+		return clone.Name
+	}
+
 	for _, i := range order {
 		g := &groups[i]
 		seen := make(map[string]bool)
@@ -175,7 +261,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 				if isProxyTarget(name) {
 					hasProxy[i] = true
 				}
-				if strings.EqualFold(name, "DIRECT") {
+				if isBuiltinDirect(name) {
 					hasDirect[i] = true
 				} else if childIdx, ok := groupIndex[name]; ok && hasDirect[childIdx] {
 					hasDirect[i] = true
@@ -194,34 +280,55 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 			hasNonDirectFixed = true
 			break
 		}
-		// --- 只要策略组声明了代理匹配或非直连成员，就不允许在零代理时退化为仅直连；仅延后纯直连分支，保留 REJECT 的原顺序 ---
+		// --- 只要策略组声明了代理匹配或非直连成员，就不允许在零代理时退化为仅直连 ---
 		expectsProxy := specs[i].IncludeAll || specs[i].Filter != "" || specs[i].IncludeType != "" || specs[i].OnlySelfHost || specs[i].OnlyExternal || hasNonDirectFixed
-		gType := strings.ToLower(strings.TrimSpace(g.Type))
-		isAutoGroup := gType == "url-test" || gType == "fallback" || gType == "load-balance"
+		isAutoGroup := isAutoGroupType(g.Type)
 		var deferredDirect []string
 		for _, fixed := range specs[i].Proxies {
 			member := compiled.lookup(fixed)
 			// sing-box 的 reject 只能用作路由动作，不能用作出站标签。
-			if format == FormatSingBox && member == "REJECT" {
+			if format == FormatSingBox && isBuiltinReject(member) {
 				continue
 			}
-			if expectsProxy && member != "" && isDirectOnlyTarget(member) {
-				// 仅延后字面 DIRECT 与嵌套纯直连子组；REJECT 及纯拒绝子组保持管理员原顺序
-				deferredDirect = append(deferredDirect, member)
-				continue
+			if expectsProxy && member != "" {
+				if isAutoGroup {
+					if isBuiltinDirect(member) {
+						continue
+					}
+					if childIdx, ok := groupIndex[member]; ok && hasDirect[childIdx] {
+						if !hasProxy[childIdx] {
+							continue
+						}
+						member = ensureProxyOnlyClone(childIdx)
+					}
+				} else if memberDefaultIsDirect(member) {
+					// 手选组仅延后默认路径为直连的成员（字面 DIRECT、纯直连子组、DIRECT 排首位的混合子组），保留 REJECT 与拒绝优先子组的原顺序
+					deferredDirect = append(deferredDirect, member)
+					continue
+				}
 			}
 			add(member)
 		}
 		matchGroupNodes(*g, nodes, add)
-		// 自动调度组（url-test / fallback / load-balance）不保留直连备选，避免测速/回退/UDP 候选自动切到直连
+		// 自动调度组（url-test / fallback / load-balance）不保留直连备选；手选组在有可用代理时将延后直连附在末尾
 		if hasProxy[i] && !isAutoGroup {
 			for _, member := range deferredDirect {
 				add(member)
 			}
 		}
 		if len(g.Proxies) > 0 {
+			if isAutoGroup {
+				defaultIsDirect[i] = hasDirect[i]
+			} else {
+				defaultIsDirect[i] = memberDefaultIsDirect(g.Proxies[0])
+			}
 			targets[g.Name] = g.Name
 		}
+	}
+	if len(extraGroups) > 0 {
+		groups = append(groups, extraGroups...)
+		compiled.groups = groups
+		compiled.hasProxy = hasProxy
 	}
 	// --- 空的子组从候选中移除，不允许它变成优先直连路径 ---
 	if len(groups[0].Proxies) == 0 {
