@@ -153,8 +153,9 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
   }
 
   const downloadScriptable = () => {
-    downloadBlob(scriptableCode, 'server-monitor-widget.js', 'application/javascript;charset=utf-8')
-    notify('已下载 iOS Scriptable 小组件脚本')
+    const ok = downloadBlob(scriptableCode, 'server-monitor-widget.js', 'application/javascript;charset=utf-8')
+    if (!ok) return notify('无法下载小组件脚本，请重试', 'err')
+    notify('已发起 iOS Scriptable 小组件脚本下载')
   }
 
   return (

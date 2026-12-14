@@ -1,10 +1,10 @@
 import React from 'react'
 import { Cloud, Gauge, GitFork, Shield, ShieldCheck, Sparkles, Users, Zap } from 'lucide-react'
+import type { SubscriptionURLs } from '@shared/subscriptionLinks'
 
 export type WizardStage = 0 | 1 | 2 | 3 | 4
 export type ProtoKey = 'vless' | 'anytls' | 'hysteria2' | 'trojan' | 'vmess' | 'ss2022' | 'socks5' | 'http'
 export type PresetID = 'quick_vless' | 'hy2_boost' | 'anytls_modern' | 'multi_share' | 'chain_relay' | 'cf_cdn_rescue' | 'custom' | 'tcpfit' | 'brutal'
-export type ClientLinkKind = 'auto' | 'clash' | 'surge' | 'singbox' | 'base64'
 
 export interface PreflightResp {
   node: {
@@ -81,18 +81,13 @@ export interface ExecStep {
   error?: string
 }
 
-export interface BatchUserResult {
+export interface BatchUserResult extends SubscriptionURLs {
   id: number
   username: string
   nickname: string
   password: string
   uuid: string
   sub_token: string
-  sub_url: string
-  clash_url: string
-  surge_url: string
-  singbox_url: string
-  base64_url: string
   user_portal_url: string
   expire_at: string | null
 }
@@ -201,15 +196,3 @@ export function randomAlphaNum(len = 14): string {
   window.crypto.getRandomValues(buf)
   return Array.from(buf, (b) => chars[b % chars.length]).join('')
 }
-
-export function encodeBase64UTF8(str: string): string {
-  try {
-    const bytes = new TextEncoder().encode(str)
-    let bin = ''
-    bytes.forEach((b) => (bin += String.fromCharCode(b)))
-    return btoa(bin)
-  } catch {
-    return btoa(str)
-  }
-}
-

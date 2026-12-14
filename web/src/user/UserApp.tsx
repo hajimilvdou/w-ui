@@ -18,9 +18,11 @@ import {
 } from 'lucide-react'
 import { SmilingCatLogo } from '@shared/CatArt'
 import { ConfirmProvider, useConfirm } from '@shared/ConfirmDialog'
-import { apiFetch, copyToClipboard, formatBytes, formatShortDate, formatSpeed } from '@shared/format'
+import { apiFetch, formatBytes, formatShortDate, formatSpeed } from '@shared/format'
 import { Modal } from '@shared/Modal'
 import { QrCodeBox } from '@shared/QrCodeBox'
+import { subscriptionLinks, type ClientLinkKind } from '@shared/subscriptionLinks'
+import { useScopedCopy } from '@shared/useScopedCopy'
 import { SkinPicker, SkinSvgFilters } from '@shared/SkinPicker'
 import { SkinSelect } from '@shared/SkinSelect'
 import { SkinMeterBar, StatusTooltipHost } from '@shared/StatusBlocks'
@@ -71,19 +73,6 @@ interface UserProfile {
 
 type DeviceTab = 'ios' | 'android' | 'desktop' | 'qr'
 
-function encodeBase64UrlUTF8(str: string): string {
-  try {
-    const bytes = new TextEncoder().encode(str)
-    let bin = ''
-    bytes.forEach((b) => {
-      bin += String.fromCharCode(b)
-    })
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-  } catch {
-    return ''
-  }
-}
-
 const UserPortalInner: React.FC = () => {
   const confirm = useConfirm()
   const initialPref = useMemo(() => loadStoredSkin('portal', 'classic', false), [])
@@ -100,7 +89,7 @@ const UserPortalInner: React.FC = () => {
 
   // U9: Device-guided onboarding tabs + offline QR format
   const [deviceTab, setDeviceTab] = useState<DeviceTab>('ios')
-  const [qrFormat, setQrFormat] = useState<'auto' | 'clash' | 'base64' | 'singbox' | 'surge'>('auto')
+  const [qrFormat, setQrFormat] = useState<ClientLinkKind>('auto')
 
   // U10: Self-service password change modal & serialized portal mutations
   const [pwdModalOpen, setPwdModalOpen] = useState(false)
@@ -195,15 +184,18 @@ const UserPortalInner: React.FC = () => {
     return () => window.removeEventListener('wui:unauthorized', onUnauthorized)
   }, [cancelProfileRead])
 
+  const { canImport, usedPct, resetLabel } = portalStatus(profile)
+  const subUrl = canImport ? profile?.sub_url : undefined
   const copyTimerRef = useRef<number | null>(null)
   useEffect(() => {
+    setCopiedFmt('')
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current)
         copyTimerRef.current = null
       }
     }
-  }, [])
+  }, [subUrl])
 
   // Refresh live traffic / speed / online status every 15s while logged in and tab is visible
   const isLoggedIn = Boolean(profile)
@@ -267,26 +259,22 @@ const UserPortalInner: React.FC = () => {
     }
   }
 
-  // --- 个人订阅开关与实际下发权限分开，暂停期间仍可重置泄露的链接 ---
-  const { canImport, usedPct, resetLabel } = portalStatus(profile)
-  const buildSubUrl = useCallback(
-    (suffix: string) => {
-      if (!canImport || !profile) return ''
-      return suffix && suffix !== 'auto' ? `${profile.sub_url}?t=${suffix}` : profile.sub_url
-    },
-    [canImport, profile]
-  )
+  const profileName = profile?.plan_name || profile?.username || ''
+  const links = useMemo(() => subUrl ? subscriptionLinks(subUrl, profileName) : null, [subUrl, profileName])
+  const deepLinks = links?.deep
+  const copySubscription = useScopedCopy(subUrl)
 
-  const copyLink = async (suffix: string, label: string) => {
-    if (!canImport) return
+  const copyLink = async (format: ClientLinkKind) => {
+    if (!links) return
     setErr('')
-    const url = buildSubUrl(suffix)
-    const ok = await copyToClipboard(url)
+    setCopiedFmt('')
+    const ok = await copySubscription(links.plain[format])
+    if (ok === undefined) return
     if (!ok) {
       setErr('复制失败，请手动选中上方订阅链接复制')
       return
     }
-    setCopiedFmt(label)
+    setCopiedFmt(format)
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current)
     }
@@ -408,27 +396,6 @@ const UserPortalInner: React.FC = () => {
       if (isCurrent() && allowProfileReads.current) void loadMe(false)
     }
   }
-
-  const deepLinks = useMemo(() => {
-    if (!canImport || !profile) return null
-    const subAuto = buildSubUrl('')
-    const subClash = buildSubUrl('clash')
-    const subSurge = buildSubUrl('surge')
-    const subSingbox = buildSubUrl('singbox')
-    const subBase64 = buildSubUrl('base64')
-    const profileName = encodeURIComponent(profile.plan_name || profile.username || 'Subscription')
-    const srPayload = encodeBase64UrlUTF8(`${subBase64}#${profile.plan_name || profile.username}`)
-    return {
-      shadowrocket: `shadowrocket://add/sub://${srPayload}?remark=${profileName}`,
-      stash: `stash://install-config?url=${encodeURIComponent(subClash)}&name=${profileName}`,
-      surge: `surge:///install-config?url=${encodeURIComponent(subSurge)}`,
-      singbox: `sing-box://import-remote-profile?url=${encodeURIComponent(subSingbox)}#${profileName}`,
-      clash: `clash://install-config?url=${encodeURIComponent(subClash)}&name=${profileName}`,
-      v2rayng: `v2rayng://install-config?url=${encodeURIComponent(subBase64)}`,
-      qrValue: qrFormat === 'base64' ? `sub://${srPayload}` : buildSubUrl(qrFormat === 'auto' ? '' : qrFormat),
-      subAuto,
-    }
-  }, [canImport, profile, buildSubUrl, qrFormat])
 
   const speedLimitLabel =
     !profile || profile.speed_limit_kbps <= 0
@@ -817,7 +784,7 @@ const UserPortalInner: React.FC = () => {
                     data-device-panel="qr"
                   >
                     <QrCodeBox
-                      value={deepLinks.qrValue}
+                      value={links.qr[qrFormat]}
                       size={168}
                       label={`本地离线生成 · ${qrFormat.toUpperCase()}`}
                       downloadName={`sub-${profile.username}-${qrFormat}`}
@@ -876,7 +843,7 @@ const UserPortalInner: React.FC = () => {
                     <input readOnly value={profile.sub_url} className="m-input flex-1 min-w-[240px] font-mono" />
                     <button
                       type="button"
-                      onClick={() => copyLink('', 'auto')}
+                      onClick={() => copyLink('auto')}
                       className="px-4 py-2 rounded-full m-cocoa font-semibold flex items-center gap-1.5 cursor-pointer"
                     >
                       {copiedFmt === 'auto' ? <Check size={13} /> : <Copy size={13} />}
@@ -886,16 +853,16 @@ const UserPortalInner: React.FC = () => {
 
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="m-muted">指定格式复制：</span>
-                    {[
+                    {([
                       ['clash', 'Clash / Mihomo'],
                       ['surge', 'Surge 托管配置'],
                       ['singbox', 'sing-box JSON'],
                       ['base64', 'Shadowrocket / 通用 Base64'],
-                    ].map(([key, label]) => (
+                    ] as const).map(([key, label]) => (
                       <button
                         key={key}
                         type="button"
-                        onClick={() => copyLink(key, key)}
+                        onClick={() => copyLink(key)}
                         className="px-3 py-1 rounded-full m-subtle cursor-pointer hover:opacity-80"
                       >
                         {copiedFmt === key ? '已复制' : label}

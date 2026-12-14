@@ -47,7 +47,8 @@ export function formatEntryExitLabel(mode: string | undefined): string {
   }
 }
 
-export async function copyToClipboard(text: string): Promise<boolean> {
+/** 原生复制失败后，仅为仍有效的操作尝试兼容模式。 */
+export async function copyToClipboard(text: string, isCurrent?: () => boolean): Promise<boolean> {
   if (!text) return false
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
@@ -55,8 +56,9 @@ export async function copyToClipboard(text: string): Promise<boolean> {
       return true
     }
   } catch {
-    // Fall through to legacy execCommand fallback (required on plain HTTP IP origins).
+    // --- 权限被拒或普通 HTTP 环境可使用下方兼容路径 ---
   }
+  if (isCurrent && !isCurrent()) return false
   try {
     const ta = document.createElement('textarea')
     ta.value = text
@@ -66,27 +68,42 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     ta.style.left = '-9999px'
     ta.style.opacity = '0'
     document.body.appendChild(ta)
-    ta.focus()
-    ta.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    return ok
+    try {
+      ta.focus()
+      ta.select()
+      return document.execCommand('copy')
+    } finally {
+      ta.value = ''
+      ta.remove()
+    }
   } catch {
     return false
   }
 }
 
-export function downloadBlob(content: string | Blob, filename: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = content instanceof Blob ? content : new Blob([content], { type: mime })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.style.display = 'none'
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500)
+/** 返回是否已发起下载，浏览器最终保存结果不可见。 */
+export function downloadBlob(content: string | Blob, filename: string, mime = 'text/plain;charset=utf-8'): boolean {
+  let url: string | undefined
+  try {
+    const blob = content instanceof Blob ? content : new Blob([content], { type: mime })
+    const a = document.createElement('a')
+    url = URL.createObjectURL(blob)
+    a.href = url
+    a.download = filename
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    try {
+      a.click()
+    } finally {
+      a.remove()
+    }
+    // --- 给浏览器留出读取文件的时间 ---
+    window.setTimeout(URL.revokeObjectURL.bind(URL, url), 1500)
+    return true
+  } catch {
+    if (url) URL.revokeObjectURL(url)
+    return false
+  }
 }
 
 export class ApiHTTPError extends Error {

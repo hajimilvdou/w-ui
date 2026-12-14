@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import { Download } from 'lucide-react'
+import { downloadBlob } from './format'
 
 interface QrCodeBoxProps {
   value: string
@@ -9,37 +10,32 @@ interface QrCodeBoxProps {
   downloadName?: string
 }
 
-// Pure offline SVG QR generator (zero external API requests, zero subscription token leakage).
+/** 在浏览器内生成订阅二维码，展示和下载始终使用同一份结果。 */
 export const QrCodeBox: React.FC<QrCodeBoxProps> = ({ value, label, size = 176, downloadName }) => {
-  const [svgMarkup, setSvgMarkup] = useState<string>('')
-  const [err, setErr] = useState<string>('')
+  const [result, setResult] = useState<{ value: string; svg: string; downloadFailed?: boolean } | null>(null)
+  // --- 切换账号的首次渲染就隐藏旧图，无需等待 effect 清理 ---
+  const current = value && result?.value === value ? result : null
+  const svgMarkup = current?.svg ?? ''
+  const err = !value ? '暂无订阅链接' : current && !svgMarkup ? '二维码生成失败，请复制订阅链接' : ''
 
   useEffect(() => {
     let cancelled = false
-    if (!value) {
-      setSvgMarkup('')
-      return
+    setResult(null)
+    if (!value) return
+    async function generate() {
+      try {
+        const svg = await QRCode.toString(value, {
+          type: 'svg',
+          margin: 2,
+          errorCorrectionLevel: 'M',
+          color: { dark: '#2D231E', light: '#FFFFFF' },
+        })
+        if (!cancelled) setResult({ value, svg })
+      } catch {
+        if (!cancelled) setResult({ value, svg: '' })
+      }
     }
-    QRCode.toString(value, {
-      type: 'svg',
-      margin: 2,
-      errorCorrectionLevel: 'M',
-      color: {
-        dark: '#2D231E',
-        light: '#FFFFFF',
-      },
-    })
-      .then((svg) => {
-        if (!cancelled) {
-          setSvgMarkup(svg)
-          setErr('')
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setErr(String(e?.message || '二维码生成失败'))
-        }
-      })
+    void generate()
     return () => {
       cancelled = true
     }
@@ -47,15 +43,9 @@ export const QrCodeBox: React.FC<QrCodeBoxProps> = ({ value, label, size = 176, 
 
   const downloadSvg = () => {
     if (!svgMarkup) return
-    const blob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${downloadName || 'w-ui-subscription-qr'}.svg`
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    URL.revokeObjectURL(url)
+    const filename = `${downloadName || 'w-ui-subscription-qr'}.svg`
+    const ok = downloadBlob(svgMarkup, filename, 'image/svg+xml;charset=utf-8')
+    setResult({ value, svg: svgMarkup, downloadFailed: !ok })
   }
 
   return (
@@ -87,6 +77,7 @@ export const QrCodeBox: React.FC<QrCodeBoxProps> = ({ value, label, size = 176, 
           保存本地二维码
         </button>
       )}
+      {current?.downloadFailed && <div role="alert" className="text-xs text-red-500">下载失败，请重试</div>}
     </div>
   )
 }

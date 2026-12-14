@@ -31,7 +31,7 @@ import {
   Wand2,
   Zap,
 } from 'lucide-react'
-import { apiFetch, copyToClipboard, downloadBlob, formatBytes } from '@shared/format'
+import { apiFetch, downloadBlob, formatBytes } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { type BatchReply, confirmedUsers, makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
 import { saveWizardRecord, wizardTemplateID } from './drool/wizardRecords'
@@ -42,6 +42,8 @@ import { checkWizardPorts, portAllowed, transports, wizardEndpoints, wizardPorts
 import { DroolCatIcon } from '@shared/CatArt'
 import { CatgirlGuide, CatgirlMood } from '@shared/CatgirlGuide'
 import { QrCodeBox } from '@shared/QrCodeBox'
+import { subscriptionLinks, type ClientLinkKind } from '@shared/subscriptionLinks'
+import { useScopedCopy } from '@shared/useScopedCopy'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { NodeSummary, SubTemplateModel, ToastFn } from '../types'
@@ -57,9 +59,7 @@ import {
   BatchUserResult,
   CF_HTTPS_PORTS,
   CheckGateResult,
-  ClientLinkKind,
   DEFAULT_ANYTLS_PADDING,
-  encodeBase64UTF8,
   ExecStep,
   EXTRA_PROTOS,
   PreflightResp,
@@ -677,8 +677,11 @@ export const DroolModePage: React.FC<{
     if (current()) setDnsCheck(res)
   })
 
+  const activeUser = deliveredUsers[activeDeliveryIdx] || deliveredUsers[0] || null
+  const copy = useScopedCopy(activeUser?.sub_url)
   const copyText = async (txt: string, label = '已复制到剪贴板') => {
-    const ok = await copyToClipboard(txt)
+    const ok = await copy(txt)
+    if (ok === undefined) return
     notify(ok ? label : '复制失败，请手动选中复制', ok ? 'ok' : 'err')
   }
 
@@ -1441,33 +1444,10 @@ export const DroolModePage: React.FC<{
     postPortCheck,
   ])
 
-  const activeUser = deliveredUsers[activeDeliveryIdx] || deliveredUsers[0] || null
-
-  const activeQrUrl = useMemo(() => {
-    if (!activeUser) return ''
-    switch (qrKind) {
-      case 'clash':
-        return activeUser.clash_url
-      case 'surge':
-        return activeUser.surge_url
-      case 'singbox':
-        return activeUser.singbox_url
-      case 'base64':
-        return activeUser.base64_url
-      default:
-        return activeUser.sub_url
-    }
-  }, [activeUser, qrKind])
-
-  const buildClientDeepLinks = (u: BatchUserResult) => {
-    const subB64 = encodeBase64UTF8(u.base64_url)
-    return {
-      clash: `clash://install-config?url=${encodeURIComponent(u.clash_url)}&name=${encodeURIComponent('W-UI-' + u.username)}`,
-      surge: `surge:///install-config?url=${encodeURIComponent(u.surge_url)}`,
-      singbox: `sing-box://import-remote-profile?url=${encodeURIComponent(u.singbox_url)}#${encodeURIComponent('W-UI-' + u.username)}`,
-      shadowrocket: `shadowrocket://add/sub://${subB64}?remark=${encodeURIComponent('W-UI-' + u.username)}`,
-    }
-  }
+  const deliveryLinks = useMemo(
+    () => activeUser ? subscriptionLinks(activeUser, `W-UI-${activeUser.username}`) : null,
+    [activeUser]
+  )
 
   const formatShareMessage = (u: BatchUserResult) => {
     return [
@@ -1495,8 +1475,9 @@ export const DroolModePage: React.FC<{
         .join(','),
     )
     const csv = '\uFEFF' + [header.map(esc).join(','), ...rows].join('\n')
-    downloadBlob(csv, `w-ui-users-${new Date().toISOString().slice(0, 10)}.csv`, 'text/csv;charset=utf-8')
-    notify('已导出完整 CSV 清单！')
+    const ok = downloadBlob(csv, `w-ui-users-${new Date().toISOString().slice(0, 10)}.csv`, 'text/csv;charset=utf-8')
+    if (!ok) return notify('无法导出 CSV 清单，请重试', 'err')
+    notify('已发起完整 CSV 清单下载')
   }
 
   const stageSteps: Array<{ id: WizardStage; label: string }> = [
@@ -3204,7 +3185,7 @@ export const DroolModePage: React.FC<{
               账号已创建，订阅校验尚未通过。请先保存下方账号信息，重试仅重新校验。
             </div>
           )}
-          {(execDone || execFailedStepId === 'verify_live') && activeUser && (
+          {(execDone || execFailedStepId === 'verify_live') && activeUser && deliveryLinks && (
             <div className="space-y-4" data-delivery-ready={execDone}>
               {execDone && postPortCheck && !postPortCheck.passed && (
                 <div role="status" className="m-card p-4 text-sm text-amber-600">{postPortCheck.message}</div>
@@ -3244,7 +3225,7 @@ export const DroolModePage: React.FC<{
                   </div>
 
                   <QrCodeBox
-                    value={activeQrUrl}
+                    value={deliveryLinks.qr[qrKind]}
                     label={`当前展示账号：${activeUser.username} (${qrKind.toUpperCase()})`}
                     downloadName={`w-ui-${activeUser.username}-${qrKind}`}
                   />
@@ -3291,7 +3272,7 @@ export const DroolModePage: React.FC<{
 
                   {/* Dedicated Mainstream Clients Grid */}
                   {(() => {
-                    const deep = buildClientDeepLinks(activeUser)
+                    const deep = deliveryLinks.deep
                     return (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         {/* Clash / Mihomo */}
