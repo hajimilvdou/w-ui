@@ -119,6 +119,60 @@ func TestOfflineExternalPlanReferences(t *testing.T) {
 	}
 }
 
+func TestOfflineExternalDialerReferences(t *testing.T) {
+	// --- 三跳逆序排列，模拟前置节点晚于落地节点出现的外部订阅 ---
+	const chain = `proxies:
+  - {name: end, type: http, server: end.invalid, port: 80, dialer-proxy: middle}
+  - {name: middle, type: http, server: two.invalid, port: 80, dialer-proxy: entry}
+  - {name: entry, type: http, server: one.invalid, port: 80}
+  - {name: single, type: http, server: single.invalid, port: 80}`
+	old := sub.ParseURILines(chain, nil, "")
+	if len(old) != 4 {
+		t.Fatal("原始链路解析失败")
+	}
+	previous := sub.MarshalParsedNodes(old)
+	refresh := func(raw string) []sub.ProxyNodeIR {
+		t.Helper()
+		nodes := sub.ParseURILines(raw, nil, "")
+		if len(nodes) != 4 || retainExternalRefs(previous, nodes) != nil {
+			t.Fatal("同步链路失败")
+		}
+		return nodes
+	}
+	renamed := refresh(strings.NewReplacer("entry", "start", "middle", "relay").Replace(chain))
+	for i, node := range renamed {
+		if node.CatalogRef != fmt.Sprint(i) {
+			t.Errorf("前置只改名时节点 %d 不应丢失套餐引用", i)
+		}
+	}
+	changed := refresh(strings.Replace(chain, "one.invalid", "replacement.invalid", 1))
+	for i, node := range changed {
+		if (i < 3 && !strings.HasPrefix(node.CatalogRef, "n")) || (i == 3 && node.CatalogRef != "3") {
+			t.Errorf("前置连接已改变，应仅保留独立节点的引用，节点 %d 结果错误", i)
+		}
+	}
+	moved := refresh(strings.Replace(chain, "dialer-proxy: entry", "dialer-proxy: single", 1))
+	if moved[2].CatalogRef != "2" || moved[3].CatalogRef != "3" || moved[1].CatalogRef == "1" || moved[0].CatalogRef == "0" {
+		t.Fatal("改用另一个已有入口时，原有入口应保留引用，变动的分支应重新分配")
+	}
+	if err := retainExternalRefs(previous, []sub.ProxyNodeIR{{Name: "loop", DialerProxy: "loop"}}); err == nil {
+		t.Fatal("不可达节点不能继承历史引用")
+	}
+}
+
+func TestOfflineExternalDialerCatalog(t *testing.T) {
+	broken := []sub.ProxyNodeIR{
+		{Name: "lost", DialerProxy: "missing"},
+		{Name: "loop", DialerProxy: "loop"},
+		{Name: "single", Server: "single.invalid", Port: 80, Protocol: "http"},
+	}
+	source := store.ExternalSub{ID: 1, TagsJSON: "[]", ParsedNodesJSON: sub.MarshalParsedNodes(broken)}
+	items, err := planCatalogItems(nil, nil, []store.ExternalSub{source})
+	if err != nil || len(items) != 1 || items[0].Key != "ext:1:2" {
+		t.Fatal("目录应排除旧缓存中的失效链路，并保留其他节点的历史位置")
+	}
+}
+
 func TestOfflineExternalConnectionChange(t *testing.T) {
 	original := sub.ProxyNodeIR{Name: "A", Protocol: "socks5", Server: "a.invalid", Port: 1080, CatalogRef: "0"}
 	raw := sub.MarshalParsedNodes([]sub.ProxyNodeIR{original})

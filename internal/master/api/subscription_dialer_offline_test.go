@@ -21,7 +21,7 @@ func TestOfflineSubscriptionExternalDialer(t *testing.T) {
 	raw := `proxies:
   - name: linked
     type: http
-    server: linked.invalid
+    server: destination.invalid
     port: 80
     dialer-proxy: entry-old
   - {name: entry-old, type: http, server: external.invalid, port: 80}
@@ -33,7 +33,7 @@ func TestOfflineSubscriptionExternalDialer(t *testing.T) {
 	if filtered := sub.ParseURILines(raw, nil, "^entry-old$"); len(filtered) != 0 {
 		t.Fatal("入口被过滤后仍将依赖它的节点写入目录")
 	}
-	source := store.ExternalSub{Name: "source", Enabled: true, ParsedNodesJSON: sub.MarshalParsedNodes(parsed)}
+	source := store.ExternalSub{Name: "source", SourceType: "manual_uri", Enabled: true, ParsedNodesJSON: sub.MarshalParsedNodes(parsed)}
 	db := f.st.DB()
 	if err := db.Create(&source).Error; err != nil {
 		t.Fatal(err)
@@ -70,6 +70,22 @@ func TestOfflineSubscriptionExternalDialer(t *testing.T) {
 	}
 	if resp := f.pull("clash"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `dialer-proxy: "source-alias"`) {
 		t.Fatal("外部前置节点未按授权别名输出")
+	}
+	// --- 用原订阅的引用下发改名后的三跳链，入口仍使用套餐别名 ---
+	renamed := strings.NewReplacer("entry-old", "entry-new", "linked", "relay").Replace(raw)
+	if err := db.Model(&source).Update("url_or_uri", renamed).Error; err != nil {
+		t.Fatal(err)
+	}
+	router := chi.NewRouter()
+	registerExternalSubRoutes(router, f.st, nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/external-subs/%d/sync", source.ID), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("同步改名后的链路失败，状态码 %d", rec.Code)
+	}
+	nodes = BuildUserNodesIR(t.Context(), f.st, &f.user)
+	if len(nodes) != 4 || nodes[0].DialerProxy != "relay" || nodes[2].DialerProxy != "source-alias" {
+		t.Fatal("同步改名后套餐顺序、入口别名或下游关系发生变化")
 	}
 	selectNodes(key("2"), key("0"), key("1"))
 	if err := db.Model(&source).Update("enabled", false).Error; err != nil {

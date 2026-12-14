@@ -46,7 +46,8 @@ func externalCatalogNodes(raw string) ([]sub.ProxyNodeIR, error) {
 // --- 只在内存中比较连接配置，忽略行号、显示名称和套餐属性 ---
 // 连接配置包含凭据，摘要不写入目录、数据库或日志。
 func externalIdentity(n sub.ProxyNodeIR) ([sha256.Size]byte, error) {
-	n.ID, n.CatalogRef, n.Name = "", "", ""
+	// --- 前置关系按父节点的持久引用单独匹配，不能依赖可变的显示名称 ---
+	n.ID, n.CatalogRef, n.Name, n.DialerProxy = "", "", "", ""
 	n.Tags, n.Multiplier, n.IsExternal = nil, 0, false
 	data, err := json.Marshal(n)
 	if err != nil {
@@ -60,12 +61,54 @@ func retainExternalRefs(previous string, next []sub.ProxyNodeIR) error {
 	if err != nil {
 		return err
 	}
+	for i := range next {
+		next[i].CatalogRef = ""
+	}
+	before, oldChildren := sub.DialerDependencies(old)
+	queue, children := sub.DialerDependencies(next)
+	if err := matchExternalSiblings(old, next, before, queue); err != nil {
+		return err
+	}
+	// --- 先匹配入口，再匹配同一入口的直接下游。入口更换后整条分支不继承旧引用 ---
+	if len(children) > 0 {
+		previousChildren := make(map[string][]int, len(oldChildren))
+		for i, group := range oldChildren {
+			previousChildren[old[i].CatalogRef] = group
+		}
+		for head := 0; head < len(queue); head++ {
+			i := queue[head]
+			group := children[i]
+			if len(group) == 0 {
+				continue
+			}
+			if err := matchExternalSiblings(old, next, previousChildren[next[i].CatalogRef], group); err != nil {
+				return err
+			}
+			queue = append(queue, group...)
+		}
+	}
+	if len(queue) != len(next) {
+		return errors.New("外部节点前置关系无效")
+	}
+	for i := range next {
+		if next[i].CatalogRef == "" {
+			// --- 新节点不复用任何历史位置，避免继承已删除节点的套餐 ---
+			next[i].CatalogRef = "n" + rand.Text()
+		}
+	}
+	return nil
+}
+
+func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) error {
+	if len(before) == 0 || len(after) == 0 {
+		return nil
+	}
 	type group struct {
 		before, after []int
 	}
-	groups := make(map[[sha256.Size]byte]*group, len(old))
-	for i, n := range old {
-		key, err := externalIdentity(n)
+	groups := make(map[[sha256.Size]byte]*group, len(before))
+	for _, i := range before {
+		key, err := externalIdentity(old[i])
 		if err != nil {
 			return err
 		}
@@ -74,9 +117,8 @@ func retainExternalRefs(previous string, next []sub.ProxyNodeIR) error {
 		}
 		groups[key].before = append(groups[key].before, i)
 	}
-	for i, n := range next {
-		next[i].CatalogRef = ""
-		key, err := externalIdentity(n)
+	for _, i := range after {
+		key, err := externalIdentity(next[i])
 		if err != nil {
 			return err
 		}
@@ -104,12 +146,6 @@ func retainExternalRefs(previous string, next []sub.ProxyNodeIR) error {
 				next[i].CatalogRef = list[0]
 				refs[name] = list[1:]
 			}
-		}
-	}
-	for i := range next {
-		if next[i].CatalogRef == "" {
-			// --- 新节点不复用任何历史位置，避免继承已删除节点的套餐 ---
-			next[i].CatalogRef = "n" + rand.Text()
 		}
 	}
 	return nil

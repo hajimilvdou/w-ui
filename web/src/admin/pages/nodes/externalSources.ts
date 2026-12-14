@@ -5,6 +5,8 @@ import { createdID } from '../drool/wizardRun.ts'
 
 const base = './api/external-subs'
 export const externalSummaryURL = base + '?summary=1'
+// --- 外部来源写入也会改变套餐可选目录，两者的旧请求一起失效 ---
+const affectedLists = [base, './api/plans/catalog']
 
 type ExternalInput = {
   name: string
@@ -80,7 +82,7 @@ export async function createExternalSource(input: ExternalInput) {
   const reply = await apiFetch<{ external_sub: { ID: number }; parsed_count: number }>(externalSummaryURL, {
     method: 'POST', body: JSON.stringify(input),
   })
-  clearSwrCache([base])
+  clearSwrCache(affectedLists)
   createdID(reply?.external_sub, '外部订阅')
   return parsedCount(reply)
 }
@@ -91,7 +93,7 @@ export async function changeExternalSource(id: number, action: 'sync' | 'delete'
   const reply = await apiFetch<{ ok: boolean; parsed_count: number }>(
     `${base}/${id}${sync ? '/sync' : ''}`, { method: sync ? 'POST' : 'DELETE' },
   )
-  clearSwrCache([base])
+  clearSwrCache(affectedLists)
   if (reply?.ok !== true) throw new Error('未收到操作确认，请刷新核对外部订阅')
   return sync ? parsedCount(reply) : null
 }

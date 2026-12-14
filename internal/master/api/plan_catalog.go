@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
+	"w-ui/internal/master/sub"
 )
 
 type planCatalogItem struct {
@@ -103,7 +104,8 @@ func planCatalogItems(nodes []store.Node, inbounds []store.Inbound, sources []st
 		if err := json.Unmarshal([]byte(es.TagsJSON), &tags); err != nil {
 			return nil, err
 		}
-		for _, pn := range parsed {
+		// --- 先按原位置恢复历史引用，再与订阅下发一样剔除失效的前置依赖 ---
+		for _, pn := range sub.ResolveDialers(parsed) {
 			add(planCatalogItem{
 				Key: externalNodeKey(es.ID, pn.CatalogRef), Source: "ext", Group: "外链:" + es.Name,
 				Name: pn.Name, Protocol: pn.Protocol, ServerName: es.Name, Multiplier: pn.Multiplier, Tags: tags,

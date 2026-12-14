@@ -25,55 +25,12 @@ func ResolveDialers(nodes []ProxyNodeIR) []ProxyNodeIR {
 }
 
 func resolveDialers(original, out []ProxyNodeIR, format ClientFormat) []ProxyNodeIR {
-	hasLinks := false
-	for i := range out {
-		if out[i].requiresDialer() {
-			hasLinks = true
-			break
-		}
-	}
-	if !hasLinks {
+	if !hasDialers(out) {
 		return out
 	}
-
-	// --- 只允许唯一引用。已绑定的目录项即使缺失，也不能按同名节点替代 ---
-	byKey := make(map[string]int)
-	byName := make(map[string]int)
-	index := func(items map[string]int, key string, i int) {
-		if key == "" {
-			return
-		}
-		if _, exists := items[key]; exists {
-			i = -1
-		}
-		items[key] = i
-	}
-	for i := range original {
-		index(byKey, original[i].NodeKey, i)
-		index(byName, strings.TrimSpace(original[i].Name), i)
-	}
-
+	queue, children := dialerDependencies(original, out)
 	// --- 从没有前置依赖的节点向后遍历，每条边最多处理一次，环和断链均不可达 ---
-	children := make(map[int][]int)
-	queue := make([]int, 0, len(out))
 	ready := make([]bool, len(out))
-	for i := range out {
-		n := &out[i]
-		if !n.requiresDialer() {
-			queue = append(queue, i)
-			continue
-		}
-		var parent int
-		var ok bool
-		if n.DialerKey != "" {
-			parent, ok = byKey[n.DialerKey]
-		} else {
-			parent, ok = byName[strings.TrimSpace(n.DialerProxy)]
-		}
-		if ok && parent >= 0 {
-			children[parent] = append(children[parent], i)
-		}
-	}
 	for head := 0; head < len(queue); head++ {
 		i := queue[head]
 		ready[i] = true
@@ -98,4 +55,66 @@ func resolveDialers(original, out []ProxyNodeIR, format ClientFormat) []ProxyNod
 	}
 	clear(out[len(kept):])
 	return kept
+}
+
+func hasDialers(out []ProxyNodeIR) bool {
+	for i := range out {
+		if out[i].requiresDialer() {
+			return true
+		}
+	}
+	return false
+}
+
+// DialerDependencies 按来源内的原始名称或引用返回入口下标及各自的直接下游。
+// 从入口遍历时不会进入断链或环，适合在不修改节点顺序的情况下核对历史引用。
+func DialerDependencies(nodes []ProxyNodeIR) ([]int, map[int][]int) {
+	if !hasDialers(nodes) {
+		roots := make([]int, len(nodes))
+		for i := range roots {
+			roots[i] = i
+		}
+		return roots, nil
+	}
+	return dialerDependencies(nodes, nodes)
+}
+
+func dialerDependencies(original, out []ProxyNodeIR) ([]int, map[int][]int) {
+	// --- 只允许唯一引用。已绑定的目录项即使缺失，也不能按同名节点替代 ---
+	byKey := make(map[string]int)
+	byName := make(map[string]int)
+	index := func(items map[string]int, key string, i int) {
+		if key == "" {
+			return
+		}
+		if _, exists := items[key]; exists {
+			i = -1
+		}
+		items[key] = i
+	}
+	for i := range original {
+		index(byKey, original[i].NodeKey, i)
+		index(byName, strings.TrimSpace(original[i].Name), i)
+	}
+
+	children := make(map[int][]int)
+	queue := make([]int, 0, len(out))
+	for i := range out {
+		n := &out[i]
+		if !n.requiresDialer() {
+			queue = append(queue, i)
+			continue
+		}
+		var parent int
+		var ok bool
+		if n.DialerKey != "" {
+			parent, ok = byKey[n.DialerKey]
+		} else {
+			parent, ok = byName[strings.TrimSpace(n.DialerProxy)]
+		}
+		if ok && parent >= 0 {
+			children[parent] = append(children[parent], i)
+		}
+	}
+	return queue, children
 }
