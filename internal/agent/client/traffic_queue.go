@@ -343,10 +343,20 @@ func (s *SnapshotStore) pendingQuotaDeltas() ([][]protocol.UserTrafficDelta, err
 	if len(q.preview) == len(queue) {
 		return q.preview, nil
 	}
+	f, err := os.Open(filepath.Join(s.dataDir, pendingTrafficFileName))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
 	preview := make([][]protocol.UserTrafficDelta, len(queue))
+	var buf []byte
 	for i, record := range queue {
+		buf, err = record.read(f, buf)
+		if err != nil {
+			return nil, err
+		}
 		var batch protocol.TrafficReportPayload
-		if err := s.decodeTrafficLocked(record, &batch); err != nil {
+		if err := json.Unmarshal(buf, &batch); err != nil {
 			return nil, err
 		}
 		preview[i] = batch.UserDeltas

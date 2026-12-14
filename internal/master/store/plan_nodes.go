@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"strconv"
 	"strings"
 )
@@ -65,11 +66,8 @@ func (p *Plan) NodePolicy() (*PlanNodePolicy, error) {
 	return policy, nil
 }
 
-// --- 逐字段读取，防止重复字段覆盖、拼错字段或 null 被解释为默认全选 ---
+// --- 单遍逐字段读取，验证闭合与 EOF，防止重复字段覆盖、拼错字段或 null 被解释为默认全选 ---
 func (p *PlanNodePolicy) readSelection(raw string) bool {
-	if !json.Valid([]byte(raw)) {
-		return false
-	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return false
@@ -99,6 +97,12 @@ func (p *PlanNodePolicy) readSelection(raw string) bool {
 		default:
 			return false
 		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
 	}
 	p.Explicit = len(p.SelectedKeys) > 0
 	if explicit != nil {

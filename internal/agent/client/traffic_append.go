@@ -32,21 +32,18 @@ func (q trafficIndex) canAppend(queue []trafficRecord, add encodedTraffic) bool 
 	return true
 }
 
-// --- 追加前沿用整队校验，防止把新批次写到已改变的文件中 ---
+// --- 追加前核对同文件身份、队尾记录摘要与数组结束符，避免大队列每次追加都全文件重算 SHA-256 ---
+// 较早批次在读取重放或合并时仍会逐条校验摘要。
 func (q trafficIndex) verifyAppendTarget(f *os.File) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(info, q.info) || info.Size() != q.info.Size() {
+	if !sameTrafficFile(q.info, info) || len(q.records) == 0 {
 		return errors.New("计费队列已被替换")
 	}
-	var buf []byte
-	for _, r := range q.records {
-		buf, err = r.read(f, buf)
-		if err != nil {
-			return err
-		}
+	if _, err := q.records[len(q.records)-1].read(f, nil); err != nil {
+		return err
 	}
 	var end [1]byte
 	if _, err := f.ReadAt(end[:], info.Size()-1); err != nil {
