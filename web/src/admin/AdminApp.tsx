@@ -35,6 +35,7 @@ import {
   usePolarSpotlight,
 } from '@shared/themes'
 import { AdminAuthStatus, InboundModel } from './types'
+import { externalSummaryURL } from './pages/nodes/externalSources'
 import { CommandPalette, CommandPaletteTarget } from './components/CommandPalette'
 import type { SettingsSubTab } from './pages/SettingsPage'
 
@@ -70,7 +71,7 @@ const DroolModePage = lazy(CHUNK_LOADERS.drool)
 const NAV_PREFETCH_APIS: Record<NavID | 'drool', string[]> = {
   traffic: ['./api/analytics/dashboard?range=month'],
   detail: [],
-  nodes: ['./api/nodes', './api/inbounds', './api/external-subs'],
+  nodes: ['./api/nodes', './api/inbounds', externalSummaryURL],
   servers: ['./api/nodes'],
   users: ['./api/users', './api/plans'],
   plans: ['./api/plans', './api/templates', './api/plans/catalog'],
@@ -78,7 +79,7 @@ const NAV_PREFETCH_APIS: Record<NavID | 'drool', string[]> = {
   chains: ['./api/chains', './api/nodes', './api/inbounds'],
   templates: ['./api/templates', './api/templates/rule-sources'],
   settings: ['./api/settings', './api/probe-skins', './api/probe-targets', './api/system/version'],
-  drool: ['./api/nodes', './api/inbounds', './api/templates', './api/plans', './api/chains', './api/external-subs'],
+  drool: ['./api/nodes', './api/inbounds', './api/templates', './api/plans', './api/chains', externalSummaryURL],
 }
 
 const preloadedChunks = new Set<string>()

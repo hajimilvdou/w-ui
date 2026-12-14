@@ -41,6 +41,7 @@ import { QrCodeBox } from '@shared/QrCodeBox'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { InboundModel, NodeSummary, SubTemplateModel, ToastFn } from '../types'
+import { cachedExternalSources, createExternalSource, loadExternalSources } from './nodes/externalSources'
 import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
 import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
 import { DroolTcpFitSimple } from './drool/DroolTcpFitSimple'
@@ -106,7 +107,7 @@ export const DroolModePage: React.FC<{
   const [templates, setTemplates] = useState<SubTemplateModel[]>(() => readSwrCache<SubTemplateModel[]>('./api/templates') || [])
   const [existingPlanNames, setExistingPlanNames] = useState<string[]>(() => (readSwrCache<Array<{ Name?: string }>>('./api/plans') || []).map((p) => p.Name || '').filter(Boolean))
   const [existingChainNames, setExistingChainNames] = useState<string[]>(() => (readSwrCache<Array<{ Name?: string }>>('./api/chains') || []).map((c) => c.Name || '').filter(Boolean))
-  const [existingExtSubNames, setExistingExtSubNames] = useState<string[]>(() => (readSwrCache<Array<{ Name?: string }>>('./api/external-subs') || []).map((e) => e.Name || '').filter(Boolean))
+  const [existingExtSubNames, setExistingExtSubNames] = useState<string[]>(() => cachedExternalSources().map(e => e.Name))
   const [loadingInit, setLoadingInit] = useState<boolean>(() => !hasSwrCache('./api/nodes'))
 
   // Stage 1: Server & Preflight & Human-in-the-Loop Check Gates
@@ -224,7 +225,7 @@ export const DroolModePage: React.FC<{
         fetchSwr<SubTemplateModel[]>('./api/templates'),
         fetchSwr<Array<{ Name?: string }>>('./api/plans').catch(() => []),
         fetchSwr<Array<{ Name?: string }>>('./api/chains').catch(() => []),
-        fetchSwr<Array<{ Name?: string }>>('./api/external-subs').catch(() => []),
+        loadExternalSources().catch(() => cachedExternalSources()),
       ])
       if (!mountedRef.current) return
       const list = ns || []
@@ -233,7 +234,7 @@ export const DroolModePage: React.FC<{
       setTemplates(tpls || [])
       setExistingPlanNames((plans || []).map((p) => p.Name || '').filter(Boolean))
       setExistingChainNames((chains || []).map((c) => c.Name || '').filter(Boolean))
-      setExistingExtSubNames((exts || []).map((e) => e.Name || '').filter(Boolean))
+      setExistingExtSubNames(exts.map(e => e.Name))
       setSelectedNodeId((prev) => {
         if (prev && list.some((n) => n.id === prev)) return prev
         const onlineProxy = list.find((n) => n.online && !n.monitor_only)
@@ -1117,17 +1118,14 @@ export const DroolModePage: React.FC<{
             const raw = extSubUrl.trim()
             const isUrl = /^https?:\/\//i.test(raw)
             const uniqueExtName = makeUniqueName(extSubName.trim() || '备用机场', existingExtSubNames)
-            const r = await apiFetch<{ parsed_count: number; external_sub: { ID: number } }>('./api/external-subs', {
-              method: 'POST',
-              body: JSON.stringify({
-                name: uniqueExtName,
-                source_type: isUrl ? 'sub_url' : 'manual_uri',
-                url_or_uri: raw,
-                tags: [memo.planTag, '外部'],
-              }),
+            const count = await createExternalSource({
+              name: uniqueExtName,
+              source_type: isUrl ? 'sub_url' : 'manual_uri',
+              url_or_uri: raw,
+              tags: [memo.planTag, '外部'],
             })
-            createdID(r?.external_sub, '外部订阅')
-            return `已去噪混编 ${r.parsed_count || 0} 个外部节点`
+            setExistingExtSubNames(names => [...names, uniqueExtName])
+            return `已去噪混编 ${count} 个外部节点`
           } else {
             throw new Error('缺少外部订阅地址')
           }

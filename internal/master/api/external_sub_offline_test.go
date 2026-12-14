@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -139,6 +141,50 @@ func TestOfflineExternalFilterValidation(t *testing.T) {
 	}
 }
 
+func TestOfflineExternalSummary(t *testing.T) {
+	st, send := offlineAdminRouter(t, func(router chi.Router, deps AdminDeps) {
+		registerExternalSubRoutes(router, deps.Store, nil)
+	})
+	const list = "external-subs?summary=1"
+	const preview = "external-subs/parse-preview"
+	const sample = `{"raw":"socks5://example.invalid#detail"}`
+	const entry = `{"name":"demo","url_or_uri":"socks5://example.invalid#detail","tags":["hidden"]}`
+	check := func(method, path, body string, status int, want string) {
+		t.Helper()
+		rec := send(method, path, body, status)
+		var got, expected any
+		if json.Unmarshal(rec.Body.Bytes(), &got) != nil || json.Unmarshal([]byte(want), &expected) != nil {
+			t.Fatal("摘要必须返回有效 JSON")
+		}
+		if !reflect.DeepEqual(got, expected) {
+			t.Error("摘要字段或数量错误", path)
+		}
+	}
+	check(http.MethodGet, list, "", 200, "[]")
+	for path, body := range map[string]string{
+		preview + "?summary=1": `{"raw":"\n\nsocks5://example.invalid:0"}`,
+		list:                   `{"name":"demo","url_or_uri":"\n\nsocks5://example.invalid:0"}`,
+	} {
+		if !strings.Contains(send(http.MethodPost, path, body, 400).Body.String(), "第 3 行") {
+			t.Fatal("预览和保存应按粘贴原文定位错误")
+		}
+	}
+	check(http.MethodPost, preview+"?summary=1", sample, 200, `{"count":1}`)
+	check(http.MethodPost, list, entry, 201, `{"external_sub":{"ID":1},"parsed_count":1}`)
+	check(http.MethodGet, list, "", 200, `[{"ID":1,"Name":"demo","SourceType":"manual_uri","ParsedCount":1}]`)
+	// --- 旧接口仍返回原始数据，摘要查询不会修改订阅 ---
+	if !strings.Contains(send(http.MethodGet, "external-subs", "", 200).Body.String(), "example.invalid") ||
+		!strings.Contains(send(http.MethodPost, preview, sample, 200).Body.String(), "example.invalid") {
+		t.Fatal("旧版列表或预览不兼容")
+	}
+	for _, raw := range []string{"broken", "null", "{}"} {
+		if err := st.DB().Model(&store.ExternalSub{}).Where("id = ?", 1).Update("parsed_nodes_json", raw).Error; err != nil {
+			t.Fatal(err)
+		}
+		check(http.MethodGet, list, "", 200, `[{"ID":1,"Name":"demo","SourceType":"manual_uri","ParsedCount":null}]`)
+	}
+}
+
 func TestOfflineExternalImport(t *testing.T) {
 	const source = "external-subs"
 	st, send := offlineAdminRouter(t, func(router chi.Router, deps AdminDeps) {
@@ -161,6 +207,7 @@ func TestOfflineExternalImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	send(http.MethodGet, source, "", 500)
+	send(http.MethodGet, source+"?summary=1", "", 500)
 	send(http.MethodPost, source+"/1/sync", "", 500)
 	send(http.MethodDelete, source+"/1", "", 500)
 	send(http.MethodPost, source, item, 500)

@@ -71,8 +71,28 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 	}
 
 	pr.Get("/api/external-subs", func(w http.ResponseWriter, r *http.Request) {
+		db := st.ReadDB().WithContext(r.Context()).Order("id asc")
+		if r.URL.Query().Get("summary") == "1" {
+			// --- 在 SQLite 内计数，列表不加载订阅原文。损坏的旧记录以空值区别于零节点 ---
+			var list []struct {
+				ID          uint
+				Name        string
+				SourceType  string
+				ParsedCount *int
+			}
+			const fields = `id, name, source_type,
+				CASE WHEN json_valid(parsed_nodes_json) THEN
+					CASE WHEN json_type(parsed_nodes_json) = 'array' THEN json_array_length(parsed_nodes_json) END
+				END AS parsed_count`
+			if err := db.Model(&store.ExternalSub{}).Select(fields).Find(&list).Error; err != nil {
+				writeErr(w, http.StatusInternalServerError, "读取外部订阅列表失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+			return
+		}
 		var list []store.ExternalSub
-		if err := st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error; err != nil {
+		if err := db.Find(&list).Error; err != nil {
 			writeErr(w, http.StatusInternalServerError, "读取外部订阅列表失败")
 			return
 		}
@@ -92,7 +112,11 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"count": len(parsed), "nodes": parsed})
+		reply := map[string]any{"count": len(parsed)}
+		if r.URL.Query().Get("summary") != "1" {
+			reply["nodes"] = parsed
+		}
+		writeJSON(w, http.StatusOK, reply)
 	})
 	pr.Post("/api/external-subs", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -109,7 +133,10 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 		switch req.SourceType {
 		case "":
 			req.SourceType = "manual_uri"
-		case "manual_uri", "sub_url", "socks5":
+		case "sub_url":
+			req.URLOrURI = strings.TrimSpace(req.URLOrURI)
+		case "manual_uri", "socks5":
+			// --- 保留手工输入的首行空白，确保错误行号与预览一致 ---
 		default:
 			writeErr(w, http.StatusBadRequest, "外部订阅来源类型无效")
 			return
@@ -121,7 +148,7 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 		es := store.ExternalSub{
 			Name:       strings.TrimSpace(req.Name),
 			SourceType: req.SourceType,
-			URLOrURI:   strings.TrimSpace(req.URLOrURI),
+			URLOrURI:   req.URLOrURI,
 			UserAgent:  req.UserAgent,
 			TagsJSON:   string(tagsB),
 			Enabled:    true,
@@ -138,7 +165,13 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 			}
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"external_sub": es, "parsed_count": count})
+		reply := map[string]any{"parsed_count": count}
+		if r.URL.Query().Get("summary") == "1" {
+			reply["external_sub"] = map[string]uint{"ID": es.ID}
+		} else {
+			reply["external_sub"] = es
+		}
+		writeJSON(w, http.StatusCreated, reply)
 	})
 	pr.Post("/api/external-subs/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))

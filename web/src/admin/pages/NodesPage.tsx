@@ -32,6 +32,9 @@ import { BrutalHostStatus, ExternalSubModel, InboundModel, NodeSummary, ToastFn 
 import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
 import { EditInboundModal } from './nodes/EditInboundModal'
 import { AddNodeWizardModal } from './nodes/AddNodeWizardModal'
+import {
+  cachedExternalSources, changeExternalSource, createExternalSource, externalInput, externalPreview, loadExternalSources,
+} from './nodes/externalSources'
 
 interface HostBrutalReadiness {
   checked: boolean
@@ -70,7 +73,8 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const mountedRef = useRef(true)
   const [nodes, setNodes] = useState<NodeSummary[]>(() => readSwrCache<NodeSummary[]>('./api/nodes') || [])
   const [inbounds, setInbounds] = useState<InboundModel[]>(() => readSwrCache<InboundModel[]>('./api/inbounds') || [])
-  const [extSubs, setExtSubs] = useState<ExternalSubModel[]>(() => readSwrCache<ExternalSubModel[]>('./api/external-subs') || [])
+  const [extSubs, setExtSubs] = useState(cachedExternalSources)
+  const [extLoadFailed, setExtLoadFailed] = useState(false)
   const [loaded, setLoaded] = useState<boolean>(() => hasSwrCache('./api/inbounds'))
   const [hideAddr, setHideAddr] = useState(false)
   const [protoFilter, setProtoFilter] = useState('ALL')
@@ -92,19 +96,23 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   })
   const [togglingBrutalId, setTogglingBrutalId] = useState<number | null>(null)
 
-  // External Sub drawer form
+  // --- 外部订阅导入表单 ---
   const [extName, setExtName] = useState('')
   const [extType, setExtType] = useState<'sub_url' | 'manual_uri'>('manual_uri')
   const [extBody, setExtBody] = useState('')
   const [extTags, setExtTags] = useState('外部')
-  const [extPreview, setExtPreview] = useState<{ count: number; nodes: any[] } | null>(null)
+  const [preview] = useState(externalPreview)
+  const [extPreview, setExtPreview] = useState<number | 'pending' | null>(null)
+  const [pendingExt, setPendingExt] = useState(() => new Set<number>())
+  const savingExt = pendingExt.has(0)
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      preview.cancel()
     }
-  }, [])
+  }, [preview])
 
   const probeNodeBrutal = async (nodeId: number, force = false): Promise<HostBrutalReadiness | null> => {
     if (!force) {
@@ -149,18 +157,28 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     })
   }
 
+  // --- 订阅列表独立刷新，避免触发与其无关的主机检测 ---
+  const loadExternal = async () => {
+    try {
+      const list = await loadExternalSources()
+      if (!mountedRef.current) return
+      setExtSubs(list)
+      setExtLoadFailed(false)
+    } catch (err: any) {
+      if (mountedRef.current && err?.name !== 'AbortError') setExtLoadFailed(true)
+    }
+  }
+
   const loadAll = async (forceBrutalRefresh = false) => {
     try {
-      const [ns, inbs, exts] = await Promise.all([
+      const [ns, inbs] = await Promise.all([
         fetchSwr<NodeSummary[]>('./api/nodes'),
         fetchSwr<InboundModel[]>('./api/inbounds'),
-        fetchSwr<ExternalSubModel[]>('./api/external-subs'),
       ])
       if (!mountedRef.current) return
       const list = ns || []
       setNodes(list)
       setInbounds(inbs || [])
-      setExtSubs(exts || [])
       probeOnlineNodesBrutal(list, forceBrutalRefresh)
     } catch (err: any) {
       if (err?.name === 'AbortError') return
@@ -176,6 +194,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   useEffect(() => {
     loadAll()
+    void loadExternal()
   }, [])
 
   const nodeById = useMemo(() => {
@@ -195,19 +214,6 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     })
     return m
   }, [inbounds])
-
-  const extSubCountById = useMemo(() => {
-    const m: Record<number, number> = {}
-    extSubs.forEach((es) => {
-      try {
-        const parsed = JSON.parse(es.ParsedNodesJSON || '[]')
-        m[es.ID] = Array.isArray(parsed) ? parsed.length : 0
-      } catch {
-        m[es.ID] = 0
-      }
-    })
-    return m
-  }, [extSubs])
 
   const filteredInbounds = useMemo(() => {
     return inbounds.filter((inb) => {
@@ -331,86 +337,88 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     }
   }
 
+  const resetPreview = () => {
+    preview.cancel()
+    setExtPreview(null)
+  }
+
   const previewExt = async () => {
+    setExtPreview('pending')
     try {
-      const res = await apiFetch('./api/external-subs/parse-preview', {
-        method: 'POST',
-        body: JSON.stringify({
-          raw: extBody,
-          tags: extTags
-            .split(/[,，]/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        }),
-      })
-      setExtPreview(res)
+      const count = await preview.run(externalInput(extBody, extTags))
+      if (count !== undefined) setExtPreview(count)
     } catch (err: any) {
-      notify(err.message, 'err')
+      setExtPreview(null)
+      notify(err.message || '解析失败', 'err')
     }
   }
 
-  const createExt = async () => {
+  // --- 新建使用编号 0。同一来源串行操作，不阻塞其他来源 ---
+  const runExternal = async (id: number, apply: () => Promise<string | void>) => {
+    if (pendingExt.has(id)) return
+    setPendingExt(prev => new Set(prev).add(id))
+    try {
+      const message = await apply()
+      if (message && mountedRef.current) {
+        notify(message)
+        await loadExternal()
+      }
+    } catch (err: any) {
+      if (mountedRef.current) notify(err.message || '外部订阅操作失败', 'err')
+    } finally {
+      if (mountedRef.current) {
+        setPendingExt(prev => {
+          const next = new Set(prev)
+          next.delete(id)
+          return next
+        })
+      }
+    }
+  }
+
+  const createExt = () => {
     if (!extName.trim() || !extBody.trim()) {
       notify('请填写外部来源名称与订阅链接/节点 URI', 'err')
       return
     }
-    try {
-      const res = await apiFetch('./api/external-subs', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: extName.trim(),
-          source_type: extType,
-          url_or_uri: extBody.trim(),
-          tags: extTags
-            .split(/[,，]/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        }),
+    resetPreview()
+    return runExternal(0, async () => {
+      const count = await createExternalSource({
+        name: extName.trim(), source_type: extType, ...externalInput(extBody, extTags),
       })
-      notify(`导入成功，已解析 ${res.parsed_count} 个外部节点`)
-      setExtName('')
-      setExtBody('')
-      setExtPreview(null)
-      loadAll()
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
+      if (mountedRef.current) {
+        setExtName('')
+        setExtBody('')
+      }
+      return `导入成功，已解析 ${count} 个外部节点`
+    })
   }
 
-  const syncExt = async (id: number) => {
-    try {
-      const res = await apiFetch(`./api/external-subs/${id}/sync`, { method: 'POST' })
-      notify(`同步成功，当前 ${res.parsed_count} 个节点`)
-      loadAll()
-    } catch (err: any) {
-      notify(err.message, 'err')
+  const changeExt = (es: ExternalSubModel, action: 'sync' | 'delete') => runExternal(es.ID, async () => {
+    if (action === 'delete') {
+      const ok = await confirm({ title: '移除外部订阅源', message: `确认移除「${es.Name}」及其导入的外部节点？`, confirmLabel: '确认移除', danger: true })
+      if (!ok || !mountedRef.current) return
     }
-  }
-
-  const deleteExt = async (id: number) => {
-    if (!(await confirm({ title: '移除外部订阅源', message: '确认移除该外部订阅源及其导入的外部节点？', confirmLabel: '确认移除', danger: true }))) return
-    try {
-      await apiFetch(`./api/external-subs/${id}`, { method: 'DELETE' })
-      notify('已移除外部订阅源')
-      loadAll()
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
-  }
+    const count = await changeExternalSource(es.ID, action)
+    return count === null ? '已移除外部订阅源' : `同步成功，当前 ${count} 个节点`
+  })
 
   return (
     <div className="space-y-4">
       {/* Collapsible External Node Import Drawer */}
       <div className="m-card overflow-hidden">
         <button
-          onClick={() => setExtOpen((v) => !v)}
+          onClick={() => {
+            if (extOpen) resetPreview()
+            setExtOpen(v => !v)
+          }}
           className="w-full px-5 py-3.5 flex items-center justify-between text-left hover:opacity-90"
         >
           <div className="flex items-center gap-2.5">
             <Globe className="w-4 h-4" style={{ color: 'var(--m-violet)' }} />
             <span className="text-sm font-semibold">导入外部机场订阅 / 单节点 URI</span>
             <span className="text-[11px] px-2 py-0.5 rounded-full m-violet-pill">
-              已接入 {extSubs.length} 个外部源
+              {extLoadFailed ? '订阅列表加载失败' : `已接入 ${extSubs.length} 个外部源`}
             </span>
           </div>
           {extOpen ? <ChevronUp className="w-4 h-4 m-muted" /> : <ChevronDown className="w-4 h-4 m-muted" />}
@@ -425,11 +433,16 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     className="m-input"
                     placeholder="来源名称 (如: 备用机场)"
                     value={extName}
+                    disabled={savingExt}
                     onChange={(e) => setExtName(e.target.value)}
                   />
                   <SkinSelect
                     value={extType}
-                    onChange={(v) => setExtType(v as 'sub_url' | 'manual_uri')}
+                    disabled={savingExt}
+                    onChange={(v) => {
+                      resetPreview()
+                      setExtType(v as 'sub_url' | 'manual_uri')
+                    }}
                     options={[
                       { value: 'manual_uri', label: '手工粘贴分享链接 / Base64' },
                       { value: 'sub_url', label: '远程机场订阅 URL' },
@@ -441,7 +454,11 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     className="m-input"
                     placeholder="标签 (逗号分隔)"
                     value={extTags}
-                    onChange={(e) => setExtTags(e.target.value)}
+                    disabled={savingExt}
+                    onChange={(e) => {
+                      resetPreview()
+                      setExtTags(e.target.value)
+                    }}
                   />
                 </div>
                 <textarea
@@ -453,26 +470,32 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       : '粘贴 anytls:// / vless:// / hysteria2:// / trojan:// / vmess:// / ss:// / socks:// 链接，或整段 Base64 订阅内容'
                   }
                   value={extBody}
-                  onChange={(e) => setExtBody(e.target.value)}
+                  disabled={savingExt}
+                  onChange={(e) => {
+                    resetPreview()
+                    setExtBody(e.target.value)
+                  }}
                 />
                 <div className="flex items-center gap-2">
                   {extType === 'manual_uri' && (
                     <button
                       onClick={previewExt}
-                      className="px-3.5 py-1.5 rounded-xl m-subtle text-xs font-medium hover:opacity-80"
+                      disabled={savingExt || extPreview === 'pending' || !extBody.trim()}
+                      className="px-3.5 py-1.5 rounded-xl m-subtle text-xs font-medium hover:opacity-80 disabled:opacity-50"
                     >
-                      解析预览
+                      {extPreview === 'pending' ? '解析中…' : '解析预览'}
                     </button>
                   )}
                   <button
                     onClick={createExt}
-                    className="px-4 py-1.5 rounded-xl m-cocoa text-xs font-medium hover:opacity-90"
+                    disabled={savingExt}
+                    className="px-4 py-1.5 rounded-xl m-cocoa text-xs font-medium hover:opacity-90 disabled:opacity-50"
                   >
-                    保存并混编入套餐
+                    {savingExt ? '正在导入…' : '保存并混编入套餐'}
                   </button>
-                  {extPreview && (
-                    <span className="text-xs m-teal-pill px-2.5 py-1 rounded-full">
-                      已识别 {extPreview.count} 个有效节点
+                  {typeof extPreview === 'number' && (
+                    <span role="status" className="text-xs m-teal-pill px-2.5 py-1 rounded-full">
+                      已识别 {extPreview} 个有效节点
                     </span>
                   )}
                 </div>
@@ -480,12 +503,14 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
               <div className="lg:col-span-5 space-y-2">
                 <div className="text-xs font-semibold m-muted">已保存的外部订阅源</div>
-                {extSubs.length === 0 ? (
+                {extLoadFailed ? (
+                  <button className="text-xs m-muted underline" onClick={loadExternal}>加载失败，点击重新获取外部订阅</button>
+                ) : extSubs.length === 0 ? (
                   <div className="text-xs m-muted py-6 text-center rounded-xl m-subtle">暂无外部导入源</div>
                 ) : (
                   <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
                     {extSubs.map((es) => {
-                      const cnt = extSubCountById[es.ID] ?? 0
+                      const pending = pendingExt.has(es.ID)
                       return (
                         <div
                           key={es.ID}
@@ -494,21 +519,23 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                           <div className="min-w-0">
                             <div className="font-medium truncate">{es.Name}</div>
                             <div className="text-[10px] m-muted">
-                              {es.SourceType === 'sub_url' ? '订阅 URL' : '手工 URI'} · {cnt} 个节点
+                              {es.SourceType === 'sub_url' ? '订阅 URL' : '手工 URI'} · {es.ParsedCount == null ? '数据异常' : `${es.ParsedCount} 个节点`}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
-                              onClick={() => syncExt(es.ID)}
+                              onClick={() => changeExt(es, 'sync')}
+                              disabled={pending}
                               title="重新拉取同步"
-                              className="p-1.5 rounded-lg hover:bg-black/5"
+                              className="p-1.5 rounded-lg hover:bg-black/5 disabled:opacity-50"
                             >
                               <RefreshCw className="w-3.5 h-3.5" />
                             </button>
                             <button
-                              onClick={() => deleteExt(es.ID)}
+                              onClick={() => changeExt(es, 'delete')}
+                              disabled={pending}
                               title="删除"
-                              className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10"
+                              className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 disabled:opacity-50"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>

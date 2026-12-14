@@ -103,12 +103,7 @@ export interface ExternalSubModel {
   ID: number
   Name: string
   SourceType: string
-  URLOrURI: string
-  UserAgent: string
-  TagsJSON: string
-  ParsedNodesJSON: string
-  LastSyncAt: string | null
-  Enabled: boolean
+  ParsedCount: number | null
 }
 
 export interface PlanModel {
