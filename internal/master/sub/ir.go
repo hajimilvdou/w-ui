@@ -3,6 +3,7 @@ package sub
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -119,21 +120,39 @@ func (n ProxyNodeIR) ExpandDualStackEntry() (endpoints []ProxyNodeIR, needsFallb
 	}
 }
 
-// ParseURILines 解析普通或 Base64 包装的分享链接与 Clash 订阅。
+// ParseURILines 供只需要节点列表的调用方使用，解析失败时不返回部分结果。
 func ParseURILines(raw string, tags []string, excludeNameRegex string) []ProxyNodeIR {
-	raw = strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
-	if raw == "" {
-		return nil
+	nodes, _ := ParseExternalSubscription(raw, tags, excludeNameRegex)
+	return nodes
+}
+
+// ExternalNodeFilter 校验外部节点过滤表达式，空白表示不过滤。
+func ExternalNodeFilter(pattern string) (*regexp.Regexp, error) {
+	if strings.TrimSpace(pattern) == "" {
+		return nil, nil
+	}
+	re := compileCachedRegexp(pattern)
+	if re == nil {
+		return nil, errors.New("外部节点过滤表达式无效，请检查订阅设置")
+	}
+	return re, nil
+}
+
+// ParseExternalSubscription 解析完整订阅，错误只含位置与类型，不回显来源或凭据。
+func ParseExternalSubscription(raw string, tags []string, excludeNameRegex string) ([]ProxyNodeIR, error) {
+	excludeRe, err := ExternalNodeFilter(excludeNameRegex)
+	if err != nil {
+		return nil, err
+	}
+	raw = strings.TrimPrefix(raw, "\ufeff")
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
 	}
 	// --- URI 和 YAML 键都含冒号，Base64 字母表不含冒号 ---
 	if !strings.Contains(raw, ":") {
 		if decoded, err := decodeFlexibleBase64(raw); err == nil {
-			raw = strings.TrimSpace(strings.TrimPrefix(decoded, "\ufeff"))
+			raw = strings.TrimPrefix(decoded, "\ufeff")
 		}
-	}
-	var excludeRe *regexp.Regexp
-	if strings.TrimSpace(excludeNameRegex) != "" {
-		excludeRe = compileCachedRegexp(excludeNameRegex)
 	}
 	out := make([]ProxyNodeIR, 0)
 	add := func(node ProxyNodeIR) {
@@ -145,11 +164,11 @@ func ParseURILines(raw string, tags []string, excludeNameRegex string) []ProxyNo
 		out = append(out, node)
 	}
 	// --- 先确定文档类型，说明文字和规则地址不能被误收为代理节点 ---
-	if looksLikeClash(raw) {
+	if looksLikeClash(strings.TrimSpace(raw)) {
 		if !readClashProxies(raw, add) {
-			return []ProxyNodeIR{}
+			return nil, errors.New("外部 Clash 订阅格式或节点参数无效，请检查原文")
 		}
-		return ResolveDialers(out)
+		return ResolveDialers(out), nil
 	}
 
 	// --- 流式遍历分享链接，保留原始行号，空行不预分配节点 ---
@@ -160,11 +179,16 @@ func ParseURILines(raw string, tags []string, excludeNameRegex string) []ProxyNo
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if node, err := parseSingleURI(line, index); err == nil {
-			add(node)
+		node, err := parseSingleURI(line, index)
+		if err == errUnknownScheme {
+			continue
 		}
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 行的节点链接无效，请检查地址、端口和参数", index)
+		}
+		add(node)
 	}
-	return out
+	return out, nil
 }
 
 func subscriptionFlag(raw string) (bool, bool) {
@@ -202,30 +226,81 @@ func uriCredentials(user *url.Userinfo) (string, string) {
 	return account, ""
 }
 
-func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
-	// Standard v2rayN Base64-JSON VMess URI: vmess://<base64-json>
-	if strings.HasPrefix(strings.ToLower(uri), "vmess://") {
-		return parseVMessURI(uri[8:], idx)
-	}
+var (
+	errUnknownScheme = errors.New("无法识别的链接类型")
+	errInvalidURI    = errors.New("节点参数无效")
+)
 
-	u, err := url.Parse(uri)
-	if err != nil {
-		return ProxyNodeIR{}, err
+// --- 仅缺省端口允许使用协议默认值，显式零值和越界值不能回退 ---
+func parseURIPort(text string) (int, error) {
+	port, err := strconv.ParseUint(text, 10, 16)
+	if err != nil || port == 0 {
+		return 0, errInvalidURI
 	}
-	scheme := strings.ToLower(u.Scheme)
+	return int(port), nil
+}
+
+func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
+	prefix, body, ok := strings.Cut(uri, "://")
+	if !ok {
+		return ProxyNodeIR{}, errUnknownScheme
+	}
+	scheme := strings.ToLower(prefix)
+	var port int
+	requiresUser := false
+	switch scheme {
+	case "vmess":
+		return parseVMessURI(body, idx)
+	case "vless", "trojan", "anytls", "hy2", "hysteria2":
+		requiresUser = true
+		port = 443
+	case "https":
+		port = 443
+	case "socks", "socks5":
+		port = 1080
+	case "http":
+		port = 8080
+	case "ss": // 必须指定端口
+	default:
+		return ProxyNodeIR{}, errUnknownScheme
+	}
+	u, err := url.Parse(uri)
+	if err != nil || strings.TrimSpace(u.Hostname()) == "" || strings.HasSuffix(u.Host, ":") {
+		return ProxyNodeIR{}, errInvalidURI
+	}
+	// --- 单密码协议的冒号属于密码本身，VLESS 则只读取用户名部分 ---
+	var credential string
+	if requiresUser {
+		credential = u.User.Username()
+		if scheme != "vless" {
+			credential = uriPassword(u.User)
+		}
+		if credential == "" {
+			return ProxyNodeIR{}, errInvalidURI
+		}
+	}
+	if u.Port() != "" || port == 0 {
+		port, err = parseURIPort(u.Port())
+		if err != nil {
+			return ProxyNodeIR{}, err
+		}
+	}
 	// Fragment 已由 url.Parse 解码，再按查询参数解码会破坏加号和百分号。
 	name := u.Fragment
 	if strings.TrimSpace(name) == "" {
 		name = fmt.Sprintf("ext-%s-%d", scheme, idx)
 	}
-	q := u.Query()
-	port, _ := strconv.Atoi(u.Port())
+	// --- 只解析当前使用的查询参数，SS 插件等扩展可能包含未转义的分号 ---
+	var q url.Values
+	if requiresUser || scheme == "socks" || scheme == "socks5" {
+		q, err = url.ParseQuery(u.RawQuery)
+		if err != nil {
+			return ProxyNodeIR{}, errInvalidURI
+		}
+	}
 
 	switch scheme {
 	case "anytls":
-		if port == 0 {
-			port = 443
-		}
 		var alpn []string
 		if rawAlpn := strings.TrimSpace(q.Get("alpn")); rawAlpn != "" {
 			for _, part := range strings.Split(rawAlpn, ",") {
@@ -240,7 +315,7 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 			Protocol:       "anytls",
 			Server:         u.Hostname(),
 			Port:           port,
-			Password:       uriPassword(u.User),
+			Password:       credential,
 			TLS:            true,
 			SNI:            q.Get("sni"),
 			ALPN:           alpn,
@@ -249,9 +324,6 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 		}, nil
 
 	case "vless", "trojan":
-		if port == 0 {
-			port = 443
-		}
 		sec := strings.ToLower(q.Get("security"))
 		node := ProxyNodeIR{
 			ID:             fmt.Sprintf("ext-%d", idx),
@@ -271,19 +343,16 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 			SkipCertVerify: q.Get("allowInsecure") == "1" || q.Get("insecure") == "1",
 		}
 		if scheme == "trojan" {
-			node.Password = uriPassword(u.User)
+			node.Password = credential
 			node.TLS = sec != "none"
 		} else {
-			node.UUID = u.User.Username()
+			node.UUID = credential
 			node.Flow = q.Get("flow")
 			node.TLS = sec == "tls" || sec == "reality"
 		}
 		return node, nil
 
 	case "hy2", "hysteria2":
-		if port == 0 {
-			port = 443
-		}
 		return ProxyNodeIR{
 			ID:             fmt.Sprintf("ext-%d", idx),
 			Name:           name,
@@ -291,7 +360,7 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 			Server:         u.Hostname(),
 			Port:           port,
 			PortHopRange:   q.Get("mport"),
-			Password:       uriPassword(u.User),
+			Password:       credential,
 			Obfs:           q.Get("obfs"),
 			ObfsPassword:   q.Get("obfs-password"),
 			TLS:            true,
@@ -302,6 +371,9 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 
 	case "ss":
 		method, pass := uriCredentials(u.User)
+		if method == "" || pass == "" {
+			return ProxyNodeIR{}, errInvalidURI
+		}
 		proto := "ss"
 		if strings.HasPrefix(strings.ToLower(method), "2022-") {
 			proto = "ss2022"
@@ -317,9 +389,6 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 		}, nil
 
 	case "socks", "socks5":
-		if port == 0 {
-			port = 1080
-		}
 		tls, ok := subscriptionFlag(q.Get("tls"))
 		if !ok {
 			return ProxyNodeIR{}, fmt.Errorf("SOCKS TLS 参数无效")
@@ -337,13 +406,6 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 		}, nil
 
 	case "http", "https":
-		if port == 0 {
-			if scheme == "https" {
-				port = 443
-			} else {
-				port = 8080
-			}
-		}
 		pass, _ := u.User.Password()
 		return ProxyNodeIR{
 			ID:       fmt.Sprintf("ext-%d", idx),
@@ -357,7 +419,7 @@ func parseSingleURI(uri string, idx int) (ProxyNodeIR, error) {
 		}, nil
 
 	default:
-		return ProxyNodeIR{}, fmt.Errorf("unsupported uri scheme %q", scheme)
+		return ProxyNodeIR{}, errUnknownScheme
 	}
 }
 
@@ -376,16 +438,25 @@ func parseVMessURI(payload string, idx int) (ProxyNodeIR, error) {
 			case string:
 				return strings.TrimSpace(t)
 			case float64:
-				return strconv.Itoa(int(t))
+				return strconv.FormatFloat(t, 'f', -1, 64)
 			}
 		}
 		return ""
 	}
-	port, _ := strconv.Atoi(str("port"))
-	if port == 0 {
-		port = 443
+	if str("add") == "" || str("id") == "" {
+		return ProxyNodeIR{}, errInvalidURI
 	}
-	aid, _ := strconv.Atoi(str("aid"))
+	port := 443
+	if _, present := m["port"]; present {
+		port, err = parseURIPort(str("port"))
+		if err != nil {
+			return ProxyNodeIR{}, err
+		}
+	}
+	aid, err := strconv.Atoi(firstNonEmpty(str("aid"), "0"))
+	if err != nil || aid < 0 {
+		return ProxyNodeIR{}, errInvalidURI
+	}
 	name := firstNonEmpty(str("ps"), fmt.Sprintf("ext-vmess-%d", idx))
 	netType := firstNonEmpty(strings.ToLower(str("net")), "tcp")
 	tlsOn := strings.EqualFold(str("tls"), "tls")
@@ -410,7 +481,7 @@ func parseVMessURI(payload string, idx int) (ProxyNodeIR, error) {
 
 func decodeFlexibleBase64(s string) (string, error) {
 	s = strings.TrimSpace(s)
-	s = strings.NewReplacer("-", "+", "_", "/").Replace(s)
+	s = base64Cleaner.Replace(s)
 	if pad := len(s) % 4; pad != 0 {
 		s += strings.Repeat("=", 4-pad)
 	}
@@ -420,6 +491,9 @@ func decodeFlexibleBase64(s string) (string, error) {
 	}
 	return string(b), nil
 }
+
+// --- 忽略折行后再补齐 Base64 长度，复用同一替换器 ---
+var base64Cleaner = strings.NewReplacer("-", "+", "_", "/", "\r", "", "\n", "")
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {

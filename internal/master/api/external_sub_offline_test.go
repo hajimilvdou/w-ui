@@ -73,6 +73,11 @@ func TestOfflineExternalRefresh(t *testing.T) {
 		checkUnchanged()
 	}
 	// --- 第一条节点可用，第二条配置损坏时也必须保留完整旧快照 ---
+	raw = valid + "-changed\n# comment\nsocks5://private-source-detail.invalid:bad"
+	if rec := send(http.MethodPost, syncPath, "", 502); !strings.Contains(rec.Body.String(), "第 3 行") || strings.Contains(rec.Body.String(), "private-source-detail") {
+		t.Fatal("错误消息应定位到行号且不能泄露原文")
+	}
+	checkUnchanged()
 	raw = `proxies:
   - {name: first, type: http, server: first.invalid, port: 80}
   - {name: private-source-detail, type: http, server: next.invalid, port: 80, port: 81}`
@@ -110,6 +115,30 @@ func TestOfflineExternalRefresh(t *testing.T) {
 	send(http.MethodPost, syncPath, "", 404)
 }
 
+func TestOfflineExternalFilterValidation(t *testing.T) {
+	st, send := offlineAdminRouter(t, func(router chi.Router, deps AdminDeps) {
+		registerAdminSettingsRoutes(router, deps)
+		registerExternalSubRoutes(router, deps.Store, nil)
+	})
+	ctx := context.Background()
+	old := st.GetSetting(ctx, store.SettingExternalNodeFilter, "")
+	const malformed = `{"external_node_filter_regex":"[","panel_domain":"changed.invalid"}`
+	send(http.MethodPut, "settings", malformed, 400)
+	if st.GetSetting(ctx, store.SettingExternalNodeFilter, "") != old || st.GetSetting(ctx, store.SettingPanelDomain, "") == "changed.invalid" {
+		t.Fatal("无效正则导致设置部分写入")
+	}
+	// --- 模拟旧版已经保存的无效表达式，不能按无过滤规则继续导入 ---
+	if err := st.SetSetting(ctx, store.SettingExternalNodeFilter, "["); err != nil {
+		t.Fatal(err)
+	}
+	const input = `{"raw":"socks5://node.invalid#demo"}`
+	send(http.MethodPost, "external-subs/parse-preview", input, 400)
+	send(http.MethodPut, "settings", `{"external_node_filter_regex":"^demo$"}`, 200)
+	if rec := send(http.MethodPost, "external-subs/parse-preview", input, 200); !strings.Contains(rec.Body.String(), `"count":0`) {
+		t.Fatal("修复后的表达式未生效")
+	}
+}
+
 func TestOfflineExternalImport(t *testing.T) {
 	const source = "external-subs"
 	st, send := offlineAdminRouter(t, func(router chi.Router, deps AdminDeps) {
@@ -118,6 +147,8 @@ func TestOfflineExternalImport(t *testing.T) {
 		})
 	})
 	send(http.MethodPost, source+"/parse-preview", `{"raw":"invalid"}`, 200)
+	send(http.MethodPost, source+"/parse-preview", `{"raw":"socks5://one.invalid\nsocks5://two.invalid:0"}`, 400)
+	send(http.MethodPost, source, `{"name":"manual","source_type":"manual_uri","url_or_uri":"socks5://one.invalid\nsocks5://two.invalid:bad"}`, 400)
 	send(http.MethodPost, source, `{"name":"unknown","source_type":"other","url_or_uri":"https://feed.invalid/"}`, 400)
 	send(http.MethodPost, source, `{"name":"bad","source_type":"manual_uri","url_or_uri":"invalid"}`, 400)
 	send(http.MethodPost, source, `{"name":"empty","source_type":"sub_url","url_or_uri":"https://feed.invalid/"}`, 502)

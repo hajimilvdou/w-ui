@@ -19,9 +19,9 @@ type subscriptionFetcher func(context.Context, string, string) (string, error)
 
 func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptionFetcher) {
 	// --- 预览与写入共用过滤规则，预览允许返回空列表 ---
-	parse := func(ctx context.Context, raw string, tags []string) []sub.ProxyNodeIR {
+	parse := func(ctx context.Context, raw string, tags []string) ([]sub.ProxyNodeIR, error) {
 		filter := st.GetSetting(ctx, store.SettingExternalNodeFilter, "剩余|流量|到期|订阅|时间|重置")
-		return sub.ParseURILines(raw, tags, filter)
+		return sub.ParseExternalSubscription(raw, tags, filter)
 	}
 	prepare := func(w http.ResponseWriter, ctx context.Context, es *store.ExternalSub, tags []string) int {
 		raw := es.URLOrURI
@@ -41,17 +41,14 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 				return 0
 			}
 		}
-		nodes := parse(ctx, raw, tags)
+		nodes, err := parse(ctx, raw, tags)
+		if err != nil {
+			writeErr(w, status, err.Error())
+			return 0
+		}
 		if len(nodes) == 0 {
 			writeErr(w, status, "未解析到可用节点，请检查订阅内容和过滤规则，原数据未变更")
 			return 0
-		}
-		// --- 不用残缺的节点列表覆盖原订阅 ---
-		for _, node := range nodes {
-			if strings.TrimSpace(node.Server) == "" || node.Port <= 0 || node.Port > 65535 {
-				writeErr(w, status, "订阅中存在地址或端口无效的节点，未保存")
-				return 0
-			}
 		}
 		if es.ID != 0 {
 			// --- 拉取成功后才读取旧列表，避免等待上游时占用内存 ---
@@ -90,7 +87,11 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		parsed := parse(r.Context(), req.Raw, req.Tags)
+		parsed, err := parse(r.Context(), req.Raw, req.Tags)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"count": len(parsed), "nodes": parsed})
 	})
 	pr.Post("/api/external-subs", func(w http.ResponseWriter, r *http.Request) {

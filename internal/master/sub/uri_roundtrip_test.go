@@ -60,7 +60,7 @@ func TestURIRoundTripCharacters(t *testing.T) {
 
 func TestURIUserInfo(t *testing.T) {
 	for _, kind := range []string{"anytls", "trojan", "hysteria2"} {
-		for _, value := range []string{"one:two", "one:", "one:two:three"} {
+		for _, value := range []string{"one:two", "one:", ":two", "one:two:three"} {
 			node, err := parseSingleURI(kind+"://"+value+"@example.invalid:443#A+B%252F", 1)
 			if err != nil || node.Password != value || node.Name != "A+B%2F" {
 				t.Errorf("%s 未保留原始分隔符和名称", kind)

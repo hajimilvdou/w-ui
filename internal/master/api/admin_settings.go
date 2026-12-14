@@ -21,6 +21,7 @@ import (
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/skin"
 	"w-ui/internal/master/store"
+	"w-ui/internal/master/sub"
 )
 
 // PurgeProbeSkins removes all recorded custom probe skins from disk and SQLite,
@@ -381,6 +382,11 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		delete(req, store.SettingSubIPKeyPEM)
 		delete(req, store.SettingSubIPCertPEM)
 		delete(req, store.SettingActiveProbeSkin)
+
+		if _, err := sub.ExternalNodeFilter(req[store.SettingExternalNodeFilter]); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 
 		// --- 写入前统一校验，避免部分设置生效或定时任务读到无效天数 ---
 		normalized := make(map[string]string)
