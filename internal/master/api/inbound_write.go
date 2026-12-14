@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -25,11 +24,7 @@ var (
 )
 
 // --- 统一入库格式，避免订阅端读到空格或带前导零的端口 ---
-func normalizePortHopRange(value any) (string, error) {
-	spec, ok := value.(string)
-	if !ok {
-		return "", protocol.ErrPortHopRange
-	}
+func normalizePortHopRange(spec string) (string, error) {
 	if strings.TrimSpace(spec) == "" {
 		return "", nil
 	}
@@ -67,61 +62,56 @@ func validateSettingsText(value string) error {
 	return spec.ValidateEntryListen()
 }
 
-// --- 与创建时的数值范围保持一致，避免数据库隐式转换小数和空值 ---
-func validateInboundPatch(patch map[string]any) error {
-	var hopKey, hopRange, settingsKey, entryKey string
-	for key, value := range patch {
-		switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
-		case "nodeid":
-			if v, ok := value.(float64); !ok || v < 1 || v > 1<<53-1 || v != math.Trunc(v) {
-				return errInboundNode
-			}
-		case "porthoprange":
-			if hopKey != "" {
-				return protocol.ErrPortHopRange
-			}
-			spec, err := normalizePortHopRange(value)
-			if err != nil {
-				return err
-			}
-			hopKey, hopRange = key, spec
-		case "settingsjson":
-			raw, ok := value.(string)
-			if settingsKey != "" || !ok {
-				return protocol.ErrInboundSettings
-			}
-			if err := validateSettingsText(raw); err != nil {
-				return err
-			}
-			settingsKey = key
-		case "entryipmode":
-			mode, ok := value.(string)
-			if entryKey != "" || !ok {
-				return protocol.ErrEntryListen
-			}
-			if _, err := protocol.IPStackMode(mode).EntryListenHost(nil); err != nil {
-				return err
-			}
-			entryKey = key
-		case "listenport":
-			if v, ok := value.(float64); !ok || v < 1 || v > 65535 || v != math.Trunc(v) {
-				return errInboundPort
-			}
+// --- 旧版字段名和下划线写法统一解码，校验、数据库更新和证书处理共用同一份字段清单 ---
+type inboundEdit struct {
+	row      store.Inbound
+	fields   []string
+	allowCDN bool
+}
+
+func (edit *inboundEdit) has(field string) bool {
+	return slices.Contains(edit.fields, field)
+}
+
+func readInboundEdit(r *http.Request) (inboundEdit, error) {
+	var edit inboundEdit
+	row := &edit.row
+	fields, err := decodeEditFields(r, map[string]any{
+		"NodeID": &row.NodeID, "Tag": &row.Tag, "Name": &row.Name, "Protocol": &row.Protocol,
+		"ListenPort": &row.ListenPort, "PortHopRange": &row.PortHopRange,
+		"TLSMode": &row.TLSMode, "SNIOrDomain": &row.SNIOrDomain,
+		"EntryIPMode": &row.EntryIPMode, "ExitIPMode": &row.ExitIPMode,
+		"TagsJSON": &row.TagsJSON, "SettingsJSON": &row.SettingsJSON,
+		"SortOrder": &row.SortOrder, "Enabled": &row.Enabled, "AllowCDNSNI": &edit.allowCDN,
+	})
+	if err != nil {
+		return inboundEdit{}, err
+	}
+	// --- 风险确认仅用于本次请求，不能作为数据库列更新 ---
+	edit.fields = slices.DeleteFunc(fields, func(name string) bool { return name == "AllowCDNSNI" })
+	if edit.has("NodeID") && (row.NodeID == 0 || uint64(row.NodeID) >= 1<<53) {
+		return inboundEdit{}, errInboundNode
+	}
+	if edit.has("ListenPort") && (row.ListenPort < 1 || row.ListenPort > 65535) {
+		return inboundEdit{}, errInboundPort
+	}
+	if edit.has("PortHopRange") {
+		row.PortHopRange, err = normalizePortHopRange(row.PortHopRange)
+		if err != nil {
+			return inboundEdit{}, err
 		}
 	}
-	if hopKey != "" {
-		delete(patch, hopKey)
-		patch["port_hop_range"] = hopRange
+	if edit.has("SettingsJSON") {
+		if err := validateSettingsText(row.SettingsJSON); err != nil {
+			return inboundEdit{}, err
+		}
 	}
-	if settingsKey != "" && settingsKey != "settings_json" {
-		patch["settings_json"] = patch[settingsKey]
-		delete(patch, settingsKey)
+	if edit.has("EntryIPMode") {
+		if _, err := protocol.IPStackMode(row.EntryIPMode).EntryListenHost(nil); err != nil {
+			return inboundEdit{}, err
+		}
 	}
-	if entryKey != "" && entryKey != "entry_ip_mode" {
-		patch["entry_ip_mode"] = patch[entryKey]
-		delete(patch, entryKey)
-	}
-	return nil
+	return edit, nil
 }
 
 func inboundPortSpec(row *store.Inbound) protocol.InboundRuntimeSpec {

@@ -165,7 +165,7 @@ func TestOfflineInboundEntrySettings(t *testing.T) {
 		t.Helper()
 		send(http.MethodPost, "", fmt.Sprintf(`{"NodeID":%d,"Tag":"local","Protocol":"anytls","ListenPort":8443,"SettingsJSON":%q}`, node.ID, settings), want)
 	}
-	invalid := []string{"null", `{"listen":"::1"`, `{"listen":"::1","Listen":"::"}`}
+	invalid := []string{"null", `{"listen":"::1"`, `{"listen":"::1","Listen":"::"}`, `{"tlsCertSource":"custom","tlsCertSource":"self_signed"}`}
 	for _, raw := range invalid {
 		create(raw, http.StatusBadRequest)
 	}
@@ -311,6 +311,61 @@ func TestOfflineInboundPortHopConflict(t *testing.T) {
 	edit("disabled", `{"port_hop_range":"20001-20002"}`, http.StatusConflict)
 	edit("dual", `{"settings_json":"{\"udp\":false}"}`, http.StatusOK)
 	edit("disabled", `{"port_hop_range":"20001-20002"}`, http.StatusOK)
+}
+
+func TestOfflineInboundEditAliases(t *testing.T) {
+	st, send := offlineInboundRouter(t)
+	db := st.DB()
+	node := store.Node{Name: t.Name(), ConfigVersion: 5}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	row := store.Inbound{NodeID: node.ID, Tag: "sample", Protocol: "vless", TLSMode: "none", ListenPort: 8443}
+	if err := db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/%d", row.ID)
+	// --- 旧版字段名也必须在提交前补全证书；更换域名时同步更新自签指纹 ---
+	check := func(version int64, domain string) string {
+		t.Helper()
+		var got store.Inbound
+		if err := db.First(&got, row.ID).Error; err != nil || got.TLSMode != "tls" || got.SNIOrDomain != domain || got.ListenPort != row.ListenPort {
+			t.Errorf("入站 TLS 或端口与提交不符: %v", err)
+		}
+		var settings struct{ CertSHA256 string }
+		if json.Unmarshal([]byte(got.SettingsJSON), &settings) != nil || settings.CertSHA256 == "" {
+			t.Error("启用 TLS 后没有生成证书指纹")
+		}
+		if err := db.First(&node, node.ID).Error; err != nil || node.ConfigVersion != version {
+			t.Errorf("配置版本 %d，预期 %d，错误 %v", node.ConfigVersion, version, err)
+		}
+		return settings.CertSHA256
+	}
+	send(http.MethodPut, path, `{"TLSMode":"tls","SNIOrDomain":"first.invalid"}`, http.StatusOK)
+	first := check(6, "first.invalid")
+	send(http.MethodPut, path, `{"SNIOrDomain":"second.invalid"}`, http.StatusOK)
+	second := check(7, "second.invalid")
+	if first == second {
+		t.Error("更换域名后仍在使用旧证书")
+	}
+	for _, bad := range []string{
+		`{"listen_port":9001,"ListenPort":9002}`,
+		fmt.Sprintf(`{"NodeID":%d,"node_id":%d}`, node.ID, node.ID),
+		`{"node_id":18446744073709551615}`,
+		`{"listen_port":8443.0000000000001}`,
+		`{"tls_mode":"none","TLSMode":"tls"}`,
+		`{"enabled":"false"}`,
+		`{"settings_json":"{\"tlsCertSource\":\"custom\",\"tlsCertSource\":\"self_signed\"}"}`,
+	} {
+		send(http.MethodPut, path, bad, http.StatusBadRequest)
+	}
+	if check(7, "second.invalid") != second {
+		t.Fatal("无效编辑覆盖了证书")
+	}
+	send(http.MethodPut, path, `{"Enabled":false}`, http.StatusOK)
+	if err := db.First(&row, row.ID).Error; err != nil || row.Enabled || check(8, "second.invalid") != second {
+		t.Fatalf("停用入站未保存或意外更换证书: %v", err)
+	}
 }
 
 func TestOfflineInboundEditAtomic(t *testing.T) {

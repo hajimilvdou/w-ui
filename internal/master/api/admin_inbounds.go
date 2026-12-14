@@ -197,49 +197,39 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeInboundError(w, err)
 			return
 		}
-		var patch map[string]any
-		if err := readJSON(r, &patch); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid json")
+		edit, err := readInboundEdit(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		allowCDN, _ := patch["allow_cdn_sni"].(bool)
-		stripProtectedKeys(patch, "allow_cdn_sni", "id", "created_at", "updated_at")
-		if len(patch) == 0 {
+		if len(edit.fields) == 0 {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-			return
-		}
-		if err := validateInboundPatch(patch); err != nil {
-			writeInboundError(w, err)
 			return
 		}
 
 		nextTLS := existing.TLSMode
-		if v, ok := patch["tls_mode"].(string); ok && v != "" {
-			nextTLS = v
+		if edit.has("TLSMode") {
+			nextTLS = edit.row.TLSMode
 		}
-		sniChanged := false
-		if sniVal, ok := patch["sni_or_domain"].(string); ok && strings.TrimSpace(sniVal) != "" {
-			if strings.TrimSpace(sniVal) != strings.TrimSpace(existing.SNIOrDomain) {
-				sniChanged = true
-			}
-			if strings.EqualFold(nextTLS, "reality") && !allowCDN {
-				if risk := checker.CheckDomainCDNRisk(r.Context(), sniVal); risk.IsCloudflare {
-					ipNote := ""
-					if risk.ResolvedIP != "" {
-						ipNote = " (" + risk.ResolvedIP + ")"
-					}
-					writeErr(w, http.StatusBadRequest, fmt.Sprintf(
-						"安全拦截：SNI「%s」受 Cloudflare CDN 保护%s，存在被伪造 Host 头偷跑流量风险！请更换非 CF 安全域名。",
-						sniVal, ipNote,
-					))
-					return
+		sniVal := strings.TrimSpace(edit.row.SNIOrDomain)
+		sniChanged := edit.has("SNIOrDomain") && sniVal != strings.TrimSpace(existing.SNIOrDomain)
+		if sniVal != "" && strings.EqualFold(strings.TrimSpace(nextTLS), "reality") && !edit.allowCDN {
+			if risk := checker.CheckDomainCDNRisk(r.Context(), sniVal); risk.IsCloudflare {
+				ipNote := ""
+				if risk.ResolvedIP != "" {
+					ipNote = " (" + risk.ResolvedIP + ")"
 				}
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf(
+					"安全拦截：SNI「%s」受 Cloudflare CDN 保护%s，存在被伪造 Host 头偷跑流量风险！请更换非 CF 安全域名。",
+					sniVal, ipNote,
+				))
+				return
 			}
 		}
 
 		var reloaded store.Inbound
 		var syncIDs []uint
-		err := st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 			// --- 事务外的检查可能耗时，提交前重新核对归属和最后修改时间 ---
 			var current store.Inbound
 			if err := tx.Select("id, node_id, updated_at, enabled, protocol, listen_port, tls_mode, sni_or_domain, settings_json").First(&current, id).Error; err != nil {
@@ -248,7 +238,8 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			if current.NodeID != existing.NodeID || !current.UpdatedAt.Equal(existing.UpdatedAt) {
 				return errInboundChanged
 			}
-			result := tx.Model(&store.Inbound{}).Where("id = ?", id).Updates(patch)
+			// --- 保留更新前的快照，用于核对节点迁移和链式路由变更 ---
+			result := tx.Model(&store.Inbound{}).Where("id = ?", id).Select(edit.fields).Updates(&edit.row)
 			if result.Error != nil {
 				return result.Error
 			}
@@ -270,12 +261,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 					return errInboundLinked
 				}
 			}
-			_, settingsUpdated := patch["settings_json"]
-			_, tlsUpdated := patch["tls_mode"]
-			_, protoUpdated := patch["protocol"]
-			_, enabledUpdated := patch["enabled"]
-			_, enabledCamel := patch["Enabled"]
-			if sniChanged || settingsUpdated || tlsUpdated || protoUpdated || ((enabledUpdated || enabledCamel) && reloaded.Enabled) {
+			if sniChanged || edit.has("SettingsJSON") || edit.has("TLSMode") || edit.has("Protocol") || (edit.has("Enabled") && reloaded.Enabled) {
 				changed, err := hub.EnsureInboundAutoTLS(&reloaded, sniChanged)
 				if err != nil {
 					return err

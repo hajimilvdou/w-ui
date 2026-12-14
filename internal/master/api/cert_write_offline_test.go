@@ -31,6 +31,9 @@ func TestOfflineCertWriteDeploy(t *testing.T) {
 		{"version error", settings, "BEFORE UPDATE OF config_version ON nodes WHEN OLD.name='second' BEGIN SELECT RAISE(ABORT,'rollback'); END", 500},
 		{"invalid settings", "{", "", 400},
 		{"null settings", "null", "", 400},
+		{"duplicate source", `{"tlsCertSource":"custom","tlsCertSource":"self_signed"}`, "", 400},
+		{"conflicting merge", `{"TLSCertSource":"custom"}`, "", 400},
+		{"duplicate certificates", `{"streamSettings":{"tlsSettings":{"certificates":[{}],"certificates":[]}}}`, "", 400},
 		{"nested certificate", `{"streamSettings":{"tlsSettings":{"certificates":[{"certificateFile":"old","keyFile":"old"}]}}}`, "", 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

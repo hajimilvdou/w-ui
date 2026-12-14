@@ -774,6 +774,11 @@ func saveInboundSettings(inb *store.Inbound, extra map[string]any) (bool, error)
 	if err != nil {
 		return false, fmt.Errorf("编码入站设置: %w", err)
 	}
+	// --- 生成的字段不能与历史配置中的同名字段冲突 ---
+	spec := protocol.InboundRuntimeSpec{SettingsJSON: data}
+	if err := spec.ValidateEntryListen(); err != nil {
+		return false, err
+	}
 	inb.SettingsJSON = string(data)
 	return true, nil
 }

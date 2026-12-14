@@ -28,8 +28,13 @@ func TestOfflineExternalExitSettings(t *testing.T) {
 }
 
 func TestOfflineEntryTLSSettings(t *testing.T) {
+	const conflicting = `{"AutoTlsCert":false}`
+	row := store.Inbound{Protocol: "vless", TLSMode: "tls", SettingsJSON: conflicting}
+	if changed, err := EnsureInboundAutoTLS(&row, false); err == nil || changed || row.SettingsJSON != conflicting {
+		t.Fatal("自动补全证书不应写入大小写冲突的字段")
+	}
 	for _, mode := range []string{"tls", "reality"} {
-		for _, raw := range []string{"null", "[]", `{"listen":"::1"`, `{"Listen":"::1","listen":"::"}`} {
+		for _, raw := range []string{"null", "[]", `{"listen":"::1"`, `{"Listen":"::1","listen":"::"}`, `{"autoTlsCert":false,"autoTlsCert":true}`} {
 			inb := store.Inbound{Protocol: "vless", TLSMode: mode, SettingsJSON: raw}
 			if changed, err := EnsureInboundAutoTLS(&inb, true); err == nil || changed || inb.SettingsJSON != raw {
 				t.Errorf("%s 不应覆盖损坏或有歧义的配置", mode)

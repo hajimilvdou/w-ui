@@ -116,7 +116,7 @@ func updateBatchInbounds(tx *gorm.DB, id uint, req brutalBatchRequest) (int, err
 func readInboundSettings(row store.Inbound) (map[string]json.RawMessage, error) {
 	fields := map[string]json.RawMessage{}
 	if strings.TrimSpace(row.SettingsJSON) != "" {
-		if err := json.Unmarshal([]byte(row.SettingsJSON), &fields); err != nil || fields == nil {
+		if err := protocol.UnmarshalUniqueObject([]byte(row.SettingsJSON), &fields); err != nil {
 			return nil, invalidInboundSettings(row.ID)
 		}
 	}
@@ -128,6 +128,10 @@ func invalidInboundSettings(id uint) error {
 }
 
 func writeInboundSettings(tx *gorm.DB, row store.Inbound, next string) error {
+	// --- 合并后的新字段可能和旧配置仅大小写不同，整批提交前再次核对 ---
+	if err := validateSettingsText(next); err != nil {
+		return invalidInboundSettings(row.ID)
+	}
 	return requireSingleWrite(tx.Model(&store.Inbound{}).
 		Where("id = ? AND node_id = ?", row.ID, row.NodeID).Update("settings_json", next))
 }
@@ -141,7 +145,7 @@ func mergeBatchSettings(row store.Inbound, spec protocol.InboundBrutalSpec, togg
 	if toggle != nil {
 		options := map[string]json.RawMessage{}
 		if raw, ok := fields["tcpBrutal"]; ok {
-			if json.Unmarshal(raw, &options) != nil || options == nil {
+			if protocol.UnmarshalUniqueObject(raw, &options) != nil {
 				return "", invalidInboundSettings(row.ID)
 			}
 		}

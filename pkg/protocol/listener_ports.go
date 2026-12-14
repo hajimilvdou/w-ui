@@ -58,13 +58,13 @@ func (mode IPStackMode) EntryListenHost(value any) (string, error) {
 // ErrInboundSettings 表示入站设置不是有效对象，不向外返回可能包含密钥的原文。
 var ErrInboundSettings = errors.New("入站设置必须是有效的 JSON 对象")
 
-// --- 结构体按大小写不敏感匹配，每次出现都会调用，防止后一个字段覆盖监听范围 ---
+// --- 省略监听地址时采用默认值，显式传入空值则拒绝 ---
 type listenOverride struct {
 	host *string
 }
 
 func (v *listenOverride) UnmarshalJSON(data []byte) error {
-	if v.host != nil || json.Unmarshal(data, &v.host) != nil || v.host == nil || strings.TrimSpace(*v.host) == "" {
+	if json.Unmarshal(data, &v.host) != nil || v.host == nil || strings.TrimSpace(*v.host) == "" {
 		return ErrEntryListen
 	}
 	return nil
@@ -72,15 +72,31 @@ func (v *listenOverride) UnmarshalJSON(data []byte) error {
 
 func readListenOverride(raw json.RawMessage) (string, error) {
 	var opt struct {
-		Listen listenOverride `json:"listen"`
+		Listen listenOverride   `json:"listen"`
+		Stream *json.RawMessage `json:"streamSettings"`
+		Brutal *json.RawMessage `json:"tcpBrutal"`
 	}
-	if len(raw) != 0 {
-		if err := json.Unmarshal(raw, &opt); err != nil {
+	// --- 旧同步帧用 null 表示未配置。对象内的重复字段必须在转成 map 前拦截 ---
+	if len(raw) != 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if err := UnmarshalUniqueObject(raw, &opt); err != nil {
 			if errors.Is(err, ErrEntryListen) {
 				return "", err
 			}
 			return "", ErrInboundSettings
 		}
+	}
+	// --- 仅检查面板会读取或改写的子对象，保留第三方扩展字段的原有语义 ---
+	if opt.Stream != nil {
+		var stream struct {
+			TLS *json.RawMessage `json:"tlsSettings"`
+		}
+		if UnmarshalUniqueObject(*opt.Stream, &stream) != nil ||
+			(stream.TLS != nil && UnmarshalUniqueObject(*stream.TLS, &struct{}{}) != nil) {
+			return "", ErrInboundSettings
+		}
+	}
+	if opt.Brutal != nil && UnmarshalUniqueObject(*opt.Brutal, &struct{}{}) != nil {
+		return "", ErrInboundSettings
 	}
 	if opt.Listen.host == nil {
 		return "", nil
