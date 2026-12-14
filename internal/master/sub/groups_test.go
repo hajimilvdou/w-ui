@@ -497,7 +497,71 @@ func TestGroupUnusableMembers(t *testing.T) {
 		}
 	}
 
-	// 第七轮 P1 (4.1): 内部隐藏副本先生成后，后续用户组若含与副本同名的失效固定成员，绝不能触发切片越界 panic，也不得接住该失效引用。
+	// 第八轮 P1 (4.1): sing-box 筛选掉失效前置或延后直连后，若 REJECT（或拒优先子组）成为手选组首个生效动作，
+	// 同样不得跳过拒绝而静默选中后面的代理 B；而前置 A 可用时则正常保留 [A, B]。
+	nodeB := ProxyNodeIR{Name: "日本-01", Protocol: "http", Server: "jp.invalid", Port: 80}
+	for _, tc := range []struct {
+		name   string
+		groups []GroupSpec
+	}{
+		{name: "前置缺失后接REJECT", groups: []GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"美国-01", "REJECT", "日本-01"}}}},
+		{name: "空地区组后接REJECT", groups: []GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"空地区", "REJECT", "日本-01"}}, {Name: "空地区", Type: "select", Proxies: []string{}}}},
+		{name: "直连延后后接REJECT", groups: []GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"DIRECT", "REJECT", "日本-01"}}}},
+		{name: "前置缺失后接先拒后直", groups: []GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"美国-01", "先拒后直", "日本-01"}}, {Name: "先拒后直", Type: "select", Proxies: []string{"REJECT", "DIRECT"}}}},
+	} {
+		if _, body, err := Render([]ProxyNodeIR{nodeB}, RenderOptions{Format: FormatSingBox, Groups: tc.groups}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
+			t.Fatalf("%s (sing-box) 筛选后首位为拒绝时不得静默选中 B: err=%v\n%s", tc.name, err, string(body))
+		}
+	}
+	// 对照：A 可用时 [A, REJECT, B] 在 sing-box 正常保留 A 为默认出口，不误判第二项 REJECT。
+	if _, body, err := Render([]ProxyNodeIR{usOnly[0], nodeB}, RenderOptions{
+		Format: FormatSingBox,
+		Groups: []GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"美国-01", "REJECT", "日本-01"}}},
+	}); err != nil || !strings.Contains(string(body), `"default": "美国-01"`) {
+		t.Fatalf("[A, REJECT, B] 在 A 可用时应保持 A 为默认出口: err=%v\n%s", err, string(body))
+	}
+	// 子组筛选后首位变为拒绝且被自定义规则引用时，同样转为纯 action:reject 而非转发给 B。
+	sbFilteredSub := []GroupSpec{
+		{Name: "主组", Type: "select", IncludeAll: true},
+		{Name: "过滤拒组", Type: "select", Proxies: []string{"美国-01", "REJECT", "日本-01"}},
+	}
+	if _, body, err := Render([]ProxyNodeIR{nodeB}, RenderOptions{
+		Format:      FormatSingBox,
+		Groups:      sbFilteredSub,
+		CustomRules: []CustomRuleProvider{{Name: "FiltBlk", URL: "https://rules.invalid/fb.srs", Format: "srs", TargetGroup: "过滤拒组"}},
+	}); err != nil {
+		t.Fatal(err)
+	} else {
+		var parsed struct {
+			Outbounds []struct{ Tag string } `json:"outbounds"`
+			Route     struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		for _, ob := range parsed.Outbounds {
+			if ob.Tag == "过滤拒组" {
+				t.Fatalf("sing-box 不应为筛选后首位为拒绝的子组生成 selector: %q", ob.Tag)
+			}
+		}
+		found := false
+		for _, rule := range parsed.Route.Rules {
+			if rule["rule_set"] == "filtblk" {
+				found = true
+				if rule["action"] != "reject" || rule["outbound"] != nil {
+					t.Fatalf("过滤拒组对应规则应转为 action:reject 且无 outbound: %+v", rule)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("缺少自定义规则 filtblk:\n%s", string(body))
+		}
+	}
+
+	// 第七轮 P1 (4.1) & 第八轮 P2 (9.2): 内部隐藏副本先生成后，后续用户组若含与副本同名的失效固定成员，
+	// 绝不能触发切片越界 panic，且三端实际成员中均不得接住该内部副本。
 	cloneIndexCollision := []GroupSpec{
 		{Name: "主组", Type: "select", Proxies: []string{"自动组", "滞后组"}},
 		{Name: "滞后组", Type: "select", Proxies: []string{"混合手选 [仅代理]", "DIRECT"}, IncludeAll: true},
@@ -509,13 +573,46 @@ func TestGroupUnusableMembers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("副本同名旧固定成员 (%s) 不应失败或 panic: %v", format, err)
 		}
-		if format == FormatClash {
-			s := string(body)
+		s := string(body)
+		switch format {
+		case FormatClash:
 			idx := strings.Index(s, `name: "滞后组"`)
+			if idx < 0 {
+				t.Fatalf("Clash 缺少滞后组:\n%s", s)
+			}
 			end := strings.Index(s[idx+1:], "\n  - name: ")
-			chunk := s[idx : idx+1+end]
-			if strings.Contains(chunk, `"混合手选 [仅代理]"`) {
-				t.Fatalf("滞后组的失效固定成员不应接住内部隐藏副本:\n%s", chunk)
+			chunk := s[idx:]
+			if end > 0 {
+				chunk = s[idx : idx+1+end]
+			}
+			if strings.Contains(chunk, `"混合手选 [仅代理]"`) || !strings.Contains(chunk, `"美国-01"`) {
+				t.Fatalf("Clash 滞后组成员异常:\n%s", chunk)
+			}
+		case FormatSurge:
+			if !strings.Contains(s, "滞后组 = select, 美国-01, DIRECT\n") {
+				t.Fatalf("Surge 滞后组不应接住内部隐藏副本:\n%s", s)
+			}
+		case FormatSingBox:
+			var parsed struct {
+				Outbounds []struct {
+					Tag       string   `json:"tag"`
+					Outbounds []string `json:"outbounds"`
+				} `json:"outbounds"`
+			}
+			if err := json.Unmarshal(body, &parsed); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, ob := range parsed.Outbounds {
+				if ob.Tag == "滞后组" {
+					found = true
+					if slices.Contains(ob.Outbounds, "混合手选 [仅代理]") || !slices.Contains(ob.Outbounds, "美国-01") {
+						t.Fatalf("sing-box 滞后组成员异常: %+v", ob.Outbounds)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("sing-box 缺少滞后组:\n%s", s)
 			}
 		}
 	}

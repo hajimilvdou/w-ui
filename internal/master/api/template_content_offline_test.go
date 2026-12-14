@@ -122,6 +122,43 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"bad-sb-rej","client_templates_json":"{\"singbox\":%d}"}`, rejTpl.ID), 400)
 	// 4) client_templates_json 冲突别名（clash 与 mihomo 指向不同模板）-> 拒绝 400。
 	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"alias-conflict","client_templates_json":"{\"clash\":%d,\"mihomo\":%d}"}`, clashCellTpl.ID, cleanSbTpl.ID), 400)
+
+	// 第八轮 P1 (5.1): 删除被套餐用作覆盖的 Clash 模板 C 时，若默认模板 S（含 PASS）无法安全接替 Clash，
+	// 必须拒绝删除（400）并完整回滚，保留模板 C、套餐映射与用户偏好；默认模板兼容时可正常删除。
+	var defOverridePlan store.Plan
+	if err := st.DB().Where("name = ?", "def-ok-override").First(&defOverridePlan).Error; err != nil {
+		t.Fatal(err)
+	}
+	overrideUser := store.User{Username: "u-del-check", UUID: "11111111-1111-1111-1111-111111111111", PlanID: defOverridePlan.ID, PreferredTemplateID: clashCellTpl.ID}
+	if err := st.DB().Create(&overrideUser).Error; err != nil {
+		t.Fatal(err)
+	}
+	send(http.MethodDelete, fmt.Sprintf("templates/%d", clashCellTpl.ID), "", 400)
+	var stillTpl store.SubTemplate
+	var stillPlan store.Plan
+	var stillUser store.User
+	if err := st.DB().First(&stillTpl, clashCellTpl.ID).Error; err != nil {
+		t.Fatal("回滚失败：原覆盖模板不应被删除")
+	}
+	if err := st.DB().First(&stillPlan, defOverridePlan.ID).Error; err != nil || !strings.Contains(stillPlan.ClientTemplatesJSON, fmt.Sprintf(`"clash":%d`, clashCellTpl.ID)) {
+		t.Fatalf("回滚失败：套餐映射不应被部分清除: %s", stillPlan.ClientTemplatesJSON)
+	}
+	if err := st.DB().First(&stillUser, overrideUser.ID).Error; err != nil || stillUser.PreferredTemplateID != clashCellTpl.ID {
+		t.Fatalf("回滚失败：用户偏好不应被清除: %d", stillUser.PreferredTemplateID)
+	}
+	// 对照：默认模板兼容三端时，删除覆盖模板可正常成功（200）。
+	extraCompatResp := send(http.MethodPost, "templates", `{"Name":"compat-override","ClientFamily":"clash","GroupsSpecJSON":"[{\"name\":\"Extra\",\"type\":\"select\",\"include_all\":true}]"}`, 201)
+	var extraCompatTpl store.SubTemplate
+	if err := json.Unmarshal(extraCompatResp.Body.Bytes(), &extraCompatTpl); err != nil || extraCompatTpl.ID == 0 {
+		t.Fatal("创建对照模板失败")
+	}
+	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"del-ok-plan","default_template_id":%d,"client_templates_json":"{\"clash\":%d}"}`, tpl.ID, extraCompatTpl.ID), 201)
+	send(http.MethodDelete, fmt.Sprintf("templates/%d", extraCompatTpl.ID), "", 200)
+
+	// 第八轮 P1 (5.2): 管理员为用户设置单端专用模板（如 sing-box 含 PASS）偏好时，仅按其自身类别校验，不应被误当成三端默认拒绝。
+	if err := validatePreferredTemplateRef(st.DB(), sbTpl.ID); err != nil {
+		t.Fatalf("管理员设置合法 sing-box 专用偏好不应被 Clash 保留名拦截: %v", err)
+	}
 }
 
 func TestOfflineTemplateContentRead(t *testing.T) {
@@ -182,6 +219,70 @@ func TestOfflineTemplateContentRead(t *testing.T) {
 	}
 	if resp := f.pull("clash"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `name: "别名主组"`) {
 		t.Fatalf("client_templates_json 中的 mihomo 别名未被 Clash 订阅命中: code=%d body=%s", resp.Code, resp.Body.String())
+	}
+
+	// 第八轮 P0 (3): 旧套餐一处别名冲突（singbox vs sfa）不得导致无冲突的 Clash 映射丢失而回退到直连默认模板；
+	// 发生冲突的客户端本身则应拒绝下发（503），不得静默落入直连默认模板；反向冲突亦然。
+	rejectOnlyTpl := store.SubTemplate{Name: "legacy-clash-reject", ClientFamily: "clash", GroupsSpecJSON: `[{"name":"拒绝主组","type":"select","proxies":["REJECT"]}]`, RuleSource: "metacubex_official"}
+	directDefaultTpl := store.SubTemplate{Name: "legacy-direct-default", ClientFamily: "", GroupsSpecJSON: `[{"name":"直连默认","type":"select","proxies":["DIRECT"]}]`, RuleSource: "metacubex_official"}
+	sbOne := store.SubTemplate{Name: "legacy-sb-1", ClientFamily: "singbox", GroupsSpecJSON: `[{"name":"SB一号","type":"select","include_all":true}]`, RuleSource: "metacubex_official"}
+	sbTwo := store.SubTemplate{Name: "legacy-sb-2", ClientFamily: "singbox", GroupsSpecJSON: `[{"name":"SB二号","type":"select","include_all":true}]`, RuleSource: "metacubex_official"}
+	for _, row := range []*store.SubTemplate{&rejectOnlyTpl, &directDefaultTpl, &sbOne, &sbTwo} {
+		if err := f.st.DB().Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 1) singbox/sfa 冲突，clash=rejectOnlyTpl，default=directDefaultTpl
+	if err := f.st.DB().Model(&f.plan).Updates(map[string]any{
+		"default_template_id":   directDefaultTpl.ID,
+		"client_templates_json": fmt.Sprintf(`{"clash":%d,"singbox":%d,"sfa":%d}`, rejectOnlyTpl.ID, sbOne.ID, sbTwo.ID),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if resp := f.pull("clash"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `name: "拒绝主组"`) || strings.Contains(resp.Body.String(), `name: "直连默认"`) {
+		t.Fatalf("sing-box 别名冲突不应拖累 Clash 回退到直连默认模板: code=%d body=%s", resp.Code, resp.Body.String())
+	}
+	if resp := f.pull("singbox"); resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("存在别名冲突的 sing-box 本身应拒绝下发 (503) 而非回退直连默认: code=%d", resp.Code)
+	}
+	// 2) 反向：clash/mihomo 冲突，singbox=sbOne，default=directDefaultTpl
+	if err := f.st.DB().Model(&f.plan).Updates(map[string]any{
+		"default_template_id":   directDefaultTpl.ID,
+		"client_templates_json": fmt.Sprintf(`{"clash":%d,"mihomo":%d,"singbox":%d}`, rejectOnlyTpl.ID, aliasTpl.ID, sbOne.ID),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if resp := f.pull("singbox"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"tag": "SB一号"`) {
+		t.Fatalf("Clash 别名冲突不应拖累 sing-box 回退到默认模板: code=%d body=%s", resp.Code, resp.Body.String())
+	}
+	if resp := f.pull("clash"); resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("存在别名冲突的 Clash 本身应拒绝下发 (503): code=%d", resp.Code)
+	}
+	// 3) 同 ID 别名与零值别名应无冲突正常生效
+	if err := f.st.DB().Model(&f.plan).Updates(map[string]any{
+		"client_templates_json": fmt.Sprintf(`{"clash":%d,"mihomo":%d,"singbox":%d,"sfa":0}`, rejectOnlyTpl.ID, rejectOnlyTpl.ID, sbOne.ID),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if resp := f.pull("clash"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `name: "拒绝主组"`) {
+		t.Fatalf("同 ID 别名应正常合并生效: code=%d", resp.Code)
+	}
+	if resp := f.pull("singbox"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"tag": "SB一号"`) {
+		t.Fatalf("零值别名应被忽略，sing-box 应正常命中: code=%d", resp.Code)
+	}
+	// 4) 第八轮 P1 (5.2): 类别写成 "sing-box" 的个人偏好应与 singbox 客户端规范化匹配，且不影响 Clash。
+	sbDashPref := store.SubTemplate{Name: "pref-sing-dash", ClientFamily: "sing-box", GroupsSpecJSON: `[{"name":"PASS","type":"select","include_all":true}]`, RuleSource: "metacubex_official"}
+	if err := f.st.DB().Create(&sbDashPref).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.DB().Model(&f.user).Update("preferred_template_id", sbDashPref.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if resp := f.pull("singbox"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"tag": "PASS"`) {
+		t.Fatalf("client_family=sing-box 的个人偏好应被 singbox 订阅命中: code=%d body=%s", resp.Code, resp.Body.String())
+	}
+	if resp := f.pull("clash"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `name: "拒绝主组"`) {
+		t.Fatalf("sing-box 个人偏好不应干扰 Clash 订阅: code=%d body=%s", resp.Code, resp.Body.String())
 	}
 }
 

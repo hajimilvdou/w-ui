@@ -285,7 +285,19 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 			out[i] = n
 		}
 	}
-	// --- 再保留带倍率标签且无冲突的候选名，避免覆盖已存在的同名原名节点 ---
+	// --- 紧接着保护所有带倍率标签节点的唯一非保留原名（如 3x 的 "香港 [×2]" 或 2x 的 "Direct (2)"），
+	// 防止其他节点的倍率候选名（如 2x 的 "香港" → "香港 [×2]"）或后续自动编号与之碰撞 ---
+	if opts.Format.usesGroups() && opts.AppendMultLabel {
+		for i, raw := range nodes {
+			if raw.Multiplier > 0 && raw.Multiplier != 1 {
+				origLabel := opts.Format.label(raw.Name)
+				if origLabel != "" && origLabel != cands[i] && !isReservedPolicyName(opts.Format, origLabel) && used[origLabel] == 0 {
+					used[origLabel] = 1
+				}
+			}
+		}
+	}
+	// --- 再保留带倍率标签且不与任何受保护原名冲突的候选名 ---
 	for i, raw := range nodes {
 		if out[i].Name != "" {
 			continue
@@ -296,17 +308,6 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 			n := raw
 			n.Name = cand
 			out[i] = n
-		}
-	}
-	// --- 紧接着保护带倍率标签节点的唯一原名（如倍率 2x 的 Direct (2)），防止第二遍自动编号生成的 Direct (2) 与之碰撞 ---
-	if opts.Format.usesGroups() && opts.AppendMultLabel {
-		for i, raw := range nodes {
-			if raw.Multiplier > 0 && raw.Multiplier != 1 {
-				origLabel := opts.Format.label(raw.Name)
-				if origLabel != "" && origLabel != cands[i] && !isReservedPolicyName(opts.Format, origLabel) && used[origLabel] == 0 {
-					used[origLabel] = 1
-				}
-			}
 		}
 	}
 	// --- 第二遍再为重名、与策略组冲突或命中内置保留字的节点分配唯一序号 ---

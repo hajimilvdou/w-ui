@@ -303,25 +303,22 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		expectsProxy := specs[i].IncludeAll || specs[i].Filter != "" || specs[i].IncludeType != "" || specs[i].OnlySelfHost || specs[i].OnlyExternal || hasNonDirectFixed
 		isExplicitNonProxy[i] = !expectsProxy && hasExplicitNonProxyMember
 		isAutoGroup := isAutoGroupType(g.Type)
+		isOrderedGroup := !isAutoGroup || strings.EqualFold(strings.TrimSpace(g.Type), "fallback")
 		var deferredDirect []string
-		seenFirstFixed := false
 		for _, fixed := range specs[i].Proxies {
 			fixedLabel := format.label(fixed)
-			isFirstFixed := false
-			if fixedLabel != "" && !seenFirstFixed {
-				seenFirstFixed = true
-				isFirstFixed = true
-			}
 			member := compiled.lookup(fixed)
-			// sing-box 的 reject 只能用作路由动作，不能用作出站标签；仅当模板声明的首个非空固定成员是 REJECT（或同样以 REJECT 开头的子组）时记录首位拒绝，防止默认拒绝静默变成代理转发或直连。
+			// sing-box 的 reject 只能用作路由动作，不能用作出站标签；
+			// 对按顺序决定默认出口的组（select / fallback），若筛选或延后直连后首个生效动作是 REJECT（或以拒绝开头的子组），
+			// 记录 droppedLeadingReject，防止 sing-box 跳过拒绝而静默选中后面的代理或直连。
 			if format == FormatSingBox {
 				if isBuiltinReject(member) {
-					if isFirstFixed {
+					if isOrderedGroup && len(g.Proxies) == 0 {
 						droppedLeadingReject[i] = true
 					}
 					continue
 				}
-				if member == "" && isFirstFixed {
+				if member == "" && isOrderedGroup && len(g.Proxies) == 0 {
 					if childIdx, ok := userGroupIndex[fixedLabel]; ok && droppedLeadingReject[childIdx] {
 						droppedLeadingReject[i] = true
 					}

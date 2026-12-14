@@ -95,6 +95,86 @@ function writeNumbers(row: Rule | Quota, fields: readonly Input[], index?: numbe
   return result
 }
 
+/** 与后端 canonicalClientTemplateKey 保持一致的客户端别名规范表。 */
+export function canonicalClientTemplateKey(key: string): string {
+  switch (key.trim().toLowerCase()) {
+    case 'clash':
+    case 'mihomo':
+    case 'stash':
+    case 'yaml':
+      return 'clash'
+    case 'singbox':
+    case 'sing-box':
+    case 'sfa':
+    case 'sfi':
+    case 'sfm':
+    case 'sft':
+    case 'json':
+      return 'singbox'
+    case 'surge':
+    case 'surge5':
+    case 'conf':
+      return 'surge'
+    case 'loon':
+      return 'loon'
+    case 'qx':
+    case 'quantumultx':
+      return 'quantumultx'
+    default:
+      return key.trim().toLowerCase()
+  }
+}
+
+export interface ParsedClientTemplates {
+  templates: Record<string, number>
+  conflicts: Record<string, { key: string; id: number }[]>
+}
+
+/** 载入套餐客户端模板映射：合并旧别名到规范键；同客户端存在冲突 ID 时单独记录以便界面提醒。 */
+export function parsePlanClientTemplates(raw?: string): ParsedClientTemplates {
+  const templates: Record<string, number> = {}
+  const conflicts: Record<string, { key: string; id: number }[]> = {}
+  if (!raw || !raw.trim()) return { templates, conflicts }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return { templates, conflicts }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { templates, conflicts }
+  const seen = new Map<string, { key: string; id: number }[]>()
+  for (const [rawKey, rawVal] of Object.entries(parsed as Record<string, unknown>)) {
+    const id = Number(rawVal)
+    const family = canonicalClientTemplateKey(rawKey)
+    if (!family || !Number.isSafeInteger(id) || id <= 0) continue
+    const list = seen.get(family) || []
+    list.push({ key: rawKey, id })
+    seen.set(family, list)
+  }
+  for (const [family, list] of seen.entries()) {
+    const distinct = new Set(list.map(item => item.id))
+    if (distinct.size > 1) {
+      conflicts[family] = list
+    } else {
+      templates[family] = list[0].id
+    }
+  }
+  return { templates, conflicts }
+}
+
+/** 序列化时仅输出非零规范键，确保修改或清零后不再残留旧别名。 */
+export function serializePlanClientTemplates(templates: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [key, rawVal] of Object.entries(templates)) {
+    const family = canonicalClientTemplateKey(key)
+    const id = Number(rawVal)
+    if (family && Number.isSafeInteger(id) && id > 0) {
+      out[family] = id
+    }
+  }
+  return out
+}
+
 /** 只写入真正编辑过的配置，保留旧数据的原始 JSON 和其他扩展字段。 */
 export function planExtraFields(draft: PlanExtras, initial?: PlanExtras) {
   const fields: Pick<PlanModel, 'AutoThrottleRulesJSON' | 'ForwardQuotaJSON'> = {}

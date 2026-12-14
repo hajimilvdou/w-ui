@@ -575,6 +575,29 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 			t.Fatalf("原名自带倍率文字时两实体发生名称抢占或合并:\n%s", got)
 		}
 	}
+	// 第八轮 P1 (4.2): 两节点均带倍率（A="香港" 2x、B="香港 [×2]" 3x）时，无论输入顺序如何，
+	// B 的原名 "香港 [×2]" 必须先受保护，A 得 "香港 [×2] (2)"，B 得 "香港 [×2] [×3]"，两者不合并。
+	hkLiteral3x := ProxyNodeIR{Name: "香港 [×2]", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "hk-b3.invalid", Port: 443, Multiplier: 3}
+	for _, pair := range [][]ProxyNodeIR{{hk2x, hkLiteral3x}, {hkLiteral3x, hk2x}} {
+		_, gotBytes, err := Render(pair, RenderOptions{
+			Format:          FormatClash,
+			AppendMultLabel: true,
+			Groups:          []GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"香港", "香港 [×2]"}}},
+			CustomRules: []CustomRuleProvider{
+				{Name: "RuleA", URL: "https://rules.invalid/a.yaml", Behavior: "domain", TargetGroup: "香港"},
+				{Name: "RuleB", URL: "https://rules.invalid/b.yaml", Behavior: "domain", TargetGroup: "香港 [×2]"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(gotBytes)
+		if !strings.Contains(got, "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"香港 [×2] (2)\"\n      - \"香港 [×2] [×3]\"\n") ||
+			!strings.Contains(got, "\"RULE-SET,rulea,香港 [×2] (2)\"") ||
+			!strings.Contains(got, "\"RULE-SET,ruleb,香港 [×2] [×3]\"") {
+			t.Fatalf("双方均带倍率时原名与生成名冲突合并:\n%s", got)
+		}
+	}
 	// 第七轮 P1 (4.2/5.1): ValidateGroupsForFormat 静态拦截 sing-box 主组首位 REJECT。
 	if err := ValidateGroupsForFormat([]GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"REJECT", "DIRECT"}}}, FormatSingBox); err == nil {
 		t.Fatal("sing-box 静态校验应拦截首位 REJECT 主组")

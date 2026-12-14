@@ -730,12 +730,33 @@ func applySubscriptionTemplate(tx *gorm.DB, user *store.User, opts *sub.RenderOp
 	return nil
 }
 
-// --- 仅在模板不存在时回退，读取失败交给客户端稍后重试 ---
+// --- 仅在模板不存在时回退，读取失败、映射损坏或当前客户端别名冲突时停止下发（不影响其他无冲突客户端） ---
 func findSubscriptionTemplate(tx *gorm.DB, user *store.User, family string) (*store.SubTemplate, error) {
-	perClient, _ := normalizedClientTemplates(user.Plan.ClientTemplatesJSON)
 	canonFamily, _, _ := canonicalClientTemplateKey(family)
+	perClient, conflicts, syntaxErr := parseClientTemplates(user.Plan.ClientTemplatesJSON)
 	query := tx.Select("ID", "ClientFamily", "GroupsSpecJSON", "CustomRulesJSON", "RuleSource", "CDNMirror").Session(&gorm.Session{})
-	for i, id := range []uint{user.PreferredTemplateID, perClient[canonFamily], user.Plan.DefaultTemplateID} {
+	// 1. 用户个人偏好（按规范化客户端类别匹配，兼容 sing-box / singbox 等写法）
+	if user.PreferredTemplateID != 0 {
+		var tpl store.SubTemplate
+		err := query.First(&tpl, user.PreferredTemplateID).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
+		if err == nil {
+			prefFamily, _, _ := canonicalClientTemplateKey(tpl.ClientFamily)
+			if prefFamily == "" || prefFamily == canonFamily {
+				return &tpl, nil
+			}
+		}
+	}
+	// 2. 套餐映射校验：坏 JSON 或当前请求客户端存在别名冲突时拒绝静默退回默认模板。
+	if syntaxErr != nil {
+		return nil, fmt.Errorf("套餐 %d 客户端模板配置损坏: %w", user.PlanID, syntaxErr)
+	}
+	if conflicts[canonFamily] {
+		return nil, fmt.Errorf("套餐 %d 的 %s 客户端模板映射存在别名冲突", user.PlanID, canonFamily)
+	}
+	for _, id := range []uint{perClient[canonFamily], user.Plan.DefaultTemplateID} {
 		if id == 0 {
 			continue
 		}
@@ -746,9 +767,6 @@ func findSubscriptionTemplate(tx *gorm.DB, user *store.User, family string) (*st
 		}
 		if err != nil {
 			return nil, err
-		}
-		if pref := strings.TrimSpace(tpl.ClientFamily); i == 0 && pref != "" && !strings.EqualFold(pref, family) {
-			continue
 		}
 		return &tpl, nil
 	}

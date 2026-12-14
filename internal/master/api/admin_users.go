@@ -250,7 +250,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				}
 			}
 			if templateID, ok := patch["preferred_template_id"].(uint); ok {
-				if err := validateTemplateRefs(tx, templateID, ""); err != nil {
+				if err := validatePreferredTemplateRef(tx, templateID); err != nil {
 					return err
 				}
 			}

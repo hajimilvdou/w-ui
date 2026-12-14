@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { forwardSelection, planExtraFields, readForwardQuota, readPlanExtras } from '../src/admin/pages/planExtras.ts'
+import {
+  forwardSelection, parsePlanClientTemplates, planExtraFields, readForwardQuota, readPlanExtras, serializePlanClientTemplates,
+} from '../src/admin/pages/planExtras.ts'
 
 const rule = { threshold_mbps: 100.5, duration_sec: 5, limit_mbps: 10, penalty_min: 2, note: 'keep' }
 const quota = {
@@ -56,4 +58,21 @@ test('清空输入不能替换成默认值，额度允许明确填零，时长�
   }
   const defaults = readPlanExtras(null)
   assert.deepEqual(readPlanExtras(planExtraFields(defaults)), defaults)
+})
+
+test('客户端模板旧别名载入时归一到规范键，修改与清零不再残留别名，冲突别名显式标记', () => {
+  const alias = parsePlanClientTemplates('{"mihomo":11,"sfa":12,"surge5":0}')
+  assert.deepEqual(alias.templates, { clash: 11, singbox: 12 })
+  assert.deepEqual(alias.conflicts, {})
+  assert.deepEqual(serializePlanClientTemplates({ ...alias.templates, clash: 15 }), { clash: 15, singbox: 12 })
+  assert.deepEqual(serializePlanClientTemplates({ ...alias.templates, clash: 0 }), { singbox: 12 })
+
+  const conflict = parsePlanClientTemplates('{"clash":11,"singbox":12,"sfa":13}')
+  assert.deepEqual(conflict.templates, { clash: 11 })
+  assert.deepEqual(conflict.conflicts.singbox, [{ key: 'singbox', id: 12 }, { key: 'sfa', id: 13 }])
+  assert.equal(conflict.conflicts.clash, undefined)
+
+  const same = parsePlanClientTemplates('{"clash":11,"mihomo":11}')
+  assert.deepEqual(same.templates, { clash: 11 })
+  assert.deepEqual(same.conflicts, {})
 })

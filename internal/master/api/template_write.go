@@ -58,27 +58,48 @@ func canonicalClientTemplateKey(clientKey string) (family string, format sub.Cli
 	}
 }
 
-// normalizedClientTemplates 解析并归一化套餐客户端模板映射；不同别名指向冲突的非零模板 ID 时报错。
-func normalizedClientTemplates(raw string) (map[string]uint, error) {
+// parseClientTemplates 解析套餐客户端模板映射：无冲突的客户端保留在 valid 中，
+// 同一客户端多个别名指向不同非零模板时仅将该客户端记入 conflicts，避免一处旧冲突拖累其他无冲突客户端。
+func parseClientTemplates(raw string) (valid map[string]uint, conflicts map[string]bool, err error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var rawMap map[string]uint
 	if json.Unmarshal([]byte(raw), &rawMap) != nil {
-		return nil, errTemplateMapping
+		return nil, nil, errTemplateMapping
 	}
-	out := make(map[string]uint, len(rawMap))
+	valid = make(map[string]uint, len(rawMap))
 	for key, id := range rawMap {
 		family, _, _ := canonicalClientTemplateKey(key)
 		if family == "" || id == 0 {
 			continue
 		}
-		if prev, exists := out[family]; exists && prev != id {
-			return nil, templateValidationError{err: fmt.Errorf("客户端模板映射存在冲突别名 (%s)", family)}
+		if conflicts[family] {
+			continue
 		}
-		out[family] = id
+		if prev, exists := valid[family]; exists && prev != id {
+			delete(valid, family)
+			if conflicts == nil {
+				conflicts = make(map[string]bool)
+			}
+			conflicts[family] = true
+			continue
+		}
+		valid[family] = id
 	}
-	return out, nil
+	return valid, conflicts, nil
+}
+
+// normalizedClientTemplates 解析并归一化套餐客户端模板映射；写入侧遇到任意冲突别名直接报错。
+func normalizedClientTemplates(raw string) (map[string]uint, error) {
+	valid, conflicts, err := parseClientTemplates(raw)
+	if err != nil {
+		return nil, err
+	}
+	for family := range conflicts {
+		return nil, templateValidationError{err: fmt.Errorf("客户端模板映射存在冲突别名 (%s)", family)}
+	}
+	return valid, nil
 }
 
 // validateTemplateForFormat 检查单份模板在指定客户端格式下的镜像、策略组和自定义规则兼容性。
@@ -177,9 +198,11 @@ func validateTemplateEditAgainstPlans(tx *gorm.DB, tpl store.SubTemplate) error 
 		return nil
 	}
 	for _, p := range plans {
-		clients, err := normalizedClientTemplates(p.ClientTemplatesJSON)
+		clients, conflicts, err := parseClientTemplates(p.ClientTemplatesJSON)
 		if err != nil {
-			continue
+			// 即使旧 client_templates_json 损坏，仍检查默认模板引用。
+			clients = nil
+			conflicts = nil
 		}
 		for family, id := range clients {
 			if id != tpl.ID {
@@ -200,13 +223,51 @@ func validateTemplateEditAgainstPlans(tx *gorm.DB, tpl store.SubTemplate) error 
 				{"singbox", sub.FormatSingBox},
 				{"surge", sub.FormatSurge},
 			} {
-				if clients[target.family] != 0 {
+				if clients[target.family] != 0 || conflicts[target.family] {
 					continue
 				}
 				if err := checkFormat(p.Name, target.family, target.format); err != nil {
 					return err
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// validatePreferredTemplateRef 校验管理员为用户设置的个人模板偏好：
+// 声明了明确客户端类别的偏好仅按该格式校验（与用户门户及实际按类别匹配一致）；未声明类别时按三端通用校验。
+func validatePreferredTemplateRef(tx *gorm.DB, id uint) error {
+	if id == 0 {
+		return nil
+	}
+	var tpl store.SubTemplate
+	if err := tx.Select("id", "client_family", "groups_spec_json", "custom_rules_json", "cdn_mirror").First(&tpl, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errTemplateMissing
+		}
+		return err
+	}
+	if strings.TrimSpace(tpl.ClientFamily) != "" {
+		family, format, ok := canonicalClientTemplateKey(tpl.ClientFamily)
+		if !ok {
+			format = templateValidationFormat(tpl.ClientFamily)
+			if family == "" {
+				family = string(format)
+			}
+		}
+		return validateTemplateForFormat(tpl, format, family)
+	}
+	for _, target := range []struct {
+		family string
+		format sub.ClientFormat
+	}{
+		{"clash", sub.FormatClash},
+		{"singbox", sub.FormatSingBox},
+		{"surge", sub.FormatSurge},
+	} {
+		if err := validateTemplateForFormat(tpl, target.format, target.family); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -243,16 +304,18 @@ func savePreferredTemplate(db *gorm.DB, userID uint, epoch int64, id uint) error
 	return requireSingleWrite(result)
 }
 
-// --- 删除只移除对应客户端的指定项，其他模板及订阅读取顺序保持不变 ---
+// --- 删除只移除对应客户端的指定项，并校验剩余默认模板能否安全接替，不兼容时回滚整笔删除 ---
 func detachPlanTemplates(tx *gorm.DB, id uint) error {
 	var plans []store.Plan
-	if err := tx.Select("id", "default_template_id", "client_templates_json").
+	if err := tx.Select("id", "name", "default_template_id", "client_templates_json").
 		Where("default_template_id = ? OR client_templates_json <> ?", id, "{}").Find(&plans).Error; err != nil {
 		return err
 	}
 	for _, plan := range plans {
+		remDefault := plan.DefaultTemplateID
 		patch := map[string]any{}
 		if plan.DefaultTemplateID == id {
+			remDefault = 0
 			patch["default_template_id"] = 0
 		}
 		var clients map[string]uint
@@ -265,14 +328,19 @@ func detachPlanTemplates(tx *gorm.DB, id uint) error {
 				delete(clients, family)
 			}
 		}
+		remClientsJSON := plan.ClientTemplatesJSON
 		if len(clients) != before {
 			encoded, err := json.Marshal(clients)
 			if err != nil {
 				return err
 			}
-			patch["client_templates_json"] = string(encoded)
+			remClientsJSON = string(encoded)
+			patch["client_templates_json"] = remClientsJSON
 		}
 		if len(patch) > 0 {
+			if err := validateTemplateRefs(tx, remDefault, remClientsJSON); err != nil {
+				return templateValidationError{err: fmt.Errorf("无法删除：套餐「%s」移除此模板后剩余配置不兼容: %v", plan.Name, err)}
+			}
 			if err := requireSingleWrite(tx.Model(&plan).Updates(patch)); err != nil {
 				return err
 			}

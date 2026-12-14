@@ -18,7 +18,10 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, SubTemplateModel, ToastFn } from '../types'
 import { changedFields, planCount, PlanInputError, planCountFields, planLimitDraft, planLimitFields, type PlanCountDraft } from './planLimits'
-import { forwardInputs, forwardSelection, planExtraFields, readForwardQuota, readPlanExtras, throttleInputs, type PlanExtras } from './planExtras'
+import {
+  forwardInputs, forwardSelection, parsePlanClientTemplates, planExtraFields, readForwardQuota, readPlanExtras,
+  serializePlanClientTemplates, throttleInputs, type PlanExtras,
+} from './planExtras'
 import {
   NodeInputError, nodeEditHeaders, nodeNumberFields, nodeRepairFields, nodeSelectionChange,
   planNodeDraft, planNodeFields, planNodeSelection, planNodeSummary, planPolicyView, validPlanCatalog,
@@ -368,6 +371,7 @@ interface PlanDraft extends PlanCountDraft, PlanExtras {
   quotaGB: string
   calcMode: string
   clientTemplates: Record<string, number>
+  clientTemplateConflicts: Record<string, { key: string; id: number }[]>
   defaultTplID: number
   expireAction: string
   speedMbps: string
@@ -380,14 +384,15 @@ interface PlanDraft extends PlanCountDraft, PlanExtras {
 }
 
 function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem[]): PlanDraft {
-  const clientTemplates = safeParseJSON<Record<string, number>>(plan?.ClientTemplatesJSON, {})
+  const parsedClientTpls = parsePlanClientTemplates(plan?.ClientTemplatesJSON)
   const { overrides, tags } = planPolicyView(plan)
   return {
     name: plan?.Name || '',
     desc: plan?.Description || '',
     ...(plan ? planLimitDraft(plan.TrafficLimitBytes, plan.SpeedLimitKbps) : { quotaGB: '300', speedMbps: '0' }),
     calcMode: plan?.TrafficCalcMode || 'both',
-    clientTemplates,
+    clientTemplates: parsedClientTpls.templates,
+    clientTemplateConflicts: parsedClientTpls.conflicts,
     defaultTplID: plan?.DefaultTemplateID || 0,
     expireDays: String(plan?.DefaultExpireDays ?? 30),
     monthlyResetEnabled: plan ? plan.MonthlyResetEnabled !== false : true,
@@ -626,10 +631,7 @@ const PlanEditorModal: React.FC<{
 
   // --- 只对比草稿与打开时的快照，目录变化不能改写套餐权限 ---
   const planFields = (draft: PlanDraft) => {
-    const cleanClientTpls: Record<string, number> = {}
-    Object.entries(draft.clientTemplates).forEach(([k, v]) => {
-      if (Number(v) > 0) cleanClientTpls[k] = Number(v)
-    })
+    const cleanClientTpls = serializePlanClientTemplates(draft.clientTemplates)
 
     return {
       Name: draft.name.trim(),
@@ -658,12 +660,20 @@ const PlanEditorModal: React.FC<{
     setSaving(true)
     try {
       const fields = planFields(draft)
+      const conflictsChanged =
+        JSON.stringify(draft.clientTemplateConflicts) !== JSON.stringify(initialDraft.clientTemplateConflicts)
       const payload = {
         ...(plan ? changedFields(fields, planFields(initialDraft)) : fields),
+        ...(conflictsChanged ? { ClientTemplatesJSON: fields.ClientTemplatesJSON } : {}),
         ...planCountFields(draft, plan ? initialDraft : undefined),
         ...planExtraFields(draft, plan ? initialDraft : undefined),
         ...planLimitFields(draft, plan ? initialDraft : undefined),
         ...(plan ? nodeRepairFields(plan, draft, draft.repairing) : {}),
+      }
+      if (payload.ClientTemplatesJSON !== undefined && Object.keys(draft.clientTemplateConflicts).length > 0) {
+        setSection('template')
+        notify('请先重新选择所有存在旧别名冲突的客户端模板后再保存', 'err')
+        return
       }
       const body = JSON.stringify(payload)
       if (body === '{}') {
@@ -901,16 +911,26 @@ const PlanEditorModal: React.FC<{
                             testId={`plan-tpl-${row.key}`}
                             className="w-full"
                             value={currentVal}
-                            onChange={(v) =>
+                            onChange={(v) => {
+                              const nextConflicts = { ...draft.clientTemplateConflicts }
+                              delete nextConflicts[row.key]
                               patch({
                                 clientTemplates: {
                                   ...draft.clientTemplates,
                                   [row.key]: Number(v) || 0,
                                 },
+                                clientTemplateConflicts: nextConflicts,
                               })
-                            }
+                            }}
                             options={opts}
                           />
+                          {draft.clientTemplateConflicts[row.key] && (
+                            <div className="text-[11px] px-2.5 py-1 rounded-lg m-amber-pill">
+                              旧别名冲突（
+                              {draft.clientTemplateConflicts[row.key].map((c) => `${c.key}=#${c.id}`).join('、')}
+                              ），请重新选择模板后保存以消除冲突
+                            </div>
+                          )}
                         </div>
                       </div>
                     )
