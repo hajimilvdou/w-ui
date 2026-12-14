@@ -85,6 +85,21 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 	send(http.MethodPost, "templates", `{"Name":"surge-bad1","ClientFamily":"surge","GroupsSpecJSON":"[{\"name\":\"REJECT-NO-DROP\",\"type\":\"select\",\"include_all\":true}]"}`, 400)
 	send(http.MethodPost, "templates", `{"Name":"surge-bad2","ClientFamily":"surge","GroupsSpecJSON":"[{\"name\":\"CELLULAR\",\"type\":\"select\",\"include_all\":true}]"}`, 400)
 	send(http.MethodPost, "templates/preview", `{"format":"surge","groups":[{"name":"REJECT-NO-DROP","type":"select","include_all":true}]}`, 400)
+
+	// 第六轮 P1 (5.1): 套餐显式跨客户端分配模板时，必须在保存前按对应客户端格式预检保留名兼容性，避免首次拉取才报 503。
+	clashCellResp := send(http.MethodPost, "templates", `{"Name":"clash-cell","ClientFamily":"clash","GroupsSpecJSON":"[{\"name\":\"CELLULAR\",\"type\":\"select\",\"include_all\":true}]"}`, 201)
+	var clashCellTpl store.SubTemplate
+	if err := json.Unmarshal(clashCellResp.Body.Bytes(), &clashCellTpl); err != nil || clashCellTpl.ID == 0 {
+		t.Fatalf("Clash 模板保存 CELLULAR 失败: %s", clashCellResp.Body.String())
+	}
+	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"cross-bad-clash","client_templates_json":"{\"clash\":%d}"}`, sbTpl.ID), 400)
+	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"cross-bad-surge","client_templates_json":"{\"surge\":%d}"}`, clashCellTpl.ID), 400)
+	okPlanResp := send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"cross-ok","client_templates_json":"{\"singbox\":%d,\"clash\":%d}"}`, sbTpl.ID, clashCellTpl.ID), 201)
+	var okPlan store.Plan
+	if err := json.Unmarshal(okPlanResp.Body.Bytes(), &okPlan); err != nil || okPlan.ID == 0 {
+		t.Fatalf("兼容的跨客户端分配应正常创建套餐: %s", okPlanResp.Body.String())
+	}
+	send(http.MethodPut, fmt.Sprintf("plans/%d", okPlan.ID), fmt.Sprintf(`{"client_templates_json":"{\"clash\":%d}"}`, sbTpl.ID), 400)
 }
 
 func TestOfflineTemplateContentRead(t *testing.T) {

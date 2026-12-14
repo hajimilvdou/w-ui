@@ -180,6 +180,20 @@ func isExactBuiltinAction(format ClientFormat, name string) bool {
 	return format == FormatSingBox && name == "direct"
 }
 
+// isRejectReservedName 判断是否为各格式保留的拒绝类内置策略名（不区分大小写）。
+// 这类名称不得通过原名映射反向绑定到真实代理节点，避免旧拒绝规则升级后变成代理转发。
+func isRejectReservedName(format ClientFormat, name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "REJECT":
+		return true
+	case "REJECT-DROP":
+		return format == FormatClash || format == FormatSurge
+	case "REJECT-TINYGIF", "REJECT-NO-DROP":
+		return format == FormatSurge
+	}
+	return false
+}
+
 // isReservedPolicyName 统一各格式不可被真实节点或自定义策略组占用的内置保留名（不区分大小写）。
 func isReservedPolicyName(format ClientFormat, name string) bool {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
@@ -270,6 +284,17 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 			out[i] = n
 		}
 	}
+	// --- 紧接着保护带倍率标签节点的唯一原名（如倍率 2x 的 Direct (2)），防止第二遍自动编号生成的 Direct (2) 与之碰撞 ---
+	if opts.Format.usesGroups() && opts.AppendMultLabel {
+		for i, raw := range nodes {
+			if raw.Multiplier > 0 && raw.Multiplier != 1 {
+				origLabel := opts.Format.label(raw.Name)
+				if origLabel != "" && origLabel != cands[i] && !isReservedPolicyName(opts.Format, origLabel) && used[origLabel] == 0 {
+					used[origLabel] = 1
+				}
+			}
+		}
+	}
 	// --- 第二遍再为重名、与策略组冲突或命中内置保留字的节点分配唯一序号 ---
 	for i, raw := range nodes {
 		if out[i].Name == "" {
@@ -280,7 +305,8 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 		if opts.Format.usesGroups() {
 			origLabel := opts.Format.label(raw.Name)
 			multRenamed := opts.AppendMultLabel && raw.Multiplier > 0 && raw.Multiplier != 1
-			if origLabel != "" && out[i].Name != origLabel && (multRenamed || reservedCand[i]) && !isExactBuiltinAction(opts.Format, origLabel) {
+			if origLabel != "" && out[i].Name != origLabel && (multRenamed || reservedCand[i]) &&
+				!isExactBuiltinAction(opts.Format, origLabel) && !isRejectReservedName(opts.Format, origLabel) {
 				if names.sources == nil {
 					names.sources = make(map[string]string)
 				}

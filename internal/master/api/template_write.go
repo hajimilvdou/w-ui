@@ -10,6 +10,7 @@ import (
 	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
+	"w-ui/internal/master/sub"
 )
 
 var (
@@ -38,7 +39,21 @@ func writeTemplateError(w http.ResponseWriter, err error) {
 	}
 }
 
-// --- 只校验本次提交的引用，允许旧记录单独修改其他字段 ---
+// explicitClientTemplateFormat 解析套餐 client_templates 显式指定的客户端格式（不识别或纯节点格式返回 false）。
+func explicitClientTemplateFormat(clientKey string) (sub.ClientFormat, bool) {
+	switch strings.ToLower(strings.TrimSpace(clientKey)) {
+	case "clash", "mihomo", "stash", "yaml":
+		return sub.FormatClash, true
+	case "singbox", "sing-box", "sfa", "sfi", "sfm", "sft", "json":
+		return sub.FormatSingBox, true
+	case "surge", "surge5", "conf":
+		return sub.FormatSurge, true
+	default:
+		return "", false
+	}
+}
+
+// --- 只校验本次提交的引用，允许旧记录单独修改其他字段；并对显式跨客户端分配按目标格式预检 ---
 func validateTemplateRefs(tx *gorm.DB, defaultID uint, raw string) error {
 	var clients map[string]uint
 	if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &clients) != nil {
@@ -56,12 +71,34 @@ func validateTemplateRefs(tx *gorm.DB, defaultID uint, raw string) error {
 	for id := range ids {
 		selected = append(selected, id)
 	}
-	var count int64
-	if err := tx.Model(&store.SubTemplate{}).Where("id IN ?", selected).Count(&count).Error; err != nil {
+	var tpls []store.SubTemplate
+	if err := tx.Model(&store.SubTemplate{}).
+		Select("id", "groups_spec_json", "custom_rules_json", "cdn_mirror").
+		Where("id IN ?", selected).Find(&tpls).Error; err != nil {
 		return err
 	}
-	if count != int64(len(selected)) {
+	if len(tpls) != len(selected) {
 		return errTemplateMissing
+	}
+	byID := make(map[uint]store.SubTemplate, len(tpls))
+	for _, tpl := range tpls {
+		byID[tpl.ID] = tpl
+	}
+	for clientKey, id := range clients {
+		if id == 0 {
+			continue
+		}
+		format, ok := explicitClientTemplateFormat(clientKey)
+		if !ok {
+			continue
+		}
+		tpl := byID[id]
+		if err := sub.ValidateCDNMirror(tpl.CDNMirror); err != nil {
+			return templateValidationError{err: fmt.Errorf("所选模板不兼容 %s 客户端: %v", clientKey, err)}
+		}
+		if _, err := decodeTemplateContent([]byte(tpl.GroupsSpecJSON), []byte(tpl.CustomRulesJSON), format); err != nil {
+			return templateValidationError{err: fmt.Errorf("所选模板不兼容 %s 客户端: %v", clientKey, err)}
+		}
 	}
 	return nil
 }

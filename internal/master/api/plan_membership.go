@@ -16,9 +16,12 @@ var errPlanMissing = errors.New("所选套餐不存在")
 var errPlanExpiryChanged = errors.New("套餐默认有效期已变化，尚未创建用户，请核对后重新提交")
 
 func writePlanError(w http.ResponseWriter, err error) {
+	var validErr templateValidationError
 	switch {
 	case errors.Is(err, errWizardPlanInUse), errors.Is(err, errPlanExpiryChanged):
 		writeErr(w, http.StatusConflict, err.Error())
+	case errors.As(err, &validErr):
+		writeErr(w, http.StatusBadRequest, validErr.Error())
 	case errors.Is(err, errPlanMissing), errors.Is(err, store.ErrInvalidExpiry),
 		errors.Is(err, errTemplateMissing), errors.Is(err, errTemplateMapping):
 		writeErr(w, http.StatusBadRequest, err.Error())

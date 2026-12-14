@@ -78,9 +78,15 @@ func externalIdentity(n sub.ProxyNodeIR) ([sha256.Size]byte, error) {
 }
 
 func retainExternalRefs(previous string, next []sub.ProxyNodeIR) error {
+	_, err := retainExternalRefsWithStats(previous, next)
+	return err
+}
+
+// retainExternalRefsWithStats 延续未变节点的持久引用，并返回本次未能沿用的旧引用数量，便于同步接口向管理端暴露手选失效提示。
+func retainExternalRefsWithStats(previous string, next []sub.ProxyNodeIR) (int, error) {
 	old, err := externalCatalogNodes(previous)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for i := range next {
 		next[i].CatalogRef = ""
@@ -88,7 +94,7 @@ func retainExternalRefs(previous string, next []sub.ProxyNodeIR) error {
 	before, oldChildren := sub.DialerDependencies(old)
 	queue, children := sub.DialerDependencies(next)
 	if err := matchExternalSiblings(old, next, before, queue); err != nil {
-		return err
+		return 0, err
 	}
 	// --- 先匹配入口，再匹配同一入口的直接下游。入口更换后整条分支不继承旧引用 ---
 	if len(children) > 0 {
@@ -103,22 +109,31 @@ func retainExternalRefs(previous string, next []sub.ProxyNodeIR) error {
 				continue
 			}
 			if err := matchExternalSiblings(old, next, previousChildren[next[i].CatalogRef], group); err != nil {
-				return err
+				return 0, err
 			}
 			queue = append(queue, group...)
 		}
 	}
 	if len(queue) != len(next) {
-		return errors.New("外部节点前置关系无效")
+		return 0, errors.New("外部节点前置关系无效")
 	}
+	kept := make(map[string]bool, len(next))
 	for i := range next {
-		if next[i].CatalogRef == "" {
+		if next[i].CatalogRef != "" {
+			kept[next[i].CatalogRef] = true
+		} else {
 			// --- 新节点不复用任何历史位置，避免继承已删除节点的套餐 ---
 			next[i].CatalogRef = "n" + rand.Text()
 		}
 		next[i].RefVersion = externalRefVersionUDP
 	}
-	return nil
+	invalidated := 0
+	for i := range old {
+		if old[i].CatalogRef != "" && !kept[old[i].CatalogRef] {
+			invalidated++
+		}
+	}
+	return invalidated, nil
 }
 
 func matchExternalSiblings(old, next []sub.ProxyNodeIR, before, after []int) error {

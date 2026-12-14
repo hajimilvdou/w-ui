@@ -95,7 +95,7 @@ func (c compiledGroups) lookup(name string) string {
 			return "direct"
 		}
 		return "DIRECT"
-	case name == "REJECT":
+	case strings.EqualFold(name, "REJECT"):
 		return "REJECT"
 	}
 	return c.targets[name]
@@ -127,7 +127,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		} else if name != "" {
 			proxyNodes[name] = true
 		}
-		if source := names.sources[name]; source != "" && !isExactBuiltinAction(format, source) {
+		if source := names.sources[name]; source != "" && !isExactBuiltinAction(format, source) && !isRejectReservedName(format, source) {
 			if _, exists := targets[source]; exists {
 				targets[source] = ""
 			} else {
@@ -149,6 +149,8 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	hasProxy := make([]bool, len(specs))
 	hasDirect := make([]bool, len(specs))
 	defaultIsDirect := make([]bool, len(specs))
+	groupExpectsProxy := make([]bool, len(specs))
+	droppedLeadingReject := make([]bool, len(specs))
 	compiled := compiledGroups{groups: groups, targets: targets, groupIndex: groupIndex, hasProxy: hasProxy, proxyNodes: proxyNodes, format: format}
 	for i, g := range specs {
 		g.Name = format.label(g.Name)
@@ -163,7 +165,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		return trimmed == "DIRECT" || (format == FormatSingBox && trimmed == "direct")
 	}
 	isRejectToken := func(name string) bool {
-		return strings.TrimSpace(name) == "REJECT"
+		return strings.EqualFold(strings.TrimSpace(name), "REJECT")
 	}
 	isBuiltinDirect := func(member string) bool {
 		if proxyNodes[member] {
@@ -172,7 +174,7 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		return member == "DIRECT" || (format == FormatSingBox && member == "direct")
 	}
 	isBuiltinReject := func(member string) bool {
-		return !proxyNodes[member] && member == "REJECT"
+		return !proxyNodes[member] && strings.EqualFold(member, "REJECT")
 	}
 	memberDefaultIsDirect := func(member string) bool {
 		if isBuiltinDirect(member) {
@@ -280,22 +282,34 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 			if isDirectToken(fixed) || isRejectToken(fixed) {
 				continue
 			}
-			// 引用非空的纯直连或纯拒绝子组不算“要求代理”；已筛空的代理子组则仍算要求代理
-			if childIdx, ok := groupIndex[format.label(fixed)]; ok && !hasProxy[childIdx] && len(groups[childIdx].Proxies) > 0 {
+			// 仅当子组自身模板也未要求代理（纯直连/纯拒绝/显式无代理混合组）时不算“要求代理”；
+			// 若子组原本要求代理但本次代理全失、只剩 REJECT，仍必须将代理要求逐层传给父组，禁止父组把 DIRECT 排回首位。
+			if childIdx, ok := groupIndex[format.label(fixed)]; ok && !groupExpectsProxy[childIdx] {
 				continue
 			}
 			hasNonDirectFixed = true
 			break
 		}
-		// --- 只要策略组声明了代理匹配或非直连成员，就不允许在零代理时退化为仅直连 ---
+		// --- 只要策略组或其子组声明了代理匹配或非直连成员，就不允许在零代理时退化为仅直连 ---
 		expectsProxy := specs[i].IncludeAll || specs[i].Filter != "" || specs[i].IncludeType != "" || specs[i].OnlySelfHost || specs[i].OnlyExternal || hasNonDirectFixed
+		groupExpectsProxy[i] = expectsProxy
 		isAutoGroup := isAutoGroupType(g.Type)
 		var deferredDirect []string
 		for _, fixed := range specs[i].Proxies {
 			member := compiled.lookup(fixed)
-			// sing-box 的 reject 只能用作路由动作，不能用作出站标签。
-			if format == FormatSingBox && isBuiltinReject(member) {
-				continue
+			// sing-box 的 reject 只能用作路由动作，不能用作出站标签；记录被跳过的首位拒绝，防止 [REJECT, DIRECT] 静默退化成默认直连。
+			if format == FormatSingBox {
+				if isBuiltinReject(member) {
+					if len(g.Proxies) == 0 && len(deferredDirect) == 0 {
+						droppedLeadingReject[i] = true
+					}
+					continue
+				}
+				if member == "" {
+					if childIdx, ok := groupIndex[format.label(fixed)]; ok && droppedLeadingReject[childIdx] && len(g.Proxies) == 0 && len(deferredDirect) == 0 {
+						droppedLeadingReject[i] = true
+					}
+				}
 			}
 			if expectsProxy && member != "" {
 				if isAutoGroup {
@@ -349,6 +363,14 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 				defaultIsDirect[i] = hasDirect[i]
 			} else {
 				defaultIsDirect[i] = memberDefaultIsDirect(g.Proxies[0])
+			}
+			// sing-box 跳过首位 REJECT 后若导致该组默认出口翻转为直连（如 [REJECT, DIRECT]），清空该组：
+			// 主组将返回 ErrNoGroupMembers (503)，子组则不生成纯直连选择器且规则目标自动退回 action: reject。
+			if format == FormatSingBox && droppedLeadingReject[i] && defaultIsDirect[i] {
+				g.Proxies = nil
+				hasDirect[i] = false
+				defaultIsDirect[i] = false
+				continue
 			}
 			targets[g.Name] = g.Name
 		}

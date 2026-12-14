@@ -511,6 +511,45 @@ func TestModernCNPoliciesAndSingBox112Schema(t *testing.T) {
 	} else if !strings.Contains(string(gotBytes), "\"RULE-SET,legacy,REJECT\"") {
 		t.Fatalf("存在多个同名 Direct 节点产生歧义时，自定义规则目标 Direct 应拒绝而非静默选错:\n%s", string(gotBytes))
 	}
+
+	// 第六轮 P1 (4.1): Reject / reject / REJECT / REJECT-DROP 等拒绝类目标遇到同名真实代理节点时，
+	// 绝不能从拒绝静默变成代理转发。
+	for _, target := range []string{"Reject", "reject", "REJECT", "REJECT-DROP"} {
+		sameNameNode := ProxyNodeIR{Name: target, Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "r.invalid", Port: 443}
+		rule := []CustomRuleProvider{{Name: "Deny", URL: "https://rules.invalid/deny.yaml", Behavior: "domain", TargetGroup: target}}
+		if _, gotBytes, err := Render([]ProxyNodeIR{sameNameNode, otherNode}, RenderOptions{Format: FormatClash, CustomRules: rule}); err != nil ||
+			!strings.Contains(string(gotBytes), "\"RULE-SET,deny,REJECT\"") {
+			t.Fatalf("Mihomo 拒绝类目标 %q 遇到同名代理节点时不得变为转发: err=%v\n%s", target, err, string(gotBytes))
+		}
+	}
+	for _, target := range []string{"Reject", "reject", "REJECT"} {
+		sameNameNode := ProxyNodeIR{Name: target, Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "r.invalid", Port: 443}
+		rule := []CustomRuleProvider{{Name: "Deny", URL: "https://rules.invalid/deny.srs", Format: "srs", TargetGroup: target}}
+		if _, gotBytes, err := Render([]ProxyNodeIR{sameNameNode, otherNode}, RenderOptions{Format: FormatSingBox, CustomRules: rule}); err != nil ||
+			strings.Contains(string(gotBytes), `"outbound": "`+target+` (2)"`) {
+			t.Fatalf("sing-box 拒绝类目标 %q 遇到同名代理节点时不得变为转发: err=%v\n%s", target, err, string(gotBytes))
+		}
+	}
+
+	// 第六轮 P1 (4.2): 带倍率标签的 "Direct (2)"（倍率 2x）与 "Direct"（倍率 1x）同时存在时，
+	// 无论输入顺序如何，自动编号均不得生成 "Direct (2)" 覆盖倍率节点的原名映射。
+	direct2Mult := ProxyNodeIR{Name: "Direct (2)", Protocol: "ss", Method: "aes-256-gcm", Password: "p", Server: "d2m.invalid", Port: 443, Multiplier: 2}
+	for _, pair := range [][]ProxyNodeIR{{directNode, direct2Mult}, {direct2Mult, directNode}} {
+		_, gotBytes, err := Render(pair, RenderOptions{
+			Format:          FormatClash,
+			AppendMultLabel: true,
+			Groups:          []GroupSpec{{Name: "主组", Type: "select", Proxies: []string{"Direct", "Direct (2)"}}},
+			CustomRules:     []CustomRuleProvider{{Name: "PickB", URL: "https://rules.invalid/b.yaml", Behavior: "domain", TargetGroup: "Direct (2)"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(gotBytes)
+		if !strings.Contains(got, "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"Direct (3)\"\n      - \"Direct (2) [×2]\"\n") ||
+			!strings.Contains(got, "\"RULE-SET,pickb,Direct (2) [×2]\"") {
+			t.Fatalf("带倍率的 Direct (2) 原名被自动编号覆盖或两实体被合并:\n%s", got)
+		}
+	}
 	// 纯直连主组 / 空代理退化主组不需要额外的 NETWORK,UDP 代理兜底行，避免冗余规则。
 	if _, pureDirectClash, err := Render(nil, RenderOptions{
 		Format: FormatClash,

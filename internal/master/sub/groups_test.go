@@ -320,6 +320,98 @@ func TestGroupUnusableMembers(t *testing.T) {
 		!strings.Contains(string(body), "  - name: \"混合组 [仅代理]\"\n    type: select\n    hidden: true\n    proxies:\n      - \"REJECT\"\n      - \"美国-01\"\n") {
 		t.Fatalf("自动副本应将嵌套先拒后直子组折叠为 REJECT 保留拒绝优先语义: err=%v\n%s", err, string(body))
 	}
+
+	// 第六轮 P0 (3): 下级子组原本声明了代理但代理全部消失后仅剩 REJECT（或由先拒后直折叠为 REJECT）时，
+	// 代理要求必须逐层传给父组，父组绝不能把排在前面的 DIRECT 放回首位；而从未声明代理的 [DIRECT, 纯拒] 仍保持原样。
+	unmatchedOnly := []ProxyNodeIR{{Name: "日本-01", Protocol: "http", Server: "jp.invalid", Port: 80}}
+	for _, tc := range []struct {
+		name   string
+		groups []GroupSpec
+	}{
+		{
+			name: "子组仅代理A",
+			groups: []GroupSpec{
+				{Name: "主组", Type: "select", Proxies: []string{"DIRECT", "地区"}},
+				{Name: "地区", Type: "select", Proxies: []string{"美国-01"}},
+			},
+		},
+		{
+			name: "子组代理A加REJECT",
+			groups: []GroupSpec{
+				{Name: "主组", Type: "select", Proxies: []string{"DIRECT", "地区"}},
+				{Name: "地区", Type: "select", Proxies: []string{"美国-01", "REJECT"}},
+			},
+		},
+		{
+			name: "子组代理A加先拒后直X",
+			groups: []GroupSpec{
+				{Name: "主组", Type: "select", Proxies: []string{"DIRECT", "地区"}},
+				{Name: "地区", Type: "select", Proxies: []string{"美国-01", "先拒后直"}},
+				{Name: "先拒后直", Type: "select", Proxies: []string{"REJECT", "DIRECT"}},
+			},
+		},
+	} {
+		// 1) A 存在时，主组应把地区排在 DIRECT 前
+		if _, body, err := Render(usOnly, RenderOptions{Format: FormatClash, Groups: tc.groups}); err != nil ||
+			!strings.Contains(string(body), "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"地区\"\n      - \"DIRECT\"") {
+			t.Fatalf("%s 在 A 可用时主组应优先选择地区: err=%v\n%s", tc.name, err, string(body))
+		}
+		// 2) A 消失后，Mihomo 与 Surge 主组绝不能保留 DIRECT（且地区子组本身也不得有直连路径）
+		for _, format := range []ClientFormat{FormatClash, FormatSurge} {
+			_, body, err := Render(unmatchedOnly, RenderOptions{Format: format, Groups: tc.groups})
+			if err != nil {
+				t.Fatalf("%s (%s) 渲染失败: %v", tc.name, format, err)
+			}
+			s := string(body)
+			if format == FormatClash {
+				idx := strings.Index(s, `name: "主组"`)
+				end := strings.Index(s[idx+1:], "\n  - name: ")
+				chunk := s[idx:]
+				if end > 0 {
+					chunk = s[idx : idx+1+end]
+				}
+				if strings.Contains(chunk, `"DIRECT"`) {
+					t.Fatalf("%s (Clash) A 消失后主组不应把 DIRECT 放回成员: %s", tc.name, chunk)
+				}
+			} else if strings.Contains(s, "主组 = select, DIRECT") || strings.Contains(s, "主组 = select, 地区, DIRECT") {
+				t.Fatalf("%s (Surge) A 消失后主组不应包含 DIRECT:\n%s", tc.name, s)
+			}
+		}
+		// 3) sing-box 在 A 消失后必须返回 ErrNoGroupMembers（503）
+		if _, body, err := Render(unmatchedOnly, RenderOptions{Format: FormatSingBox, Groups: tc.groups}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
+			t.Fatalf("%s (sing-box) A 消失后应返回 ErrNoGroupMembers: err=%v", tc.name, err)
+		}
+	}
+	// 对照：从未要求代理的 [DIRECT, 纯拒] 仍保持管理员原顺序。
+	pureControl := []GroupSpec{
+		{Name: "主组", Type: "select", Proxies: []string{"DIRECT", "纯拒"}},
+		{Name: "纯拒", Type: "select", Proxies: []string{"REJECT"}},
+	}
+	if _, body, err := Render(unmatchedOnly, RenderOptions{Format: FormatClash, Groups: pureControl}); err != nil ||
+		!strings.Contains(string(body), "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"DIRECT\"\n      - \"纯拒\"") {
+		t.Fatalf("从未声明代理的显式 [DIRECT, 纯拒] 组应保持原顺序: err=%v\n%s", err, string(body))
+	}
+
+	// 第六轮 P1 (5.2): sing-box 无法在组内表达首位 REJECT，[REJECT, DIRECT] 与 [纯拒, DIRECT] 作为主组时不得静默变成仅直连。
+	for _, groups := range [][]GroupSpec{
+		{{Name: "主组", Type: "select", Proxies: []string{"REJECT", "DIRECT"}}},
+		{{Name: "主组", Type: "select", Proxies: []string{"纯拒", "DIRECT"}}, {Name: "纯拒", Type: "select", Proxies: []string{"REJECT"}}},
+	} {
+		if _, body, err := Render(usOnly, RenderOptions{Format: FormatSingBox, Groups: groups}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
+			t.Fatalf("sing-box 不得将拒绝优先主组静默转成仅直连: err=%v\n%s", err, string(body))
+		}
+	}
+	// 若 [REJECT, DIRECT] 作为 sing-box 模板子组被自定义规则引用，应转为等效的 action: reject 而非生成直连选择器。
+	sbSubReject := []GroupSpec{
+		{Name: "主组", Type: "select", IncludeAll: true},
+		{Name: "先拒后直", Type: "select", Proxies: []string{"REJECT", "DIRECT"}},
+	}
+	sbRule := []CustomRuleProvider{{Name: "BlockSet", URL: "https://rules.invalid/block.srs", Format: "srs", TargetGroup: "先拒后直"}}
+	if _, body, err := Render(usOnly, RenderOptions{Format: FormatSingBox, Groups: sbSubReject, CustomRules: sbRule}); err != nil ||
+		strings.Contains(string(body), `"tag": "先拒后直"`) ||
+		!strings.Contains(string(body), `"action": "reject"`) {
+		t.Fatalf("sing-box 子组 [REJECT, DIRECT] 不应生成直连选择器，引用它的规则应走 action: reject: err=%v\n%s", err, string(body))
+	}
 }
 
 func TestGroupInvalidReferences(t *testing.T) {

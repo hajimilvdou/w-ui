@@ -104,6 +104,30 @@ func TestOfflineExternalPlanReferences(t *testing.T) {
 	check(old[1], "")
 	check(twins[1], "b.invalid")
 
+	// 第六轮 P2 (5.3): 同名同连接重复节点不变同步时 invalidated_refs=0 且手选持续有效；缩减时明确回报失效引用数。
+	refresh(b, b)
+	dupKeys := keys()
+	if len(dupKeys) != 2 {
+		t.Fatalf("预期 2 条等价重复节点，实际 %v", dupKeys)
+	}
+	check(dupKeys[0], "b.invalid")
+	raw = b + "\n" + b
+	stableRec := send(http.MethodPost, syncPath, "", 200)
+	var syncStats struct {
+		ParsedCount     int `json:"parsed_count"`
+		InvalidatedRefs int `json:"invalidated_refs"`
+	}
+	if err := json.Unmarshal(stableRec.Body.Bytes(), &syncStats); err != nil || syncStats.ParsedCount != 2 || syncStats.InvalidatedRefs != 0 {
+		t.Fatalf("重复节点未变同步不应产生失效引用: body=%s", stableRec.Body.String())
+	}
+	check(dupKeys[0], "b.invalid")
+	raw = b
+	shrinkRec := send(http.MethodPost, syncPath, "", 200)
+	if err := json.Unmarshal(shrinkRec.Body.Bytes(), &syncStats); err != nil || syncStats.ParsedCount != 1 || syncStats.InvalidatedRefs != 2 {
+		t.Fatalf("重复节点 2->1 缩减应明确回报失效引用数量 2: body=%s", shrinkRec.Body.String())
+	}
+	check(dupKeys[0], "")
+
 	// --- 历史引用一旦重复，拒绝覆盖原记录，也不能交给编辑器保存 ---
 	const broken = `[{"catalog_ref":"0"},{"catalog_ref":"0"}]`
 	if err := st.DB().Model(&source).Update("parsed_nodes_json", broken).Error; err != nil {

@@ -27,7 +27,7 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 		filter := st.GetSetting(ctx, store.SettingExternalNodeFilter, "剩余|流量|到期|订阅|时间|重置")
 		return sub.ParseExternalSubscription(raw, tags, filter)
 	}
-	prepare := func(w http.ResponseWriter, ctx context.Context, es *store.ExternalSub, tags []string) int {
+	prepare := func(w http.ResponseWriter, ctx context.Context, es *store.ExternalSub, tags []string) (int, int) {
 		raw := es.URLOrURI
 		status := http.StatusBadRequest
 		if es.SourceType == "sub_url" {
@@ -42,18 +42,19 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 				} else {
 					writeErr(w, status, "拉取外部订阅失败，请检查订阅地址或稍后重试")
 				}
-				return 0
+				return 0, 0
 			}
 		}
 		nodes, err := parse(ctx, raw, tags)
 		if err != nil {
 			writeErr(w, status, err.Error())
-			return 0
+			return 0, 0
 		}
 		if len(nodes) == 0 {
 			writeErr(w, status, "未解析到可用节点，请检查订阅内容和过滤规则，原数据未变更")
-			return 0
+			return 0, 0
 		}
+		invalidated := 0
 		if es.ID != 0 {
 			// --- 拉取成功后才读取旧列表，避免等待上游时占用内存 ---
 			var previous store.ExternalSub
@@ -61,11 +62,14 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 				Where("id = ? AND updated_at = ?", es.ID, es.UpdatedAt).Take(&previous).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				writeErr(w, http.StatusConflict, "外部订阅已变更或删除，请刷新后重试")
-				return 0
+				return 0, 0
 			}
-			if err != nil || retainExternalRefs(previous.ParsedNodesJSON, nodes) != nil {
+			if err == nil {
+				invalidated, err = retainExternalRefsWithStats(previous.ParsedNodesJSON, nodes)
+			}
+			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "无法核对原有节点引用，未同步")
-				return 0
+				return 0, 0
 			}
 		} else {
 			stampExternalRefVersion(nodes)
@@ -73,7 +77,7 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 		now := time.Now().UTC()
 		es.ParsedNodesJSON = sub.MarshalParsedNodes(nodes)
 		es.LastSyncAt = &now
-		return len(nodes)
+		return len(nodes), invalidated
 	}
 
 	pr.Get("/api/external-subs", func(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +181,7 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 				return
 			}
 		}
-		count := prepare(w, r.Context(), &es, req.Tags)
+		count, _ := prepare(w, r.Context(), &es, req.Tags)
 		if count == 0 {
 			return
 		}
@@ -208,7 +212,7 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 			writeErr(w, http.StatusInternalServerError, "外部订阅标签异常，未同步")
 			return
 		}
-		count := prepare(w, r.Context(), &es, tags)
+		count, invalidated := prepare(w, r.Context(), &es, tags)
 		if count == 0 {
 			return
 		}
@@ -225,7 +229,7 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 			writeErr(w, http.StatusConflict, "外部订阅已变更或删除，请刷新后重试")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "parsed_count": count})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "parsed_count": count, "invalidated_refs": invalidated})
 	})
 	pr.Delete("/api/external-subs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		result := st.DB().WithContext(r.Context()).Delete(&store.ExternalSub{}, parseID(chi.URLParam(r, "id")))
