@@ -1,14 +1,44 @@
 package protocol
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"strconv"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
+func TestRegistrationReplyIdentity(t *testing.T) {
+	want := RegisterResponse{NodeID: 7, NodeSecret: t.Name()}
+	raw, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := strings.TrimSuffix(string(raw), "}")
+	var got RegisterResponse
+	if err := ReadRegistration(strings.NewReader(prefix+`,"future":{"node_id":2}}`), &got); err != nil || got != want {
+		t.Fatal("扩展字段不应影响注册凭据")
+	}
+	for _, field := range []string{`"node_id":8`, `"NODE_ID":null`, `"node_\u0073ecret":null`, `"NODE_SECRET":""`} {
+		body := prefix + "," + field + "}"
+		if err := ReadRegistration(strings.NewReader(body), &got); err == nil || strings.Contains(err.Error(), want.NodeSecret) || got != want {
+			t.Error("重复字段未被拒绝、回显凭据或污染已有结果")
+		}
+	}
+	// --- 第一段完整但随后读盘或传输失败，仍不能提交凭据 ---
+	interrupted := io.MultiReader(strings.NewReader(string(raw)), iotest.ErrReader(io.ErrUnexpectedEOF))
+	got = RegisterResponse{}
+	if err := ReadRegistration(interrupted, &got); !errors.Is(err, io.ErrUnexpectedEOF) || got != (RegisterResponse{}) {
+		t.Fatal("读取中断时提前接受了注册回复")
+	}
+}
+
 func TestHandshakeSignAndVerify(t *testing.T) {
 	now := time.Date(2026, 11, 26, 4, 0, 0, 0, time.UTC)
-	secret := "super-secret-node-key-12345"
+	secret := t.Name()
 	ts := now.Unix()
 	sig := SignHandshake(7, ts, secret)
 

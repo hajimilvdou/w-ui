@@ -92,17 +92,9 @@ func postRegistration(ctx context.Context, client *http.Client, u url.URL, paylo
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("主控拒绝注册（HTTP %d）", resp.StatusCode)
 	}
-	// --- 注册回复只允许一份凭据，限制读取量并检查尾部是否还有其他内容 ---
-	data, err := io.ReadAll(io.LimitReader(resp.Body, authFileLimit+1))
-	if err != nil {
-		return nil, &masterIOError{"读取注册回复失败", err}
-	}
-	if len(data) > authFileLimit {
-		return nil, errors.New("主控注册回复过大")
-	}
 	var regResp protocol.RegisterResponse
-	if err := json.Unmarshal(data, &regResp); err != nil {
-		return nil, &masterIOError{"主控注册回复格式错误", err}
+	if err := protocol.ReadRegistration(resp.Body, &regResp); err != nil {
+		return nil, &masterIOError{"读取主控注册回复失败", err}
 	}
 	return &AuthCredentials{
 		NodeID:     regResp.NodeID,

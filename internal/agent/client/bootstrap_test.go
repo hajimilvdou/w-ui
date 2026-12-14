@@ -140,7 +140,7 @@ func TestOfflineMasterRegistrationBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, extra := range []string{"\n", "{}", strings.Repeat(" ", authFileLimit)} {
+	for _, extra := range []string{"\n", "{}", strings.Repeat(" ", protocol.RegistrationLimit)} {
 		client.Transport = bootstrapTransport(func(req *http.Request) (*http.Response, error) {
 			if req.Method != http.MethodPost || req.URL.Scheme != "https" || req.URL.Path != u.Path+"/register" {
 				t.Fatal("注册请求目标错误")

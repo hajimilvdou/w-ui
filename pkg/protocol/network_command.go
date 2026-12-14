@@ -14,25 +14,15 @@ const CancelTCPFitByID = "tcpfit_task_cancel_by_id"
 
 // --- 只读取声明的字段。逐项消费字段名，避免重复键或 null 静默覆盖前面的值 ---
 func readCommandFields(raw []byte, fields map[string]any) error {
-	if !json.Valid(raw) {
-		return errCommandFields
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
-		return errCommandFields
-	}
-	for dec.More() {
-		key, err := dec.Token()
-		name, ok := key.(string)
-		if err != nil || !ok {
-			return errCommandFields
-		}
+	if !validObjectFields(raw, func(name string, value json.RawMessage) bool {
 		dst := fields[name]
-		var value json.RawMessage
-		if dst == nil || dec.Decode(&value) != nil || bytes.Equal(value, []byte("null")) || json.Unmarshal(value, dst) != nil {
-			return errCommandFields
+		if dst == nil || bytes.Equal(value, []byte("null")) || json.Unmarshal(value, dst) != nil {
+			return false
 		}
 		delete(fields, name)
+		return true
+	}) {
+		return errCommandFields
 	}
 	return nil
 }

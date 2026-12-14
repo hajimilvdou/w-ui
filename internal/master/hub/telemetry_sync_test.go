@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gorm.io/gorm"
@@ -26,6 +28,82 @@ func telemetryTestStore(t *testing.T) *store.Store {
 		t.Fatal(err)
 	}
 	return st
+}
+
+// --- 通过内存 HTTP 请求验证完整报文，异常输入不能让在线节点丢失身份 ---
+func TestOfflineRegistrationBody(t *testing.T) {
+	st := telemetryTestStore(t)
+	h := NewHub(st)
+	request := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/ws/agent/register", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		h.ServeAgentHTTP(w, r)
+		return w
+	}
+	const limit = protocol.RegistrationLimit
+	for _, name := range []string{"extra", "trailing", "oversize", "duplicate", "folded", "escaped", "null", "invalidUTF8", "valid"} {
+		t.Run(name, func(t *testing.T) {
+			token, err := protocol.GenerateSecureToken(24)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node := store.Node{Name: name, Secret: t.Name(), InstallTokenHash: protocol.HashToken(token)}
+			if err := st.DB().Create(&node).Error; err != nil {
+				t.Fatal(err)
+			}
+			ac := &agentConn{nodeID: node.ID, done: make(chan struct{})}
+			h.agents[node.ID] = ac
+			encoded, err := json.Marshal(protocol.RegisterRequest{InstallToken: token, HasIPv4: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := string(encoded)
+			prefix := strings.TrimSuffix(body, "}")
+			switch name {
+			case "extra":
+				body += "{}"
+			case "trailing":
+				body += "!"
+			case "oversize":
+				body += strings.Repeat(" ", limit+1-len(body))
+			case "duplicate", "folded", "escaped":
+				key := map[string]string{"duplicate": "install_token", "folded": "INSTALL_TOKEN", "escaped": `install_\u0074oken`}[name]
+				body = prefix + `,"` + key + `":"` + token + `"}`
+			case "null":
+				body = prefix + `,"install_token":null}`
+			case "invalidUTF8":
+				body = prefix + `,"extra":"` + string([]byte{0xff}) + `"}`
+			case "valid":
+				body = prefix + `,"future":{"enabled":true}}`
+				body += strings.Repeat(" ", limit-len(body))
+			}
+			w := request(body)
+			var got store.Node
+			if err := st.DB().First(&got, node.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if name != "valid" {
+				if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), token) || strings.Contains(w.Body.String(), node.Secret) ||
+					got.Secret != node.Secret || got.SecretHash != node.SecretHash || got.InstallTokenHash != node.InstallTokenHash ||
+					got.HasIPv4 != node.HasIPv4 || !h.isCurrentAgent(ac) {
+					t.Errorf("异常注册请求影响了节点身份或回显凭据，状态码 %d", w.Code)
+				}
+				return
+			}
+			var reply protocol.RegisterResponse
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.NodeID != node.ID ||
+				reply.NodeSecret == "" || reply.NodeSecret != got.Secret || got.InstallTokenHash != "" || h.isCurrentAgent(ac) {
+				t.Fatal("边界内的合法注册未正确提交")
+			}
+			if w.Header().Get("Cache-Control") != "no-store" {
+				t.Error("注册凭据回复未禁用缓存")
+			}
+			if request(body).Code != http.StatusNotFound {
+				t.Fatal("已提交的令牌被再次使用")
+			}
+		})
+	}
 }
 
 // --- 离线模拟首次地址补报与重新注册，只在内存中比较两端的桥接身份 ---

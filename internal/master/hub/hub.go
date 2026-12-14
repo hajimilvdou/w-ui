@@ -250,8 +250,10 @@ func (h *Hub) ServeAgentHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var req protocol.RegisterRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+	// --- 在进入凭据更新事务前读完整个请求，尾部异常不能消耗一次性令牌 ---
+	if err := protocol.ReadRegistration(http.MaxBytesReader(w, r.Body, protocol.RegistrationLimit), &req); err != nil {
 		http.Error(w, "invalid register payload", http.StatusBadRequest)
 		return
 	}

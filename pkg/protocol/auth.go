@@ -1,16 +1,20 @@
 package protocol
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -45,6 +49,42 @@ type RegisterRequest struct {
 type RegisterResponse struct {
 	NodeID     uint   `json:"node_id"`
 	NodeSecret string `json:"node_secret"`
+}
+
+// RegistrationLimit 是注册请求和凭据回复各自的最大字节数。
+const RegistrationLimit = 64 << 10
+
+// ReadRegistration 完整校验一次注册报文。允许新增字段，身份字段不能重复或为 null。
+func ReadRegistration[T RegisterRequest | RegisterResponse](r io.Reader, dst *T) error {
+	data, err := io.ReadAll(io.LimitReader(r, RegistrationLimit+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > RegistrationLimit {
+		return errors.New("注册报文过大")
+	}
+	// --- 与 encoding/json 的字段匹配规则一致，大小写变化也视为同一字段 ---
+	seen := make(map[string]bool, 3)
+	if !utf8.Valid(data) || !validObjectFields(data, func(name string, value json.RawMessage) bool {
+		for _, key := range []string{"install_token", "node_id", "node_secret"} {
+			if strings.EqualFold(name, key) {
+				if seen[key] || bytes.Equal(value, []byte("null")) {
+					return false
+				}
+				seen[key] = true
+				break
+			}
+		}
+		return true
+	}) {
+		return errors.New("注册报文格式错误")
+	}
+	var decoded T
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return errors.New("注册字段类型错误")
+	}
+	*dst = decoded
+	return nil
 }
 
 // SignHandshake computes HMAC-SHA256(secret, "nodeID:timestamp") encoded as lowercase hex.
@@ -108,4 +148,3 @@ func DeriveProxyPassword(userUUID string) string {
 	sum := sha256.Sum256([]byte("w-ui-proxy-pass:" + strings.TrimSpace(userUUID)))
 	return hex.EncodeToString(sum[:10])
 }
-
