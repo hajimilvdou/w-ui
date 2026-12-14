@@ -125,30 +125,44 @@ export function canonicalClientTemplateKey(key: string): string {
   }
 }
 
+export const KNOWN_CLIENT_TEMPLATE_FAMILIES = new Set(['clash', 'singbox', 'surge', 'loon', 'quantumultx'])
+
 export interface ParsedClientTemplates {
   templates: Record<string, number>
   conflicts: Record<string, { key: string; id: number }[]>
+  unknownKeys: { key: string; id: number }[]
+  corrupt: boolean
 }
 
-/** 载入套餐客户端模板映射：合并旧别名到规范键；同客户端存在冲突 ID 时单独记录以便界面提醒。 */
+/** 载入套餐客户端模板映射：合并旧别名到规范键；严格区分损坏 JSON/非数字值、未知键与同端别名冲突。 */
 export function parsePlanClientTemplates(raw?: string): ParsedClientTemplates {
   const templates: Record<string, number> = {}
   const conflicts: Record<string, { key: string; id: number }[]> = {}
-  if (!raw || !raw.trim()) return { templates, conflicts }
+  const unknownKeys: { key: string; id: number }[] = []
+  if (!raw || !raw.trim()) return { templates, conflicts, unknownKeys, corrupt: false }
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
-    return { templates, conflicts }
+    return { templates, conflicts, unknownKeys, corrupt: true }
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { templates, conflicts }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { templates, conflicts, unknownKeys, corrupt: true }
+  }
   const seen = new Map<string, { key: string; id: number }[]>()
   for (const [rawKey, rawVal] of Object.entries(parsed as Record<string, unknown>)) {
-    const id = Number(rawVal)
+    // 与后端 map[string]uint 严格对齐：数字字符串、负数、浮点数或非数字均视为损坏数据。
+    if (typeof rawVal !== 'number' || !Number.isSafeInteger(rawVal) || rawVal < 0) {
+      return { templates: {}, conflicts: {}, unknownKeys: [], corrupt: true }
+    }
     const family = canonicalClientTemplateKey(rawKey)
-    if (!family || !Number.isSafeInteger(id) || id <= 0) continue
+    if (!family || rawVal === 0) continue
+    if (!KNOWN_CLIENT_TEMPLATE_FAMILIES.has(family)) {
+      unknownKeys.push({ key: rawKey, id: rawVal })
+      continue
+    }
     const list = seen.get(family) || []
-    list.push({ key: rawKey, id })
+    list.push({ key: rawKey, id: rawVal })
     seen.set(family, list)
   }
   for (const [family, list] of seen.entries()) {
@@ -159,16 +173,16 @@ export function parsePlanClientTemplates(raw?: string): ParsedClientTemplates {
       templates[family] = list[0].id
     }
   }
-  return { templates, conflicts }
+  return { templates, conflicts, unknownKeys, corrupt: false }
 }
 
-/** 序列化时仅输出非零规范键，确保修改或清零后不再残留旧别名。 */
+/** 序列化时仅输出已知规范键的正整数映射，确保修改、清零或修复后不再残留旧别名或未知键。 */
 export function serializePlanClientTemplates(templates: Record<string, number>): Record<string, number> {
   const out: Record<string, number> = {}
   for (const [key, rawVal] of Object.entries(templates)) {
     const family = canonicalClientTemplateKey(key)
     const id = Number(rawVal)
-    if (family && Number.isSafeInteger(id) && id > 0) {
+    if (KNOWN_CLIENT_TEMPLATE_FAMILIES.has(family) && Number.isSafeInteger(id) && id > 0) {
       out[family] = id
     }
   }

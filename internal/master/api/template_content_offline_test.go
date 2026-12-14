@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -129,7 +130,7 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 	if err := st.DB().Where("name = ?", "def-ok-override").First(&defOverridePlan).Error; err != nil {
 		t.Fatal(err)
 	}
-	overrideUser := store.User{Username: "u-del-check", UUID: "11111111-1111-1111-1111-111111111111", PlanID: defOverridePlan.ID, PreferredTemplateID: clashCellTpl.ID}
+	overrideUser := store.User{Username: "u-del-check", UUID: "11111111-1111-1111-1111-111111111111", SubToken: "tok-del-check", PlanID: defOverridePlan.ID, PreferredTemplateID: clashCellTpl.ID}
 	if err := st.DB().Create(&overrideUser).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -155,10 +156,65 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"del-ok-plan","default_template_id":%d,"client_templates_json":"{\"clash\":%d}"}`, tpl.ID, extraCompatTpl.ID), 201)
 	send(http.MethodDelete, fmt.Sprintf("templates/%d", extraCompatTpl.ID), "", 200)
 
-	// 第八轮 P1 (5.2): 管理员为用户设置单端专用模板（如 sing-box 含 PASS）偏好时，仅按其自身类别校验，不应被误当成三端默认拒绝。
+	// 第八轮 P1 (5.2) & 第九轮 P1 (5.2): 管理员与用户门户对偏好模板使用同一套格式校验规则：
+	// 单端合法偏好（sing-box 含 PASS）两侧均放行；空 ClientFamily 视为三端通用，更新或选为偏好时必须三端兼容。
 	if err := validatePreferredTemplateRef(st.DB(), sbTpl.ID); err != nil {
 		t.Fatalf("管理员设置合法 sing-box 专用偏好不应被 Clash 保留名拦截: %v", err)
 	}
+	send(http.MethodPut, fmt.Sprintf("templates/%d", clashCellTpl.ID), `{"ClientFamily":""}`, 400)
+	legacyEmptyCell := store.SubTemplate{Name: "legacy-empty-cell", ClientFamily: "clash", UserVisible: true, GroupsSpecJSON: `[{"name":"CELLULAR","type":"select","include_all":true}]`}
+	if err := st.DB().Create(&legacyEmptyCell).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Model(&legacyEmptyCell).Update("client_family", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	portalUser := store.User{Username: "u-portal-pref", UUID: "22222222-2222-2222-2222-222222222222", SubToken: "tok-portal-pref", PlanID: defOverridePlan.ID, SessionEpoch: 1}
+	if err := st.DB().Create(&portalUser).Error; err != nil {
+		t.Fatal(err)
+	}
+	var validErr templateValidationError
+	if err := savePreferredTemplate(st.DB(), portalUser.ID, 1, legacyEmptyCell.ID); !errors.As(err, &validErr) {
+		t.Fatalf("用户门户不应允许选择不兼容三端的空类别偏好模板: %v", err)
+	}
+	if err := savePreferredTemplate(st.DB(), portalUser.ID, 1, sbTpl.ID); err != nil {
+		t.Fatalf("用户门户应允许选择合法单端 sing-box 偏好模板: %v", err)
+	}
+
+	// 第九轮 P1 (5.1): DefaultTemplateID 为 0 时，删除 Surge 覆盖模板前必须预检自动回退选模（排除待删模板），
+	// 且编辑正在被自动回退选中的首个模板时也要拦截不兼容修改；存在兼容同类模板时可正常删除。
+	stAuto, sendAuto := offlinePlanRouter(t)
+	if err := stAuto.DB().Where("1 = 1").Delete(&store.SubTemplate{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	firstClash := store.SubTemplate{Name: "first-clash", ClientFamily: "clash", GroupsSpecJSON: `[{"name":"CELLULAR","type":"select","include_all":true}]`}
+	surgeOnly := store.SubTemplate{Name: "surge-only", ClientFamily: "surge", GroupsSpecJSON: `[{"name":"节点选择","type":"select","include_all":true}]`}
+	if err := stAuto.DB().Create(&firstClash).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := stAuto.DB().Create(&surgeOnly).Error; err != nil {
+		t.Fatal(err)
+	}
+	autoPlan := store.Plan{Name: "auto-zero-def", DefaultTemplateID: 0, ClientTemplatesJSON: fmt.Sprintf(`{"surge":%d}`, surgeOnly.ID)}
+	if err := stAuto.DB().Create(&autoPlan).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 无其他 Surge 模板时删除 surgeOnly 会让 Surge 自动回退到含 CELLULAR 的 firstClash -> 必须拒绝删除（400）。
+	sendAuto(http.MethodDelete, fmt.Sprintf("templates/%d", surgeOnly.ID), "", 400)
+	// 添加另一份兼容 Surge 模板后，再次删除 surgeOnly 应正常成功（200）。
+	surgeBackup := store.SubTemplate{Name: "surge-backup", ClientFamily: "surge", GroupsSpecJSON: `[{"name":"备用主组","type":"select","include_all":true}]`}
+	if err := stAuto.DB().Create(&surgeBackup).Error; err != nil {
+		t.Fatal(err)
+	}
+	sendAuto(http.MethodDelete, fmt.Sprintf("templates/%d", surgeOnly.ID), "", 200)
+	// 若全库只有兼容首个模板且套餐 default=0 无 Surge 覆盖，编辑首个模板加入 CELLULAR 也必须被拦下（400）。
+	if err := stAuto.DB().Where("id = ?", surgeBackup.ID).Delete(&store.SubTemplate{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := stAuto.DB().Model(&firstClash).Update("groups_spec_json", `[{"name":"普通主组","type":"select","include_all":true}]`).Error; err != nil {
+		t.Fatal(err)
+	}
+	sendAuto(http.MethodPut, fmt.Sprintf("templates/%d", firstClash.ID), `{"GroupsSpecJSON":"[{\"name\":\"CELLULAR\",\"type\":\"select\",\"include_all\":true}]"}`, 400)
 }
 
 func TestOfflineTemplateContentRead(t *testing.T) {
@@ -283,6 +339,19 @@ func TestOfflineTemplateContentRead(t *testing.T) {
 	}
 	if resp := f.pull("clash"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `name: "拒绝主组"`) {
 		t.Fatalf("sing-box 个人偏好不应干扰 Clash 订阅: code=%d body=%s", resp.Code, resp.Body.String())
+	}
+	// 第九轮 P1 (5.1): 默认 ID 为 0 且无显式映射/偏好时，自动回退选模应能按规范化类别命中 client_family="sing-box" 模板。
+	if err := f.st.DB().Model(&f.user).Update("preferred_template_id", 0).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.DB().Model(&f.plan).Updates(map[string]any{"default_template_id": 0, "client_templates_json": "{}"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.DB().Where("id NOT IN ?", []uint{directDefaultTpl.ID, sbDashPref.ID}).Delete(&store.SubTemplate{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if resp := f.pull("singbox"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"tag": "PASS"`) {
+		t.Fatalf("自动回退选模应命中规范化同类的 sing-box 模板而非全表首条: code=%d body=%s", resp.Code, resp.Body.String())
 	}
 }
 

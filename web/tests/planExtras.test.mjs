@@ -75,4 +75,18 @@ test('客户端模板旧别名载入时归一到规范键，修改与清零不�
   const same = parsePlanClientTemplates('{"clash":11,"mihomo":11}')
   assert.deepEqual(same.templates, { clash: 11 })
   assert.deepEqual(same.conflicts, {})
+  assert.equal(same.corrupt, false)
+  assert.deepEqual(same.unknownKeys, [])
+
+  const badJSON = parsePlanClientTemplates('{')
+  assert.equal(badJSON.corrupt, true)
+  const stringVal = parsePlanClientTemplates('{"clash":"11"}')
+  assert.equal(stringVal.corrupt, true)
+
+  const unknown = parsePlanClientTemplates('{"clash":5,"other":11,"OTHER":12}')
+  assert.equal(unknown.corrupt, false)
+  assert.deepEqual(unknown.templates, { clash: 5 })
+  assert.deepEqual(unknown.conflicts, {})
+  assert.deepEqual(unknown.unknownKeys, [{ key: 'other', id: 11 }, { key: 'OTHER', id: 12 }])
+  assert.deepEqual(serializePlanClientTemplates({ ...unknown.templates, other: 11 }), { clash: 5 })
 })

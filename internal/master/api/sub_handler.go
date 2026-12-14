@@ -770,14 +770,6 @@ func findSubscriptionTemplate(tx *gorm.DB, user *store.User, family string) (*st
 		}
 		return &tpl, nil
 	}
-	var tpl store.SubTemplate
-	// --- 与用户偏好共用忽略大小写和首尾空格的匹配规则 ---
-	err := query.Where("lower(trim(client_family)) = ?", family).First(&tpl).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		err = query.First(&tpl).Error
-	}
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-	return &tpl, err
+	// --- 自动回退选模：按规范化客户端类别优先（兼容 sing-box / singbox），再回退全表最小 ID ---
+	return selectAutoFallbackTemplate(tx, canonFamily, 0)
 }

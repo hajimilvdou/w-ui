@@ -6,6 +6,7 @@ import { SplitPaneSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { CustomRuleProvider, GroupSpec, RuleSourceInfo, SubTemplateModel, ToastFn } from '../types'
+import { canonicalClientTemplateKey } from './planExtras'
 import { applyCustomRulePatch, groupReferences, isMrsRule, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
 
 const DEFAULT_GROUP: GroupSpec = {
@@ -24,7 +25,10 @@ const MIRROR_PRESETS = [
   { id: 'custom', label: '自定义 GitHub 反代前缀' },
 ]
 
-const previewFamily = (family: string) => family === 'surge' || family === 'singbox' ? family : 'clash'
+const previewFamily = (family: string) => {
+  const canon = canonicalClientTemplateKey(family || 'clash')
+  return canon === 'surge' || canon === 'singbox' ? canon : 'clash'
+}
 
 export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()

@@ -560,6 +560,72 @@ func TestGroupUnusableMembers(t *testing.T) {
 		}
 	}
 
+	// 第九轮 P0 (3): 四种策略组类型（select / fallback / load-balance / url-test）作为非主业务子组时，
+	// 只要首位为 REJECT（含 [REJECT, DIRECT]、[REJECT, B] 及带 include_all），在 sing-box 中均必须转为纯 action:reject，
+	// 绝不能退化为仅直连出站或误转发；同时显式纯直连 [DIRECT] 子组仍保留直连能力。
+	for _, gType := range []string{"select", "fallback", "load-balance", "url-test"} {
+		for _, subCase := range []struct {
+			desc       string
+			proxies    []string
+			includeAll bool
+		}{
+			{desc: "先拒后直", proxies: []string{"REJECT", "DIRECT"}},
+			{desc: "先拒后代理", proxies: []string{"REJECT", "日本-01"}},
+			{desc: "先拒后直加全节点", proxies: []string{"REJECT", "DIRECT"}, includeAll: true},
+		} {
+			groups := []GroupSpec{
+				{Name: "主组", Type: "select", IncludeAll: true},
+				{Name: "AI 服务", Type: gType, IncludeAll: subCase.includeAll, Proxies: subCase.proxies},
+			}
+			_, body, err := Render([]ProxyNodeIR{nodeB}, RenderOptions{
+				Format:      FormatSingBox,
+				Groups:      groups,
+				CustomRules: []CustomRuleProvider{{Name: "CustAI", URL: "https://rules.invalid/ai.srs", Format: "srs", TargetGroup: "AI 服务"}},
+			})
+			if err != nil {
+				t.Fatalf("sing-box %s (%s) 渲染失败: %v", gType, subCase.desc, err)
+			}
+			var parsed struct {
+				Outbounds []struct{ Tag string } `json:"outbounds"`
+				Route     struct {
+					Rules []map[string]any `json:"rules"`
+				} `json:"route"`
+			}
+			if err := json.Unmarshal(body, &parsed); err != nil {
+				t.Fatal(err)
+			}
+			for _, ob := range parsed.Outbounds {
+				if ob.Tag == "AI 服务" {
+					t.Fatalf("sing-box %s (%s) 不应保留首位拒绝子组出站", gType, subCase.desc)
+				}
+			}
+			for _, tag := range []string{"geosite-ai", "custai"} {
+				found := false
+				for _, rule := range parsed.Route.Rules {
+					if rule["rule_set"] == tag {
+						found = true
+						if rule["action"] != "reject" || rule["outbound"] != nil {
+							t.Fatalf("sing-box %s (%s) 规则 %s 应转为纯 action:reject，实际: %+v", gType, subCase.desc, tag, rule)
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("sing-box %s (%s) 缺少规则 %s", gType, subCase.desc, tag)
+				}
+			}
+		}
+	}
+	// 对照：显式纯直连 [DIRECT] 手选子组仍应指向 direct。
+	if _, body, err := Render([]ProxyNodeIR{nodeB}, RenderOptions{
+		Format: FormatSingBox,
+		Groups: []GroupSpec{
+			{Name: "主组", Type: "select", IncludeAll: true},
+			{Name: "AI 服务", Type: "select", Proxies: []string{"DIRECT"}},
+		},
+	}); err != nil || !strings.Contains(string(body), `"tag": "AI 服务"`) || !strings.Contains(string(body), `"outbound": "AI 服务"`) {
+		t.Fatalf("显式纯直连子组应继续保留直连路由: err=%v\n%s", err, string(body))
+	}
+
 	// 第七轮 P1 (4.1) & 第八轮 P2 (9.2): 内部隐藏副本先生成后，后续用户组若含与副本同名的失效固定成员，
 	// 绝不能触发切片越界 panic，且三端实际成员中均不得接住该内部副本。
 	cloneIndexCollision := []GroupSpec{

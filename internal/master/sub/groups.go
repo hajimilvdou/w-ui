@@ -303,22 +303,31 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 		expectsProxy := specs[i].IncludeAll || specs[i].Filter != "" || specs[i].IncludeType != "" || specs[i].OnlySelfHost || specs[i].OnlyExternal || hasNonDirectFixed
 		isExplicitNonProxy[i] = !expectsProxy && hasExplicitNonProxyMember
 		isAutoGroup := isAutoGroupType(g.Type)
-		isOrderedGroup := !isAutoGroup || strings.EqualFold(strings.TrimSpace(g.Type), "fallback")
+		// sing-box 仅把 url-test 转为 urltest；select / fallback / load-balance 均导出为按首项作默认值的 selector。
+		isOrderedGroup := !strings.EqualFold(strings.TrimSpace(g.Type), "url-test")
 		var deferredDirect []string
+		seenFirstFixed := false
 		for _, fixed := range specs[i].Proxies {
 			fixedLabel := format.label(fixed)
+			isFirstFixed := false
+			if fixedLabel != "" && !seenFirstFixed {
+				seenFirstFixed = true
+				isFirstFixed = true
+			}
 			member := compiled.lookup(fixed)
 			// sing-box 的 reject 只能用作路由动作，不能用作出站标签；
-			// 对按顺序决定默认出口的组（select / fallback），若筛选或延后直连后首个生效动作是 REJECT（或以拒绝开头的子组），
-			// 记录 droppedLeadingReject，防止 sing-box 跳过拒绝而静默选中后面的代理或直连。
+			// 1) 任意组类型模板显式以 REJECT（或拒优先子组）打头；或
+			// 2) selector 类组（select / fallback / load-balance）在过滤失效前置或延后直连后首个生效成员为 REJECT，
+			// 均记录 droppedLeadingReject，防止默认拒绝静默变成代理转发或仅直连。
 			if format == FormatSingBox {
+				isLeading := isFirstFixed || (isOrderedGroup && len(g.Proxies) == 0)
 				if isBuiltinReject(member) {
-					if isOrderedGroup && len(g.Proxies) == 0 {
+					if isLeading {
 						droppedLeadingReject[i] = true
 					}
 					continue
 				}
-				if member == "" && isOrderedGroup && len(g.Proxies) == 0 {
+				if member == "" && isLeading {
 					if childIdx, ok := userGroupIndex[fixedLabel]; ok && droppedLeadingReject[childIdx] {
 						droppedLeadingReject[i] = true
 					}

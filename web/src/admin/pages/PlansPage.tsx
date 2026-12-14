@@ -19,8 +19,8 @@ import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, SubTemplateModel, ToastFn } from '../types'
 import { changedFields, planCount, PlanInputError, planCountFields, planLimitDraft, planLimitFields, type PlanCountDraft } from './planLimits'
 import {
-  forwardInputs, forwardSelection, parsePlanClientTemplates, planExtraFields, readForwardQuota, readPlanExtras,
-  serializePlanClientTemplates, throttleInputs, type PlanExtras,
+  canonicalClientTemplateKey, forwardInputs, forwardSelection, parsePlanClientTemplates, planExtraFields,
+  readForwardQuota, readPlanExtras, serializePlanClientTemplates, throttleInputs, type PlanExtras,
 } from './planExtras'
 import {
   NodeInputError, nodeEditHeaders, nodeNumberFields, nodeRepairFields, nodeSelectionChange,
@@ -86,15 +86,6 @@ const CLIENT_TEMPLATE_ROWS = [
     desc: '仅在自动识别出可用配置格式时套用，不生成 .qx 文件',
   },
 ] as const
-
-function safeParseJSON<T>(raw: string | undefined, fallback: T): T {
-  if (!raw) return fallback
-  try {
-    return JSON.parse(raw) ?? fallback
-  } catch {
-    return fallback
-  }
-}
 
 export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
@@ -372,6 +363,8 @@ interface PlanDraft extends PlanCountDraft, PlanExtras {
   calcMode: string
   clientTemplates: Record<string, number>
   clientTemplateConflicts: Record<string, { key: string; id: number }[]>
+  unknownClientKeys: { key: string; id: number }[]
+  clientTemplatesCorrupt: boolean
   defaultTplID: number
   expireAction: string
   speedMbps: string
@@ -393,6 +386,8 @@ function buildInitialDraft(plan: PlanModel | null, catalogNodes: CatalogNodeItem
     calcMode: plan?.TrafficCalcMode || 'both',
     clientTemplates: parsedClientTpls.templates,
     clientTemplateConflicts: parsedClientTpls.conflicts,
+    unknownClientKeys: parsedClientTpls.unknownKeys,
+    clientTemplatesCorrupt: parsedClientTpls.corrupt,
     defaultTplID: plan?.DefaultTemplateID || 0,
     expireDays: String(plan?.DefaultExpireDays ?? 30),
     monthlyResetEnabled: plan ? plan.MonthlyResetEnabled !== false : true,
@@ -660,19 +655,26 @@ const PlanEditorModal: React.FC<{
     setSaving(true)
     try {
       const fields = planFields(draft)
-      const conflictsChanged =
-        JSON.stringify(draft.clientTemplateConflicts) !== JSON.stringify(initialDraft.clientTemplateConflicts)
+      const clientMetaChanged =
+        JSON.stringify(draft.clientTemplateConflicts) !== JSON.stringify(initialDraft.clientTemplateConflicts) ||
+        JSON.stringify(draft.unknownClientKeys) !== JSON.stringify(initialDraft.unknownClientKeys) ||
+        draft.clientTemplatesCorrupt !== initialDraft.clientTemplatesCorrupt
       const payload = {
         ...(plan ? changedFields(fields, planFields(initialDraft)) : fields),
-        ...(conflictsChanged ? { ClientTemplatesJSON: fields.ClientTemplatesJSON } : {}),
+        ...(clientMetaChanged ? { ClientTemplatesJSON: fields.ClientTemplatesJSON } : {}),
         ...planCountFields(draft, plan ? initialDraft : undefined),
         ...planExtraFields(draft, plan ? initialDraft : undefined),
         ...planLimitFields(draft, plan ? initialDraft : undefined),
         ...(plan ? nodeRepairFields(plan, draft, draft.repairing) : {}),
       }
-      if (payload.ClientTemplatesJSON !== undefined && Object.keys(draft.clientTemplateConflicts).length > 0) {
+      if (payload.ClientTemplatesJSON !== undefined && (draft.clientTemplatesCorrupt || Object.keys(draft.clientTemplateConflicts).length > 0)) {
         setSection('template')
-        notify('请先重新选择所有存在旧别名冲突的客户端模板后再保存', 'err')
+        notify(
+          draft.clientTemplatesCorrupt
+            ? '客户端模板配置格式损坏，请先点击“重置客户端模板映射”后再保存'
+            : '请先重新选择所有存在旧别名冲突的客户端模板后再保存',
+          'err',
+        )
         return
       }
       const body = JSON.stringify(payload)
@@ -870,10 +872,38 @@ const PlanEditorModal: React.FC<{
                   />
                 </div>
 
+                {(draft.clientTemplatesCorrupt || draft.unknownClientKeys.length > 0) && (
+                  <div role="alert" className="m-amber-pill rounded-xl p-3 text-xs space-y-1.5">
+                    {draft.clientTemplatesCorrupt ? (
+                      <div>
+                        原客户端模板映射 JSON 损坏或包含非整数值，保存其他字段时会保留原值；如需修复请先重置后再重新选择。
+                        <button
+                          type="button"
+                          className="ml-2 underline cursor-pointer font-semibold"
+                          onClick={() => patch({ clientTemplates: {}, clientTemplateConflicts: {}, unknownClientKeys: [], clientTemplatesCorrupt: false })}
+                        >
+                          重置客户端模板映射
+                        </button>
+                      </div>
+                    ) : (
+                      <div>
+                        检测到未识别的历史客户端键（{draft.unknownClientKeys.map((u) => `${u.key}=#${u.id}`).join('、')}），清理后保存将仅保留下方标准客户端映射。
+                        <button
+                          type="button"
+                          className="ml-2 underline cursor-pointer font-semibold"
+                          onClick={() => patch({ unknownClientKeys: [] })}
+                        >
+                          清除未识别键
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="rounded-2xl border m-border divide-y divide-[var(--m-border)] overflow-hidden">
                   {CLIENT_TEMPLATE_ROWS.map((row) => {
                     const currentVal = draft.clientTemplates[row.key] || 0
-                    const matching = templates.filter((t) => (t.ClientFamily?.trim().toLowerCase() || 'clash') === row.key)
+                    const matching = templates.filter((t) => canonicalClientTemplateKey(t.ClientFamily || 'clash') === row.key)
                     const opts = [
                       { value: 0, label: '跟随套餐默认模板' },
                       ...matching.map((t) => ({

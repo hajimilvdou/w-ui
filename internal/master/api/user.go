@@ -304,7 +304,11 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			}
 			err := savePreferredTemplate(st.DB().WithContext(ctx), claims.SubjectID, claims.Epoch, req.TemplateID)
 			release()
+			var validErr templateValidationError
 			switch {
+			case errors.As(err, &validErr):
+				writeErr(w, http.StatusBadRequest, validErr.Error())
+				return
 			case errors.Is(err, errTemplateMissing):
 				writeErr(w, http.StatusForbidden, "template not available")
 				return

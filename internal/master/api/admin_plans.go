@@ -292,7 +292,11 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 				effective.CDNMirror = patch.CDNMirror
 			}
 			if slices.Contains(fields, "ClientFamily") || slices.Contains(fields, "GroupsSpecJSON") || slices.Contains(fields, "CustomRulesJSON") || slices.Contains(fields, "CDNMirror") {
-				if _, err := decodeTemplateContent([]byte(effective.GroupsSpecJSON), []byte(effective.CustomRulesJSON), templateValidationFormat(effective.ClientFamily)); err != nil {
+				if strings.TrimSpace(effective.ClientFamily) == "" {
+					if err := validateTemplateAllFormats(effective); err != nil {
+						return err
+					}
+				} else if _, err := decodeTemplateContent([]byte(effective.GroupsSpecJSON), []byte(effective.CustomRulesJSON), templateValidationFormat(effective.ClientFamily)); err != nil {
 					return templateValidationError{err: err}
 				}
 				if err := validateTemplateEditAgainstPlans(tx, effective); err != nil {
