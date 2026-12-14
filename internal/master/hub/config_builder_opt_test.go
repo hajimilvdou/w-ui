@@ -8,6 +8,25 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+func TestOfflineExternalExitSettings(t *testing.T) {
+	user, pass := " sample ", " a:b+% "
+	raw := buildExternalProxyOutboundSettings("example.invalid", 80, user, pass)
+	var cfg struct {
+		Settings struct {
+			Servers []struct {
+				Users []struct{ User, Pass string }
+			}
+		}
+	}
+	if json.Unmarshal(raw, &cfg) != nil || len(cfg.Settings.Servers) != 1 || len(cfg.Settings.Servers[0].Users) != 1 {
+		t.Fatal("外部出口配置缺少认证字段")
+	}
+	auth := cfg.Settings.Servers[0].Users[0]
+	if auth.User != user || auth.Pass != pass {
+		t.Fatal("服务端链路更改了认证字段")
+	}
+}
+
 func TestOfflineEntryTLSSettings(t *testing.T) {
 	for _, mode := range []string{"tls", "reality"} {
 		for _, raw := range []string{"null", "[]", `{"listen":"::1"`, `{"Listen":"::1","listen":"::"}`} {

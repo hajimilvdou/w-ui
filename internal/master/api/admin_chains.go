@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
+	"unicode"
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
@@ -212,9 +214,12 @@ func applyChainFields(ch *store.ChainRoute, values map[string]json.RawMessage) e
 			ch.ExitHost, ch.ExitPort, ch.ExitUsername, ch.ExitPassword = "", 0, "", ""
 		}
 	case "node_to_socks5", "node_to_http":
-		ch.ExitHost = strings.TrimSpace(ch.ExitHost)
+		ch.ExitHost = chainHost(ch.ExitHost)
 		if ch.ExitHost == "" || ch.ExitPort < 1 || ch.ExitPort > 65535 {
 			return fmt.Errorf("%w：落地地址或端口无效", errInvalidChain)
+		}
+		if strings.ContainsFunc(ch.ExitUsername, unicode.IsControl) || strings.ContainsFunc(ch.ExitPassword, unicode.IsControl) {
+			return fmt.Errorf("%w：认证字段不能包含控制字符", errInvalidChain)
 		}
 		if ch.ID == 0 || previousType != ch.ChainType {
 			ch.LandingNodeID, ch.LandingInboundID, ch.HideLandingNode = 0, 0, false
@@ -225,6 +230,30 @@ func applyChainFields(ch *store.ChainRoute, values map[string]json.RawMessage) e
 		return fmt.Errorf("%w：不支持的链路类型", errInvalidChain)
 	}
 	return nil
+}
+
+// --- 主机与端口分开存储。只在内存中校验，不解析域名或连接出口 ---
+func chainHost(raw string) string {
+	host := strings.TrimSpace(raw)
+	if strings.ContainsAny(host, "[]:") {
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() || ip.Zone() != "" {
+			return ""
+		}
+		return ip.String()
+	}
+	if strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
+		return ""
+	}
+	for _, r := range host {
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '.' && r != '-' && r != '_' {
+			return ""
+		}
+	}
+	return host
 }
 
 func validateChainEndpoints(tx *gorm.DB, ch store.ChainRoute) error {

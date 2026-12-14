@@ -43,6 +43,7 @@ import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrC
 import { InboundModel, NodeSummary, SubTemplateModel, ToastFn } from '../types'
 import { cachedExternalSources, createExternalSource, loadExternalSources } from './nodes/externalSources'
 import { cachedChains, createChainRoute, loadChains } from './chainRoutes'
+import { chainInputHint, parseExternalProxyURI } from './chainInput'
 import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
 import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
 import { DroolTcpFitSimple } from './drool/DroolTcpFitSimple'
@@ -58,7 +59,6 @@ import {
   ExecStep,
   EXTRA_PROTOS,
   makeUniqueName,
-  parseExternalProxyURI,
   PreflightResp,
   PresetID,
   PRESETS,
@@ -960,7 +960,7 @@ export const DroolModePage: React.FC<{
       return
     }
     if (enableChain && chainKind === 'external_uri' && !parseExternalProxyURI(chainExtUri)) {
-      notify('请先填写合法的外部代理链接', 'err')
+      notify(chainInputHint, 'err')
       return
     }
     if (enableChain && chainKind === 'vps' && !otherNodes.some(n => n.id === chainTargetNodeId)) {
@@ -1033,7 +1033,7 @@ export const DroolModePage: React.FC<{
             const transit = memo.createdInbounds[0]
             if (chainKind === 'external_uri') {
               const parsed = parseExternalProxyURI(chainExtUri)
-              if (!parsed) throw new Error('外部代理链接格式无法解析，请检查 socks5:// 或 http:// 地址')
+              if (!parsed) throw new Error(chainInputHint)
               const uniqueChainName = makeUniqueName(chainDisplayName.trim() || `${transit.Name}-家宽出口`, existingChainNames)
               await createChainRoute({
                 Name: uniqueChainName, ChainType: parsed.type, DeliveryMode: 'server_xray',
@@ -1434,7 +1434,7 @@ export const DroolModePage: React.FC<{
         return {
           mood: 'alert',
           title: chainExtUri.trim() ? '这条家宽代理链接格式有点怪怪的...' : '请填入落地 SOCKS5 / HTTP 代理链接哦～',
-          message: '请检查格式是否类似 socks5://账号:密码@IP:端口 或 http://IP:端口，改好后小喵就能帮你自动合成单节点！',
+          message: chainInputHint,
         }
       }
       if (enableChain && chainKind === 'vps' && !chainTargetNodeId) {
@@ -2798,6 +2798,8 @@ export const DroolModePage: React.FC<{
                     <input
                       className="m-input w-full font-mono"
                       placeholder="socks5://user:pass@1.2.3.4:1080 或 http://..."
+                      type="password"
+                      autoComplete="new-password"
                       value={chainExtUri}
                       onChange={(e) => setChainExtUri(e.target.value)}
                     />

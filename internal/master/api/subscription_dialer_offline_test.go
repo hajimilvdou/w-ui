@@ -96,6 +96,25 @@ func TestOfflineSubscriptionExternalDialer(t *testing.T) {
 	}
 }
 
+func TestOfflineSubscriptionExternalExit(t *testing.T) {
+	f := newSubscriptionFixture(t)
+	f.user.Plan = f.plan
+	chain := store.ChainRoute{Name: "external", ChainType: "node_to_http", DeliveryMode: "client_dialer",
+		TransitNodeID: f.inbound.NodeID, TransitInboundID: f.inbound.ID, Enabled: true,
+		ExitHost: "example.invalid", ExitPort: 80, ExitUsername: " sample ", ExitPassword: " a:b+% "}
+	if err := f.st.DB().Create(&chain).Error; err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := buildUserNodesIR(f.st.ReadDB(), &f.user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 2 || nodes[1].DialerKey != nodes[0].NodeKey || nodes[1].Port != chain.ExitPort ||
+		nodes[1].Username != chain.ExitUsername || nodes[1].Password != chain.ExitPassword {
+		t.Fatal("客户端链路未原样保留出口配置")
+	}
+}
+
 func TestOfflineSubscriptionHiddenLandingURI(t *testing.T) {
 	f := newSubscriptionFixture(t)
 	db := f.st.DB()

@@ -1,76 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, GitFork, Globe, Layers, Plus, Server, Trash2, X } from 'lucide-react'
 import { cachedChains, changeChainRoute, createChainRoute, loadChains } from './chainRoutes'
+import { chainHost, chainInputHint, chainPort, defaultChainPort, parseExternalProxyURI, type ExternalChainType } from './chainInput'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
 import { fetchSwr, readSwrCache } from '@shared/swrCache'
 import { ChainRouteModel, InboundModel, NodeSummary, ToastFn } from '../types'
 
-type ChainType = 'node_to_node' | 'node_to_socks5' | 'node_to_http'
+type ChainType = 'node_to_node' | ExternalChainType
 type DeliveryMode = 'server_xray' | 'client_dialer'
-
-function parseExternalProxyLine(raw: string): {
-  type?: 'node_to_socks5' | 'node_to_http'
-  host: string
-  port: number
-  user: string
-  pass: string
-} | null {
-  const s = raw.trim()
-  if (!s) return null
-  // Format 1: socks5://user:pass@host:port or http://user:pass@[ipv6]:port
-  if (s.includes('://')) {
-    try {
-      const u = new URL(s)
-      const proto = u.protocol.replace(':', '').toLowerCase()
-      const cleanHost = u.hostname.replace(/^\[|\]$/g, '')
-      return {
-        type: proto.startsWith('http') ? 'node_to_http' : 'node_to_socks5',
-        host: cleanHost,
-        port: Number(u.port) || (proto.startsWith('http') ? 8080 : 1080),
-        user: decodeURIComponent(u.username || ''),
-        pass: decodeURIComponent(u.password || ''),
-      }
-    } catch {
-      return null
-    }
-  }
-  // Format 2a: [ipv6]:port or [ipv6]:port:user:pass
-  if (s.startsWith('[')) {
-    const endBracket = s.indexOf(']')
-    if (endBracket > 1 && s[endBracket + 1] === ':') {
-      const host = s.slice(1, endBracket)
-      const rest = s.slice(endBracket + 2).split(':')
-      if (rest.length === 1 || rest.length === 3) {
-        const port = Number(rest[0])
-        if (port > 0 && port <= 65535) {
-          return {
-            host,
-            port,
-            user: rest[1] || '',
-            pass: rest[2] || '',
-          }
-        }
-      }
-    }
-    return null
-  }
-  // Format 2b: host:port:user:pass or host:port
-  const parts = s.split(':')
-  if (parts.length === 2 || parts.length === 4) {
-    const port = Number(parts[1])
-    if (parts[0] && port > 0 && port <= 65535) {
-      return {
-        host: parts[0],
-        port,
-        user: parts[2] || '',
-        pass: parts[3] || '',
-      }
-    }
-  }
-  return null
-}
 
 export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
@@ -91,10 +30,13 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [landingInbID, setLandingInbID] = useState<number>(0)
   const [quickPaste, setQuickPaste] = useState('')
   const [exitHost, setExitHost] = useState('')
-  const [exitPort, setExitPort] = useState<number>(1080)
+  const [exitPort, setExitPort] = useState<string | null>(null)
   const [exitUsername, setExitUsername] = useState('')
   const [exitPassword, setExitPassword] = useState('')
   const [hideLanding, setHideLanding] = useState(false)
+  const externalType = chainType === 'node_to_http' ? 'node_to_http' : 'node_to_socks5'
+  const displayedPort = exitPort ?? String(defaultChainPort(externalType))
+  const pasteInvalid = chainType !== 'node_to_node' && quickPaste !== '' && !exitHost
 
   const load = async () => {
     activeLoad.current?.abort()
@@ -144,14 +86,13 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   const handleQuickPaste = (val: string) => {
     setQuickPaste(val)
-    const parsed = parseExternalProxyLine(val)
-    if (parsed) {
-      if (parsed.type) setChainType(parsed.type)
-      setExitHost(parsed.host)
-      setExitPort(parsed.port)
-      setExitUsername(parsed.user)
-      setExitPassword(parsed.pass)
-    }
+    const parsed = parseExternalProxyURI(val, externalType)
+    // --- 每次粘贴都替换全部字段，不能把上一条地址或账号带入下一次保存 ---
+    if (parsed) setChainType(parsed.type)
+    setExitHost(parsed?.host ?? '')
+    setExitPort(parsed ? String(parsed.port) : null)
+    setExitUsername(parsed?.username ?? '')
+    setExitPassword(parsed?.password ?? '')
   }
 
   const inboundOptions = useMemo(() => inbounds.map(i => ({
@@ -166,11 +107,7 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     setDeliveryMode('server_xray')
     setTransitInbID(0)
     setLandingInbID(0)
-    setQuickPaste('')
-    setExitHost('')
-    setExitPort(1080)
-    setExitUsername('')
-    setExitPassword('')
+    handleQuickPaste('')
     setHideLanding(false)
   }
 
@@ -188,12 +125,14 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       return
     }
     const landing = inbMap[landingInbID]
+    const host = chainHost(exitHost)
+    const port = chainPort(displayedPort)
     if (chainType === 'node_to_node') {
       if (!landing?.Enabled || landing.ID === entry.ID) {
         notify('请选择已启用且不同于入口的落地入站', 'err')
         return
       }
-    } else if (!exitHost.trim() || !Number.isInteger(exitPort) || exitPort < 1 || exitPort > 65535) {
+    } else if (pasteInvalid || !host || !port) {
       notify('请填写有效的外部落地地址与端口', 'err')
       return
     }
@@ -204,7 +143,7 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         TransitNodeID: entry.NodeID, TransitInboundID: entry.ID,
         ...(chainType === 'node_to_node'
           ? { LandingNodeID: landing.NodeID, LandingInboundID: landing.ID, HideLandingNode: hideLanding }
-          : { ExitHost: exitHost.trim(), ExitPort: exitPort, ExitUsername: exitUsername.trim(), ExitPassword: exitPassword }),
+          : { ExitHost: host, ExitPort: port, ExitUsername: exitUsername, ExitPassword: exitPassword }),
       })
       if (!mounted.current) return
       closeModal()
@@ -390,9 +329,8 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     key={id}
                     type="button"
                     onClick={() => {
+                      if (id !== chainType) setQuickPaste('')
                       setChainType(id)
-                      if (id === 'node_to_http' && exitPort === 1080) setExitPort(8080)
-                      if (id === 'node_to_socks5' && exitPort === 8080) setExitPort(1080)
                     }}
                     className={`py-2 px-2.5 rounded-xl font-medium inline-flex items-center justify-center gap-1.5 transition ${
                       chainType === id ? 'm-cocoa' : 'm-subtle m-muted'
@@ -470,6 +408,9 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     className="m-input w-full font-mono"
                     style={{ background: 'var(--m-card)' }}
                     value={quickPaste}
+                    type="password"
+                    autoComplete="new-password"
+                    aria-invalid={pasteInvalid}
                     onChange={(e) => handleQuickPaste(e.target.value)}
                     placeholder={
                       chainType === 'node_to_http'
@@ -477,8 +418,9 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         : 'socks5://user:pass@1.2.3.4:1080 或 1.2.3.4:1080:user:pass'
                     }
                   />
+                  {pasteInvalid && <p role="alert" className="text-xs mt-1">{chainInputHint}</p>}
                 </div>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-3 gap-2" onChange={() => setQuickPaste('')}>
                   <div className="col-span-2">
                     <label className="block m-muted mb-1">落地代理地址 (IP / 域名)</label>
                     <input
@@ -492,15 +434,15 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   <div>
                     <label className="block m-muted mb-1">端口</label>
                     <input
-                      type="number"
+                      inputMode="numeric"
                       className="m-input w-full font-mono"
                       style={{ background: 'var(--m-card)' }}
-                      value={exitPort}
-                      onChange={(e) => setExitPort(Number(e.target.value))}
+                      value={displayedPort}
+                      onChange={(e) => setExitPort(e.target.value)}
                     />
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-2 gap-2" onChange={() => setQuickPaste('')}>
                   <div>
                     <label className="block m-muted mb-1">认证用户名（无认证可留空）</label>
                     <input
@@ -517,6 +459,8 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       className="m-input w-full font-mono"
                       style={{ background: 'var(--m-card)' }}
                       value={exitPassword}
+                      type="password"
+                      autoComplete="new-password"
                       onChange={(e) => setExitPassword(e.target.value)}
                       placeholder="password"
                     />
@@ -553,7 +497,7 @@ export const ChainsPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               </button>
               <button
                 type="submit"
-                disabled={saving}
+                disabled={saving || pasteInvalid}
                 className="px-5 py-2 rounded-xl m-cocoa font-medium text-[13px] cursor-pointer disabled:opacity-50"
               >
                 {saving ? '合成中...' : '合成并下发'}

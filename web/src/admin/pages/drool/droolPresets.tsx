@@ -213,35 +213,6 @@ export function encodeBase64UTF8(str: string): string {
   }
 }
 
-export function parseExternalProxyURI(raw: string): {
-  type: 'node_to_socks5' | 'node_to_http'
-  host: string
-  port: number
-  username: string
-  password: string
-} | null {
-  const s = raw.trim()
-  if (!s) return null
-  try {
-    const normalized = s.includes('://') ? s : `socks5://${s}`
-    const u = new URL(normalized)
-    const scheme = u.protocol.replace(':', '').toLowerCase()
-    const type: 'node_to_socks5' | 'node_to_http' =
-      scheme.startsWith('http') ? 'node_to_http' : 'node_to_socks5'
-    const port = Number(u.port) || (type === 'node_to_http' ? 8080 : 1080)
-    if (!u.hostname || port <= 0 || port > 65535) return null
-    return {
-      type,
-      host: u.hostname,
-      port,
-      username: decodeURIComponent(u.username || ''),
-      password: decodeURIComponent(u.password || ''),
-    }
-  } catch {
-    return null
-  }
-}
-
 export function makeUniqueName(base: string, existingNames: string[]): string {
   const clean = base.trim() || 'W-UI'
   const set = new Set(existingNames.map((n) => n.trim().toLowerCase()))

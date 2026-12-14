@@ -147,6 +147,20 @@ func TestOfflineChainSummary(t *testing.T) {
 	}
 }
 
+func TestOfflineChainHost(t *testing.T) {
+	st, send, versions := offlineChainRouter(t)
+	const input = `{"Name":"external","ChainType":"node_to_http","TransitNodeID":1,"TransitInboundID":1,"ExitHost":"[2001:db8::1]","ExitPort":80}`
+	send(http.MethodPost, "", input, 201)
+	for _, host := range []string{"example.invalid:80", "[invalid]", "[::1]:80", "a b", "a/b", "a?tls=1", "user@example", "[]"} {
+		send(http.MethodPut, "/1", fmt.Sprintf(`{"exit_host":%q}`, host), 400)
+	}
+	var row store.ChainRoute
+	if err := st.DB().First(&row, 1).Error; err != nil || row.ExitHost != "2001:db8::1" || row.ExitPort != 80 {
+		t.Fatal("IPv6 出口应去除方括号并单独保存端口")
+	}
+	versions(2, 1, 1, 1)
+}
+
 func TestOfflineChainValidation(t *testing.T) {
 	st, send, versions := offlineChainRouter(t)
 	send(http.MethodPost, "", chainInput, 201)

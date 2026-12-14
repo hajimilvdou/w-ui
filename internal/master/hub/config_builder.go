@@ -643,11 +643,12 @@ func buildExternalProxyOutboundSettings(host string, port int, username, passwor
 		"address": strings.TrimSpace(host),
 		"port":    port,
 	}
-	if strings.TrimSpace(username) != "" || strings.TrimSpace(password) != "" {
+	// --- 认证字段逐字保留，与客户端链路的订阅输出一致 ---
+	if username != "" || password != "" {
 		srv["users"] = []map[string]any{
 			{
-				"user": strings.TrimSpace(username),
-				"pass": strings.TrimSpace(password),
+				"user": username,
+				"pass": password,
 			},
 		}
 	}
