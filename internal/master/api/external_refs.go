@@ -15,6 +15,18 @@ func externalNodeKey(source uint, ref string) string {
 	return fmt.Sprintf("ext:%d:%s", source, ref)
 }
 
+// --- 目录和订阅共用来源内的原名绑定。先恢复历史位置，再排除断链，最后才允许使用套餐别名 ---
+func resolvedExternalNodes(source uint, raw string) ([]sub.ProxyNodeIR, error) {
+	nodes, err := externalCatalogNodes(raw)
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		nodes[i].NodeKey = externalNodeKey(source, nodes[i].CatalogRef)
+	}
+	return sub.ResolveDialers(nodes), nil
+}
+
 // --- 旧数据按原数组下标认领引用，首次刷新时随节点一起持久化 ---
 func externalCatalogNodes(raw string) ([]sub.ProxyNodeIR, error) {
 	var nodes []sub.ProxyNodeIR

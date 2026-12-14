@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"w-ui/internal/master/store"
+	"w-ui/internal/master/sub"
 )
 
 func TestOfflinePlanCatalogFailure(t *testing.T) {
@@ -21,6 +22,40 @@ func TestOfflinePlanCatalogFailure(t *testing.T) {
 				t.Fatal("查询失败不应返回残缺目录或数据库错误")
 			}
 		})
+	}
+}
+
+func TestOfflinePlanCatalogDialers(t *testing.T) {
+	st, send := offlineAdminRouter(t, registerUpdaterAndCertRoutes)
+	// --- 两个来源使用同一组名称，且落地节点排在入口之前 ---
+	nodes := []sub.ProxyNodeIR{
+		{Name: "last", CatalogRef: "nL", DialerProxy: "middle", Protocol: "http", Server: "hidden.invalid", Port: 80},
+		{Name: "middle", CatalogRef: "nM", DialerProxy: "entry", Protocol: "http", Server: "hidden.invalid", Port: 80},
+		{Name: "entry", CatalogRef: "nE", Protocol: "http", Server: "hidden.invalid", Port: 80},
+	}
+	for _, name := range []string{"first", "second"} {
+		source := store.ExternalSub{Name: name, Enabled: true, ParsedNodesJSON: sub.MarshalParsedNodes(nodes)}
+		if err := st.DB().Create(&source).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := send(http.MethodGet, "plans/catalog", "", 200)
+	var result struct {
+		Nodes []struct {
+			Key       string
+			DialerKey string `json:"dialer_key"`
+		}
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Nodes) != 6 ||
+		strings.Contains(rec.Body.String(), "hidden.invalid") {
+		t.Fatal("外部链路目录不完整或包含连接详情")
+	}
+	for i, prefix := range []string{"ext:1:", "ext:2:"} {
+		group := result.Nodes[i*3 : i*3+3]
+		if group[0].Key != prefix+"nL" || group[0].DialerKey != prefix+"nM" ||
+			group[1].DialerKey != prefix+"nE" || group[2].DialerKey != "" {
+			t.Fatal("目录未按来源提供准确的直接前置引用")
+		}
 	}
 }
 

@@ -19,7 +19,7 @@ import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, SubTemplateModel, ToastFn } from '../types'
 import { changedFields, planCount, PlanInputError, planCountFields, planLimitDraft, planLimitFields, type PlanCountDraft } from './planLimits'
 import { forwardInputs, forwardSelection, planExtraFields, readForwardQuota, readPlanExtras, throttleInputs, type PlanExtras } from './planExtras'
-import { NodeInputError, nodeNumberFields, nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, validPlanCatalog } from './planNodes'
+import { NodeInputError, nodeNumberFields, nodeRepairFields, planNodeDraft, planNodeFields, planNodeSelection, planNodeSummary, planPolicyView, validPlanCatalog } from './planNodes'
 import type { CatalogNodeItem, NodeOverrideDraft, PlanCatalog } from './planNodes'
 
 type SectionID = 'basic' | 'template' | 'cycle' | 'limits' | 'forward' | 'nodes'
@@ -104,7 +104,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [templates, setTemplates] = useState<SubTemplateModel[]>(() => readSwrCache<SubTemplateModel[]>('./api/templates') || [])
   const [catalog, setCatalog] = useState<PlanCatalog>(() => validPlanCatalog(cachedCat) ? cachedCat : { nodes: [], chains: [] })
   const { nodes: catalogNodes, chains } = catalog
-  const catalogKeys = useMemo(() => new Set(catalogNodes.map((node) => node.key)), [catalogNodes])
+  const catalogIndex = useMemo(() => new Map(catalogNodes.map(node => [node.key, node])), [catalogNodes])
   const [phase, setPhase] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [editing, setEditing] = useState<PlanModel | null>(null)
   const [creating, setCreating] = useState(false)
@@ -193,7 +193,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           plans.map((p) => {
             const { tags, overrides, issue } = planPolicyView(p)
             const { forwardQuota: fq, autoThrottleRules: rules } = readPlanExtras(p)
-            const { explicitNodes, selectedCount } = planNodeSummary(overrides, tags, catalogNodes, catalogKeys)
+            const { explicitNodes, selectedCount, blockedCount } = planNodeSummary(overrides, tags, catalogNodes, catalogIndex)
 
             return (
               <div key={p.ID} className="m-card p-5 space-y-3 flex flex-col justify-between">
@@ -271,8 +271,11 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     </button>
                   ) : (
                     <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-medium">
-                      节点 {selectedCount} / {catalogNodes.length}
+                      已选节点 {selectedCount} / {catalogNodes.length}
                     </span>
+                  )}
+                  {!issue && blockedCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill">{blockedCount} 个节点缺少前置</span>
                   )}
                   {(!fq || !rules) && (
                     <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill">限速或转发配置异常</span>
@@ -301,6 +304,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           plan={editing}
           templates={templates}
           catalogNodes={catalogNodes}
+          catalogIndex={catalogIndex}
           chains={chains}
           notify={notify}
           onClose={() => {
@@ -407,11 +411,12 @@ const PlanEditorModal: React.FC<{
   plan: PlanModel | null
   templates: SubTemplateModel[]
   catalogNodes: CatalogNodeItem[]
+  catalogIndex: ReadonlyMap<string, CatalogNodeItem>
   chains: PlanCatalog['chains']
   notify: ToastFn
   onClose: () => void
   onSaved: () => void
-}> = ({ plan, templates, catalogNodes, chains, notify, onClose, onSaved }) => {
+}> = ({ plan, templates, catalogNodes, catalogIndex, chains, notify, onClose, onSaved }) => {
   const confirm = useConfirm()
   const [initialDraft] = useState(() => buildInitialDraft(plan, catalogNodes))
   const [draft, setDraft] = useState<PlanDraft>(initialDraft)
@@ -493,9 +498,10 @@ const PlanEditorModal: React.FC<{
   const assignedTplCount = Object.values(draft.clientTemplates).filter((v) => Number(v) > 0).length
   const chainSelection = useMemo(() => forwardSelection(quota?.allowed_chain_ids, chains), [quota?.allowed_chain_ids, chains])
   const selection = useMemo(() => new Set(draft.selectedKeys), [draft.selectedKeys])
-  const availableCount = useMemo(() => catalogNodes.filter((n) => selection.has(n.key)).length, [catalogNodes, selection])
-  const missingCount = selection.size - availableCount
-  const allSelected = availableCount === catalogNodes.length
+  const { selectedCount, missingCount, blocked, readyCount } = useMemo(
+    () => planNodeSelection(selection, catalogIndex), [selection, catalogIndex],
+  )
+  const allSelected = selectedCount === catalogNodes.length
   const expireLabel = EXPIRE_ACTION_OPTIONS.find(option => option.value === draft.expireAction)?.label ?? '未知到期策略'
   const expireDays = planCount(draft.expireDays)
   const maxConns = planCount(draft.maxConns)
@@ -543,7 +549,9 @@ const PlanEditorModal: React.FC<{
     {
       id: 'nodes',
       label: '节点',
-      sub: issue && !draft.repairing ? '权限异常，待修复' : `${availableCount} / ${catalogNodes.length} 个节点`,
+      sub: issue && !draft.repairing ? '权限异常，待修复' : blocked.size
+        ? `已选 ${selectedCount}，缺前置 ${blocked.size}`
+        : `已选 ${selectedCount} / ${catalogNodes.length}`,
     },
   ]
 
@@ -565,6 +573,8 @@ const PlanEditorModal: React.FC<{
   }, [catalogNodes, draft.selectedKeys])
 
   const filteredCatalog = useMemo(() => {
+    const exact = catalogIndex.get(nodeSearch.trim())
+    if (exact && nodeGroupFilter === 'ALL') return [exact]
     const q = nodeSearch.trim().toLowerCase()
     return orderedCatalog.filter((n) => {
       if (nodeGroupFilter !== 'ALL' && (n.group || '默认') !== nodeGroupFilter) return false
@@ -573,7 +583,12 @@ const PlanEditorModal: React.FC<{
       }
       return true
     })
-  }, [orderedCatalog, nodeSearch, nodeGroupFilter])
+  }, [orderedCatalog, catalogIndex, nodeSearch, nodeGroupFilter])
+
+  const locateNode = (key: string) => {
+    setNodeGroupFilter('ALL')
+    setNodeSearch(key)
+  }
 
   const toggleNodeKey = (key: string) => {
     const exists = selection.has(key)
@@ -657,7 +672,7 @@ const PlanEditorModal: React.FC<{
       }
       if (draft.repairing && !(await confirm({
         title: '确认修复套餐节点权限？',
-        message: `保存后按手选列表授权，可用节点 ${availableCount} 个${missingCount ? `，另有 ${missingCount} 个暂不可用` : ''}。此改动将影响套餐内所有用户。`,
+        message: `保存后按手选列表授权，${readyCount} 个节点的前置条件已满足${blocked.size ? `，${blocked.size} 个因缺少前置不会下发` : ''}${missingCount ? `，另有 ${missingCount} 个不在目录中` : ''}。此改动将影响套餐内所有用户。`,
         confirmLabel: '确认修复',
         danger: true,
       }))) return
@@ -674,10 +689,7 @@ const PlanEditorModal: React.FC<{
       onSaved()
     } catch (err: any) {
       if (err instanceof PlanInputError) setSection(err.section)
-      if (err instanceof NodeInputError) {
-        setNodeGroupFilter('ALL')
-        setNodeSearch(err.key)
-      }
+      if (err instanceof NodeInputError) locateNode(err.key)
       notify(err.message, 'err')
     } finally {
       writing.current = false
@@ -1293,7 +1305,7 @@ const PlanEditorModal: React.FC<{
                       <span className="font-medium">套餐内节点名称</span>
                     </label>
                     <span className="font-mono m-muted">
-                      {availableCount}/{catalogNodes.length}
+                      已选 {selectedCount}/{catalogNodes.length}
                     </span>
                     <button
                       type="button"
@@ -1311,12 +1323,16 @@ const PlanEditorModal: React.FC<{
                   </div>
                 </div>
 
+                {blocked.size > 0 && (
+                  <div role="status" className="m-amber-pill p-3 rounded-xl text-xs">
+                    已选节点中有 {blocked.size} 个缺少前置，订阅会跳过这些节点。点击节点下方的提示可定位缺少的前置，请按需手动勾选。
+                  </div>
+                )}
                 {missingCount > 0 && (
                   <div className="m-subtle p-3 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2">
                     <span>另有 {missingCount} 个已选节点暂不在目录中，保存时会保留。全不选会一并移除。</span>
                     <button type="button" className="underline" onClick={() => {
-                      const current = new Set(catalogNodes.map((n) => n.key))
-                      patch({ selectedKeys: draft.selectedKeys.filter((key) => current.has(key)) })
+                      patch({ selectedKeys: draft.selectedKeys.filter(key => catalogIndex.has(key)) })
                     }}>移除不可用节点</button>
                   </div>
                 )}
@@ -1332,9 +1348,9 @@ const PlanEditorModal: React.FC<{
                       placeholder="搜索节点名称或协议..."
                     />
                   </div>
-                  <span className="px-3 py-1.5 rounded-xl m-subtle border m-border font-medium">
-                    已选 {availableCount}
-                  </span>
+                  {nodeSearch && (
+                    <button type="button" className="text-xs underline" onClick={() => setNodeSearch('')}>清除搜索</button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setSortMode((v) => !v)}
@@ -1392,6 +1408,8 @@ const PlanEditorModal: React.FC<{
                       ) : (
                         filteredCatalog.map((item) => {
                           const selected = selection.has(item.key)
+                          const required = blocked.get(item.key)
+                          const parent = required ?? (item.dialer_key ? catalogIndex.get(item.dialer_key) : undefined)
                           const ov = draft.nodeItems[item.key] || {}
                           return (
                             <tr
@@ -1423,6 +1441,8 @@ const PlanEditorModal: React.FC<{
                                   <button
                                     type="button"
                                     onClick={() => toggleNodeKey(item.key)}
+                                    aria-pressed={selected}
+                                    aria-label={`选择节点 ${item.name}`}
                                     className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 border cursor-pointer"
                                     style={{
                                       background: selected ? 'var(--m-rose)' : 'transparent',
@@ -1455,6 +1475,12 @@ const PlanEditorModal: React.FC<{
                                     )}
                                   </div>
                                 </div>
+                                {parent && (
+                                  <button type="button" className={`mt-1 ml-6 max-w-full text-left underline break-all ${required ? 'm-amber-pill px-1.5 rounded' : 'm-muted'}`}
+                                    onClick={() => locateNode(parent.key)}>
+                                    {required ? '定位缺少的前置' : '查看前置'} · {parent.name}
+                                  </button>
+                                )}
                               </td>
                               {nodeNumberFields.map(([field, label]) => (
                                 <td key={field} className="py-2 px-2">

@@ -4,6 +4,7 @@ import { planCount, PlanInputError } from './planLimits.ts'
 
 export interface CatalogNodeItem {
   key: string
+  dialer_key?: string
   source: 'self' | 'ext'
   group: string
   name: string
@@ -75,13 +76,19 @@ function nodeItemFields(key: string, source: NodeOverrideDraft) {
 /** 区分成功返回的空目录与缺失、损坏的响应。 */
 export function validPlanCatalog(data: PlanCatalog | undefined): data is PlanCatalog {
   if (!Array.isArray(data?.nodes) || !Array.isArray(data?.chains)) return false
-  const seen = new Set<string>()
+  const byKey = new Map<string, CatalogNodeItem>()
   for (const node of data.nodes) {
-    if (!node?.key || seen.has(node.key) || typeof node.name !== 'string' ||
+    if (typeof node?.key !== 'string' || !node.key || byKey.has(node.key) || typeof node.name !== 'string' ||
         typeof node.server_name !== 'string' || typeof node.protocol !== 'string' ||
         (node.tags != null && (!Array.isArray(node.tags) || !node.tags.every((tag) => typeof tag === 'string')))) return false
-    seen.add(node.key)
+    if (node.dialer_key !== undefined) {
+      const prefix = node.key.match(/^ext:[1-9]\d*:/)?.[0]
+      if (!prefix || typeof node.dialer_key !== 'string' || !node.dialer_key.startsWith(prefix)) return false
+    }
+    byKey.set(node.key, node)
   }
+  // --- 全选时所有依赖都应可达。跨来源、断链与循环都不能交给编辑器 ---
+  if (!inspectSelection(byKey, byKey)) return false
   return data.chains.every((chain) => chain?.ID > 0 && typeof chain.Name === 'string')
 }
 
@@ -130,13 +137,59 @@ function taggedNodes(tags: string[], catalog: CatalogNodeItem[]) {
     item.tags?.some((tag) => allowed.has(tag.trim().toLowerCase())))
 }
 
-/** 卡片只统计当前可用节点，默认全选时直接取目录长度。 */
-export function planNodeSummary(doc: NodeOverridesDoc, tags: string[], catalog: CatalogNodeItem[], keys: Set<string>) {
+type NodeIndex = ReadonlyMap<string, CatalogNodeItem>
+
+// --- 从已选节点向前追溯，复用走过的路径。返回距离该节点最近的未选前置，绝不自动勾选 ---
+function inspectSelection(selection: ReadonlySet<string> | NodeIndex, byKey: NodeIndex) {
+  const blocked = new Map<string, CatalogNodeItem>()
+  const checked = new Set<string>()
+  let missingCount = 0
+  for (const key of selection.keys()) {
+    let node = byKey.get(key)
+    if (!node) {
+      missingCount++
+      continue
+    }
+    if (!node.dialer_key || checked.has(key)) continue
+    const path = new Set<string>()
+    let required: CatalogNodeItem | undefined
+    while (node.dialer_key) {
+      if (checked.has(node.key)) {
+        required = blocked.get(node.key)
+        break
+      }
+      if (path.has(node.key)) return null
+      path.add(node.key)
+      const parent = byKey.get(node.dialer_key)
+      if (!parent) return null
+      if (!selection.has(parent.key)) {
+        required = parent
+        break
+      }
+      node = parent
+    }
+    for (const item of path) {
+      checked.add(item)
+      if (required) blocked.set(item, required)
+    }
+  }
+  const selectedCount = selection.size - missingCount
+  return { selectedCount, missingCount, blocked, readyCount: selectedCount - blocked.size }
+}
+
+/** 编辑器区分目录缺失和缺少前置，避免清理失效引用时误删仍在目录中的节点。 */
+export function planNodeSelection(selection: ReadonlySet<string>, byKey: NodeIndex) {
+  const result = inspectSelection(selection, byKey)
+  if (!result) throw new Error('套餐目录中的前置节点关系异常')
+  return result
+}
+
+/** 自动分配按整个外部来源匹配，只有手动选择可能漏选同一来源中的前置。 */
+export function planNodeSummary(doc: NodeOverridesDoc, tags: string[], catalog: CatalogNodeItem[], byKey: NodeIndex) {
   const explicitNodes = explicitSelection(doc)
-  const selectedCount = explicitNodes
-    ? [...new Set(doc.selected_keys)].filter((key) => keys.has(key)).length
-    : taggedNodes(tags, catalog).length
-  return { explicitNodes, selectedCount }
+  if (!explicitNodes) return { explicitNodes, selectedCount: taggedNodes(tags, catalog).length, blockedCount: 0 }
+  const { selectedCount, blocked } = planNodeSelection(new Set(doc.selected_keys), byKey)
+  return { explicitNodes, selectedCount, blockedCount: blocked.size }
 }
 
 /** 与订阅端一致，显式开关优先于旧版选择列表，自动模式按来源名或标签匹配。 */

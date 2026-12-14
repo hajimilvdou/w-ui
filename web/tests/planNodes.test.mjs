@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { changedFields } from '../src/admin/pages/planLimits.ts'
-import { NodeInputError, nodeRepairFields, planNodeDraft, planNodeFields, planNodeSummary, planPolicyView, validPlanCatalog } from '../src/admin/pages/planNodes.ts'
+import { NodeInputError, nodeRepairFields, planNodeDraft, planNodeFields, planNodeSelection, planNodeSummary, planPolicyView, validPlanCatalog } from '../src/admin/pages/planNodes.ts'
 
 const catalog = [
   { key: 'inb:1', server_name: 'First', tags: [' Blue '] },
@@ -61,11 +61,65 @@ test('仅改名称或节点别名时保留暂时不可用的引用与顺序', ()
   const fields = (draft) => ({ Name: 'old', NodeOverridesJSON: JSON.stringify(planNodeFields(draft)) })
   assert.deepEqual(changedFields({ ...fields(initial), Name: 'new' }, fields(initial)), { Name: 'new' })
   const updated = planNodeFields({ ...initial, nodeItems: { 'inb:1': { alias: 'test' } } })
-  const visible = new Set(catalog.map((node) => node.key))
-  assert.deepEqual(planNodeSummary(updated, [], catalog, visible), { explicitNodes: true, selectedCount: 2 })
+  const visible = new Map(catalog.map(node => [node.key, node]))
+  assert.deepEqual(planNodeSummary(updated, [], catalog, visible), { explicitNodes: true, selectedCount: 2, blockedCount: 0 })
   assert.equal(updated.explicit_selection, true)
   assert.deepEqual(updated.selected_keys, keys)
   assert.deepEqual(planNodeDraft(updated, [], []).selectedKeys, keys)
+})
+
+const external = (key, dialer_key) => ({ ...catalog[1], key, name: 'same', source: 'ext', protocol: 'HTTP', dialer_key })
+
+test('缺少前置按完整依赖路径计算，不补选、不改变顺序，也不把缺少前置当成目录缺失', () => {
+  const root = external('ext:3:nA')
+  const middle = external('ext:3:nB', root.key)
+  const end = external('ext:3:nC', middle.key)
+  const other = external('ext:4:nA')
+  const nodes = [end, other, middle, root]
+  const byKey = new Map(nodes.map(n => [n.key, n]))
+  assert.equal(validPlanCatalog({ nodes, chains: [] }), true)
+  for (const selected_keys of [
+    [end.key, middle.key, other.key, 'inb:99'],
+    [middle.key, other.key, end.key, middle.key, 'inb:99'],
+  ]) {
+    const doc = { selected_keys }
+    const draft = planNodeDraft(doc, [], nodes)
+    const selected = new Set(draft.selectedKeys)
+    const state = planNodeSelection(selected, byKey)
+    assert.equal(state.selectedCount, 3)
+    assert.equal(state.readyCount, 1)
+    assert.equal(state.missingCount, 1)
+    assert.equal(state.blocked.get(end.key), root)
+    assert.equal(state.blocked.get(middle.key), root)
+    assert.deepEqual(planNodeSummary(doc, [], nodes, byKey), { explicitNodes: true, selectedCount: 3, blockedCount: 2 })
+    assert.deepEqual(planNodeFields(draft).selected_keys, [...new Set(selected_keys)])
+    assert.equal(selected.has(root.key), false)
+    selected.add(root.key)
+    assert.equal(planNodeSelection(selected, byKey).readyCount, 4)
+    selected.delete(middle.key)
+    assert.equal(planNodeSelection(selected, byKey).blocked.get(end.key), middle)
+  }
+  assert.deepEqual(planNodeSummary({}, [], nodes, byKey), { explicitNodes: false, selectedCount: 4, blockedCount: 0 })
+})
+
+test('目录拒绝缺失、跨来源、循环和无效的前置引用', () => {
+  const key = 'ext:3:nA'
+  for (const parent of [key, 'ext:3:missing', 'ext:30:nA', 'ext:3:nB', '', null, 3]) {
+    const nodes = [external(key, parent), external('ext:3:nB', key), external('ext:30:nA')]
+    assert.equal(validPlanCatalog({ nodes, chains: [] }), false)
+  }
+})
+
+test('长链路按引用迭代处理，不依赖调用栈或目录顺序', () => {
+  const nodes = Array.from({ length: 12000 }, (_, i) => external(`ext:1:${i}`, i ? `ext:1:${i - 1}` : undefined)).reverse()
+  assert.equal(validPlanCatalog({ nodes, chains: [] }), true)
+  const index = new Map(nodes.map(node => [node.key, node]))
+  const selected = new Set(index.keys())
+  selected.delete('ext:1:0')
+  const { blocked, readyCount } = planNodeSelection(selected, index)
+  assert.equal(readyCount, 0)
+  assert.equal(blocked.size, nodes.length - 1)
+  assert.equal(blocked.get(nodes[0].key).key, 'ext:1:0')
 })
 
 test('自动套餐尊重标签和来源名，目录变化不会变成手选模式', () => {

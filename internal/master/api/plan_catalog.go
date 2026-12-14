@@ -9,11 +9,11 @@ import (
 	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
-	"w-ui/internal/master/sub"
 )
 
 type planCatalogItem struct {
 	Key        string   `json:"key"`
+	DialerKey  string   `json:"dialer_key,omitempty"`
 	Source     string   `json:"source"`
 	Group      string   `json:"group"`
 	Name       string   `json:"name"`
@@ -96,7 +96,7 @@ func planCatalogItems(nodes []store.Node, inbounds []store.Inbound, sources []st
 		})
 	}
 	for _, es := range sources {
-		parsed, err := externalCatalogNodes(es.ParsedNodesJSON)
+		parsed, err := resolvedExternalNodes(es.ID, es.ParsedNodesJSON)
 		if err != nil {
 			return nil, err
 		}
@@ -104,10 +104,9 @@ func planCatalogItems(nodes []store.Node, inbounds []store.Inbound, sources []st
 		if err := json.Unmarshal([]byte(es.TagsJSON), &tags); err != nil {
 			return nil, err
 		}
-		// --- 先按原位置恢复历史引用，再与订阅下发一样剔除失效的前置依赖 ---
-		for _, pn := range sub.ResolveDialers(parsed) {
+		for _, pn := range parsed {
 			add(planCatalogItem{
-				Key: externalNodeKey(es.ID, pn.CatalogRef), Source: "ext", Group: "外链:" + es.Name,
+				Key: pn.NodeKey, DialerKey: pn.DialerKey, Source: "ext", Group: "外链:" + es.Name,
 				Name: pn.Name, Protocol: pn.Protocol, ServerName: es.Name, Multiplier: pn.Multiplier, Tags: tags,
 			})
 		}

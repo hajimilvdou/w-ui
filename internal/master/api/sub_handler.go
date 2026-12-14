@@ -317,15 +317,11 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 				continue
 			}
 
-			parsed, err := externalCatalogNodes(es.ParsedNodesJSON)
+			parsed, err := resolvedExternalNodes(es.ID, es.ParsedNodesJSON)
 			if err != nil {
 				return nil, fmt.Errorf("解析外部订阅 %d: %w", es.ID, err)
 			}
-			// --- 外部前置节点只能按当前来源的原名解析，套餐别名稍后生效 ---
-			for i := range parsed {
-				parsed[i].NodeKey = externalNodeKey(es.ID, parsed[i].CatalogRef)
-			}
-			for _, item := range sub.ResolveDialers(parsed) {
+			for _, item := range parsed {
 				key := item.NodeKey
 				if explicit && !overrides.ExternalKeys[key] {
 					continue
