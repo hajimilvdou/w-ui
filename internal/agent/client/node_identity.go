@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -67,6 +68,33 @@ func (c AuthCredentials) stateID(embedded bool) (string, error) {
 
 const stateOwnerFile = snapshotFileName + ".owner"
 
+var errInvalidStateOwner = errors.New("节点目录归属标记损坏，请核对原目录并从备份恢复标记")
+
+// --- 空文件、半条摘要和非普通文件都不能证明目录属于另一个节点 ---
+func readStateOwner(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	const size = sha256.Size * 2
+	if !info.Mode().IsRegular() || info.Size() != size {
+		return nil, errInvalidStateOwner
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, size+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) != size || strings.Trim(string(data), "0123456789abcdef") != "" {
+		return nil, errInvalidStateOwner
+	}
+	return data, nil
+}
+
 // --- 旧目录只在首次升级时核对一次。不能仅凭相同编号把无主数据交给刚注册的节点 ---
 func (s *SnapshotStore) canAdoptLegacy(trusted bool) (bool, error) {
 	if !trusted {
@@ -79,32 +107,65 @@ func (s *SnapshotStore) canAdoptLegacy(trusted bool) (bool, error) {
 		}
 		return true, nil
 	}
-	if _, err := s.LoadConfig(); errors.Is(err, errNodeMismatch) {
-		return false, nil
+	// --- 只读节点编号，旧监听规则不兼容时仍可由主控重新下发配置 ---
+	data, err := os.ReadFile(filepath.Join(s.dataDir, snapshotFileName))
+	if err == nil {
+		var header struct {
+			NodeID uint `json:"node_id"`
+		}
+		if err := json.Unmarshal(data, &header); err != nil {
+			return false, errors.New("无法核对旧配置的节点编号")
+		}
+		if err := s.checkNode(header.NodeID); err != nil {
+			return false, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("读取旧配置: %w", err)
 	}
 	// --- 归属未确认前只读扫描，不触发队列修复或合并重试文件 ---
-	if _, err := s.scanTrafficQueue(filepath.Join(s.dataDir, pendingTrafficFileName)); errors.Is(err, errNodeMismatch) {
+	records, err := s.scanTrafficQueue(filepath.Join(s.dataDir, pendingTrafficFileName))
+	if errors.Is(err, errNodeMismatch) {
 		return false, nil
 	}
-	_, err := s.readDeferredTraffic(filepath.Join(s.dataDir, deferredTrafficFileName), nil)
-	return !errors.Is(err, errNodeMismatch), nil
+	// --- 只有已核对归属的完整前缀可以交给现有的截断恢复流程 ---
+	truncated := len(records) > 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !truncated {
+		return false, fmt.Errorf("核对旧计费队列: %w", err)
+	}
+	_, err = s.readDeferredTraffic(filepath.Join(s.dataDir, deferredTrafficFileName), nil)
+	if errors.Is(err, errNodeMismatch) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("核对旧计费重试文件: %w", err)
+	}
+	return true, nil
 }
 
 // --- 原节点继续使用原目录。切换身份时独立保存快照、计费队列、确认进度和重试批次 ---
 func (s *SnapshotStore) forNode(creds *AuthCredentials, embedded bool, override string) (*SnapshotStore, error) {
-	trustedLegacy := !creds.ScopedState
+	// --- 绑定成功后才更新凭据，失败重试仍须识别主控变更 ---
+	effective := *creds
 	if override != "" && override != creds.MasterWS {
-		creds.MasterWS = override
-		trustedLegacy = false
+		effective.MasterWS = override
+		effective.ScopedState = true
 	}
-	id, err := creds.stateID(embedded)
+	id, err := effective.stateID(embedded)
 	if err != nil {
 		return nil, err
 	}
 	root := &SnapshotStore{dataDir: s.dataDir, nodeID: creds.NodeID}
-	separateDir := filepath.Join(s.dataDir, snapshotFileName+".nodes", id)
-	path := filepath.Join(s.dataDir, stateOwnerFile)
-	owner, err := os.ReadFile(path)
+	store, err := root.bindState(id, !effective.ScopedState)
+	if err == nil {
+		*creds = effective
+	}
+	return store, err
+}
+
+func (root *SnapshotStore) bindState(id string, trustedLegacy bool) (*SnapshotStore, error) {
+	separateDir := filepath.Join(root.dataDir, snapshotFileName+".nodes", id)
+	path := filepath.Join(root.dataDir, stateOwnerFile)
+	owner, err := readStateOwner(path)
 	if errors.Is(err, os.ErrNotExist) {
 		// --- 已分开的身份继续使用原位置。无法认领的旧目录原样留给原节点 ---
 		if _, err := os.Lstat(separateDir); errors.Is(err, os.ErrNotExist) {
@@ -121,6 +182,11 @@ func (s *SnapshotStore) forNode(creds *AuthCredentials, embedded bool, override 
 		} else if err != nil {
 			return nil, err
 		}
+	} else if errors.Is(err, errInvalidStateOwner) {
+		// --- 已分开的节点继续使用自己的目录，禁止因归属损坏而新建空目录 ---
+		if info, statErr := os.Lstat(separateDir); statErr != nil || !info.IsDir() {
+			return nil, err
+		}
 	} else if err != nil {
 		return nil, err
 	}
@@ -131,19 +197,22 @@ func (s *SnapshotStore) forNode(creds *AuthCredentials, embedded bool, override 
 	if err != nil {
 		return nil, err
 	}
-	separate.nodeID = creds.NodeID
+	separate.nodeID = root.nodeID
 	return separate, nil
 }
 
-// --- 首次绑定只允许创建，不覆盖另一个进程刚确认的归属 ---
+// --- 写完并同步后才发布归属。硬链接只允许创建，不覆盖其他进程刚绑定的目录 ---
 func (s *SnapshotStore) claimState(path, id string) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.CreateTemp(s.dataDir, stateOwnerFile+".tmp-*")
 	if err != nil {
 		return err
 	}
 	_, writeErr := f.WriteString(id)
-	if err := errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
-		return err
+	if err = errors.Join(writeErr, f.Sync(), f.Close()); err == nil {
+		err = os.Link(f.Name(), path)
 	}
-	return s.syncConfigDir()
+	if err != nil {
+		return errors.Join(err, os.Remove(f.Name()))
+	}
+	return errors.Join(os.Remove(f.Name()), s.syncConfigDir())
 }

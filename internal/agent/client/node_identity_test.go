@@ -57,6 +57,155 @@ func nodeIdentityFixture(t *testing.T) AuthCredentials {
 	return AuthCredentials{NodeID: 7, NodeSecret: t.Name(), MasterWS: "wss://node.invalid/ws/agent"}
 }
 
+func TestOfflineNodeIdentityDamagedOwner(t *testing.T) {
+	dir := queueTestDir(t)
+	c := nodeIdentityFixture(t)
+	id, err := c.stateID(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, stateOwnerFile)
+	for _, bad := range []string{"", id[:16], "x" + id[1:], id + "\n"} {
+		if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := openOfflineStore(t, dir).forNode(&c, false, ""); err == nil || got != nil {
+			t.Error("损坏的归属标记被当成了其他节点")
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != bad {
+			t.Fatal("异常归属标记被覆盖")
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal("归属不明时创建了新目录")
+	}
+}
+
+func TestOfflineNodeIdentityLegacyReadFailure(t *testing.T) {
+	for _, name := range []string{snapshotFileName, pendingTrafficFileName, deferredTrafficFileName} {
+		t.Run(name, func(t *testing.T) {
+			dir := queueTestDir(t)
+			c := nodeIdentityFixture(t)
+			path := filepath.Join(dir, name)
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			store := openOfflineStore(t, dir)
+			if got, err := store.forNode(&c, false, ""); err == nil || got != nil {
+				t.Fatal("旧数据不可读时仍然绑定目录")
+			}
+			if _, err := os.Lstat(filepath.Join(dir, stateOwnerFile)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("核对失败时不应写入归属标记")
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := store.forNode(&c, false, ""); err != nil || got.dataDir != dir {
+				t.Fatalf("读取恢复后未能绑定原目录: %v", err)
+			}
+		})
+	}
+}
+
+func TestOfflineNodeIdentityClaim(t *testing.T) {
+	dir := queueTestDir(t)
+	store := openOfflineStore(t, dir)
+	c := nodeIdentityFixture(t)
+	path := filepath.Join(dir, stateOwnerFile)
+	first, err := c.stateID(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.NodeID++
+	second, err := c.stateID(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// --- 同一目录只能发布一个完整标记，失败的一方不能覆盖或删除它 ---
+	result := make(chan error, 1)
+	go func() {
+		result <- store.claimState(path, first)
+	}()
+	secondErr := store.claimState(path, second)
+	firstErr := <-result
+	winner := first
+	if errors.Is(firstErr, os.ErrExist) && secondErr == nil {
+		winner = second
+	} else if firstErr != nil || !errors.Is(secondErr, os.ErrExist) {
+		t.Fatalf("并发绑定结果异常: %v, %v", firstErr, secondErr)
+	}
+	if got, err := readStateOwner(path); err != nil || string(got) != winner {
+		t.Fatal("原归属标记被替换")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatal("绑定后残留临时文件")
+	}
+}
+
+func TestOfflineNodeIdentityOverrideRetry(t *testing.T) {
+	dir := queueTestDir(t)
+	store := openOfflineStore(t, dir)
+	c := nodeIdentityFixture(t)
+	if err := store.SaveConfig(&protocol.ConfigSyncPayload{NodeID: c.NodeID, Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// --- 更换主控时首次绑定失败，同一份凭据重试仍不能认领旧快照 ---
+	path := filepath.Join(dir, stateOwnerFile)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	override := c.MasterWS + "/next"
+	if _, err := store.forNode(&c, false, override); err == nil {
+		t.Fatal("异常标记未中止绑定")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	next, err := store.forNode(&c, false, override)
+	if err != nil || next.dataDir == dir || c.MasterWS != override {
+		t.Fatalf("更换主控后没有独立保存节点数据: %v", err)
+	}
+	if err := next.SaveConfig(&protocol.ConfigSyncPayload{NodeID: c.NodeID, Version: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.forNode(&c, false, override)
+	if err != nil || reopened.dataDir != next.dataDir {
+		t.Fatalf("根目录标记损坏影响了已隔离节点: %v", err)
+	}
+	if cfg, err := reopened.loadOfflineConfig(); err != nil || cfg.Version != 2 {
+		t.Fatal("独立目录中的配置未恢复")
+	}
+}
+
+func TestOfflineNodeIdentityLegacyTruncation(t *testing.T) {
+	dir := queueTestDir(t)
+	c := nodeIdentityFixture(t)
+	store := openOfflineStore(t, dir)
+	batch := protocol.TrafficReportPayload{NodeID: c.NodeID, Seq: 1, XrayBootID: "boot", BatchID: "pending"}
+	raw, err := json.Marshal([]protocol.TrafficReportPayload{batch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-1] = ','
+	path := filepath.Join(dir, pendingTrafficFileName)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := store.forNode(&c, false, "")
+	if err != nil || bound.dataDir != dir {
+		t.Fatalf("已确认归属的截断队列未保留在原目录: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, got) {
+		t.Fatal("绑定期间不应提前修复截断队列")
+	}
+	if records, err := bound.replayIndex(); err != nil || len(records) != 1 || records[0].id != batch.BatchID {
+		t.Fatalf("绑定后无法恢复完整的计费批次: %v", err)
+	}
+}
+
 func TestOfflineNodeIdentityScope(t *testing.T) {
 	dir := queueTestDir(t)
 	initial := nodeIdentityFixture(t)
