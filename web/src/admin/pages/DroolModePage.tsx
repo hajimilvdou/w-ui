@@ -33,7 +33,8 @@ import {
 } from 'lucide-react'
 import { apiFetch, downloadBlob, formatBytes } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
-import { type BatchReply, confirmedUsers, makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
+import { makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './drool/wizardRun'
+import { createWizardUsers } from './drool/wizardUsers'
 import { saveWizardRecord, wizardTemplateID } from './drool/wizardRecords'
 import { wizardInboundStep, type WizardInbound } from './drool/wizardInbounds'
 import { verifyWizardClash, wizardPortResult } from './drool/wizardVerify'
@@ -1063,20 +1064,15 @@ export const DroolModePage: React.FC<{
           return `已建套餐「${createdPlanName}」(${distribution.fields.TrafficLimitBytes ? `${trafficGB}GB` : '不限流量'} · ${distribution.fields.SpeedLimitKbps ? `${speedMbps}Mbps` : '不限速'})`
         } else if (st.id === 'create_users') {
           if (memo.usersCreated.length === 0) {
-            const cnt = distribution.users
-            const batchRes = await apiFetch<BatchReply>('./api/users/batch', {
-              method: 'POST',
-              body: JSON.stringify({
-                plan_id: memo.planId,
-                require_empty_plan: true,
-                prefix,
-                count: cnt,
-                expire_days: expireDays,
-                remark: `流口水模式 (${preset})`,
-                exact_single: userMode === 'solo',
-              }),
+            memo.usersCreated = await createWizardUsers({
+              plan_id: memo.planId,
+              prefix,
+              count: distribution.users,
+              expire_days: expireDays,
+              remark: `流口水模式 (${preset})`,
+              exact_single: userMode === 'solo',
             })
-            memo.usersCreated = confirmedUsers(batchRes, memo.planId, cnt)
+            if (!mountedRef.current) throw new Error('已离开向导，请到用户管理核对开户结果')
             setDeliveredUsers(memo.usersCreated)
             setDeliveredProtos([...selectedProtos])
             setActiveDeliveryIdx(0)

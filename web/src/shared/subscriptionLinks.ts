@@ -13,20 +13,26 @@ function encodeBase64UrlUTF8(value: string): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
+/** 与开户接口一致的各格式地址，也用于核对交付清单。 */
+export function subscriptionURLs(base: string): SubscriptionURLs {
+  return {
+    sub_url: base,
+    clash_url: `${base}?t=clash`,
+    surge_url: `${base}?t=surge`,
+    singbox_url: `${base}?t=singbox`,
+    base64_url: `${base}?t=base64`,
+  }
+}
+
 /** 向导和用户门户共用一套复制、扫码和唤起客户端的链接。 */
 export function subscriptionLinks(source: SubscriptionURLs | string, name: string) {
-  const plain = typeof source === 'string' ? {
-    auto: source,
-    clash: `${source}?t=clash`,
-    surge: `${source}?t=surge`,
-    singbox: `${source}?t=singbox`,
-    base64: `${source}?t=base64`,
-  } : {
-    auto: source.sub_url,
-    clash: source.clash_url,
-    surge: source.surge_url,
-    singbox: source.singbox_url,
-    base64: source.base64_url,
+  const urls = typeof source === 'string' ? subscriptionURLs(source) : source
+  const plain = {
+    auto: urls.sub_url,
+    clash: urls.clash_url,
+    surge: urls.surge_url,
+    singbox: urls.singbox_url,
+    base64: urls.base64_url,
   }
 
   // --- 小火箭扫码和唤起共用带备注的载荷，手动复制仍提供原始订阅地址 ---

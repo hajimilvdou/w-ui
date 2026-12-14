@@ -1,5 +1,5 @@
 import { BYTES_PER_GB, planLimitFields, toBaseUnit } from '../planLimits.ts'
-import type { BatchUserResult, ExecStep } from './droolPresets'
+import type { ExecStep } from './droolPresets'
 import type { InboundModel } from '../../types'
 
 /** 相同的名称列表在重试时生成相同的名称，避免依赖时间戳。 */
@@ -34,12 +34,6 @@ export function createdID(record: { ID: number }, label: string) {
   return record.ID
 }
 
-export interface BatchReply {
-  plan_id: number
-  count: number
-  users: BatchUserResult[]
-}
-
 /** 入口和新建落地都须确认服务器、协议、端口和启用状态。 */
 export function confirmedInbound(row: Pick<InboundModel, 'ID' | 'NodeID' | 'Protocol' | 'ListenPort' | 'Enabled'>, nodeID: number, protocol: string, port: number) {
   const id = createdID(row, '入站')
@@ -47,19 +41,6 @@ export function confirmedInbound(row: Pick<InboundModel, 'ID' | 'NodeID' | 'Prot
     throw new Error('入站回执与提交信息不一致，请核对已创建的节点')
   }
   return id
-}
-
-/** 只有套餐、人数和账号明细全部匹配，才可进入交付。 */
-export function confirmedUsers(reply: BatchReply, plan: number, count: number) {
-  const users = reply?.users
-  if (reply?.plan_id !== plan || reply.count !== count || !Array.isArray(users) || users.length !== count ||
-    users.some(u => !u || !Number.isSafeInteger(u.id) || u.id <= 0 ||
-      [u.username, u.password, u.sub_token, u.sub_url, u.clash_url, u.surge_url, u.singbox_url, u.base64_url, u.user_portal_url]
-        .some(value => typeof value !== 'string' || !value.trim())) ||
-    new Set(users.map(u => u.id)).size !== count) {
-    throw new Error('开户回执不完整，请先到用户管理核对该套餐的账号')
-  }
-  return users
 }
 
 /** 每次搭建固定执行同一组操作，失败时从当前步骤继续。 */

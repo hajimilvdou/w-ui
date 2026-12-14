@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { confirmedUsers, createdID, wizardDistribution, wizardQuota, wizardRun } from '../src/admin/pages/drool/wizardRun.ts'
+import { createdID, wizardDistribution, wizardQuota, wizardRun } from '../src/admin/pages/drool/wizardRun.ts'
 
 test('节点配额关闭时不提交，启用时拒绝零额度、空值、溢出及非法重置日', () => {
   assert.equal(wizardQuota(false, '', ''), null)
@@ -23,19 +23,9 @@ test('套餐只有明确输入零才不限，人数不截断，单人模式忽�
   for (const count of ['', '0', '1.5', '51']) assert.throws(() => wizardDistribution('1', '0', true, count))
 })
 
-test('拒绝错误编号和不完整、重复或错配的批量回执', () => {
+test('创建资源时拒绝错误编号', () => {
   for (const ID of [0, -1, 1.1, undefined]) assert.throws(() => createdID({ ID }, '套餐'))
   assert.equal(createdID({ ID: 3 }, '套餐'), 3)
-  const entry = id => ({
-    id, username: String(id), password: String(id), sub_token: String(id), sub_url: String(id),
-    clash_url: String(id), surge_url: String(id), singbox_url: String(id), base64_url: String(id), user_portal_url: String(id),
-  })
-  const reply = { plan_id: 3, count: 2, users: [entry(1), entry(2)] }
-  for (const bad of [null, {}, { ...reply, plan_id: 1 }, { ...reply, count: 3 }, { ...reply, users: [] },
-    { ...reply, users: [entry(1), entry(1)] }, { ...reply, users: [entry(1), { id: 2 }] }]) {
-    assert.throws(() => confirmedUsers(bad, 3, 2), /回执/)
-  }
-  assert.equal(confirmedUsers(reply, 3, 2), reply.users)
 })
 
 const steps = ['quota', 'create', 'users', 'verify'].map(id => ({ id, label: id, status: 'pending' }))
