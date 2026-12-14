@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"gorm.io/gorm"
@@ -173,5 +174,22 @@ func TestOfflineTemplateWritePreference(t *testing.T) {
 	save(2, tpl.ID, errTemplateMissing)
 	if err := db.First(&got, user.ID).Error; err != nil || got.PreferredTemplateID != 0 {
 		t.Fatalf("preference not cleared: %v", err)
+	}
+	// 回归：保存偏好不得在外层持有单连接事务跨过 gorm:update，确保并发提升 session_epoch 时无自锁且返回 ErrRecordNotFound。
+	if err := db.Model(&tpl).Update("user_visible", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	var bumpOnce atomic.Bool
+	bumpOnce.Store(true)
+	if err := db.Callback().Update().Before("gorm:update").Register("test:offline_pref_bump", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "users" && bumpOnce.CompareAndSwap(true, false) {
+			_ = db.Exec("UPDATE users SET session_epoch = session_epoch + 1 WHERE id = ?", user.ID).Error
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	save(2, tpl.ID, gorm.ErrRecordNotFound)
+	if err := db.First(&got, user.ID).Error; err != nil || got.PreferredTemplateID != 0 || got.SessionEpoch != 3 {
+		t.Fatalf("mid-flight epoch bump mismatch: %+v err=%v", got, err)
 	}
 }

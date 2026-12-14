@@ -317,19 +317,7 @@ func validateTemplateEditAgainstPlans(tx *gorm.DB, tpl store.SubTemplate) error 
 	return nil
 }
 
-// validatePreferredTemplateRef 校验个人模板偏好：
-// 声明了明确客户端类别的偏好仅按该格式校验；未声明类别（空 ClientFamily）时按三端通用校验。
-func validatePreferredTemplateRef(tx *gorm.DB, id uint) error {
-	if id == 0 {
-		return nil
-	}
-	var tpl store.SubTemplate
-	if err := tx.Select("id", "client_family", "groups_spec_json", "custom_rules_json", "cdn_mirror").First(&tpl, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return errTemplateMissing
-		}
-		return err
-	}
+func validatePreferredTemplate(tpl store.SubTemplate) error {
 	if strings.TrimSpace(tpl.ClientFamily) != "" {
 		family, format, ok := canonicalClientTemplateKey(tpl.ClientFamily)
 		if !ok {
@@ -343,46 +331,75 @@ func validatePreferredTemplateRef(tx *gorm.DB, id uint) error {
 	return validateTemplateAllFormats(tpl)
 }
 
-// --- 用户门户在同一事务中同时检查会话、模板可见性与格式兼容性 ---
+// validatePreferredTemplateRef 校验个人模板偏好：
+// 声明了明确客户端类别的偏好仅按该格式校验；未声明类别（空 ClientFamily）时按三端通用校验。
+func validatePreferredTemplateRef(tx *gorm.DB, id uint) error {
+	if id == 0 {
+		return nil
+	}
+	var tpl store.SubTemplate
+	if err := tx.Select("id", "client_family", "groups_spec_json", "custom_rules_json", "cdn_mirror").First(&tpl, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errTemplateMissing
+		}
+		return err
+	}
+	return validatePreferredTemplate(tpl)
+}
+
+// --- 用户门户先离线校验模板可见性与兼容性，再以单语句原子核对会话与可见性，避免单连接池事务自锁 ---
 func savePreferredTemplate(db *gorm.DB, userID uint, epoch int64, id uint) error {
-	return db.Transaction(func(tx *gorm.DB) error {
-		scope := func() *gorm.DB { return store.UserSessionScope(tx, userID, epoch) }
-		query := scope()
-		visible := tx.Model(&store.SubTemplate{}).Where("id = ? AND user_visible = ?", id, true)
-		if id != 0 {
-			query = query.Where("EXISTS (?)", visible.Select("id"))
+	scope := func() *gorm.DB { return store.UserSessionScope(db, userID, epoch) }
+	if id != 0 {
+		var tpl store.SubTemplate
+		err := db.Select("id", "user_visible", "client_family", "groups_spec_json", "custom_rules_json", "cdn_mirror").
+			First(&tpl, id).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
 		}
-		result := query.Update("preferred_template_id", id)
-		if result.Error != nil {
-			return result.Error
+		var rejectErr error
+		if errors.Is(err, gorm.ErrRecordNotFound) || !tpl.UserVisible {
+			rejectErr = errTemplateMissing
+		} else if verr := validatePreferredTemplate(tpl); verr != nil {
+			rejectErr = verr
 		}
-		if result.RowsAffected != 0 {
-			if err := requireSingleWrite(result); err != nil {
-				return err
+		if rejectErr != nil {
+			var count int64
+			if cerr := scope().Count(&count).Error; cerr != nil {
+				return cerr
 			}
-			if id != 0 {
-				return validatePreferredTemplateRef(tx, id)
+			if count == 0 {
+				return gorm.ErrRecordNotFound
 			}
-			return nil
+			return rejectErr
 		}
-		// --- 零行也可能是数据库忽略了写入，不能一律判为会话失效 ---
-		var count int64
-		if err := scope().Count(&count).Error; err != nil {
+	}
+	query := scope()
+	visible := db.Model(&store.SubTemplate{}).Where("id = ? AND user_visible = ?", id, true)
+	if id != 0 {
+		query = query.Where("EXISTS (?)", visible.Select("id"))
+	}
+	result := query.Update("preferred_template_id", id)
+	if result.Error != nil || result.RowsAffected != 0 {
+		return requireSingleWrite(result)
+	}
+	// --- 零行也可能是数据库忽略了写入，不能一律判为会话失效 ---
+	var count int64
+	if err := scope().Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	if id != 0 {
+		if err := visible.Count(&count).Error; err != nil {
 			return err
 		}
 		if count == 0 {
-			return gorm.ErrRecordNotFound
+			return errTemplateMissing
 		}
-		if id != 0 {
-			if err := visible.Count(&count).Error; err != nil {
-				return err
-			}
-			if count == 0 {
-				return errTemplateMissing
-			}
-		}
-		return requireSingleWrite(result)
-	})
+	}
+	return requireSingleWrite(result)
 }
 
 // --- 删除前复用单次模板快照校验显式与隐式（零默认自动选模）受影响套餐，不兼容时回滚整笔删除 ---
