@@ -615,15 +615,46 @@ func TestGroupUnusableMembers(t *testing.T) {
 			}
 		}
 	}
-	// 对照：显式纯直连 [DIRECT] 手选子组仍应指向 direct。
+	// 对照：显式纯直连 [DIRECT] 手选子组仍应指向实际成员为 ["direct"] 的出站，且含大小写/空白的 " URL-TEST " 规范化为 urltest。
 	if _, body, err := Render([]ProxyNodeIR{nodeB}, RenderOptions{
 		Format: FormatSingBox,
 		Groups: []GroupSpec{
-			{Name: "主组", Type: "select", IncludeAll: true},
+			{Name: "主组", Type: " URL-TEST ", IncludeAll: true},
 			{Name: "AI 服务", Type: "select", Proxies: []string{"DIRECT"}},
 		},
-	}); err != nil || !strings.Contains(string(body), `"tag": "AI 服务"`) || !strings.Contains(string(body), `"outbound": "AI 服务"`) {
-		t.Fatalf("显式纯直连子组应继续保留直连路由: err=%v\n%s", err, string(body))
+	}); err != nil {
+		t.Fatal(err)
+	} else {
+		var parsed struct {
+			Outbounds []struct {
+				Tag       string   `json:"tag"`
+				Type      string   `json:"type"`
+				Outbounds []string `json:"outbounds"`
+			} `json:"outbounds"`
+			Route struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		var sawMainURLTest, sawAIDirect, sawAIRoute bool
+		for _, ob := range parsed.Outbounds {
+			if ob.Tag == "主组" && ob.Type == "urltest" {
+				sawMainURLTest = true
+			}
+			if ob.Tag == "AI 服务" && slices.Equal(ob.Outbounds, []string{"direct"}) {
+				sawAIDirect = true
+			}
+		}
+		for _, rule := range parsed.Route.Rules {
+			if rule["rule_set"] == "geosite-ai" && rule["outbound"] == "AI 服务" {
+				sawAIRoute = true
+			}
+		}
+		if !sawMainURLTest || !sawAIDirect || !sawAIRoute {
+			t.Fatalf("纯直连子组或 URL-TEST 规范化断言失败: mainURLTest=%v aiDirect=%v aiRoute=%v\n%s", sawMainURLTest, sawAIDirect, sawAIRoute, string(body))
+		}
 	}
 
 	// 第七轮 P1 (4.1) & 第八轮 P2 (9.2): 内部隐藏副本先生成后，后续用户组若含与副本同名的失效固定成员，

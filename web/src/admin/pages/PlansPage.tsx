@@ -441,6 +441,9 @@ const PlanEditorModal: React.FC<{
         draft.calcMode !== initialDraft.calcMode,
       template:
         JSON.stringify(draft.clientTemplates) !== JSON.stringify(initialDraft.clientTemplates) ||
+        JSON.stringify(draft.clientTemplateConflicts) !== JSON.stringify(initialDraft.clientTemplateConflicts) ||
+        JSON.stringify(draft.unknownClientKeys) !== JSON.stringify(initialDraft.unknownClientKeys) ||
+        draft.clientTemplatesCorrupt !== initialDraft.clientTemplatesCorrupt ||
         draft.defaultTplID !== initialDraft.defaultTplID,
       cycle:
         draft.expireDays !== initialDraft.expireDays ||
@@ -626,7 +629,7 @@ const PlanEditorModal: React.FC<{
 
   // --- 只对比草稿与打开时的快照，目录变化不能改写套餐权限 ---
   const planFields = (draft: PlanDraft) => {
-    const cleanClientTpls = serializePlanClientTemplates(draft.clientTemplates)
+    const cleanClientTpls = serializePlanClientTemplates(draft.clientTemplates, draft.unknownClientKeys)
 
     return {
       Name: draft.name.trim(),

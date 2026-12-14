@@ -181,8 +181,8 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 		t.Fatalf("用户门户应允许选择合法单端 sing-box 偏好模板: %v", err)
 	}
 
-	// 第九轮 P1 (5.1): DefaultTemplateID 为 0 时，删除 Surge 覆盖模板前必须预检自动回退选模（排除待删模板），
-	// 且编辑正在被自动回退选中的首个模板时也要拦截不兼容修改；存在兼容同类模板时可正常删除。
+	// 第九轮 & 第十轮 P1 (5.1): DefaultTemplateID 为 0 时，无论套餐显式还是隐式（client_templates_json="{}"）依赖自动选模，
+	// 删除、修改 ClientFamily 导致接替模板不兼容、或创建零默认套餐落入不兼容首项时均必须拦截（400）；存在兼容同类模板时正常放行。
 	stAuto, sendAuto := offlinePlanRouter(t)
 	if err := stAuto.DB().Where("1 = 1").Delete(&store.SubTemplate{}).Error; err != nil {
 		t.Fatal(err)
@@ -195,22 +195,31 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 	if err := stAuto.DB().Create(&surgeOnly).Error; err != nil {
 		t.Fatal(err)
 	}
+	// 1) 隐式零默认套餐（client_templates_json="{}"）依赖 surgeOnly：删除 surgeOnly 或将其改类为 clash 均须拦截（400）。
+	implicitAutoPlan := store.Plan{Name: "auto-implicit-zero", DefaultTemplateID: 0, ClientTemplatesJSON: "{}"}
+	if err := stAuto.DB().Create(&implicitAutoPlan).Error; err != nil {
+		t.Fatal(err)
+	}
+	sendAuto(http.MethodDelete, fmt.Sprintf("templates/%d", surgeOnly.ID), "", 400)
+	sendAuto(http.MethodPut, fmt.Sprintf("templates/%d", surgeOnly.ID), `{"ClientFamily":"clash"}`, 400)
+	// 2) 显式指定 Surge 映射且无其他 Surge 模板时删除 surgeOnly -> 同样拦截（400）。
 	autoPlan := store.Plan{Name: "auto-zero-def", DefaultTemplateID: 0, ClientTemplatesJSON: fmt.Sprintf(`{"surge":%d}`, surgeOnly.ID)}
 	if err := stAuto.DB().Create(&autoPlan).Error; err != nil {
 		t.Fatal(err)
 	}
-	// 无其他 Surge 模板时删除 surgeOnly 会让 Surge 自动回退到含 CELLULAR 的 firstClash -> 必须拒绝删除（400）。
 	sendAuto(http.MethodDelete, fmt.Sprintf("templates/%d", surgeOnly.ID), "", 400)
-	// 添加另一份兼容 Surge 模板后，再次删除 surgeOnly 应正常成功（200）。
+	// 3) 添加兼容 Surge 备份模板后，删除 surgeOnly 应正常成功（200）。
 	surgeBackup := store.SubTemplate{Name: "surge-backup", ClientFamily: "surge", GroupsSpecJSON: `[{"name":"备用主组","type":"select","include_all":true}]`}
 	if err := stAuto.DB().Create(&surgeBackup).Error; err != nil {
 		t.Fatal(err)
 	}
 	sendAuto(http.MethodDelete, fmt.Sprintf("templates/%d", surgeOnly.ID), "", 200)
-	// 若全库只有兼容首个模板且套餐 default=0 无 Surge 覆盖，编辑首个模板加入 CELLULAR 也必须被拦下（400）。
+	// 4) 移除兼容 Surge 备份后仅剩含 CELLULAR 的首个 Clash 模板：新建零默认套餐须直接拦截（400）。
 	if err := stAuto.DB().Where("id = ?", surgeBackup.ID).Delete(&store.SubTemplate{}).Error; err != nil {
 		t.Fatal(err)
 	}
+	sendAuto(http.MethodPost, "plans", `{"name":"zero-def-bad-fallback","default_template_id":0}`, 400)
+	// 5) 若全库只有兼容首个模板且套餐 default=0 无 Surge 覆盖，编辑首个模板加入 CELLULAR 也必须被拦下（400）。
 	if err := stAuto.DB().Model(&firstClash).Update("groups_spec_json", `[{"name":"普通主组","type":"select","include_all":true}]`).Error; err != nil {
 		t.Fatal(err)
 	}

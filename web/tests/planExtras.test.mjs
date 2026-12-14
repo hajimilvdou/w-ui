@@ -88,5 +88,6 @@ test('客户端模板旧别名载入时归一到规范键，修改与清零不�
   assert.deepEqual(unknown.templates, { clash: 5 })
   assert.deepEqual(unknown.conflicts, {})
   assert.deepEqual(unknown.unknownKeys, [{ key: 'other', id: 11 }, { key: 'OTHER', id: 12 }])
-  assert.deepEqual(serializePlanClientTemplates({ ...unknown.templates, other: 11 }), { clash: 5 })
+  assert.deepEqual(serializePlanClientTemplates({ ...unknown.templates, clash: 9 }, unknown.unknownKeys), { clash: 9, other: 11, OTHER: 12 })
+  assert.deepEqual(serializePlanClientTemplates({ ...unknown.templates, clash: 9 }, []), { clash: 9 })
 })

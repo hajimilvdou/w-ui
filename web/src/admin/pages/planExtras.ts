@@ -176,9 +176,17 @@ export function parsePlanClientTemplates(raw?: string): ParsedClientTemplates {
   return { templates, conflicts, unknownKeys, corrupt: false }
 }
 
-/** 序列化时仅输出已知规范键的正整数映射，确保修改、清零或修复后不再残留旧别名或未知键。 */
-export function serializePlanClientTemplates(templates: Record<string, number>): Record<string, number> {
+/** 序列化时输出已知规范键的正整数映射，并保留尚未主动清除的未知历史键，避免编辑已知客户端时静默删除扩展数据。 */
+export function serializePlanClientTemplates(
+  templates: Record<string, number>,
+  preservedUnknown: { key: string; id: number }[] = [],
+): Record<string, number> {
   const out: Record<string, number> = {}
+  for (const item of preservedUnknown) {
+    if (item.key && Number.isSafeInteger(item.id) && item.id > 0) {
+      out[item.key] = item.id
+    }
+  }
   for (const [key, rawVal] of Object.entries(templates)) {
     const family = canonicalClientTemplateKey(key)
     const id = Number(rawVal)

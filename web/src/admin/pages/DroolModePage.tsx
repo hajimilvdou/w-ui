@@ -3317,7 +3317,7 @@ export const DroolModePage: React.FC<{
                           </div>
                           {isOnlyVlessDelivered && (
                             <div className="text-[10px] text-amber-600 leading-snug">
-                              提示：本次仅建了 VLESS，Surge 官方暂不支持 VLESS；如需 Surge 可再加一个 AnyTLS 或 Trojan 节点。
+                              提示：本次仅建了 VLESS，当前面板 Surge 导出暂不输出 VLESS；如需 Surge 可再加一个 AnyTLS 或 Trojan 节点。
                             </div>
                           )}
                         </div>

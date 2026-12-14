@@ -113,36 +113,66 @@ func validateTemplateForFormat(tpl store.SubTemplate, format sub.ClientFormat, l
 	return nil
 }
 
-// --- 只校验本次提交的引用，允许旧记录单独修改其他字段；并对显式分配及默认模板覆盖的格式做预检 ---
-func validateTemplateRefs(tx *gorm.DB, defaultID uint, raw string) error {
+var fullSubscriptionFormats = []struct {
+	family string
+	format sub.ClientFormat
+}{
+	{"clash", sub.FormatClash},
+	{"singbox", sub.FormatSingBox},
+	{"surge", sub.FormatSurge},
+}
+
+// pickAutoFallbackFromList 从按 id 升序排列的模板列表中按规范化类别挑选自动回退模板（可排除指定 ID）。
+func pickAutoFallbackFromList(all []store.SubTemplate, canonFamily string, excludeID uint) *store.SubTemplate {
+	var first *store.SubTemplate
+	for i := range all {
+		if excludeID != 0 && all[i].ID == excludeID {
+			continue
+		}
+		if first == nil {
+			first = &all[i]
+		}
+		fam, _, _ := canonicalClientTemplateKey(all[i].ClientFamily)
+		if fam != "" && fam == canonFamily {
+			return &all[i]
+		}
+	}
+	return first
+}
+
+func loadAllTemplatesOrdered(tx *gorm.DB, excludeID uint) ([]store.SubTemplate, error) {
+	var all []store.SubTemplate
+	q := tx.Select("ID", "ClientFamily", "GroupsSpecJSON", "CustomRulesJSON", "RuleSource", "CDNMirror").Order("id asc")
+	if excludeID != 0 {
+		q = q.Where("id <> ?", excludeID)
+	}
+	if err := q.Find(&all).Error; err != nil {
+		return nil, err
+	}
+	return all, nil
+}
+
+// validatePlanEffectiveTemplates 在已知全量模板列表上校验套餐的显式映射、默认模板及默认 ID 为 0 时的自动回退兼容性。
+func validatePlanEffectiveTemplates(all []store.SubTemplate, defaultID uint, raw string) error {
 	clients, err := normalizedClientTemplates(raw)
 	if err != nil {
 		return err
 	}
-	ids := map[uint]struct{}{defaultID: {}}
-	for _, id := range clients {
-		ids[id] = struct{}{}
-	}
-	delete(ids, 0)
-	if len(ids) == 0 {
-		return nil
-	}
-	selected := make([]uint, 0, len(ids))
-	for id := range ids {
-		selected = append(selected, id)
-	}
-	var tpls []store.SubTemplate
-	if err := tx.Model(&store.SubTemplate{}).
-		Select("id", "groups_spec_json", "custom_rules_json", "cdn_mirror").
-		Where("id IN ?", selected).Find(&tpls).Error; err != nil {
-		return err
-	}
-	if len(tpls) != len(selected) {
-		return errTemplateMissing
-	}
-	byID := make(map[uint]store.SubTemplate, len(tpls))
-	for _, tpl := range tpls {
+	byID := make(map[uint]store.SubTemplate, len(all))
+	for _, tpl := range all {
 		byID[tpl.ID] = tpl
+	}
+	if defaultID != 0 {
+		if _, ok := byID[defaultID]; !ok {
+			return errTemplateMissing
+		}
+	}
+	for _, id := range clients {
+		if id != 0 {
+			if _, ok := byID[id]; !ok {
+				return errTemplateMissing
+			}
+		}
 	}
 	for family, id := range clients {
 		if id == 0 {
@@ -156,21 +186,19 @@ func validateTemplateRefs(tx *gorm.DB, defaultID uint, raw string) error {
 			return err
 		}
 	}
-	// 默认模板会承接所有未被 client_templates 显式覆盖的完整订阅格式（clash / singbox / surge），保存前同步预检。
-	if defaultID != 0 {
-		defTpl := byID[defaultID]
-		for _, target := range []struct {
-			family string
-			format sub.ClientFormat
-		}{
-			{"clash", sub.FormatClash},
-			{"singbox", sub.FormatSingBox},
-			{"surge", sub.FormatSurge},
-		} {
-			if clients[target.family] != 0 {
-				continue
-			}
-			if err := validateTemplateForFormat(defTpl, target.format, target.family); err != nil {
+	for _, target := range fullSubscriptionFormats {
+		if clients[target.family] != 0 {
+			continue
+		}
+		var effective *store.SubTemplate
+		if defaultID != 0 {
+			tpl := byID[defaultID]
+			effective = &tpl
+		} else {
+			effective = pickAutoFallbackFromList(all, target.family, 0)
+		}
+		if effective != nil {
+			if err := validateTemplateForFormat(*effective, target.format, target.family); err != nil {
 				return err
 			}
 		}
@@ -178,39 +206,27 @@ func validateTemplateRefs(tx *gorm.DB, defaultID uint, raw string) error {
 	return nil
 }
 
-// selectAutoFallbackTemplate 统一“默认模板 ID 为 0（按客户端类型自动选择）”时的回退选模规则，
-// 供订阅读取、模板编辑反查与模板删除预检共用：先按规范化后的 ClientFamily 命中最小 ID，再回退全表最小 ID。
-func selectAutoFallbackTemplate(tx *gorm.DB, canonFamily string, excludeID uint) (*store.SubTemplate, error) {
-	var all []store.SubTemplate
-	q := tx.Select("ID", "ClientFamily", "GroupsSpecJSON", "CustomRulesJSON", "RuleSource", "CDNMirror").Order("id asc")
-	if excludeID != 0 {
-		q = q.Where("id <> ?", excludeID)
+// --- 校验套餐引用的模板是否存在，并对显式分配、默认模板及默认 ID 为 0 时的自动回退做全格式预检 ---
+func validateTemplateRefs(tx *gorm.DB, defaultID uint, raw string) error {
+	all, err := loadAllTemplatesOrdered(tx, 0)
+	if err != nil {
+		return err
 	}
-	if err := q.Find(&all).Error; err != nil {
+	return validatePlanEffectiveTemplates(all, defaultID, raw)
+}
+
+// selectAutoFallbackTemplate 统一“默认模板 ID 为 0（按客户端类型自动选择）”时的回退选模规则。
+func selectAutoFallbackTemplate(tx *gorm.DB, canonFamily string, excludeID uint) (*store.SubTemplate, error) {
+	all, err := loadAllTemplatesOrdered(tx, excludeID)
+	if err != nil {
 		return nil, err
 	}
-	if len(all) == 0 {
-		return nil, nil
-	}
-	for i := range all {
-		fam, _, _ := canonicalClientTemplateKey(all[i].ClientFamily)
-		if fam != "" && fam == canonFamily {
-			return &all[i], nil
-		}
-	}
-	return &all[0], nil
+	return pickAutoFallbackFromList(all, canonFamily, 0), nil
 }
 
 // validateTemplateAllFormats 按三端完整格式校验通用（空 ClientFamily）模板。
 func validateTemplateAllFormats(tpl store.SubTemplate) error {
-	for _, target := range []struct {
-		family string
-		format sub.ClientFormat
-	}{
-		{"clash", sub.FormatClash},
-		{"singbox", sub.FormatSingBox},
-		{"surge", sub.FormatSurge},
-	} {
+	for _, target := range fullSubscriptionFormats {
 		if err := validateTemplateForFormat(tpl, target.format, target.family); err != nil {
 			return err
 		}
@@ -218,7 +234,8 @@ func validateTemplateAllFormats(tpl store.SubTemplate) error {
 	return nil
 }
 
-// validateTemplateEditAgainstPlans 在修改模板后核对所有已引用它的套餐（含显式映射、默认模板及按客户端自动回退命中本模板的套餐）。
+// validateTemplateEditAgainstPlans 在修改模板后核对所有受影响套餐：
+// 包括显式映射、默认模板，以及因本次编辑或修改 ClientFamily 而落到本模板或新接替模板的零默认套餐。
 func validateTemplateEditAgainstPlans(tx *gorm.DB, tpl store.SubTemplate) error {
 	var plans []store.Plan
 	if err := tx.Model(&store.Plan{}).
@@ -226,47 +243,43 @@ func validateTemplateEditAgainstPlans(tx *gorm.DB, tpl store.SubTemplate) error 
 		Find(&plans).Error; err != nil {
 		return err
 	}
-	// 预先计算修改后的自动回退选模结果（以数据库现有记录叠加本次修改后的 ClientFamily）。
-	autoFallbackID := make(map[string]uint, 3)
-	var allTpls []store.SubTemplate
-	if err := tx.Select("id", "client_family").Order("id asc").Find(&allTpls).Error; err != nil {
+	beforeAll, err := loadAllTemplatesOrdered(tx, 0)
+	if err != nil {
 		return err
 	}
-	for i := range allTpls {
-		if allTpls[i].ID == tpl.ID {
-			allTpls[i].ClientFamily = tpl.ClientFamily
+	afterAll := make([]store.SubTemplate, len(beforeAll))
+	copy(afterAll, beforeAll)
+	for i := range afterAll {
+		if afterAll[i].ID == tpl.ID {
+			afterAll[i] = tpl
 		}
 	}
-	for _, fam := range []string{"clash", "singbox", "surge"} {
-		var picked uint
-		for _, row := range allTpls {
-			rowFam, _, _ := canonicalClientTemplateKey(row.ClientFamily)
-			if rowFam != "" && rowFam == fam {
-				picked = row.ID
-				break
-			}
-		}
-		if picked == 0 && len(allTpls) > 0 {
-			picked = allTpls[0].ID
-		}
-		autoFallbackID[fam] = picked
+	beforeFB := make(map[string]*store.SubTemplate, len(fullSubscriptionFormats))
+	afterFB := make(map[string]*store.SubTemplate, len(fullSubscriptionFormats))
+	for _, target := range fullSubscriptionFormats {
+		beforeFB[target.family] = pickAutoFallbackFromList(beforeAll, target.family, 0)
+		afterFB[target.family] = pickAutoFallbackFromList(afterAll, target.family, 0)
 	}
 
-	checked := make(map[sub.ClientFormat]bool, 3)
-	checkFormat := func(planName, family string, format sub.ClientFormat) error {
-		if checked[format] {
+	type checkKey struct {
+		tplID  uint
+		format sub.ClientFormat
+	}
+	checked := make(map[checkKey]bool, 6)
+	checkFormat := func(planName, family string, format sub.ClientFormat, candidate store.SubTemplate) error {
+		k := checkKey{tplID: candidate.ID, format: format}
+		if checked[k] {
 			return nil
 		}
-		if err := validateTemplateForFormat(tpl, format, family); err != nil {
-			return templateValidationError{err: fmt.Errorf("套餐「%s」已将此模板用于 %s 客户端，修改后不兼容: %v", planName, family, err)}
+		if err := validateTemplateForFormat(candidate, format, family); err != nil {
+			return templateValidationError{err: fmt.Errorf("套餐「%s」的 %s 客户端将受此修改影响且不兼容: %v", planName, family, err)}
 		}
-		checked[format] = true
+		checked[k] = true
 		return nil
 	}
 	for _, p := range plans {
 		clients, conflicts, err := parseClientTemplates(p.ClientTemplatesJSON)
 		if err != nil {
-			// 即使旧 client_templates_json 损坏，仍检查默认模板引用。
 			clients = nil
 			conflicts = nil
 		}
@@ -275,25 +288,28 @@ func validateTemplateEditAgainstPlans(tx *gorm.DB, tpl store.SubTemplate) error 
 				continue
 			}
 			if _, format, ok := canonicalClientTemplateKey(family); ok {
-				if err := checkFormat(p.Name, family, format); err != nil {
+				if err := checkFormat(p.Name, family, format, tpl); err != nil {
 					return err
 				}
 			}
 		}
-		for _, target := range []struct {
-			family string
-			format sub.ClientFormat
-		}{
-			{"clash", sub.FormatClash},
-			{"singbox", sub.FormatSingBox},
-			{"surge", sub.FormatSurge},
-		} {
+		for _, target := range fullSubscriptionFormats {
 			if clients[target.family] != 0 || conflicts[target.family] {
 				continue
 			}
-			if p.DefaultTemplateID == tpl.ID || (p.DefaultTemplateID == 0 && autoFallbackID[target.family] == tpl.ID) {
-				if err := checkFormat(p.Name, target.family, target.format); err != nil {
+			if p.DefaultTemplateID == tpl.ID {
+				if err := checkFormat(p.Name, target.family, target.format, tpl); err != nil {
 					return err
+				}
+				continue
+			}
+			if p.DefaultTemplateID == 0 {
+				prev := beforeFB[target.family]
+				next := afterFB[target.family]
+				if next != nil && (next.ID == tpl.ID || (prev != nil && prev.ID == tpl.ID)) {
+					if err := checkFormat(p.Name, target.family, target.format, *next); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -369,11 +385,27 @@ func savePreferredTemplate(db *gorm.DB, userID uint, epoch int64, id uint) error
 	})
 }
 
-// --- 删除只移除对应客户端的指定项，并校验剩余默认模板能否安全接替，不兼容时回滚整笔删除 ---
+// --- 删除前复用单次模板快照校验显式与隐式（零默认自动选模）受影响套餐，不兼容时回滚整笔删除 ---
 func detachPlanTemplates(tx *gorm.DB, id uint) error {
+	allBefore, err := loadAllTemplatesOrdered(tx, 0)
+	if err != nil {
+		return err
+	}
+	allAfter := make([]store.SubTemplate, 0, len(allBefore))
+	for _, row := range allBefore {
+		if row.ID != id {
+			allAfter = append(allAfter, row)
+		}
+	}
+	beforeFB := make(map[string]*store.SubTemplate, len(fullSubscriptionFormats))
+	afterFB := make(map[string]*store.SubTemplate, len(fullSubscriptionFormats))
+	for _, target := range fullSubscriptionFormats {
+		beforeFB[target.family] = pickAutoFallbackFromList(allBefore, target.family, 0)
+		afterFB[target.family] = pickAutoFallbackFromList(allAfter, target.family, 0)
+	}
+
 	var plans []store.Plan
-	if err := tx.Select("id", "name", "default_template_id", "client_templates_json").
-		Where("default_template_id = ? OR client_templates_json <> ?", id, "{}").Find(&plans).Error; err != nil {
+	if err := tx.Select("id", "name", "default_template_id", "client_templates_json").Find(&plans).Error; err != nil {
 		return err
 	}
 	for _, plan := range plans {
@@ -403,36 +435,28 @@ func detachPlanTemplates(tx *gorm.DB, id uint) error {
 			patch["client_templates_json"] = remClientsJSON
 		}
 		if len(patch) > 0 {
-			if err := validateTemplateRefs(tx, remDefault, remClientsJSON); err != nil {
+			if err := validatePlanEffectiveTemplates(allAfter, remDefault, remClientsJSON); err != nil {
 				return templateValidationError{err: fmt.Errorf("无法删除：套餐「%s」移除此模板后剩余配置不兼容: %v", plan.Name, err)}
-			}
-			// 若移除后默认模板 ID 为 0，需检查被移除覆盖的客户端在自动回退选模（排除待删除 ID）时能否命中兼容模板。
-			if remDefault == 0 {
-				remClients, _, _ := parseClientTemplates(remClientsJSON)
-				for _, target := range []struct {
-					family string
-					format sub.ClientFormat
-				}{
-					{"clash", sub.FormatClash},
-					{"singbox", sub.FormatSingBox},
-					{"surge", sub.FormatSurge},
-				} {
-					if remClients[target.family] != 0 {
-						continue
-					}
-					fallbackTpl, err := selectAutoFallbackTemplate(tx, target.family, id)
-					if err != nil {
-						return err
-					}
-					if fallbackTpl != nil {
-						if err := validateTemplateForFormat(*fallbackTpl, target.format, target.family); err != nil {
-							return templateValidationError{err: fmt.Errorf("无法删除：套餐「%s」移除此模板后 %s 自动回退模板不兼容: %v", plan.Name, target.family, err)}
-						}
-					}
-				}
 			}
 			if err := requireSingleWrite(tx.Model(&plan).Updates(patch)); err != nil {
 				return err
+			}
+			continue
+		}
+		// 即使套餐本身未显式写入该模板 ID，只要其 DefaultTemplateID 为 0 且自动选模原本依赖待删模板，也要校验新接替者。
+		if plan.DefaultTemplateID == 0 {
+			parsedClients, conflicts, _ := parseClientTemplates(plan.ClientTemplatesJSON)
+			for _, target := range fullSubscriptionFormats {
+				if parsedClients[target.family] != 0 || conflicts[target.family] {
+					continue
+				}
+				if prev := beforeFB[target.family]; prev != nil && prev.ID == id {
+					if next := afterFB[target.family]; next != nil {
+						if err := validateTemplateForFormat(*next, target.format, target.family); err != nil {
+							return templateValidationError{err: fmt.Errorf("无法删除：套餐「%s」的 %s 自动选模将转由不兼容模板接替: %v", plan.Name, target.family, err)}
+						}
+					}
+				}
 			}
 		}
 	}

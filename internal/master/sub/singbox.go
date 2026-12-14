@@ -58,7 +58,7 @@ func renderSingBoxJSON(nodes []ProxyNodeIR, opts RenderOptions) ([]byte, error) 
 			continue
 		}
 		members := g.Proxies
-		if g.Type == "url-test" {
+		if strings.EqualFold(strings.TrimSpace(g.Type), "url-test") {
 			intervalStr := "5m"
 			if g.Interval > 0 {
 				intervalStr = fmt.Sprintf("%ds", g.Interval)
