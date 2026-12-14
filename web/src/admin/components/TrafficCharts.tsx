@@ -112,6 +112,46 @@ function useContainerWidth(ref: React.RefObject<HTMLDivElement | null>, fallback
   return width
 }
 
+/** 共用 SVG Y 轴网格线与刻度标签（0 / 50% / 100%）。 */
+const ChartYAxisGrid: React.FC<{
+  width: number
+  padL: number
+  padR: number
+  padT: number
+  plotH: number
+  maxVal: number
+  formatTick: (v: number) => string
+}> = ({ width, padL, padR, padT, plotH, maxVal, formatTick }) => (
+  <>
+    {[0, 0.5, 1].map((frac) => {
+      const y = padT + plotH * (1 - frac)
+      return (
+        <g key={frac}>
+          <line
+            x1={padL}
+            x2={width - padR}
+            y1={y}
+            y2={y}
+            stroke="var(--m-border)"
+            strokeDasharray={frac === 0 ? undefined : '3 3'}
+            strokeWidth="1"
+          />
+          <text
+            x={padL - 7}
+            y={y + 3}
+            textAnchor="end"
+            fontSize="9.5"
+            className="font-mono"
+            fill="var(--m-muted)"
+          >
+            {frac === 0 ? '0' : formatTick(maxVal * frac)}
+          </text>
+        </g>
+      )
+    })}
+  </>
+)
+
 /* ==================== 1. 近 30 天流量趋势（交互式柱状 + 7 日均线） ==================== */
 
 export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ data }) => {
@@ -284,33 +324,7 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
           onClick={handleSvgClick}
         >
           {/* Y-axis ticks & dashed horizontal gridlines */}
-          {[0, 0.5, 1].map((frac) => {
-            const val = maxVal * frac
-            const y = padT + plotH * (1 - frac)
-            return (
-              <g key={frac}>
-                <line
-                  x1={padL}
-                  x2={w - padR}
-                  y1={y}
-                  y2={y}
-                  stroke="var(--m-border)"
-                  strokeDasharray={frac === 0 ? undefined : '3 3'}
-                  strokeWidth="1"
-                />
-                <text
-                  x={padL - 7}
-                  y={y + 3}
-                  textAnchor="end"
-                  fontSize="9.5"
-                  className="font-mono"
-                  fill="var(--m-muted)"
-                >
-                  {frac === 0 ? '0' : formatBytes(val)}
-                </text>
-              </g>
-            )
-          })}
+          <ChartYAxisGrid width={w} padL={padL} padR={padR} padT={padT} plotH={plotH} maxVal={maxVal} formatTick={formatBytes} />
 
           {/* Hover / Pinned column band & vertical crosshair */}
           {activeIdx !== null && (
@@ -789,33 +803,7 @@ export const LiveSpeedAreaChart: React.FC<{
           </defs>
 
           {/* Y-axis ticks & dashed horizontal gridlines */}
-          {[0, 0.5, 1].map((frac) => {
-            const val = maxVal * frac
-            const y = padT + plotH * (1 - frac)
-            return (
-              <g key={frac}>
-                <line
-                  x1={padL}
-                  x2={w - padR}
-                  y1={y}
-                  y2={y}
-                  stroke="var(--m-border)"
-                  strokeDasharray={frac === 0 ? undefined : '3 3'}
-                  strokeWidth="1"
-                />
-                <text
-                  x={padL - 7}
-                  y={y + 3}
-                  textAnchor="end"
-                  fontSize="9.5"
-                  className="font-mono"
-                  fill="var(--m-muted)"
-                >
-                  {frac === 0 ? '0' : formatSpeed(val)}
-                </text>
-              </g>
-            )
-          })}
+          <ChartYAxisGrid width={w} padL={padL} padR={padR} padT={padT} plotH={plotH} maxVal={maxVal} formatTick={formatSpeed} />
 
           {/* Area + Line Series */}
           {showDown && (
@@ -1042,25 +1030,7 @@ export const StackedBarChart: React.FC<{ data: StackedDailyPoint[] }> = ({ data 
           setPinnedDate((prev) => (prev === d ? null : d))
         }}
       >
-        {[0, 0.5, 1].map((frac) => {
-          const y = padT + plotH * (1 - frac)
-          return (
-            <g key={frac}>
-              <line
-                x1={padL}
-                x2={w - padR}
-                y1={y}
-                y2={y}
-                stroke="var(--m-border)"
-                strokeDasharray={frac === 0 ? undefined : '3 3'}
-                strokeWidth="1"
-              />
-              <text x={padL - 7} y={y + 3} textAnchor="end" fontSize="9.5" className="font-mono" fill="var(--m-muted)">
-                {frac === 0 ? '0' : formatBytes(maxVal * frac)}
-              </text>
-            </g>
-          )
-        })}
+        <ChartYAxisGrid width={w} padL={padL} padR={padR} padT={padT} plotH={plotH} maxVal={maxVal} formatTick={formatBytes} />
 
         {activeIdx !== null && (
           <rect

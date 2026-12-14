@@ -43,6 +43,7 @@ import { WorldMapView } from './WorldMapView'
 import { parseProbeNodeHash } from './probeHelpers'
 import { ProbeNodeCard } from './ProbeNodeCard'
 import { ProbeDetailView } from './ProbeDetailView'
+import { createProbeFeedGuard } from './probeFeedGuard'
 
 const VALID_VIEWS: ProbeViewMode[] = ['grid', 'wide', 'ring', 'table', 'map']
 
@@ -256,7 +257,8 @@ export const ProbeApp: React.FC = () => {
 
   // Initial auth check + snapshot load + WebSocket live feed
   useEffect(() => {
-    let active = true
+    const guard = createProbeFeedGuard()
+    const authCheckAbort = new AbortController()
     let locked = false
     let ws: WebSocket | null = null
     let timer: number | undefined
@@ -275,14 +277,14 @@ export const ProbeApp: React.FC = () => {
     }
 
     const connectWS = () => {
-      if (!active || locked || ws) return
+      if (!guard.isActive() || locked || ws) return
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       const sock = new WebSocket(`${proto}//${window.location.host}/ws/probe`)
       ws = sock
       sock.onmessage = (ev) => {
         try {
           const data: ProbeSnapshot = JSON.parse(ev.data)
-          if (active) {
+          if (guard.markWebSocketSnapshot()) {
             locked = false
             setAuthLocked(false)
             setSnap(data)
@@ -294,12 +296,16 @@ export const ProbeApp: React.FC = () => {
       }
       sock.onclose = async () => {
         if (ws === sock) ws = null
-        if (!active || locked) return
+        if (!guard.isActive() || locked) return
         // Verify whether the close was caused by password lock / 401 to avoid reconnect storms
         try {
-          const stRes = await fetch('/api/probe/auth-status', { cache: 'no-store' })
-          if (stRes.ok && active) {
+          const stRes = await fetch('/api/probe/auth-status', {
+            cache: 'no-store',
+            signal: authCheckAbort.signal,
+          })
+          if (stRes.ok && guard.canApplyAuthStatus(authCheckAbort.signal)) {
             const st = await stRes.json()
+            if (!guard.canApplyAuthStatus(authCheckAbort.signal)) return
             if (st.auth_required && !st.authed) {
               locked = true
               setAuthLocked(true)
@@ -310,7 +316,7 @@ export const ProbeApp: React.FC = () => {
         } catch {
           // transient offline, fall through to reconnect timer
         }
-        if (active && !locked && !ws && !timer) {
+        if (guard.isActive() && !locked && !ws && !timer) {
           timer = window.setTimeout(() => {
             timer = undefined
             connectWS()
@@ -320,10 +326,16 @@ export const ProbeApp: React.FC = () => {
     }
 
     const loadInitial = async () => {
+      const token = guard.beginHttpFetch()
+      if (!token) return false
       try {
-        const stRes = await fetch('/api/probe/auth-status', { cache: 'no-store' })
-        if (stRes.ok && active) {
+        const stRes = await fetch('/api/probe/auth-status', {
+          cache: 'no-store',
+          signal: token.signal,
+        })
+        if (stRes.ok && guard.canApplyAuthStatus(token.signal)) {
           const st = await stRes.json()
+          if (!guard.canApplyAuthStatus(token.signal)) return false
           if (st.site_title) {
             setLockTitle(st.site_title)
             document.title = st.site_title
@@ -340,15 +352,20 @@ export const ProbeApp: React.FC = () => {
             return false
           }
         }
-        const res = await fetch('/api/probe/snapshot', { cache: 'no-store' })
-        if (res.status === 401 && active) {
+        if (!guard.canApplyAuthStatus(token.signal)) return false
+        const res = await fetch('/api/probe/snapshot', {
+          cache: 'no-store',
+          signal: token.signal,
+        })
+        if (res.status === 401 && guard.canApplyAuthStatus(token.signal)) {
           locked = true
           setAuthLocked(true)
           stopWS()
           return false
         }
-        if (res.ok && active) {
+        if (res.ok && guard.canApplyHttpSnapshot(token)) {
           const data: ProbeSnapshot = await res.json()
+          if (!guard.canApplyHttpSnapshot(token)) return false
           locked = false
           setAuthLocked(false)
           setSnap(data)
@@ -358,6 +375,8 @@ export const ProbeApp: React.FC = () => {
         }
       } catch {
         // retry via poll
+      } finally {
+        guard.finishHttpFetch(token)
       }
       return false
     }
@@ -367,11 +386,13 @@ export const ProbeApp: React.FC = () => {
       if (locked) return
       if (document.visibilityState === 'hidden') return
       if (ws && ws.readyState === WebSocket.OPEN) return
+      if (guard.isInflight()) return
       loadInitial()
     }, 15000)
 
     return () => {
-      active = false
+      authCheckAbort.abort()
+      guard.dispose()
       window.clearInterval(poll)
       stopWS()
     }

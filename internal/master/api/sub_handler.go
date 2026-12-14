@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -215,13 +216,42 @@ func writeSubscriptionReadError(w http.ResponseWriter, err error) {
 	writeErr(w, http.StatusServiceUnavailable, "订阅数据暂时不可用，请稍后重试")
 }
 
-// --- 小范围选择先由数据库过滤，大列表沿用内存筛选，避免超过参数上限 ---
-func selectedRows(db *gorm.DB, ids []uint) *gorm.DB {
-	const maxFilterIDs = 500
-	if len(ids) > 0 && len(ids) <= maxFilterIDs {
-		return db.Where("id IN ?", ids)
+// --- 去重并按参数上限分块查询，超过 500 个 ID 时仍只读取已选记录 ---
+const maxSelectedFilterIDs = 500
+
+func uniqueUintIDs(ids []uint) []uint {
+	if len(ids) <= 1 {
+		return ids
 	}
-	return db
+	seen := make(map[uint]struct{}, len(ids))
+	out := make([]uint, 0, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func findSelectedRows[T any](base func() *gorm.DB, ids []uint, dst *[]T) error {
+	if len(ids) == 0 {
+		return base().Find(dst).Error
+	}
+	if len(ids) <= maxSelectedFilterIDs {
+		return base().Where("id IN ?", ids).Find(dst).Error
+	}
+	out := make([]T, 0, len(ids))
+	for chunk := range slices.Chunk(ids, maxSelectedFilterIDs) {
+		var batch []T
+		if err := base().Where("id IN ?", chunk).Find(&batch).Error; err != nil {
+			return err
+		}
+		out = append(out, batch...)
+	}
+	*dst = out
+	return nil
 }
 
 func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error) {
@@ -243,17 +273,37 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 	var chains []store.ChainRoute
 	var dbNodes []store.Node
 	if !explicit || len(inboundIDs) != 0 {
-		q := selectedRows(rdb.Where("enabled = ?", true), inboundIDs)
-		if err := q.Order("sort_order asc, id asc").Find(&inbounds).Error; err != nil {
+		if err := findSelectedRows(func() *gorm.DB {
+			return rdb.Where("enabled = ?", true).Order("sort_order asc, id asc")
+		}, inboundIDs, &inbounds); err != nil {
 			return nil, fmt.Errorf("读取订阅入站: %w", err)
 		}
+		if len(inboundIDs) > maxSelectedFilterIDs && len(inbounds) > 1 {
+			slices.SortFunc(inbounds, func(a, b store.Inbound) int {
+				if a.SortOrder != b.SortOrder {
+					if a.SortOrder < b.SortOrder {
+						return -1
+					}
+					return 1
+				}
+				if a.ID < b.ID {
+					return -1
+				}
+				if a.ID > b.ID {
+					return 1
+				}
+				return 0
+			})
+		}
 		if len(inbounds) != 0 {
-			nodeIDs := make([]uint, 0, len(inbounds))
+			rawNodeIDs := make([]uint, 0, len(inbounds))
 			for i := range inbounds {
-				nodeIDs = append(nodeIDs, inbounds[i].NodeID)
+				rawNodeIDs = append(rawNodeIDs, inbounds[i].NodeID)
 			}
-			if err := selectedRows(rdb, nodeIDs).Select("ID", "Name", "PublicHost", "PublicIPv4", "PublicIPv6", "TrafficMultiplier").
-				Find(&dbNodes).Error; err != nil {
+			nodeIDs := uniqueUintIDs(rawNodeIDs)
+			if err := findSelectedRows(func() *gorm.DB {
+				return rdb.Select("ID", "Name", "PublicHost", "PublicIPv4", "PublicIPv6", "TrafficMultiplier")
+			}, nodeIDs, &dbNodes); err != nil {
 				return nil, fmt.Errorf("读取订阅节点: %w", err)
 			}
 			if err := rdb.Where("enabled = ?", true).Order("id asc").Find(&chains).Error; err != nil {
@@ -322,16 +372,28 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 	// Prebuild only authorized external nodes; skip reading/parsing unneeded external subs.
 	if !explicit || len(selectedSources) > 0 {
 		var extSubs []store.ExternalSub
-		q := rdb.Where("enabled = ?", true).Order("id asc")
+		var sourceIDs []uint
 		if explicit {
-			sourceIDs := make([]uint, 0, len(selectedSources))
+			sourceIDs = make([]uint, 0, len(selectedSources))
 			for id := range selectedSources {
 				sourceIDs = append(sourceIDs, id)
 			}
-			q = selectedRows(q, sourceIDs)
 		}
-		if err := q.Select("ID", "Name", "TagsJSON", "ParsedNodesJSON").Find(&extSubs).Error; err != nil {
+		if err := findSelectedRows(func() *gorm.DB {
+			return rdb.Where("enabled = ?", true).Order("id asc").Select("ID", "Name", "TagsJSON", "ParsedNodesJSON")
+		}, sourceIDs, &extSubs); err != nil {
 			return nil, fmt.Errorf("读取外部订阅: %w", err)
+		}
+		if len(sourceIDs) > maxSelectedFilterIDs && len(extSubs) > 1 {
+			slices.SortFunc(extSubs, func(a, b store.ExternalSub) int {
+				if a.ID < b.ID {
+					return -1
+				}
+				if a.ID > b.ID {
+					return 1
+				}
+				return 0
+			})
 		}
 		for _, es := range extSubs {
 			if explicit {

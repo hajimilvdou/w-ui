@@ -216,3 +216,117 @@ func TestSubscriptionSelectiveRead(t *testing.T) {
 		t.Fatal("默认顺序、隐藏落地节点或链路引用错误")
 	}
 }
+
+func setupC2Fixture(tb testing.TB) (*store.Store, []uint, []uint) {
+	tb.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = st.Close() })
+	db := st.DB()
+	nodes := make([]store.Node, 200)
+	for i := range nodes {
+		nodes[i] = store.Node{Name: fmt.Sprintf("n-%d", i), PublicHost: fmt.Sprintf("n%d.invalid", i)}
+	}
+	if err := db.CreateInBatches(&nodes, 50).Error; err != nil {
+		tb.Fatal(err)
+	}
+	// 前 501 条入站都落在前 2 台节点上，后 499 条分布在其余 198 台节点上
+	inbounds := make([]store.Inbound, 1000)
+	for i := range inbounds {
+		nodeIdx := i % 2
+		if i >= 501 {
+			nodeIdx = 2 + (i-501)%198
+		}
+		inbounds[i] = store.Inbound{
+			NodeID: nodes[nodeIdx].ID, Tag: fmt.Sprintf("inb-%d", i), Name: fmt.Sprintf("inb-%d", i),
+			Protocol: "vless", ListenPort: 10000 + i, Enabled: true,
+		}
+	}
+	if err := db.CreateInBatches(&inbounds, 100).Error; err != nil {
+		tb.Fatal(err)
+	}
+	sameNodeIDs := make([]uint, 501)
+	for i := 0; i < 501; i++ {
+		sameNodeIDs[i] = inbounds[i].ID
+	}
+	spreadIDs := make([]uint, 501)
+	for i := 0; i < 501; i++ {
+		spreadIDs[i] = inbounds[499+i].ID
+	}
+	return st, sameNodeIDs, spreadIDs
+}
+
+func makeSelectedKeysJSON(ids []uint) string {
+	var b strings.Builder
+	b.WriteString(`{"explicit_selection":true,"selected_keys":[`)
+	for i, id := range ids {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"inb:%d"`, id)
+	}
+	b.WriteString(`]}`)
+	return b.String()
+}
+
+func TestOfflineC2SelectedRowsStats(t *testing.T) {
+	st, sameNodeIDs, spreadIDs := setupC2Fixture(t)
+	rowCounts := make(map[string]int64)
+	queryCounts := make(map[string]int)
+	if err := st.ReadDB().Callback().Query().After("gorm:query").Register("test:c2_stats", func(tx *gorm.DB) {
+		rowCounts[tx.Statement.Table] += tx.RowsAffected
+		queryCounts[tx.Statement.Table]++
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		ids  []uint
+	}{
+		{"499_dup_nodes", sameNodeIDs[:499]},
+		{"500_dup_nodes", sameNodeIDs[:500]},
+		{"501_dup_nodes", sameNodeIDs[:501]},
+		{"501_spread_nodes", spreadIDs[:501]},
+	} {
+		clear(rowCounts)
+		clear(queryCounts)
+		user := &store.User{
+			Username: "u", UUID: "u-uuid", Enabled: true, SubEnabled: true,
+			Plan: store.Plan{NodeOverridesJSON: makeSelectedKeysJSON(tc.ids)},
+		}
+		got := BuildUserNodesIR(t.Context(), st, user)
+		if len(got) != len(tc.ids) {
+			t.Fatalf("%s: 输出数量=%d，预期 %d", tc.name, len(got), len(tc.ids))
+		}
+		t.Logf("%s: inbounds_rows=%d(q=%d) nodes_rows=%d(q=%d)",
+			tc.name, rowCounts["inbounds"], queryCounts["inbounds"], rowCounts["nodes"], queryCounts["nodes"])
+	}
+}
+
+func BenchmarkOfflineC2BuildUserNodesIR(b *testing.B) {
+	st, sameNodeIDs, _ := setupC2Fixture(b)
+	for _, tc := range []struct {
+		name string
+		ids  []uint
+	}{
+		{"499_dup_nodes", sameNodeIDs[:499]},
+		{"500_dup_nodes", sameNodeIDs[:500]},
+		{"501_dup_nodes", sameNodeIDs[:501]},
+	} {
+		user := &store.User{
+			Username: "u", UUID: "u-uuid", Enabled: true, SubEnabled: true,
+			Plan: store.Plan{NodeOverridesJSON: makeSelectedKeysJSON(tc.ids)},
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				got := BuildUserNodesIR(b.Context(), st, user)
+				if len(got) != len(tc.ids) {
+					b.Fatalf("got %d want %d", len(got), len(tc.ids))
+				}
+			}
+		})
+	}
+}

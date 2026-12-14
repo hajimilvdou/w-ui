@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -280,14 +281,14 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 			type nodeOverridesDoc struct {
 				Items map[string]nodeOverrideItem `json:"items"`
 			}
-			planOverrides := make(map[uint]nodeOverridesDoc)
+			planInboundMults := make(map[uint]map[uint]float64)
 			rates := make(billing.Rates)
 
 			type trafficDailyKey struct {
 				userID    uint
 				inboundID uint
 			}
-			userBilledTotals := make(map[uint]int64, len(report.UserDeltas))
+			userBilledTotals := make(map[uint]int64, len(userIDSet))
 			trafficRows := make([]TrafficDaily, 0, len(report.UserDeltas))
 			trafficRowIdx := make(map[trafficDailyKey]int, len(report.UserDeltas))
 			for _, d := range report.UserDeltas {
@@ -299,15 +300,33 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				effMult := mult
 				policy := policies[d.UserID]
 				if policy.overrides != "" {
-					ov, cached := planOverrides[policy.planID]
+					inbMults, cached := planInboundMults[policy.planID]
 					if !cached {
 						// --- 沿用旧套餐的解析规则，保留可解析的入口倍率 ---
+						var ov nodeOverridesDoc
 						_ = json.Unmarshal([]byte(policy.overrides), &ov)
-						planOverrides[policy.planID] = ov
+						if len(ov.Items) > 0 {
+							inbMults = make(map[uint]float64, len(ov.Items))
+							for key, item := range ov.Items {
+								if item.Multiplier == nil || *item.Multiplier < 0 {
+									continue
+								}
+								rest, ok := strings.CutPrefix(key, "inb:")
+								if !ok || rest == "" {
+									continue
+								}
+								id, parseErr := strconv.ParseUint(rest, 10, 64)
+								if parseErr != nil || strconv.FormatUint(id, 10) != rest {
+									continue
+								}
+								inbMults[uint(id)] = *item.Multiplier
+							}
+						}
+						planInboundMults[policy.planID] = inbMults
 					}
-					if len(ov.Items) > 0 {
-						if item, ok := ov.Items[fmt.Sprintf("inb:%d", d.InboundID)]; ok && item.Multiplier != nil && *item.Multiplier >= 0 {
-							effMult = *item.Multiplier
+					if len(inbMults) > 0 {
+						if overrideMult, ok := inbMults[d.InboundID]; ok {
+							effMult = overrideMult
 						}
 					}
 				}

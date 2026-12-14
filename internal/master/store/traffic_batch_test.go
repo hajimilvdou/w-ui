@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -435,5 +436,151 @@ func BenchmarkBillingBatch(b *testing.B) {
 		if _, err := st.IngestTrafficReport(ctx, report, now); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestBillingPlanInboundOverrideParity(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	node := Node{Name: "override-node", TrafficMultiplier: 2.0}
+	if err := st.DB().Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 覆盖：正倍率(inb:1=0.5)、零倍率免费(inb:2=0)、负倍率忽略(inb:3=-1 -> 回退节点2.0)、
+	// 缺multiplier(inb:4 -> 回退节点2.0)、非规范前导零键(inb:05 -> 忽略，回退节点2.0)、无关节点键(5 -> 忽略)。
+	planValid := Plan{
+		Name:              "ov-valid",
+		TrafficLimitBytes: 10000,
+		NodeOverridesJSON: `{"items":{"inb:1":{"multiplier":0.5},"inb:2":{"multiplier":0},"inb:3":{"multiplier":-1},"inb:4":{},"inb:05":{"multiplier":9},"5":{"multiplier":9}}}`,
+	}
+	planBroken := Plan{
+		Name:              "ov-broken",
+		TrafficLimitBytes: 10000,
+		NodeOverridesJSON: `{broken`,
+	}
+	if err := st.DB().Create(&planValid).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Create(&planBroken).Error; err != nil {
+		t.Fatal(err)
+	}
+	uValid := User{Username: "u-valid", UUID: "u-valid", SubToken: "u-valid", PlanID: planValid.ID, Enabled: true}
+	uBroken := User{Username: "u-broken", UUID: "u-broken", SubToken: "u-broken", PlanID: planBroken.ID, Enabled: true}
+	if err := st.DB().Create(&uValid).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Create(&uBroken).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	report := protocol.TrafficReportPayload{
+		NodeID:     node.ID,
+		XrayBootID: "ov-boot",
+		BatchID:    "ov-1",
+		Seq:        1,
+		UserDeltas: []protocol.UserTrafficDelta{
+			{UserID: uValid.ID, InboundID: 1, UpBytes: 100},  // 100 * 0.5 = 50
+			{UserID: uValid.ID, InboundID: 2, UpBytes: 100},  // 100 * 0   = 0
+			{UserID: uValid.ID, InboundID: 3, UpBytes: 100},  // 负值忽略 -> 节点 2.0 -> 200
+			{UserID: uValid.ID, InboundID: 4, UpBytes: 100},  // nil 忽略 -> 节点 2.0 -> 200
+			{UserID: uValid.ID, InboundID: 5, UpBytes: 100},  // "inb:05"/"5" 均不匹配 inb:5 -> 节点 2.0 -> 200
+			{UserID: uBroken.ID, InboundID: 1, UpBytes: 100}, // 损坏 JSON 忽略 -> 节点 2.0 -> 200
+		},
+	}
+	if _, err := st.IngestTrafficReport(t.Context(), report, now); err != nil {
+		t.Fatal(err)
+	}
+	var gotValid, gotBroken User
+	if err := st.DB().First(&gotValid, uValid.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().First(&gotBroken, uBroken.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if gotValid.TrafficUsedBytes != 650 {
+		t.Fatalf("uValid billed=%d, want 650 (50+0+200+200+200)", gotValid.TrafficUsedBytes)
+	}
+	if gotBroken.TrafficUsedBytes != 200 {
+		t.Fatalf("uBroken billed=%d, want 200", gotBroken.TrafficUsedBytes)
+	}
+}
+
+func BenchmarkOfflineC4PlanOverrideLedger(b *testing.B) {
+	var ovBuilder strings.Builder
+	ovBuilder.WriteString(`{"items":{`)
+	for i := 1; i <= 200; i++ {
+		if i > 1 {
+			ovBuilder.WriteByte(',')
+		}
+		fmt.Fprintf(&ovBuilder, `"inb:%d":{"multiplier":%.2f}`, i, float64(i%4)*0.5)
+	}
+	ovBuilder.WriteString(`}}`)
+	overridesJSON := ovBuilder.String()
+
+	for _, tc := range []struct {
+		name     string
+		distinct bool
+	}{
+		{"same_inbound_500", false},
+		{"distinct_inbounds_500", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			st, err := Open(":memory:")
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = st.Close() })
+			node := Node{Name: tc.name, TrafficMultiplier: 1.0}
+			plan := Plan{Name: tc.name, TrafficLimitBytes: 1 << 50, NodeOverridesJSON: overridesJSON}
+			if err := st.DB().Create(&node).Error; err != nil {
+				b.Fatal(err)
+			}
+			if err := st.DB().Create(&plan).Error; err != nil {
+				b.Fatal(err)
+			}
+			users := make([]User, 100)
+			for i := range users {
+				name := fmt.Sprintf("u-%s-%d", tc.name, i)
+				users[i] = User{Username: name, UUID: name, SubToken: name, PlanID: plan.ID, Enabled: true}
+			}
+			if err := st.DB().CreateInBatches(&users, 50).Error; err != nil {
+				b.Fatal(err)
+			}
+			deltas := make([]protocol.UserTrafficDelta, 500)
+			for i := range deltas {
+				inbID := uint(1)
+				if tc.distinct {
+					inbID = uint(i%200 + 1)
+				}
+				deltas[i] = protocol.UserTrafficDelta{
+					UserID:    users[i%len(users)].ID,
+					InboundID: inbID,
+					UpBytes:   1024,
+					DownBytes: 4096,
+				}
+			}
+			now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			var seq int64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				seq++
+				report := protocol.TrafficReportPayload{
+					NodeID:     node.ID,
+					XrayBootID: "bench",
+					BatchID:    fmt.Sprintf("b-%d", seq),
+					Seq:        seq,
+					UserDeltas: deltas,
+				}
+				if _, err := st.IngestTrafficReport(b.Context(), report, now); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
