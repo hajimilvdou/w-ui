@@ -208,9 +208,9 @@ func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string, ifMatch 
 	var sync bool
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var existing store.Plan
-		query := tx.Select("id")
+		query := tx.Select("id", "default_template_id", "client_templates_json")
 		if ifMatch != "" {
-			query = tx.Select("id", "updated_at", "use_plan_node_names", "node_tags_json", "node_overrides_json")
+			query = tx.Select("id", "updated_at", "use_plan_node_names", "node_tags_json", "node_overrides_json", "default_template_id", "client_templates_json")
 		}
 		if err := query.First(&existing, id).Error; err != nil {
 			return err
@@ -222,8 +222,18 @@ func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string, ifMatch 
 		if len(fields) == 0 {
 			return nil
 		}
-		if err := validateTemplateRefs(tx, p.DefaultTemplateID, p.ClientTemplatesJSON); err != nil {
-			return err
+		if slices.Contains(fields, "DefaultTemplateID") || slices.Contains(fields, "ClientTemplatesJSON") {
+			effDefault := existing.DefaultTemplateID
+			if slices.Contains(fields, "DefaultTemplateID") {
+				effDefault = p.DefaultTemplateID
+			}
+			effClients := existing.ClientTemplatesJSON
+			if slices.Contains(fields, "ClientTemplatesJSON") {
+				effClients = p.ClientTemplatesJSON
+			}
+			if err := validateTemplateRefs(tx, effDefault, effClients); err != nil {
+				return err
+			}
 		}
 		if err := requireSingleWrite(tx.Model(&existing).Select(fields).Updates(p)); err != nil {
 			return err

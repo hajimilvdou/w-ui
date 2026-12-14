@@ -100,6 +100,28 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 		t.Fatalf("兼容的跨客户端分配应正常创建套餐: %s", okPlanResp.Body.String())
 	}
 	send(http.MethodPut, fmt.Sprintf("plans/%d", okPlan.ID), fmt.Sprintf(`{"client_templates_json":"{\"clash\":%d}"}`, sbTpl.ID), 400)
+
+	// 第七轮 P1 (5.1): 默认模板覆盖未显式指定格式、已分配模板后续修改破坏跨格式兼容、sing-box 首位 REJECT 预检与别名冲突校验。
+	// 1) 将含 PASS 的 sing-box 模板设为默认且未覆写 clash -> 拒绝 400；显式为 clash 覆写兼容模板后 -> 允许 201。
+	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"def-bad-pass","default_template_id":%d}`, sbTpl.ID), 400)
+	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"def-ok-override","default_template_id":%d,"client_templates_json":"{\"clash\":%d,\"surge\":%d}"}`, sbTpl.ID, clashCellTpl.ID, tpl.ID), 201)
+	// 2) 原本兼容的 sing-box 模板已显式分给 clash 后，再往模板新增 PASS 组 -> PUT 模板拒绝 400。
+	cleanSbResp := send(http.MethodPost, "templates", `{"Name":"sb-clean","ClientFamily":"singbox","GroupsSpecJSON":"[{\"name\":\"Safe\",\"type\":\"select\",\"include_all\":true}]"}`, 201)
+	var cleanSbTpl store.SubTemplate
+	if err := json.Unmarshal(cleanSbResp.Body.Bytes(), &cleanSbTpl); err != nil || cleanSbTpl.ID == 0 {
+		t.Fatal("创建兼容 sing-box 模板失败")
+	}
+	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"assigned-clash","client_templates_json":"{\"clash\":%d}"}`, cleanSbTpl.ID), 201)
+	send(http.MethodPut, fmt.Sprintf("templates/%d", cleanSbTpl.ID), `{"GroupsSpecJSON":"[{\"name\":\"PASS\",\"type\":\"select\",\"include_all\":true}]"}`, 400)
+	// 3) 首位 REJECT 主组模板分给 singbox -> 预检直接拒绝 400。
+	rejResp := send(http.MethodPost, "templates", `{"Name":"clash-rej","ClientFamily":"clash","GroupsSpecJSON":"[{\"name\":\"主组\",\"type\":\"select\",\"proxies\":[\"REJECT\",\"DIRECT\"]}]"}`, 201)
+	var rejTpl store.SubTemplate
+	if err := json.Unmarshal(rejResp.Body.Bytes(), &rejTpl); err != nil || rejTpl.ID == 0 {
+		t.Fatal("创建 Clash 拒绝优先模板失败")
+	}
+	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"bad-sb-rej","client_templates_json":"{\"singbox\":%d}"}`, rejTpl.ID), 400)
+	// 4) client_templates_json 冲突别名（clash 与 mihomo 指向不同模板）-> 拒绝 400。
+	send(http.MethodPost, "plans", fmt.Sprintf(`{"name":"alias-conflict","client_templates_json":"{\"clash\":%d,\"mihomo\":%d}"}`, clashCellTpl.ID, cleanSbTpl.ID), 400)
 }
 
 func TestOfflineTemplateContentRead(t *testing.T) {
@@ -141,6 +163,25 @@ func TestOfflineTemplateContentRead(t *testing.T) {
 	}
 	if resp := f.pull("singbox"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"tag": "PASS"`) {
 		t.Fatalf("sing-box 模板组名 PASS 应正常下发: code=%d body=%s", resp.Code, resp.Body.String())
+	}
+	// 第七轮 P1 (5.1): 套餐 client_templates_json 使用别名 "mihomo" 时，实际订阅读取应规范化命中对应模板。
+	aliasTpl := store.SubTemplate{
+		Name:           "alias-clash-tpl",
+		ClientFamily:   "clash",
+		GroupsSpecJSON: `[{"name":"别名主组","type":"select","include_all":true}]`,
+		RuleSource:     "metacubex_official",
+	}
+	if err := f.st.DB().Create(&aliasTpl).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.DB().Model(&f.plan).Updates(map[string]any{
+		"default_template_id":   0,
+		"client_templates_json": fmt.Sprintf(`{"mihomo":%d}`, aliasTpl.ID),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if resp := f.pull("clash"); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `name: "别名主组"`) {
+		t.Fatalf("client_templates_json 中的 mihomo 别名未被 Clash 订阅命中: code=%d body=%s", resp.Code, resp.Body.String())
 	}
 }
 

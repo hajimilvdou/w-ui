@@ -274,12 +274,26 @@ func prepareDisplayNodes(nodes []ProxyNodeIR, opts RenderOptions) ([]ProxyNodeIR
 		cands[i] = cand
 		reservedCand[i] = opts.Format.usesGroups() && isReservedPolicyName(opts.Format, cand)
 	}
-	// --- 第一遍先保留所有非冲突、非保留字节点的原始名称，避免靠前的 Direct 重命名时抢占后面已有节点 Direct (2) 的名称 ---
+	// --- 第一遍先保留未改名且非保留字节点的原始名称（如原名本就叫 "香港 [×2]" 的 1x 节点优先于 2x 的 "香港"） ---
 	for i, raw := range nodes {
-		n := raw
+		cand := cands[i]
+		origLabel := opts.Format.label(raw.Name)
+		if !reservedCand[i] && cand == origLabel && used[cand] == 0 {
+			used[cand] = 1
+			n := raw
+			n.Name = cand
+			out[i] = n
+		}
+	}
+	// --- 再保留带倍率标签且无冲突的候选名，避免覆盖已存在的同名原名节点 ---
+	for i, raw := range nodes {
+		if out[i].Name != "" {
+			continue
+		}
 		cand := cands[i]
 		if !reservedCand[i] && used[cand] == 0 {
 			used[cand] = 1
+			n := raw
 			n.Name = cand
 			out[i] = n
 		}
@@ -370,12 +384,13 @@ func ValidateGroups(groups []GroupSpec) error {
 	return ValidateGroupsForFormat(groups, FormatClash)
 }
 
-// ValidateGroupsForFormat 按目标客户端格式检查策略组保留名、去重、依赖关系和过滤条件。
+// ValidateGroupsForFormat 按目标客户端格式检查策略组保留名、去重、依赖关系、过滤条件和静态格式限制。
 func ValidateGroupsForFormat(groups []GroupSpec, format ClientFormat) error {
 	if !format.usesGroups() {
 		format = FormatClash
 	}
-	if _, err := groupOrder(groups, format); err != nil {
+	order, err := groupOrder(groups, format)
+	if err != nil {
 		return err
 	}
 	for i, group := range groups {
@@ -389,7 +404,35 @@ func ValidateGroupsForFormat(groups []GroupSpec, format ClientFormat) error {
 			return fmt.Errorf("第 %d 个策略组的类型表达式无效", i+1)
 		}
 	}
+	if format == FormatSingBox && len(groups) > 0 && hasStaticSingBoxLeadingReject(groups, order) {
+		return fmt.Errorf("sing-box 主策略组 %q 不支持将 REJECT 排在首位，请改用路由规则拒绝或调整默认成员", strings.TrimSpace(groups[0].Name))
+	}
 	return nil
+}
+
+// hasStaticSingBoxLeadingReject 静态检测主策略组的首位固定成员是否为 REJECT 或同样以 REJECT 开头且无代理的子组。
+func hasStaticSingBoxLeadingReject(groups []GroupSpec, order []int) bool {
+	byName := make(map[string]int, len(groups))
+	for i, g := range groups {
+		byName[FormatSingBox.label(g.Name)] = i
+	}
+	leadingReject := make([]bool, len(groups))
+	for _, i := range order {
+		g := groups[i]
+		for _, fixed := range g.Proxies {
+			tok := FormatSingBox.label(fixed)
+			if tok == "" {
+				continue
+			}
+			if strings.EqualFold(tok, "REJECT") {
+				leadingReject[i] = true
+			} else if childIdx, ok := byName[tok]; ok && leadingReject[childIdx] {
+				leadingReject[i] = true
+			}
+			break
+		}
+	}
+	return leadingReject[0]
 }
 
 func matchGroupNodes(g GroupSpec, nodes []ProxyNodeIR, add func(string)) {

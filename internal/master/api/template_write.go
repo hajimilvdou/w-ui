@@ -39,25 +39,64 @@ func writeTemplateError(w http.ResponseWriter, err error) {
 	}
 }
 
-// explicitClientTemplateFormat 解析套餐 client_templates 显式指定的客户端格式（不识别或纯节点格式返回 false）。
-func explicitClientTemplateFormat(clientKey string) (sub.ClientFormat, bool) {
+// canonicalClientTemplateKey 统一套餐 client_templates_json 的客户端键名与目标校验格式，
+// 使保存预检与订阅读取使用同一套规范，消除 mihomo/sfa/surge5 等别名分歧。
+func canonicalClientTemplateKey(clientKey string) (family string, format sub.ClientFormat, hasGroupFormat bool) {
 	switch strings.ToLower(strings.TrimSpace(clientKey)) {
 	case "clash", "mihomo", "stash", "yaml":
-		return sub.FormatClash, true
+		return "clash", sub.FormatClash, true
 	case "singbox", "sing-box", "sfa", "sfi", "sfm", "sft", "json":
-		return sub.FormatSingBox, true
+		return "singbox", sub.FormatSingBox, true
 	case "surge", "surge5", "conf":
-		return sub.FormatSurge, true
+		return "surge", sub.FormatSurge, true
+	case "loon":
+		return "loon", "", false
+	case "qx", "quantumultx":
+		return "quantumultx", "", false
 	default:
-		return "", false
+		return strings.ToLower(strings.TrimSpace(clientKey)), "", false
 	}
 }
 
-// --- 只校验本次提交的引用，允许旧记录单独修改其他字段；并对显式跨客户端分配按目标格式预检 ---
+// normalizedClientTemplates 解析并归一化套餐客户端模板映射；不同别名指向冲突的非零模板 ID 时报错。
+func normalizedClientTemplates(raw string) (map[string]uint, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var rawMap map[string]uint
+	if json.Unmarshal([]byte(raw), &rawMap) != nil {
+		return nil, errTemplateMapping
+	}
+	out := make(map[string]uint, len(rawMap))
+	for key, id := range rawMap {
+		family, _, _ := canonicalClientTemplateKey(key)
+		if family == "" || id == 0 {
+			continue
+		}
+		if prev, exists := out[family]; exists && prev != id {
+			return nil, templateValidationError{err: fmt.Errorf("客户端模板映射存在冲突别名 (%s)", family)}
+		}
+		out[family] = id
+	}
+	return out, nil
+}
+
+// validateTemplateForFormat 检查单份模板在指定客户端格式下的镜像、策略组和自定义规则兼容性。
+func validateTemplateForFormat(tpl store.SubTemplate, format sub.ClientFormat, label string) error {
+	if err := sub.ValidateCDNMirror(tpl.CDNMirror); err != nil {
+		return templateValidationError{err: fmt.Errorf("所选模板不兼容 %s 客户端: %v", label, err)}
+	}
+	if _, err := decodeTemplateContent([]byte(tpl.GroupsSpecJSON), []byte(tpl.CustomRulesJSON), format); err != nil {
+		return templateValidationError{err: fmt.Errorf("所选模板不兼容 %s 客户端: %v", label, err)}
+	}
+	return nil
+}
+
+// --- 只校验本次提交的引用，允许旧记录单独修改其他字段；并对显式分配及默认模板覆盖的格式做预检 ---
 func validateTemplateRefs(tx *gorm.DB, defaultID uint, raw string) error {
-	var clients map[string]uint
-	if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &clients) != nil {
-		return errTemplateMapping
+	clients, err := normalizedClientTemplates(raw)
+	if err != nil {
+		return err
 	}
 	ids := map[uint]struct{}{defaultID: {}}
 	for _, id := range clients {
@@ -84,20 +123,90 @@ func validateTemplateRefs(tx *gorm.DB, defaultID uint, raw string) error {
 	for _, tpl := range tpls {
 		byID[tpl.ID] = tpl
 	}
-	for clientKey, id := range clients {
+	for family, id := range clients {
 		if id == 0 {
 			continue
 		}
-		format, ok := explicitClientTemplateFormat(clientKey)
+		_, format, ok := canonicalClientTemplateKey(family)
 		if !ok {
 			continue
 		}
-		tpl := byID[id]
-		if err := sub.ValidateCDNMirror(tpl.CDNMirror); err != nil {
-			return templateValidationError{err: fmt.Errorf("所选模板不兼容 %s 客户端: %v", clientKey, err)}
+		if err := validateTemplateForFormat(byID[id], format, family); err != nil {
+			return err
 		}
-		if _, err := decodeTemplateContent([]byte(tpl.GroupsSpecJSON), []byte(tpl.CustomRulesJSON), format); err != nil {
-			return templateValidationError{err: fmt.Errorf("所选模板不兼容 %s 客户端: %v", clientKey, err)}
+	}
+	// 默认模板会承接所有未被 client_templates 显式覆盖的完整订阅格式（clash / singbox / surge），保存前同步预检。
+	if defaultID != 0 {
+		defTpl := byID[defaultID]
+		for _, target := range []struct {
+			family string
+			format sub.ClientFormat
+		}{
+			{"clash", sub.FormatClash},
+			{"singbox", sub.FormatSingBox},
+			{"surge", sub.FormatSurge},
+		} {
+			if clients[target.family] != 0 {
+				continue
+			}
+			if err := validateTemplateForFormat(defTpl, target.format, target.family); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateTemplateEditAgainstPlans 在修改模板后核对所有已引用它的套餐，防止原本兼容的显式跨格式或默认分配在下次拉取时 503。
+func validateTemplateEditAgainstPlans(tx *gorm.DB, tpl store.SubTemplate) error {
+	var plans []store.Plan
+	if err := tx.Model(&store.Plan{}).
+		Select("id", "name", "default_template_id", "client_templates_json").
+		Find(&plans).Error; err != nil {
+		return err
+	}
+	checked := make(map[sub.ClientFormat]bool, 3)
+	checkFormat := func(planName, family string, format sub.ClientFormat) error {
+		if checked[format] {
+			return nil
+		}
+		if err := validateTemplateForFormat(tpl, format, family); err != nil {
+			return templateValidationError{err: fmt.Errorf("套餐「%s」已将此模板用于 %s 客户端，修改后不兼容: %v", planName, family, err)}
+		}
+		checked[format] = true
+		return nil
+	}
+	for _, p := range plans {
+		clients, err := normalizedClientTemplates(p.ClientTemplatesJSON)
+		if err != nil {
+			continue
+		}
+		for family, id := range clients {
+			if id != tpl.ID {
+				continue
+			}
+			if _, format, ok := canonicalClientTemplateKey(family); ok {
+				if err := checkFormat(p.Name, family, format); err != nil {
+					return err
+				}
+			}
+		}
+		if p.DefaultTemplateID == tpl.ID {
+			for _, target := range []struct {
+				family string
+				format sub.ClientFormat
+			}{
+				{"clash", sub.FormatClash},
+				{"singbox", sub.FormatSingBox},
+				{"surge", sub.FormatSurge},
+			} {
+				if clients[target.family] != 0 {
+					continue
+				}
+				if err := checkFormat(p.Name, target.family, target.format); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

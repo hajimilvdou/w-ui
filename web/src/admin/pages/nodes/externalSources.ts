@@ -93,13 +93,38 @@ export async function createExternalSource(input: ExternalInput, options?: { wiz
   }
 }
 
-/** 同步与删除均需服务端明确确认，避免将无效回包展示为成功。 */
-export async function changeExternalSource(id: number, action: 'sync' | 'delete') {
-  const sync = action === 'sync'
-  const reply = await apiFetch<{ ok: boolean; parsed_count: number }>(
-    `${base}/${id}${sync ? '/sync' : ''}`, { method: sync ? 'POST' : 'DELETE' },
+export interface ExternalSyncResult {
+  parsedCount: number
+  invalidatedRefs: number
+}
+
+/** 同步外部订阅并保留失效旧引用计数，便于管理端提醒核对手选套餐。 */
+export async function syncExternalSource(id: number): Promise<ExternalSyncResult> {
+  const reply = await apiFetch<{ ok: boolean; parsed_count: number; invalidated_refs?: number }>(
+    `${base}/${id}/sync`, { method: 'POST' },
   )
   clearSwrCache(affectedLists)
   if (reply?.ok !== true) throw new Error('未收到操作确认，请刷新核对外部订阅')
-  return sync ? parsedCount(reply) : null
+  const rawInv = reply.invalidated_refs
+  const invalidatedRefs = typeof rawInv === 'number' && Number.isInteger(rawInv) && rawInv > 0 ? rawInv : 0
+  return { parsedCount: parsedCount(reply), invalidatedRefs }
+}
+
+/** 同步结果提示文案：出现旧节点目录标识失效时明确提醒核对手选套餐。 */
+export function formatExternalSyncNotice(result: ExternalSyncResult) {
+  if (result.invalidatedRefs > 0) {
+    return `同步成功，当前 ${result.parsedCount} 个节点（有 ${result.invalidatedRefs} 个旧节点标识失效，请核对手选套餐）`
+  }
+  return `同步成功，当前 ${result.parsedCount} 个节点`
+}
+
+/** 同步与删除均需服务端明确确认，避免将无效回包展示为成功。 */
+export async function changeExternalSource(id: number, action: 'sync' | 'delete') {
+  if (action === 'sync') {
+    return (await syncExternalSource(id)).parsedCount
+  }
+  const reply = await apiFetch<{ ok: boolean }>(`${base}/${id}`, { method: 'DELETE' })
+  clearSwrCache(affectedLists)
+  if (reply?.ok !== true) throw new Error('未收到操作确认，请刷新核对外部订阅')
+  return null
 }

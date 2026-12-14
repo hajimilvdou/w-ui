@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 import { clearSwrCache, fetchSwr, readSwrCache, writeSwrCache } from '../src/shared/swrCache.ts'
 import {
-  cachedExternalSources, changeExternalSource, createExternalSource, externalInput, externalPreview, externalSummaryURL, loadExternalSources,
+  cachedExternalSources, changeExternalSource, createExternalSource, externalInput, externalPreview,
+  externalSummaryURL, formatExternalSyncNotice, loadExternalSources, syncExternalSource,
 } from '../src/admin/pages/nodes/externalSources.ts'
 
 afterEach(() => clearSwrCache())
@@ -83,6 +84,11 @@ test('导入、同步和删除核对回执，操作失败时保留已有列表',
   assert.equal(readSwrCache(catalog).nodes.length, 1)
   reply = Response.json({ ok: true, parsed_count: 2 })
   assert.equal(await changeExternalSource(1, 'sync'), 2)
+  reply = Response.json({ ok: true, parsed_count: 1, invalidated_refs: 2 })
+  const syncRes = await syncExternalSource(1)
+  assert.deepEqual(syncRes, { parsedCount: 1, invalidatedRefs: 2 })
+  assert.match(formatExternalSyncNotice(syncRes), /有 2 个旧节点标识失效，请核对手选套餐/)
+  assert.equal(formatExternalSyncNotice({ parsedCount: 3, invalidatedRefs: 0 }), '同步成功，当前 3 个节点')
   assert.equal(readSwrCache(catalog), undefined)
   assert.equal(readSwrCache(externalSummaryURL), undefined)
   assert.equal(fetch.mock.calls.at(-1).arguments[0], './api/external-subs/1/sync')

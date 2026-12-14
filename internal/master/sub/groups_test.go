@@ -392,25 +392,132 @@ func TestGroupUnusableMembers(t *testing.T) {
 		t.Fatalf("从未声明代理的显式 [DIRECT, 纯拒] 组应保持原顺序: err=%v\n%s", err, string(body))
 	}
 
-	// 第六轮 P1 (5.2): sing-box 无法在组内表达首位 REJECT，[REJECT, DIRECT] 与 [纯拒, DIRECT] 作为主组时不得静默变成仅直连。
+	// 第六轮 P1 (5.2) & 第七轮 P1 (4.2): sing-box 无法在组内表达首位 REJECT，
+	// 无论后续成员是 DIRECT、代理 A 还是两者并存，主组均不得静默变为直连或代理转发。
 	for _, groups := range [][]GroupSpec{
 		{{Name: "主组", Type: "select", Proxies: []string{"REJECT", "DIRECT"}}},
 		{{Name: "主组", Type: "select", Proxies: []string{"纯拒", "DIRECT"}}, {Name: "纯拒", Type: "select", Proxies: []string{"REJECT"}}},
+		{{Name: "主组", Type: "select", Proxies: []string{"REJECT", "美国-01"}}},
+		{{Name: "主组", Type: "select", Proxies: []string{"REJECT", "美国-01", "DIRECT"}}},
+		{{Name: "主组", Type: "select", Proxies: []string{"纯拒", "美国-01"}}, {Name: "纯拒", Type: "select", Proxies: []string{"REJECT"}}},
 	} {
 		if _, body, err := Render(usOnly, RenderOptions{Format: FormatSingBox, Groups: groups}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
-			t.Fatalf("sing-box 不得将拒绝优先主组静默转成仅直连: err=%v\n%s", err, string(body))
+			t.Fatalf("sing-box 不得将拒绝优先主组静默转成直连或代理转发: err=%v\n%s", err, string(body))
 		}
 	}
-	// 若 [REJECT, DIRECT] 作为 sing-box 模板子组被自定义规则引用，应转为等效的 action: reject 而非生成直连选择器。
+	// 若 [REJECT, DIRECT] 或 [REJECT, 美国-01] 作为 sing-box 模板子组被自定义规则引用，
+	// 必须精确定位对应 route.rules 条目验证其 action == "reject" 且无 outbound，且不生成对应 selector。
 	sbSubReject := []GroupSpec{
 		{Name: "主组", Type: "select", IncludeAll: true},
 		{Name: "先拒后直", Type: "select", Proxies: []string{"REJECT", "DIRECT"}},
+		{Name: "先拒后代", Type: "select", Proxies: []string{"REJECT", "美国-01"}},
 	}
-	sbRule := []CustomRuleProvider{{Name: "BlockSet", URL: "https://rules.invalid/block.srs", Format: "srs", TargetGroup: "先拒后直"}}
-	if _, body, err := Render(usOnly, RenderOptions{Format: FormatSingBox, Groups: sbSubReject, CustomRules: sbRule}); err != nil ||
-		strings.Contains(string(body), `"tag": "先拒后直"`) ||
-		!strings.Contains(string(body), `"action": "reject"`) {
-		t.Fatalf("sing-box 子组 [REJECT, DIRECT] 不应生成直连选择器，引用它的规则应走 action: reject: err=%v\n%s", err, string(body))
+	sbRules := []CustomRuleProvider{
+		{Name: "BlockSet", URL: "https://rules.invalid/block.srs", Format: "srs", TargetGroup: "先拒后直"},
+		{Name: "BlockProxy", URL: "https://rules.invalid/block2.srs", Format: "srs", TargetGroup: "先拒后代"},
+	}
+	if _, body, err := Render(usOnly, RenderOptions{Format: FormatSingBox, Groups: sbSubReject, CustomRules: sbRules}); err != nil {
+		t.Fatalf("sing-box 子组拒绝转换失败: %v", err)
+	} else {
+		var parsed struct {
+			Outbounds []struct{ Tag string } `json:"outbounds"`
+			Route     struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		for _, ob := range parsed.Outbounds {
+			if ob.Tag == "先拒后直" || ob.Tag == "先拒后代" {
+				t.Fatalf("sing-box 不应为拒绝优先子组生成 selector 出站: %q", ob.Tag)
+			}
+		}
+		for _, wantTag := range []string{"blockset", "blockproxy"} {
+			found := false
+			for _, rule := range parsed.Route.Rules {
+				if rule["rule_set"] == wantTag {
+					found = true
+					if rule["action"] != "reject" || rule["outbound"] != nil {
+						t.Fatalf("sing-box 规则 %s 应转为纯 action:reject 且无 outbound，实际: %+v", wantTag, rule)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("sing-box route.rules 缺少自定义规则 %s:\n%s", wantTag, string(body))
+			}
+		}
+	}
+
+	// 第七轮 P0 (3): 空壳子组、仅写排除项的空组、或经多层引用空壳子组时，不得免除父组代理要求而让 DIRECT 成为唯一出口。
+	for _, tc := range []struct {
+		name   string
+		groups []GroupSpec
+	}{
+		{
+			name: "空壳子组_地区在前",
+			groups: []GroupSpec{
+				{Name: "主组", Type: "select", Proxies: []string{"地区", "DIRECT"}},
+				{Name: "地区", Type: "select", Proxies: []string{}},
+			},
+		},
+		{
+			name: "空壳子组_直连在前",
+			groups: []GroupSpec{
+				{Name: "主组", Type: "select", Proxies: []string{"DIRECT", "地区"}},
+				{Name: "地区", Type: "select", Proxies: []string{}},
+			},
+		},
+		{
+			name: "仅排除条件空组",
+			groups: []GroupSpec{
+				{Name: "主组", Type: "select", Proxies: []string{"地区", "DIRECT"}},
+				{Name: "地区", Type: "select", ExcludeFilter: "美国"},
+			},
+		},
+		{
+			name: "多层引用空壳子组",
+			groups: []GroupSpec{
+				{Name: "主组", Type: "select", Proxies: []string{"中间", "DIRECT"}},
+				{Name: "中间", Type: "select", Proxies: []string{"地区"}},
+				{Name: "地区", Type: "select", Proxies: []string{}},
+			},
+		},
+	} {
+		if _, body, err := Render(unmatchedOnly, RenderOptions{Format: FormatClash, Groups: tc.groups}); err != nil ||
+			!strings.Contains(string(body), "  - name: \"主组\"\n    type: select\n    proxies:\n      - \"REJECT\"\n") {
+			t.Fatalf("%s (Clash) 空壳子组不应让主组只剩 DIRECT: err=%v\n%s", tc.name, err, string(body))
+		}
+		if _, body, err := Render(unmatchedOnly, RenderOptions{Format: FormatSurge, Groups: tc.groups}); err != nil ||
+			!strings.Contains(string(body), "主组 = select, REJECT\n") {
+			t.Fatalf("%s (Surge) 空壳子组不应让主组只剩 DIRECT: err=%v\n%s", tc.name, err, string(body))
+		}
+		if _, body, err := Render(unmatchedOnly, RenderOptions{Format: FormatSingBox, Groups: tc.groups}); !errors.Is(err, ErrNoGroupMembers) || len(body) > 0 {
+			t.Fatalf("%s (sing-box) 空壳子组应返回 ErrNoGroupMembers: err=%v\n%s", tc.name, err, string(body))
+		}
+	}
+
+	// 第七轮 P1 (4.1): 内部隐藏副本先生成后，后续用户组若含与副本同名的失效固定成员，绝不能触发切片越界 panic，也不得接住该失效引用。
+	cloneIndexCollision := []GroupSpec{
+		{Name: "主组", Type: "select", Proxies: []string{"自动组", "滞后组"}},
+		{Name: "滞后组", Type: "select", Proxies: []string{"混合手选 [仅代理]", "DIRECT"}, IncludeAll: true},
+		{Name: "自动组", Type: "url-test", Proxies: []string{"混合手选"}},
+		{Name: "混合手选", Type: "select", Proxies: []string{"美国-01", "DIRECT"}},
+	}
+	for _, format := range []ClientFormat{FormatClash, FormatSurge, FormatSingBox} {
+		_, body, err := Render(usOnly, RenderOptions{Format: format, Groups: cloneIndexCollision})
+		if err != nil {
+			t.Fatalf("副本同名旧固定成员 (%s) 不应失败或 panic: %v", format, err)
+		}
+		if format == FormatClash {
+			s := string(body)
+			idx := strings.Index(s, `name: "滞后组"`)
+			end := strings.Index(s[idx+1:], "\n  - name: ")
+			chunk := s[idx : idx+1+end]
+			if strings.Contains(chunk, `"混合手选 [仅代理]"`) {
+				t.Fatalf("滞后组的失效固定成员不应接住内部隐藏副本:\n%s", chunk)
+			}
+		}
 	}
 }
 

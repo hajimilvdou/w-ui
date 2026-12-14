@@ -732,12 +732,10 @@ func applySubscriptionTemplate(tx *gorm.DB, user *store.User, opts *sub.RenderOp
 
 // --- 仅在模板不存在时回退，读取失败交给客户端稍后重试 ---
 func findSubscriptionTemplate(tx *gorm.DB, user *store.User, family string) (*store.SubTemplate, error) {
-	var perClient map[string]uint
-	if err := json.Unmarshal([]byte(user.Plan.ClientTemplatesJSON), &perClient); err != nil {
-		perClient = nil
-	}
+	perClient, _ := normalizedClientTemplates(user.Plan.ClientTemplatesJSON)
+	canonFamily, _, _ := canonicalClientTemplateKey(family)
 	query := tx.Select("ID", "ClientFamily", "GroupsSpecJSON", "CustomRulesJSON", "RuleSource", "CDNMirror").Session(&gorm.Session{})
-	for i, id := range []uint{user.PreferredTemplateID, perClient[family], user.Plan.DefaultTemplateID} {
+	for i, id := range []uint{user.PreferredTemplateID, perClient[canonFamily], user.Plan.DefaultTemplateID} {
 		if id == 0 {
 			continue
 		}

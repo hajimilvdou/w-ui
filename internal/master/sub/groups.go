@@ -145,15 +145,18 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	targets["DIRECT"] = "DIRECT"
 	targets["REJECT"] = "REJECT"
 	groups := make([]GroupSpec, len(specs))
+	// userGroupIndex 仅索引用户声明的模板策略组（0..len(specs)-1），避免内部隐藏副本索引越界或污染固定成员检查。
+	userGroupIndex := make(map[string]int, len(specs))
 	groupIndex := make(map[string]int, len(specs))
 	hasProxy := make([]bool, len(specs))
 	hasDirect := make([]bool, len(specs))
 	defaultIsDirect := make([]bool, len(specs))
-	groupExpectsProxy := make([]bool, len(specs))
+	isExplicitNonProxy := make([]bool, len(specs))
 	droppedLeadingReject := make([]bool, len(specs))
 	compiled := compiledGroups{groups: groups, targets: targets, groupIndex: groupIndex, hasProxy: hasProxy, proxyNodes: proxyNodes, format: format}
 	for i, g := range specs {
 		g.Name = format.label(g.Name)
+		userGroupIndex[g.Name] = i
 		groupIndex[g.Name] = i
 		delete(targets, g.Name)
 		delete(proxyNodes, g.Name)
@@ -278,35 +281,48 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 			}
 		}
 		hasNonDirectFixed := false
+		hasExplicitNonProxyMember := false
 		for _, fixed := range specs[i].Proxies {
-			if isDirectToken(fixed) || isRejectToken(fixed) {
+			if strings.TrimSpace(fixed) == "" {
 				continue
 			}
-			// 仅当子组自身模板也未要求代理（纯直连/纯拒绝/显式无代理混合组）时不算“要求代理”；
-			// 若子组原本要求代理但本次代理全失、只剩 REJECT，仍必须将代理要求逐层传给父组，禁止父组把 DIRECT 排回首位。
-			if childIdx, ok := groupIndex[format.label(fixed)]; ok && !groupExpectsProxy[childIdx] {
+			if isDirectToken(fixed) || isRejectToken(fixed) {
+				hasExplicitNonProxyMember = true
+				continue
+			}
+			// 仅当子组是用户明确声明的非空纯策略组（纯直连/纯拒绝/无代理混合组）时不算“要求代理”；
+			// 空壳子组、仅写排除项的空组、或原本声明代理但本次全失的子组，均将代理要求逐层传给父组，禁止把 DIRECT 变成唯一出口。
+			if childIdx, ok := userGroupIndex[format.label(fixed)]; ok && isExplicitNonProxy[childIdx] {
+				hasExplicitNonProxyMember = true
 				continue
 			}
 			hasNonDirectFixed = true
 			break
 		}
-		// --- 只要策略组或其子组声明了代理匹配或非直连成员，就不允许在零代理时退化为仅直连 ---
+		// --- 只要策略组或其子组声明了代理匹配或非显式纯策略成员，就不允许在零代理时退化为仅直连 ---
 		expectsProxy := specs[i].IncludeAll || specs[i].Filter != "" || specs[i].IncludeType != "" || specs[i].OnlySelfHost || specs[i].OnlyExternal || hasNonDirectFixed
-		groupExpectsProxy[i] = expectsProxy
+		isExplicitNonProxy[i] = !expectsProxy && hasExplicitNonProxyMember
 		isAutoGroup := isAutoGroupType(g.Type)
 		var deferredDirect []string
+		seenFirstFixed := false
 		for _, fixed := range specs[i].Proxies {
+			fixedLabel := format.label(fixed)
+			isFirstFixed := false
+			if fixedLabel != "" && !seenFirstFixed {
+				seenFirstFixed = true
+				isFirstFixed = true
+			}
 			member := compiled.lookup(fixed)
-			// sing-box 的 reject 只能用作路由动作，不能用作出站标签；记录被跳过的首位拒绝，防止 [REJECT, DIRECT] 静默退化成默认直连。
+			// sing-box 的 reject 只能用作路由动作，不能用作出站标签；仅当模板声明的首个非空固定成员是 REJECT（或同样以 REJECT 开头的子组）时记录首位拒绝，防止默认拒绝静默变成代理转发或直连。
 			if format == FormatSingBox {
 				if isBuiltinReject(member) {
-					if len(g.Proxies) == 0 && len(deferredDirect) == 0 {
+					if isFirstFixed {
 						droppedLeadingReject[i] = true
 					}
 					continue
 				}
-				if member == "" {
-					if childIdx, ok := groupIndex[format.label(fixed)]; ok && droppedLeadingReject[childIdx] && len(g.Proxies) == 0 && len(deferredDirect) == 0 {
+				if member == "" && isFirstFixed {
+					if childIdx, ok := userGroupIndex[fixedLabel]; ok && droppedLeadingReject[childIdx] {
 						droppedLeadingReject[i] = true
 					}
 				}
@@ -364,10 +380,11 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 			} else {
 				defaultIsDirect[i] = memberDefaultIsDirect(g.Proxies[0])
 			}
-			// sing-box 跳过首位 REJECT 后若导致该组默认出口翻转为直连（如 [REJECT, DIRECT]），清空该组：
-			// 主组将返回 ErrNoGroupMembers (503)，子组则不生成纯直连选择器且规则目标自动退回 action: reject。
-			if format == FormatSingBox && droppedLeadingReject[i] && defaultIsDirect[i] {
+			// sing-box 跳过首位 REJECT 后无法在 selector 内表达默认拒绝（无论剩余成员是 direct 还是代理），
+			// 清空该组：主组将返回 ErrNoGroupMembers (503)，子组不生成误转发/误直连选择器且引用它的规则自动走 action: reject。
+			if format == FormatSingBox && droppedLeadingReject[i] {
 				g.Proxies = nil
+				hasProxy[i] = false
 				hasDirect[i] = false
 				defaultIsDirect[i] = false
 				continue
@@ -383,6 +400,9 @@ func (names displayNames) compileGroups(opts RenderOptions, nodes []ProxyNodeIR)
 	// --- 空的子组从候选中移除，不允许它变成优先直连路径 ---
 	if len(groups[0].Proxies) == 0 {
 		if format == FormatSingBox {
+			if droppedLeadingReject[0] {
+				return compiledGroups{}, fmt.Errorf("%w: sing-box 策略组不支持将 REJECT 作为默认成员", ErrNoGroupMembers)
+			}
 			return compiledGroups{}, ErrNoGroupMembers
 		}
 		groups[0].Type = "select"

@@ -34,7 +34,8 @@ import { EditInboundModal } from './nodes/EditInboundModal'
 import { buildInboundBrutalTogglePatch, describeNodeConfigSync, parseInboundSettings } from './nodes/inboundEdit'
 import { AddNodeWizardModal } from './nodes/AddNodeWizardModal'
 import {
-  cachedExternalSources, changeExternalSource, createExternalSource, externalInput, externalPreview, loadExternalSources,
+  cachedExternalSources, changeExternalSource, createExternalSource, externalInput, externalPreview,
+  formatExternalSyncNotice, loadExternalSources, syncExternalSource,
 } from './nodes/externalSources'
 
 interface HostBrutalReadiness {
@@ -406,9 +407,11 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     if (action === 'delete') {
       const ok = await confirm({ title: '移除外部订阅源', message: `确认移除「${es.Name}」及其导入的外部节点？`, confirmLabel: '确认移除', danger: true })
       if (!ok || !mountedRef.current) return
+      await changeExternalSource(es.ID, 'delete')
+      return '已移除外部订阅源'
     }
-    const count = await changeExternalSource(es.ID, action)
-    return count === null ? '已移除外部订阅源' : `同步成功，当前 ${count} 个节点`
+    const result = await syncExternalSource(es.ID)
+    return formatExternalSyncNotice(result)
   })
 
   return (

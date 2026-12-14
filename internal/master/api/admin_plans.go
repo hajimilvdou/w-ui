@@ -272,23 +272,31 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 			var tpl store.SubTemplate
-			if err := tx.Select("id", "client_family", "groups_spec_json").First(&tpl, id).Error; err != nil {
+			if err := tx.Select("id", "client_family", "groups_spec_json", "custom_rules_json", "cdn_mirror").First(&tpl, id).Error; err != nil {
 				return err
 			}
 			if len(fields) == 0 {
 				return nil
 			}
-			if slices.Contains(fields, "ClientFamily") || slices.Contains(fields, "GroupsSpecJSON") {
-				effectiveFamily := tpl.ClientFamily
-				if slices.Contains(fields, "ClientFamily") {
-					effectiveFamily = patch.ClientFamily
-				}
-				effectiveGroups := tpl.GroupsSpecJSON
-				if slices.Contains(fields, "GroupsSpecJSON") {
-					effectiveGroups = patch.GroupsSpecJSON
-				}
-				if _, err := decodeTemplateContent([]byte(effectiveGroups), nil, templateValidationFormat(effectiveFamily)); err != nil {
+			effective := tpl
+			if slices.Contains(fields, "ClientFamily") {
+				effective.ClientFamily = patch.ClientFamily
+			}
+			if slices.Contains(fields, "GroupsSpecJSON") {
+				effective.GroupsSpecJSON = patch.GroupsSpecJSON
+			}
+			if slices.Contains(fields, "CustomRulesJSON") {
+				effective.CustomRulesJSON = patch.CustomRulesJSON
+			}
+			if slices.Contains(fields, "CDNMirror") {
+				effective.CDNMirror = patch.CDNMirror
+			}
+			if slices.Contains(fields, "ClientFamily") || slices.Contains(fields, "GroupsSpecJSON") || slices.Contains(fields, "CustomRulesJSON") || slices.Contains(fields, "CDNMirror") {
+				if _, err := decodeTemplateContent([]byte(effective.GroupsSpecJSON), []byte(effective.CustomRulesJSON), templateValidationFormat(effective.ClientFamily)); err != nil {
 					return templateValidationError{err: err}
+				}
+				if err := validateTemplateEditAgainstPlans(tx, effective); err != nil {
+					return err
 				}
 			}
 			return requireSingleWrite(tx.Model(&tpl).Select(fields).Updates(&patch))
