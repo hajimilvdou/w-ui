@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -469,7 +468,10 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			Mode      string `json:"mode"`
 			HTTPSAddr string `json:"https_addr"`
 		}
-		_ = readJSON(r, &req)
+		if err := readOptionalJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "HTTPS 启用参数格式错误")
+			return
+		}
 
 		probeDom := strings.ToLower(strings.TrimSpace(st.GetSetting(ctx, store.SettingProbeDomain, "")))
 		panelDom := strings.ToLower(strings.TrimSpace(st.GetSetting(ctx, store.SettingPanelDomain, "")))
@@ -896,7 +898,7 @@ func registerCertAndDNSRoutes(r chi.Router, pr chi.Router, deps AdminDeps) {
 			DeployNodes bool `json:"deploy_nodes"`
 			BindPanel   bool `json:"bind_panel"`
 		}
-		if err := readJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		if err := readOptionalJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "部署参数格式错误")
 			return
 		}

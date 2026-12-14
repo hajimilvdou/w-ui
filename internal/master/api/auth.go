@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -391,6 +393,23 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"error": msg})
 }
 
+// --- 完整读取后才解析，不能让合法前缀掩盖超限、截断或拼接的请求 ---
 func readJSON(r *http.Request, dst any) error {
-	return json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2<<20)).Decode(dst)
+	data, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 2<<20))
+	if err != nil {
+		return err
+	}
+	if len(bytes.Trim(data, " \t\r\n")) == 0 {
+		return io.EOF
+	}
+	return protocol.UnmarshalUniqueObject(data, dst)
+}
+
+// --- 旧版客户端允许省略参数，仅空正文可以使用服务端默认值 ---
+func readOptionalJSON(r *http.Request, dst any) error {
+	err := readJSON(r, dst)
+	if err == io.EOF {
+		return nil
+	}
+	return err
 }

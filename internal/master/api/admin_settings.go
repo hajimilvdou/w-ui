@@ -129,7 +129,10 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			Channel string             `json:"channel"`
 			Config  *alert.AlertConfig `json:"config"`
 		}
-		_ = readJSON(r, &req)
+		if err := readOptionalJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "通知测试参数格式错误")
+			return
+		}
 		cfg := alert.LoadConfig(r.Context(), st)
 		if req.Config != nil {
 			cfg = *req.Config

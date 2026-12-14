@@ -3,9 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -692,7 +690,7 @@ func registerSubIPCertRoutes(pr chi.Router, deps AdminDeps) {
 		var req struct {
 			Enable bool `json:"enable"`
 		}
-		if err := readJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		if err := readOptionalJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "证书检查参数无效")
 			return
 		}
