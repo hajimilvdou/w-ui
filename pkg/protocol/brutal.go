@@ -68,7 +68,8 @@ type NodeBrutalConfig struct {
 	DefaultEngine     BrutalEngineMode   `json:"default_engine,omitempty"`
 	Strategy          BrutalStrategy     `json:"strategy,omitempty"`
 	AutoProtect       *bool              `json:"auto_protect,omitempty"`        // nil => true (triple-trigger anti-collapse guard)
-	TotalRateMbps     int                `json:"total_rate_mbps"`               // Total VPS pool ceiling in Mbps (default 200)
+	RateConfigured    bool               `json:"rate_configured"`               // true once the user explicitly confirmed/saved this server's bandwidth ceiling
+	TotalRateMbps     int                `json:"total_rate_mbps"`               // Total VPS pool ceiling in Mbps (runtime fallback 200 when unconfigured)
 	PerClientMaxMbps  int                `json:"per_client_max_mbps,omitempty"` // 0 = allow single client to use full TotalRateMbps
 	CwndGain          int                `json:"cwnd_gain"`                     // Base tenths: 15=1.5x, 20=2.0x, 25=2.5x (range 5..80)
 	OverbookPct       int                `json:"overbook_pct,omitempty"`        // Retained for config backward compatibility (auto-adapted in smart_auto)
@@ -211,6 +212,16 @@ func ParseNodeBrutalConfig(raw string) *NodeBrutalConfig {
 	raw = strings.TrimSpace(raw)
 	if raw != "" && raw != "{}" && raw != "null" {
 		_ = json.Unmarshal([]byte(raw), &cfg)
+		// Legacy compatibility: configs saved before rate_configured existed are treated as
+		// already configured when they explicitly stored total_rate_mbps or enabled=true.
+		var rawFields map[string]json.RawMessage
+		if json.Unmarshal([]byte(raw), &rawFields) == nil {
+			if _, hasExplicitFlag := rawFields["rate_configured"]; !hasExplicitFlag {
+				if _, hasRate := rawFields["total_rate_mbps"]; hasRate || cfg.Enabled {
+					cfg.RateConfigured = true
+				}
+			}
+		}
 	}
 	cfg.Normalize()
 	return &cfg

@@ -462,6 +462,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment="HOME=/root"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart=${INSTALL_BIN} --data-dir ${DATA_DIR} --master ${MASTER_URL}${EXTRA_ARGS}
 Restart=always

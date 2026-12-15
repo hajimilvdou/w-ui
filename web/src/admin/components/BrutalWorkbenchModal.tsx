@@ -70,7 +70,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
                 <Flame className="w-4 h-4" />
               </div>
               <div className="text-base font-bold tracking-tight">
-                节点狂暴加速控制台 · TCP Brutal / Skyline
+                节点加速控制台 · TCP Brutal / Skyline
               </div>
               {activeNode && (
                 <span
@@ -83,7 +83,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
               )}
             </div>
             <div className="text-xs m-muted">
-              节点级 TCP 抗丢包强力发包接管 · 客户端订阅零改动 · 多用户智能分池防自崩
+              给 TCP 节点提速抗丢包 · 手机/电脑订阅不用重导 · 多人共用自动公平分速
             </div>
           </div>
 

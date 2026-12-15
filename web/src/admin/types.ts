@@ -264,6 +264,7 @@ export interface NodeBrutalConfig {
   default_engine?: 'brutal' | 'skyline' | 'auto'
   strategy?: 'smart_auto' | 'global_pool' | 'active_fair' | 'extreme_auto'
   auto_protect?: boolean
+  rate_configured?: boolean
   total_rate_mbps: number
   per_client_max_mbps?: number
   cwnd_gain: number
@@ -339,6 +340,7 @@ export interface BrutalRuntimeSnapshot {
 
 export interface BrutalHostStatus {
   os: string
+  arch?: string
   kernel_version: string
   kernel_major: number
   kernel_minor: number

@@ -1,9 +1,16 @@
-import type { BrutalInboundItem, BrutalInstallTask, InboundBrutalSpec } from '../../types'
+import type { BrutalHostStatus, BrutalInboundItem, BrutalInstallTask, InboundBrutalSpec } from '../../types'
 import { normalizeBrutalStrategy } from '../nodes/inboundEdit.ts'
 
 export interface BrutalPollTimers {
   setTimeout: (fn: () => void, ms: number) => any
   clearTimeout: (handle: any) => void
+}
+
+// 浏览器中 window.setTimeout / clearTimeout 强校验 this === globalThis；
+// 绝对不能用 { setTimeout, clearTimeout } 然后 timers.setTimeout(...)，否则会抛 TypeError: Illegal invocation 导致整个页面白屏。
+const DEFAULT_TIMERS: BrutalPollTimers = {
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimeout: (handle) => globalThis.clearTimeout(handle),
 }
 
 export interface BrutalPollUpdate {
@@ -18,9 +25,55 @@ export interface BrutalAutoApplyIntent {
   nodeId: number
   taskId: string
   targetIds: number[]
+  engine?: 'brutal' | 'skyline'
   extreme: boolean
+  totalRateMbps?: number
   inbounds: BrutalInboundItem[]
   consumed: boolean
+}
+
+export interface ServerRateState {
+  /** 服务器是否已经由用户确认保存过带宽上限 */
+  configured: boolean
+  /** 已保存的服务器带宽（Mbps）；未配置时为 0 */
+  configuredMbps: number
+  /** 来自 TCPFit 测速的推荐值（Mbps）；无有效测速时为 0 */
+  suggestedMbps: number
+  /** 测速来源描述 */
+  suggestedSource: string
+  /** 表单输入框推荐初值：已配置填保存值；未配置但测过速预填实测值；未配置且未测速留空 */
+  initialInput: string
+}
+
+/** 统一判定某台服务器是否已配置过带宽上限，以及输入框默认初值。 */
+export function resolveServerRateState(status?: Pick<BrutalHostStatus, 'config' | 'suggested_rate_mbps' | 'suggested_rate_source'> | null): ServerRateState {
+  const cfg = status?.config
+  const savedRate = Math.round(Number(cfg?.total_rate_mbps || 0))
+  const configured = Boolean(cfg?.rate_configured) && savedRate >= 10
+  const rawSuggested = Math.round(Number(status?.suggested_rate_mbps || 0))
+  const suggestedMbps = rawSuggested >= 10 ? Math.min(20000, rawSuggested) : 0
+  const suggestedSource = String(status?.suggested_rate_source || '').trim()
+  const initialInput = configured
+    ? String(savedRate)
+    : (suggestedMbps >= 10 ? String(suggestedMbps) : '')
+  return {
+    configured,
+    configuredMbps: configured ? savedRate : 0,
+    suggestedMbps,
+    suggestedSource,
+    initialInput,
+  }
+}
+
+/** 解析用户输入的服务器带宽（Mbps），合法区间 10~20000，非法或留空返回 null。 */
+export function parseRateMbpsInput(raw: string | number): number | null {
+  const s = String(raw ?? '').trim()
+  if (!s) return null
+  const n = Number(s)
+  if (!Number.isFinite(n)) return null
+  const rounded = Math.round(n)
+  if (rounded < 10 || rounded > 20000) return null
+  return rounded
 }
 
 const VALID_BRUTAL_STATUSES = new Set(['idle', 'running', 'done', 'error'])
@@ -34,7 +87,7 @@ export function pollBrutalTask(
   load: (signal: AbortSignal) => Promise<BrutalInstallTask>,
   receive: (update: BrutalPollUpdate) => void,
   delay = 1500,
-  timers: BrutalPollTimers = { setTimeout, clearTimeout },
+  timers: BrutalPollTimers = DEFAULT_TIMERS,
 ): () => void {
   const controller = new AbortController()
   const { signal } = controller

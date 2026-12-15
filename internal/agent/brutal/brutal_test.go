@@ -503,3 +503,55 @@ func TestBuildDepsInstallScriptPOSIXSyntax(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildShellEnvAndSkylineScripts(t *testing.T) {
+	// Root env must always force HOME=/root and deduplicate stale HOME / SKYLINE_FEEDBACK.
+	rootEnv := buildShellEnv([]string{"PATH=/usr/bin", "HOME=/home/ubuntu", "USER=ubuntu", "SKYLINE_FEEDBACK=yes"}, true)
+	envMap := make(map[string]string, len(rootEnv))
+	for _, kv := range rootEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, dup := envMap[k]; dup {
+			t.Fatalf("duplicate env key %q in %v", k, rootEnv)
+		}
+		envMap[k] = v
+	}
+	if envMap["HOME"] != "/root" || envMap["USER"] != "root" || envMap["LOGNAME"] != "root" {
+		t.Fatalf("expected root HOME/USER/LOGNAME, got %v", envMap)
+	}
+	if envMap["SKYLINE_FEEDBACK"] != "no" || envMap["DEBIAN_FRONTEND"] != "noninteractive" {
+		t.Fatalf("expected noninteractive env, got %v", envMap)
+	}
+
+	// Non-root env must preserve caller HOME.
+	userEnv := buildShellEnv([]string{"PATH=/usr/bin", "HOME=/home/alice"}, false)
+	foundHome := ""
+	for _, kv := range userEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == "HOME" {
+			foundHome = v
+		}
+	}
+	if foundHome != "/home/alice" {
+		t.Fatalf("expected non-root HOME preserved, got %q", foundHome)
+	}
+
+	// Verify Skyline install & failure cleanup scripts have valid POSIX syntax and no fmt errors.
+	for name, script := range map[string]string{
+		"skyline_install": buildSkylineInstallScript(skylineBootstrap),
+		"skyline_cleanup": buildSkylineFailureCleanupScript(),
+	} {
+		if strings.Contains(script, "%!") {
+			t.Fatalf("%s has fmt error: %s", name, script)
+		}
+		if !strings.Contains(script, "HOME=/root") {
+			t.Fatalf("%s must export HOME=/root", name)
+		}
+		cmd := exec.Command("sh", "-n")
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sh -n failed for %s: %v\n%s", name, err, string(out))
+		}
+	}
+}

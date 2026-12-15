@@ -365,9 +365,9 @@ export const EditInboundModal: React.FC<{
                 <div className="flex items-center gap-2">
                   <Flame className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />
                   <div>
-                    <div className="text-xs font-bold">TCP 狂暴透明接管（TCP Brutal v2 / Skyline Speeder）</div>
+                    <div className="text-xs font-bold">节点提速抗丢包（TCP Brutal / Skyline）</div>
                     <div className="text-[11px] m-muted">
-                      服务端单边暴力发包抗丢包抢带宽，客户端订阅零改动（若所属服务器未装内核，点「节点管理」右上角「狂暴加速」即可一键安装）
+                      晚高峰丢包提速，手机/电脑订阅不用改；如所属服务器还没装引擎或还没填带宽，点「节点管理」右上角「狂暴加速」设置一次即可。
                     </div>
                   </div>
                 </div>
@@ -379,7 +379,7 @@ export const EditInboundModal: React.FC<{
                     brutalEnabled ? 'm-rose-pill' : 'm-card m-muted border m-border'
                   }`}
                 >
-                  {brutalEnabled ? '⚡ 已开启接管' : '未开启'}
+                  {brutalEnabled ? '⚡ 已开启加速' : '未开启'}
                 </button>
               </div>
 
@@ -391,48 +391,52 @@ export const EditInboundModal: React.FC<{
                       value={brutalEngine}
                       onChange={setBrutalEngine}
                       options={[
-                        { value: '', label: '跟随服务器默认' },
-                        { value: 'brutal', label: 'TCP Brutal v2' },
-                        { value: 'skyline', label: 'Skyline eBPF' },
+                        { value: '', label: '跟本机统一设置' },
+                        { value: 'brutal', label: 'TCP Brutal（主力）' },
+                        { value: 'skyline', label: 'Skyline（免填速率）' },
                       ]}
                       className="w-full"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] m-muted mb-1">多用户隔离模式</label>
+                    <label className="block text-[11px] m-muted mb-1">多人分速方式</label>
                     <SkinSelect
                       value={brutalStrategy}
                       onChange={setBrutalStrategy}
                       options={[
-                        { value: '', label: '跟随服务器默认' },
-                        { value: 'smart_auto', label: '自适应融合引擎（推荐）' },
-                        { value: 'global_pool', label: '单人免隔离共享池' },
+                        { value: '', label: '跟本机统一设置' },
+                        { value: 'smart_auto', label: '多人自动公平分速（推荐）' },
+                        { value: 'global_pool', label: '纯单人独享模式' },
                       ]}
                       className="w-full"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] m-muted mb-1">独立速率上限 (0=总池)</label>
+                    <label className="block text-[11px] m-muted mb-1">单节点限速 (留空=共用本机)</label>
                     <input
                       type="number"
                       min={0}
                       max={20000}
+                      placeholder="留空=共用本机带宽"
                       className="m-input w-full font-mono"
-                      value={brutalRateMbps}
-                      onChange={(e) => setBrutalRateMbps(Math.max(0, Number(e.target.value) || 0))}
+                      value={brutalRateMbps ? String(brutalRateMbps) : ''}
+                      onChange={(e) => {
+                        const v = e.target.value.trim()
+                        setBrutalRateMbps(v ? Math.max(0, Number(v) || 0) : 0)
+                      }}
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] m-muted mb-1">窗口增益 (0=默认)</label>
+                    <label className="block text-[11px] m-muted mb-1">发包积极程度</label>
                     <SkinSelect
                       value={String(brutalCwndGain || 0)}
                       onChange={(v) => setBrutalCwndGain(Number(v) || 0)}
                       options={[
-                        { value: '0', label: '跟随服务器默认' },
-                        { value: '15', label: '1.5× 标准' },
-                        { value: '20', label: '2.0× 激进' },
-                        { value: '25', label: '2.5× 强力' },
-                        { value: '30', label: '3.0× 暴躁' },
+                        { value: '0', label: '跟本机统一设置' },
+                        { value: '15', label: '1.5× 温和标准' },
+                        { value: '20', label: '2.0× 推荐' },
+                        { value: '25', label: '2.5× 偏强抢速' },
+                        { value: '30', label: '3.0× 强力抢速' },
                       ]}
                       className="w-full"
                     />

@@ -82,6 +82,7 @@ type RuntimeSnapshot struct {
 // HostStatus reports complete host kernel capabilities, dual-engine availability, and live runtime state.
 type HostStatus struct {
 	OS                       string                     `json:"os"`
+	Arch                     string                     `json:"arch,omitempty"`
 	KernelVersion            string                     `json:"kernel_version"`
 	KernelMajor              int                        `json:"kernel_major"`
 	KernelMinor              int                        `json:"kernel_minor"`

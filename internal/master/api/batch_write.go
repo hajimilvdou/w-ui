@@ -33,7 +33,11 @@ func prepareNodeBrutalConfig(tx *gorm.DB, id uint, cfg *protocol.NodeBrutalConfi
 		if strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &current) != nil {
 			return nil, "", nodeEditError{errors.New("配置格式无效")}
 		}
-		cfg = &current
+		cfg = protocol.ParseNodeBrutalConfig(raw)
+	} else if cfg.TotalRateMbps >= 10 {
+		// 显式提交了有效服务器带宽（>=10 Mbps）即标记本机已设置过速率，后续使用无需二次设置；
+		// 若仅保存免填速率的 Skyline 配置且未填写带宽，传 total_rate_mbps=0 & rate_configured=false 可保持未设置状态。
+		cfg.RateConfigured = true
 	}
 	cfg.Normalize()
 	if err := validateNodeBrutalCustomPorts(tx, id, cfg); err != nil {

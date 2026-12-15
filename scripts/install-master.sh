@@ -1327,6 +1327,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment="HOME=/root"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 EnvironmentFile=-/etc/w-ui/master.env
 ExecStart=${INSTALL_BIN} --data-dir ${DATA_DIR} --listen ${LISTEN_ADDR}${EXTRA_FLAGS}

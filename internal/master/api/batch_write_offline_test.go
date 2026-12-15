@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
 )
 
 // --- 通过内存库模拟写入被拒绝、静默跳过和过期表单 ---
@@ -100,5 +101,38 @@ func TestOfflineBatchWrite(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOfflineBatchWriteRateConfiguredState(t *testing.T) {
+	st, send := offlineNodeRouter(t, "nodes")
+	db := st.DB()
+	node := store.Node{Name: "rate-node", ConfigVersion: 1, BrutalConfigJSON: "{}"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("%d/brutal/config", node.ID)
+
+	// 1. 仅保存免填速率的 Skyline 配置（total_rate_mbps=0）不应误标记本机已设速率
+	if status := send(http.MethodPost, path, `{"config":{"default_engine":"skyline","total_rate_mbps":0,"rate_configured":false}}`); status != 200 {
+		t.Fatalf("skyline-only save status = %d", status)
+	}
+	var got store.Node
+	if err := db.First(&got, node.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cfg := protocol.ParseNodeBrutalConfig(got.BrutalConfigJSON); cfg.RateConfigured {
+		t.Fatalf("expected RateConfigured=false for skyline-only save without rate, got %s", got.BrutalConfigJSON)
+	}
+
+	// 2. 显式保存本机带宽上限后，标记 RateConfigured=true
+	if status := send(http.MethodPost, path, `{"config":{"default_engine":"brutal","total_rate_mbps":600}}`); status != 200 {
+		t.Fatalf("explicit rate save status = %d", status)
+	}
+	if err := db.First(&got, node.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cfg := protocol.ParseNodeBrutalConfig(got.BrutalConfigJSON); !cfg.RateConfigured || cfg.TotalRateMbps != 600 {
+		t.Fatalf("expected RateConfigured=true rate=600, got %+v (%s)", cfg, got.BrutalConfigJSON)
 	}
 }

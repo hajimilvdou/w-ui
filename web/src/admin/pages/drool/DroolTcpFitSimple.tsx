@@ -466,8 +466,8 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
               </div>
               <div className="text-xs m-muted">
                 {modalMode === 'brutal'
-                  ? '节点级优化：针对高丢包 / 晚高峰卡顿线路，为已选 TCP 代理节点套上单边狂暴发包加速（客户端零改动）。'
-                  : '服务器级优化：不用懂任何内核参数，二选一优化整机 BBR / 队列 / 缓冲，随时可一键还原出厂设置。'}
+                  ? '给选中的 TCP 节点单独提速抗丢包（支持 TCP Brutal 和 Skyline，手机/电脑订阅不用改）。'
+                  : '给整台服务器做基础网络提速和测速（测出来的带宽可直接给节点加速使用，随时可一键还原）。'}
               </div>
 
               {/* Clean Segmented Option Switcher separating Server Tuning vs Node Brutal Optimization */}
@@ -481,7 +481,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
                   }`}
                 >
                   <Gauge className="w-3.5 h-3.5" />
-                  服务器调优 (BBR / TCPFit)
+                  服务器调优与测速
                 </button>
                 <button
                   type="button"
@@ -492,7 +492,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
                   }`}
                 >
                   <Flame className="w-3.5 h-3.5" />
-                  节点狂暴加速 (TCP Brutal)
+                  节点加速 (Brutal / Skyline)
                 </button>
               </div>
             </div>

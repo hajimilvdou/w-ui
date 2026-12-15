@@ -116,6 +116,7 @@ func (m *Manager) Detect() HostStatus {
 	cfg := m.controller.Config()
 	st := HostStatus{
 		OS:       detectOSPretty(),
+		Arch:     runtime.GOARCH,
 		IsRoot:   os.Geteuid() == 0,
 		Config:   &cfg,
 		Runtime:  m.controller.Snapshot(),
@@ -365,14 +366,49 @@ func (m *Manager) finishTask(err error, doneStage string) {
 	}
 }
 
-func (m *Manager) runLoggedShell(ctx context.Context, cmdStr string) error {
-	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
-	cmd.Env = append(os.Environ(),
+// buildShellEnv normalizes child shell env for systemd/OpenRC agent processes.
+// When running as root, systemd services often leave HOME unset; installers like
+// Skyline Speeder's Rust toolchain explicitly require HOME=/root owned by root.
+func buildShellEnv(base []string, isRoot bool) []string {
+	out := make([]string, 0, len(base)+7)
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "DEBIAN_FRONTEND", "NEEDRESTART_SUSPEND", "NEEDRESTART_MODE", "SKYLINE_FEEDBACK":
+			continue
+		case "HOME", "USER", "LOGNAME":
+			if isRoot {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	if isRoot {
+		out = append(out,
+			"HOME=/root",
+			"USER=root",
+			"LOGNAME=root",
+		)
+	}
+	out = append(out,
 		"DEBIAN_FRONTEND=noninteractive",
 		"NEEDRESTART_SUSPEND=1",
 		"NEEDRESTART_MODE=l",
 		"SKYLINE_FEEDBACK=no",
 	)
+	return out
+}
+
+func (m *Manager) runLoggedShell(ctx context.Context, cmdStr string) error {
+	isRoot := os.Geteuid() == 0
+	if isRoot {
+		_ = os.MkdirAll("/root", 0o700)
+	}
+	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
+	cmd.Env = buildShellEnv(os.Environ(), isRoot)
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return err
@@ -622,7 +658,8 @@ modprobe brutal
 `, srcDir, extraMakeFlags, extraMakeFlags, extraMakeFlags, extraMakeFlags, modulesLoadPath)
 
 	if err := m.runLoggedShell(ctx, buildCmd); err != nil {
-		m.finishTask(fmt.Errorf("编译/加载 brutal.ko 失败: %w", err), "")
+		m.cleanupBrutalOnFailure()
+		m.finishTask(fmt.Errorf("编译/加载 brutal.ko 失败（已自动清理失败残留）: %w", err), "")
 		return
 	}
 
@@ -685,23 +722,63 @@ echo "tcp-brutal removed"
 	m.finishTask(nil, "TCP Brutal 内核模块已卸载，系统默认拥塞控制保持不变")
 }
 
-func (m *Manager) runSkylineInstall(preset string, redundancy bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
-	defer cancel()
+func (m *Manager) cleanupBrutalOnFailure() {
+	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cleanCancel()
+	m.updateTask(0, "", "编译失败，正在清理未完成的 tcp-brutal DKMS 源码残留...")
+	cleanCmd := `
+if ! lsmod 2>/dev/null | grep -qw '^brutal'; then
+  if command -v dkms >/dev/null 2>&1; then
+    for entry in $(dkms status 2>/dev/null | grep -i 'tcp-brutal' | awk -F'[:,/ ]+' '{print $1"/"$2}' | sort -u); do
+      dkms remove "$entry" --all >/dev/null 2>&1 || true
+    done
+  fi
+  rm -rf /usr/src/tcp-brutal-* >/dev/null 2>&1 || true
+fi
+echo "tcp-brutal failed build cleanup done"
+`
+	_ = m.runLoggedShell(cleanCtx, cleanCmd)
+}
 
-	st := m.Detect()
-	if !st.IsRoot {
-		m.finishTask(errors.New("安装 Skyline Speeder 需要 root 权限"), "")
-		return
-	}
-	if !st.SkylineSupported {
-		m.finishTask(errors.New(st.SkylineUnsupportedReason), "")
-		return
-	}
-
-	m.updateTask(25, "拉取并安装 Skyline Speeder eBPF (skyline_cc)...", "预检 bpffs 挂载并执行官方 bootstrap.sh 无人值守安装")
-	installCmd := fmt.Sprintf(`
+func buildSkylineInstallScript(bootstrapURL string) string {
+	return fmt.Sprintf(`
 set -e
+export HOME=/root
+export USER=root
+export LOGNAME=root
+export SKYLINE_FEEDBACK=no
+
+TEMP_SWAP=""
+cleanup_skyline_swap() {
+  if [ -n "$TEMP_SWAP" ] && [ -f "$TEMP_SWAP" ]; then
+    swapoff "$TEMP_SWAP" >/dev/null 2>&1 || true
+    rm -f "$TEMP_SWAP" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_skyline_swap EXIT
+
+# Low-RAM / ARM64 source-build guard: Rust compilation can OOM small VPSes without swap / -j1 throttling.
+ARCH_NOW=$(uname -m 2>/dev/null || echo x86_64)
+MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 1048576)
+SWAP_KB=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+TOTAL_MB=$(( (MEM_KB + SWAP_KB) / 1024 ))
+if [ $(( MEM_KB / 1024 )) -lt 2048 ]; then
+  export CARGO_BUILD_JOBS=1
+fi
+if [ "$ARCH_NOW" != "x86_64" ] && [ "$TOTAL_MB" -lt 2048 ]; then
+  AVAIL_MB=$(df -m -P /var/tmp 2>/dev/null | tail -n1 | awk '{print $4}')
+  if [ -n "$AVAIL_MB" ] && [ "$AVAIL_MB" -ge 1536 ]; then
+    TEMP_SWAP="/var/tmp/.wui-skyline-build-swap-$$"
+    echo "Low-RAM ARM host detected (${TOTAL_MB}MB RAM+Swap); enabling temporary 1024MB build swap..."
+    if dd if=/dev/zero of="$TEMP_SWAP" bs=1M count=1024 status=none 2>/dev/null && chmod 600 "$TEMP_SWAP" && mkswap "$TEMP_SWAP" >/dev/null 2>&1 && swapon "$TEMP_SWAP" >/dev/null 2>&1; then
+      echo "Temporary build swap active"
+    else
+      rm -f "$TEMP_SWAP" >/dev/null 2>&1 || true
+      TEMP_SWAP=""
+    fi
+  fi
+fi
+
 # Ensure bpffs is mounted at /sys/fs/bpf (required by skyline-speederd on minimal cloud images & Alpine).
 if ! grep -qE '[[:space:]]/sys/fs/bpf[[:space:]]+bpf[[:space:]]' /proc/mounts 2>/dev/null; then
   mkdir -p /sys/fs/bpf
@@ -719,13 +796,74 @@ if ! command -v curl >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1; then
   elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl ca-certificates bash; fi
 fi
 if command -v curl >/dev/null 2>&1; then
-  curl -fsSL %q | SKYLINE_FEEDBACK=no bash
+  curl -fsSL %q | HOME=/root SKYLINE_FEEDBACK=no bash
 else
-  wget -qO- %q | SKYLINE_FEEDBACK=no bash
+  wget -qO- %q | HOME=/root SKYLINE_FEEDBACK=no bash
 fi
-`, skylineBootstrap, skylineBootstrap)
+`, bootstrapURL, bootstrapURL)
+}
+
+func buildSkylineFailureCleanupScript() string {
+	return `
+export HOME=/root
+export USER=root
+export LOGNAME=root
+export SKYLINE_FEEDBACK=no
+
+INST=""
+if [ -f /usr/local/src/skyline-speeder/install.sh ]; then
+  INST="/usr/local/src/skyline-speeder/install.sh"
+elif [ -f /usr/local/src/skyline-speeder/scripts/install.sh ]; then
+  INST="/usr/local/src/skyline-speeder/scripts/install.sh"
+fi
+if [ -n "$INST" ]; then
+  echo "Running Skyline official --uninstall to remove build packages & partial state..."
+  bash "$INST" --uninstall || true
+fi
+for sw in /var/tmp/.wui-skyline-build-swap-*; do
+  if [ -f "$sw" ]; then
+    swapoff "$sw" >/dev/null 2>&1 || true
+    rm -f "$sw" >/dev/null 2>&1 || true
+  fi
+done
+rm -rf /usr/local/src/skyline-speeder /tmp/skyline-* >/dev/null 2>&1 || true
+echo "Skyline failed-install cleanup finished"
+`
+}
+
+func (m *Manager) cleanupSkylineOnFailure() {
+	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cleanCancel()
+	m.updateTask(0, "安装失败，正在自动清理 Skyline 残留源码与编译包...", "开始回滚清理残留编译工具链与临时目录")
+	if err := m.runLoggedShell(cleanCtx, buildSkylineFailureCleanupScript()); err != nil {
+		m.updateTask(0, "", "自动清理遇到非致命提示: "+err.Error())
+		return
+	}
+	m.updateTask(0, "", "已自动清理 Skyline 残留源码与编译包")
+}
+
+func (m *Manager) runSkylineInstall(preset string, redundancy bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Minute)
+	defer cancel()
+
+	st := m.Detect()
+	if !st.IsRoot {
+		m.finishTask(errors.New("安装 Skyline Speeder 需要 root 权限"), "")
+		return
+	}
+	if !st.SkylineSupported {
+		m.finishTask(errors.New(st.SkylineUnsupportedReason), "")
+		return
+	}
+
+	if runtime.GOARCH != "amd64" {
+		m.updateTask(18, "检测到 ARM 架构，将执行源码编译安装 Skyline...", fmt.Sprintf("当前架构 %s 暂无官方预编译包，本次将自动本地编译 Rust/eBPF（通常需要 3~8 分钟，失败会自动清理残留）", runtime.GOARCH))
+	}
+	m.updateTask(25, "拉取并安装 Skyline Speeder...", "预检 bpffs 挂载并设定 HOME=/root，执行官方无人值守安装")
+	installCmd := buildSkylineInstallScript(skylineBootstrap)
 	if err := m.runLoggedShell(ctx, installCmd); err != nil {
-		m.finishTask(fmt.Errorf("安装 Skyline Speeder 失败: %w", err), "")
+		m.cleanupSkylineOnFailure()
+		m.finishTask(fmt.Errorf("安装 Skyline Speeder 失败（已自动清理残留源码与构建包）: %w", err), "")
 		return
 	}
 
@@ -735,30 +873,40 @@ fi
 
 	after := m.Detect()
 	if !after.SkylineActive {
-		m.finishTask(errors.New("Skyline Speeder 安装完成但 skyline_cc 未激活，请查看 /var/log/skyline-speeder-install.log"), "")
+		m.cleanupSkylineOnFailure()
+		m.finishTask(errors.New("Skyline Speeder 安装完成但未成功激活，已自动清理残留，请查看 /var/log/skyline-speeder-install.log"), "")
 		return
 	}
-	m.finishTask(nil, fmt.Sprintf("Skyline Speeder (skyline_cc) 已激活 · 预设 %s · 首包 64KiB 双发=%v", preset, redundancy))
+	m.finishTask(nil, fmt.Sprintf("Skyline Speeder 已就绪 · 预设 %s · 首包双发=%v", preset, redundancy))
 }
 
 func (m *Manager) runSkylineUninstall() {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	if os.Geteuid() != 0 {
 		m.finishTask(errors.New("卸载 Skyline Speeder 需要 root 权限"), "")
 		return
 	}
-	m.updateTask(40, "卸载 Skyline Speeder 并还原原拥塞控制与队列...", "执行 --uninstall")
+	m.updateTask(40, "卸载 Skyline Speeder 并还原原网络配置...", "执行 --uninstall 并清理源码目录")
 	uninstallCmd := fmt.Sprintf(`
+export HOME=/root
+export USER=root
+export LOGNAME=root
+export SKYLINE_FEEDBACK=no
 if ! command -v bash >/dev/null 2>&1 && command -v apk >/dev/null 2>&1; then
   apk add --no-cache bash >/dev/null 2>&1 || true
 fi
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL %q | SKYLINE_FEEDBACK=no bash -s -- --uninstall
+if [ -f /usr/local/src/skyline-speeder/install.sh ]; then
+  bash /usr/local/src/skyline-speeder/install.sh --uninstall
+elif [ -f /usr/local/src/skyline-speeder/scripts/install.sh ]; then
+  bash /usr/local/src/skyline-speeder/scripts/install.sh --uninstall
+elif command -v curl >/dev/null 2>&1; then
+  curl -fsSL %q | HOME=/root SKYLINE_FEEDBACK=no bash -s -- --uninstall
 else
-  wget -qO- %q | SKYLINE_FEEDBACK=no bash -s -- --uninstall
+  wget -qO- %q | HOME=/root SKYLINE_FEEDBACK=no bash -s -- --uninstall
 fi
+rm -rf /usr/local/src/skyline-speeder /tmp/skyline-* >/dev/null 2>&1 || true
 `, skylineBootstrap, skylineBootstrap)
 	if err := m.runLoggedShell(ctx, uninstallCmd); err != nil {
 		m.finishTask(fmt.Errorf("卸载 Skyline Speeder 失败: %w", err), "")

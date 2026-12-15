@@ -42,6 +42,8 @@ interface HostBrutalReadiness {
   checked: boolean
   loaded: boolean
   supported: boolean
+  rateConfigured: boolean
+  defaultEngine: string
   unsupportedReason?: string
   engineLabel?: string
 }
@@ -138,6 +140,8 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         checked: true,
         loaded: Boolean(st.brutal_loaded || st.skyline_active),
         supported: Boolean(st.brutal_supported || st.skyline_supported || st.brutal_loaded || st.skyline_active),
+        rateConfigured: Boolean(st.config?.rate_configured) && Number(st.config?.total_rate_mbps || 0) >= 10,
+        defaultEngine: String(st.config?.default_engine || 'brutal'),
         unsupportedReason: st.brutal_unsupported_reason || st.skyline_unsupported_reason || '',
         engineLabel: st.skyline_active && !st.brutal_loaded ? 'Skyline' : 'Brutal',
       }
@@ -285,12 +289,18 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         if (readiness && !readiness.loaded) {
           if (!readiness.supported) {
             notify(
-              `「${srv?.name || '该服务器'}」不支持 TCP Brutal：${readiness.unsupportedReason || '需 KVM 且 Linux 内核 ≥ 5.10'}`,
+              `「${srv?.name || '该服务器'}」不支持内核加速：${readiness.unsupportedReason || '需独立内核 Linux ≥ 5.10'}`,
               'err',
             )
             return
           }
-          notify(`「${srv?.name || '该服务器'}」尚未安装 Brutal 内核引擎，已为你打开节点狂暴加速台，一键安装后即可随时秒开关！`)
+          notify(`「${srv?.name || '该服务器'}」还没安装加速引擎，已为你打开加速控制台，一键装好后随时秒开关！`)
+          openBrutalWorkbench(inb.NodeID)
+          return
+        }
+        const effEngine = String(parsed.settings?.tcpBrutal?.engine || readiness?.defaultEngine || 'brutal')
+        if (readiness && effEngine !== 'skyline' && !readiness.rateConfigured) {
+          notify(`「${srv?.name || '该服务器'}」还没设置过服务器带宽上限，已为你打开加速台设置一次（测过速可直接采用测速值，设好后本机节点以后一键秒开）`)
           openBrutalWorkbench(inb.NodeID)
           return
         }
@@ -771,28 +781,39 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                           const isBusy = togglingBrutalId === inb.ID
                           const hostMissingEngine = Boolean(hostReady?.checked && !hostReady.loaded)
                           const hostUnsupported = Boolean(hostReady?.checked && !hostReady.loaded && !hostReady.supported)
+                          const effEngine = parsedSettings?.tcpBrutal?.engine || hostReady?.defaultEngine || 'brutal'
+                          const hostNeedsRate = Boolean(
+                            hostReady?.checked &&
+                              hostReady.loaded &&
+                              effEngine !== 'skyline' &&
+                              !hostReady.rateConfigured,
+                          )
 
                           let label = brutalOn
                             ? `${brutalEngine === 'skyline' ? 'Skyline' : 'Brutal'}${brutalRate > 0 ? ` ${brutalRate}M` : ''}`
-                            : '狂暴加速'
+                            : hostNeedsRate
+                              ? '先设带宽'
+                              : '节点加速'
                           let cls = brutalOn ? 'm-rose-pill' : 'm-subtle m-muted hover:opacity-90'
                           let tip = brutalOn
-                            ? '已开启节点级 TCP 狂暴加速 · 点击一键关闭'
-                            : '所属服务器引擎已就绪 · 点击一键开启该节点 TCP 狂暴加速（无需单独配置，自动继承本机带宽池）'
+                            ? '已开启节点加速 · 点击一键关闭'
+                            : hostNeedsRate
+                              ? `「${srv?.name || ''}」还没设置过带宽上限 · 点击去填一次（测过速可直接采用，设好后以后秒开）`
+                              : '服务器加速引擎与带宽已就绪 · 点击一键开启加速（自动共用本机带宽，无需重复设置）'
 
                           if (hostUnsupported) {
                             label = brutalOn ? '未生效' : '不支持'
                             cls = 'm-subtle m-muted opacity-65'
-                            tip = `所属服务器环境不支持 TCP Brutal：${hostReady?.unsupportedReason || '需 KVM 且 Linux ≥ 5.10'}`
+                            tip = `所属服务器暂不支持内核加速：${hostReady?.unsupportedReason || '需独立内核 Linux ≥ 5.10'}`
                           } else if (hostMissingEngine) {
                             if (brutalOn) {
                               label = '缺引擎'
                               cls = 'm-amber-pill'
-                              tip = `该节点已勾选狂暴加速，但所属服务器「${srv?.name || ''}」未加载 Brutal 内核模块（当前已回退系统默认）· 点击关闭或点右上角「狂暴加速」安装引擎`
+                              tip = `该节点勾选了加速，但所属服务器「${srv?.name || ''}」还没装加速引擎 · 点击关闭或点右上角「狂暴加速」安装`
                             } else {
                               label = '需装引擎'
                               cls = 'm-subtle m-muted hover:opacity-90'
-                              tip = `所属服务器「${srv?.name || ''}」尚未安装 Brutal 内核引擎 · 点击直接打开狂暴加速台一键安装`
+                              tip = `所属服务器「${srv?.name || ''}」还没安装加速引擎 · 点击直接打开加速台一键安装`
                             }
                           }
 

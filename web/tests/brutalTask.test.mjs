@@ -4,7 +4,9 @@ import {
   buildBrutalOverrides,
   claimBrutalAutoApply,
   createLatestRequestGuard,
+  parseRateMbpsInput,
   pollBrutalTask,
+  resolveServerRateState,
 } from '../src/admin/pages/drool/brutalTask.ts'
 
 function createFakeClock() {
@@ -187,4 +189,71 @@ test('刷新守卫屏蔽慢返回旧响应，覆盖构造统一 inherit 策略�
   assert.deepEqual(overrides, {
     1: { enabled: true, engine: 'brutal', strategy: '', rate_mbps: 100, cwnd_gain: 25 },
   })
+})
+
+test('浏览器强校验 globalThis 接收者时，默认定时器不会抛 Illegal invocation 导致白屏', () => {
+  const origSet = globalThis.setTimeout
+  const origClear = globalThis.clearTimeout
+  let scheduled = 0
+  let cleared = 0
+  globalThis.setTimeout = function strictSetTimeout(fn, ms) {
+    if (this !== globalThis) {
+      throw new TypeError('Illegal invocation')
+    }
+    scheduled++
+    return origSet.call(globalThis, fn, ms)
+  }
+  globalThis.clearTimeout = function strictClearTimeout(handle) {
+    if (this !== globalThis) {
+      throw new TypeError('Illegal invocation')
+    }
+    cleared++
+    return origClear.call(globalThis, handle)
+  }
+  try {
+    const stop = pollBrutalTask(
+      'skyline-install-1',
+      async () => ({ task_id: 'skyline-install-1', status: 'running' }),
+      () => {},
+      5000,
+    )
+    assert.equal(scheduled, 1)
+    stop()
+    assert.equal(cleared, 1)
+  } finally {
+    globalThis.setTimeout = origSet
+    globalThis.clearTimeout = origClear
+  }
+})
+
+test('服务器带宽分类：未配置+未测速留空，未配置+已测速预填实测值，已配置直接复用', () => {
+  const fresh = resolveServerRateState({
+    config: { enabled: false, total_rate_mbps: 200, rate_configured: false, cwnd_gain: 20 },
+  })
+  assert.equal(fresh.configured, false)
+  assert.equal(fresh.suggestedMbps, 0)
+  assert.equal(fresh.initialInput, '')
+
+  const tested = resolveServerRateState({
+    config: { enabled: false, total_rate_mbps: 200, rate_configured: false, cwnd_gain: 20 },
+    suggested_rate_mbps: 4061,
+    suggested_rate_source: 'TCPFit 并发复验实测',
+  })
+  assert.equal(tested.configured, false)
+  assert.equal(tested.suggestedMbps, 4061)
+  assert.equal(tested.initialInput, '4061')
+
+  const saved = resolveServerRateState({
+    config: { enabled: true, total_rate_mbps: 500, rate_configured: true, cwnd_gain: 20 },
+    suggested_rate_mbps: 4061,
+    suggested_rate_source: 'TCPFit 并发复验实测',
+  })
+  assert.equal(saved.configured, true)
+  assert.equal(saved.configuredMbps, 500)
+  assert.equal(saved.initialInput, '500')
+
+  assert.equal(parseRateMbpsInput(''), null)
+  assert.equal(parseRateMbpsInput('5'), null)
+  assert.equal(parseRateMbpsInput('20001'), null)
+  assert.equal(parseRateMbpsInput('500'), 500)
 })

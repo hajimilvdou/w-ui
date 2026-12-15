@@ -1237,9 +1237,9 @@ export const DroolModePage: React.FC<{
       if (droolToolView === 'brutal') {
         return {
           mood: 'drool',
-          title: '节点狂暴加速（TCP Brutal）！专治晚高峰丢包卡顿～',
-          message: '这是针对具体代理节点的 TCP 单边强力加速！挑好服务器和要加速的 TCP 节点，选稳妥抢占或极端烂线版，一键生效且手机电脑订阅零改动！',
-          subtext: '内置活跃用户分池与防自崩护栏，多人共享也不会互相拖垮～',
+          title: '节点加速（Brutal / Skyline）！专治晚高峰丢包卡顿～',
+          message: '挑好服务器和要加速的 TCP 节点，首次填一下这台机器的带宽（测过速可直接点采用），以后本机节点一键秒开，手机电脑订阅完全不用改！',
+          subtext: '多人一起用会自动公平分速，线路真堵死也会自动保护防断网～',
         }
       }
       if (hoveredPreset === 'tcpfit') {
@@ -1253,9 +1253,9 @@ export const DroolModePage: React.FC<{
       if (hoveredPreset === 'brutal') {
         return {
           mood: 'drool',
-          title: '晚高峰 TCP 节点丢包卡顿？试试节点狂暴加速！',
-          message: '不同于整机调优，TCP Brutal 专门作用于你选中的 TCP 代理节点（VLESS / AnyTLS / Trojan 等），暴力防丢包抢带宽且客户端订阅完全不用改！',
-          subtext: '支持逐个节点勾选开关，自动防多人超限自崩～',
+          title: '晚高峰 TCP 节点丢包卡顿？来给节点套加速！',
+          message: '专门给选中的 TCP 节点提速抗丢包（支持 TCP Brutal 拉满网速，高内核还可选免填速率的 Skyline），手机电脑订阅链接不用改！',
+          subtext: '每台服务器填一次带宽就能一直用，多人共用也不互抢～',
         }
       }
       if (hoveredPreset === 'custom') {
@@ -1601,7 +1601,7 @@ export const DroolModePage: React.FC<{
               {droolToolView === 'tcpfit'
                 ? '服务器内核网络调优 · 二选一自动提速 · 随时可还原出厂状态'
                 : droolToolView === 'brutal'
-                  ? '节点级 TCP Brutal 抗丢包抢带宽 · 按节点勾选生效 · 客户端订阅零改动'
+                  ? '给 TCP 节点提速抗丢包 · 按服务器设一次带宽 · 手机电脑订阅零改动'
                   : '只填必要项 · 全程自动优选默认 · 零技术门槛直出多端订阅'}
             </div>
           </div>
@@ -1819,11 +1819,11 @@ export const DroolModePage: React.FC<{
                 </div>
                 <div className="min-w-0">
                   <div className="text-sm font-bold flex items-center gap-1.5 flex-wrap">
-                    <span>节点狂暴加速（TCP Brutal）</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full m-rose-pill font-semibold">节点级优化</span>
+                    <span>节点狂暴加速（Brutal / Skyline）</span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full m-rose-pill font-semibold">节点级提速</span>
                   </div>
                   <div className="text-xs m-muted mt-1 leading-relaxed">
-                    专治晚高峰丢包卡顿！勾选指定 TCP 代理节点一键套上强力防丢包发包加速，客户端订阅零改动。
+                    专治晚高峰丢包卡顿！勾选 TCP 节点一键开启提速，支持按服务器设一次带宽自动共用，订阅零改动。
                   </div>
                 </div>
               </div>
