@@ -22,6 +22,7 @@ import (
 
 // Well-known SystemSetting keys.
 const (
+	SettingAutoFirewall         = "auto_firewall"
 	SettingProbeEnabled         = "probe_enabled"      // "false" by default (Pure Proxy Panel mode)
 	SettingStandaloneEnabled    = "standalone_enabled" // "true" | "false" | "" (inherit --standalone CLI flag)
 	SettingProbeDomain          = "probe_domain"
@@ -779,6 +780,8 @@ func (s *Store) migrateAndSeed() error {
 }
 
 func (s *Store) migrateAndSeedLocked() error {
+	// --- 仅全新安装默认托管。已有安装升级后由管理员决定是否接管 ---
+	newInstall := !s.db.Migrator().HasTable(&SystemSetting{})
 	models := []any{
 		&AdminUser{},
 		&SystemSetting{},
@@ -786,6 +789,7 @@ func (s *Store) migrateAndSeedLocked() error {
 		&SubTemplate{},
 		&Plan{},
 		&User{},
+		&UserPlanTerm{},
 		&Node{},
 		&Inbound{},
 		&ChainRoute{},
@@ -837,6 +841,7 @@ func (s *Store) migrateAndSeedLocked() error {
 	}
 
 	defaults := map[string]string{
+		SettingAutoFirewall:         fmt.Sprint(newInstall),
 		SettingProbeEnabled:         "false", // Default off: Pure Proxy Panel mode; toggle on anytime in Settings or installer
 		SettingProbeDomain:          "",
 		SettingPanelDomain:          "",

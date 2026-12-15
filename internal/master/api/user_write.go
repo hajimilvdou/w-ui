@@ -2,6 +2,7 @@ package api
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
 )
 
 var errQuotaResetChanged = errors.New("流量周期已变化，未清零，请刷新核对")
@@ -28,10 +30,29 @@ func quotaResetVersion(u *store.User) string {
 }
 
 // --- 只接收可编辑列。用户限额为 null 时继承套餐，显式零值表示不限 ---
-func readUserPatch(r *http.Request) (map[string]any, error) {
+func readUserPatch(r *http.Request, options *userEditOptions) (map[string]any, error) {
 	fields, err := readEditFields(r)
 	if err != nil {
 		return nil, err
+	}
+	if raw, ok := fields["expecteddefaultexpiredays"]; ok {
+		if json.Unmarshal(raw, &options.ExpectedDays) != nil || options.ExpectedDays == nil || *options.ExpectedDays < 0 {
+			return nil, errors.New("请核对套餐默认天数")
+		}
+	}
+	if raw, ok := fields["expectedrenewals"]; ok {
+		if json.Unmarshal(raw, &options.Expected) != nil || options.Expected == nil {
+			return nil, errors.New("请刷新后核对当前套餐")
+		}
+	}
+	if raw, ok := fields["planterm"]; ok {
+		var term planTermEdit
+		if protocol.UnmarshalUniqueObject(raw, &term) != nil || options.Expected == nil || fields["expireat"] != nil ||
+			(term.Permanent && (term.Days != 0 || term.Start != nil)) ||
+			(!term.Permanent && (term.Days < 1 || term.Days > 36500)) {
+			return nil, errors.New("请选择永久或 1 至 36500 天的套餐期限")
+		}
+		options.Term = &term
 	}
 	patch := make(map[string]any)
 	for _, column := range strings.Fields(`
@@ -133,10 +154,11 @@ func writeCurrentUser(tx *gorm.DB, user store.User, patch map[string]any) error 
 	return requireSingleWrite(tx.Model(&store.User{}).Where("id = ? AND uuid = ?", user.ID, user.UUID).Updates(patch))
 }
 
-var errRenewalChanged = errors.New("用户启用状态或有效期已变化，本次操作未执行，请刷新核对")
+var errRenewalChanged = errors.New("绑定套餐、启用状态或有效期已变化，本次操作未执行，请刷新核对")
 
 // --- 新面板按用户核对确认时的状态，旧客户端未传快照时仍按原规则续期 ---
 type renewalSnapshot map[uint]struct {
+	PlanID   *uint      `json:"plan_id"`
 	Enabled  *bool      `json:"enabled"`
 	ExpireAt *time.Time `json:"expire_at"`
 }
@@ -146,7 +168,7 @@ func (expected renewalSnapshot) check(u *store.User) error {
 		return nil
 	}
 	prev, ok := expected[u.ID]
-	if !ok || prev.Enabled == nil || *prev.Enabled != u.Enabled || (prev.ExpireAt == nil) != (u.ExpireAt == nil) {
+	if !ok || (prev.PlanID != nil && *prev.PlanID != u.PlanID) || prev.Enabled == nil || *prev.Enabled != u.Enabled || (prev.ExpireAt == nil) != (u.ExpireAt == nil) {
 		return errRenewalChanged
 	}
 	if prev.ExpireAt != nil && !prev.ExpireAt.Equal(*u.ExpireAt) {
@@ -155,19 +177,24 @@ func (expected renewalSnapshot) check(u *store.User) error {
 	return nil
 }
 
+type userBatch struct {
+	UserIDs      []uint          `json:"user_ids"`
+	Action       string          `json:"action"`
+	Days         int             `json:"days"`
+	PlanID       uint            `json:"plan_id"`
+	ExpectedDays *int            `json:"expected_default_expire_days"`
+	Expected     renewalSnapshot `json:"expected_renewals"`
+}
+
 // --- 重复选择只处理一次。各分块共用同一事务和续期基准时间 ---
-func saveUserBatch(db *gorm.DB, ids []uint, action string, days int, planID uint, expected renewalSnapshot) (int, error) {
+func (req userBatch) save(db *gorm.DB) (int, error) {
+	ids := req.UserIDs
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	_, err := saveUserChange(db, func(tx *gorm.DB) error {
-		if action == "set_plan" {
-			if err := requirePlan(tx, planID); err != nil {
-				return err
-			}
-		}
 		now := time.Now().UTC()
 		for batch := range slices.Chunk(ids, 500) {
-			if err := applyUserBatch(tx, batch, action, days, planID, now, expected); err != nil {
+			if err := req.apply(tx, batch, now); err != nil {
 				return err
 			}
 		}
@@ -179,13 +206,13 @@ func saveUserBatch(db *gorm.DB, ids []uint, action string, days int, planID uint
 	return len(ids), nil
 }
 
-func applyUserBatch(tx *gorm.DB, ids []uint, action string, days int, planID uint, now time.Time, expected renewalSnapshot) error {
+func (req userBatch) apply(tx *gorm.DB, ids []uint, now time.Time) error {
 	// --- 先核对选择范围，区分用户已删除与数据库忽略写入 ---
 	var count int64
 	var current []store.User
 	query := tx.Model(&store.User{}).Where("id IN ?", ids)
-	if action == "renew_days" || (action == "never_expire" && expected != nil) {
-		if err := query.Select("id", "enabled", "expire_at").Find(&current).Error; err != nil {
+	if req.Action == "set_plan" || req.Action == "renew_days" || (req.Action == "never_expire" && req.Expected != nil) {
+		if err := query.Select("id", "plan_id", "enabled", "expire_at").Find(&current).Error; err != nil {
 			return err
 		}
 		count = int64(len(current))
@@ -196,16 +223,16 @@ func applyUserBatch(tx *gorm.DB, ids []uint, action string, days int, planID uin
 		return gorm.ErrRecordNotFound
 	}
 	for i := range current {
-		if err := expected.check(&current[i]); err != nil {
+		if err := req.Expected.check(&current[i]); err != nil {
 			return err
 		}
 	}
 	users := tx.Model(&store.User{}).Where("id IN ?", ids)
 	var result *gorm.DB
-	switch action {
+	switch req.Action {
 	case "renew_days":
 		for i := range current {
-			if err := renewUserExpiry(tx, &current[i], now, days); err != nil {
+			if err := renewUserExpiry(tx, &current[i], now, req.Days); err != nil {
 				return err
 			}
 		}
@@ -213,19 +240,42 @@ func applyUserBatch(tx *gorm.DB, ids []uint, action string, days int, planID uin
 	case "never_expire":
 		result = users.Updates(map[string]any{"expire_at": nil, "enabled": true})
 	case "set_plan":
-		result = users.Update("plan_id", planID)
+		if err := switchPlanTerms(tx, current, req.PlanID, now, req.ExpectedDays); err != nil {
+			return err
+		}
+		// --- 首次绑定的同批用户共用同一到期时刻，按日期分组写入 ---
+		groups := make(map[sql.NullTime][]uint)
+		for _, u := range current {
+			var at sql.NullTime
+			if u.ExpireAt != nil {
+				at = sql.NullTime{Time: *u.ExpireAt, Valid: true}
+			}
+			groups[at] = append(groups[at], u.ID)
+		}
+		for at, group := range groups {
+			result := tx.Model(&store.User{}).Where("id IN ?", group).
+				Updates(map[string]any{"plan_id": req.PlanID, "expire_at": at})
+			if err := checkUserBatch(result, len(group)); err != nil {
+				return err
+			}
+		}
+		return nil
 	case "enable", "disable":
-		result = users.Update("enabled", action == "enable")
+		result = users.Update("enabled", req.Action == "enable")
 	case "delete":
 		result = users.Delete(&store.User{})
 	default:
 		return errors.New("不支持的批量操作类型")
 	}
+	return checkUserBatch(result, len(ids))
+}
+
+func checkUserBatch(result *gorm.DB, count int) error {
 	if result.Error != nil {
 		return result.Error
 	}
-	if result.RowsAffected != int64(len(ids)) {
-		return fmt.Errorf("批量用户操作仅写入 %d/%d 条记录", result.RowsAffected, len(ids))
+	if result.RowsAffected != int64(count) {
+		return fmt.Errorf("批量用户操作仅写入 %d/%d 条记录", result.RowsAffected, count)
 	}
 	return nil
 }

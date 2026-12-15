@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"w-ui/internal/agent/client"
+	"w-ui/internal/agent/firewall"
 	"w-ui/pkg/memlimit"
 	"w-ui/pkg/sysenv"
 	"w-ui/pkg/version"
@@ -27,7 +28,14 @@ func main() {
 	billingSec := flag.Int("billing-sec", 30, "traffic billing reporting interval in seconds")
 	monitorOnly := flag.Bool("monitor-only", false, "pure lightweight monitoring mode (skips embedded proxy core)")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	cleanup := flag.Bool("cleanup-firewall", false, "清理已停止的节点托管规则并退出")
 	flag.Parse()
+	if *cleanup {
+		if err := firewall.Cleanup(*dataDir); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	if *showVersion {
 		fmt.Printf("w-ui-agent %s (%s, embedded Xray-core)\n", version.Version, version.BuildTime)

@@ -15,6 +15,7 @@ import (
 type nodeConfigSnapshot struct {
 	node            store.Node
 	probeEnabled    bool
+	autoFirewall    bool
 	probeInterval   string
 	targets         []store.ProbeTarget
 	inbounds        []store.Inbound
@@ -32,11 +33,13 @@ func (s *nodeConfigSnapshot) load(tx *gorm.DB, nodeID uint) error {
 	}
 	// --- 设置缓存可能已推进到下一次提交，探针开关与测点必须从相同版本读取 ---
 	var settings []store.SystemSetting
-	if err := tx.Select("key", "value").Where("key IN ?", []string{store.SettingProbeEnabled, store.SettingProbeWSIntervalSec}).Find(&settings).Error; err != nil {
+	if err := tx.Select("key", "value").Where("key IN ?", []string{store.SettingProbeEnabled, store.SettingProbeWSIntervalSec, store.SettingAutoFirewall}).Find(&settings).Error; err != nil {
 		return fmt.Errorf("读取节点探针设置: %w", err)
 	}
 	for _, row := range settings {
 		switch row.Key {
+		case store.SettingAutoFirewall:
+			s.autoFirewall = row.Value == "true"
 		case store.SettingProbeEnabled:
 			s.probeEnabled = strings.EqualFold(strings.TrimSpace(row.Value), "true")
 		case store.SettingProbeWSIntervalSec:

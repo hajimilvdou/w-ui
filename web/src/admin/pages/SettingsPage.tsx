@@ -366,6 +366,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         body: JSON.stringify(payload),
       })
       const confirmed = confirmedSettings(payload, res)
+      if ('auto_firewall' in payload) clearSwrCache(['./api/nodes'])
       publishSavedSettings(confirmed, payload)
       notify(draft.hasEdits(keys) ? '已保存提交时的设置，之后的修改仍需保存' : '系统设置已热重载生效')
       if (payload.admin_path && res.admin_path && confirmed.admin_path !== oldPath) {
@@ -1175,6 +1176,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
       {/* ==================== TAB 4: SECURITY + PASSWORD + AUDIT LOG (U1 + U3) ==================== */}
       {tab === 'security' && (
+        <div className="space-y-5">
+          <section className="m-card p-5 space-y-3">
+            <div className="flex items-center justify-between flex-wrap gap-3">
+              <label className="inline-flex items-center gap-2 font-semibold">
+                <input type="checkbox" checked={settings.auto_firewall === 'true'}
+                  onChange={e => setVal('auto_firewall', String(e.target.checked))} />
+                自动管理节点端口
+              </label>
+              <button type="button" disabled={saving} className="m-cocoa rounded-xl px-4 py-2 text-sm"
+                onClick={() => void saveSettings(['auto_firewall'])}>保存端口设置</button>
+            </div>
+            <p className="m-muted text-sm leading-relaxed">节点监听后按需放行，停用、关闭托管或卸载时回收面板创建的规则。关闭后可能影响连接。云安全组需单独配置。</p>
+            <p className="m-muted text-xs">可在「服务管理 → 网络诊断」为单台服务器覆盖设置。远程节点需要升级 Agent。</p>
+          </section>
         <SecurityAuditPanel
           settings={settings}
           setVal={setVal}
@@ -1183,6 +1198,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           notify={notify}
           onOpenCerts={onOpenCerts}
         />
+        </div>
       )}
 
       {/* ==================== TAB 5: SUBSCRIPTION SETTINGS ==================== */}

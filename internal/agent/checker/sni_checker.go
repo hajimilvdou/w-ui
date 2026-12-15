@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -124,48 +125,71 @@ func CheckDomainCDNRisk(ctx context.Context, rawDomain string) CDNRiskResult {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	res := CDNRiskResult{Domain: host, RiskLevel: "safe"}
-	if host == "" {
-		return res
-	}
-	if isCloudflareDomainSuffix(host) {
-		res.IsCloudflare = true
-		res.CDNProvider = "Cloudflare"
-		res.RiskLevel = "danger"
-		res.Reason = "目标为 Cloudflare 官方/托管域名，作为 REALITY 偷取目标极易被恶意构造 Host 头偷跑流量"
-		return res
-	}
-	if IsCloudflareIP(host) {
-		res.ResolvedIP = host
-		res.IsCloudflare = true
-		res.CDNProvider = "Cloudflare"
-		res.RiskLevel = "danger"
-		res.Reason = "目标 IP 属于 Cloudflare CDN 网段，禁止作为 REALITY 偷取目标"
-		return res
-	}
+	res, _ := resolveTarget(ctx, host)
+	return res
+}
 
-	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+// --- 检查全部 A/AAAA，拨号复用同一组公网地址，避免解析失败被算作通过 ---
+func resolveTarget(ctx context.Context, host string) (CDNRiskResult, []netip.Addr) {
+	if isCloudflareDomainSuffix(host) || IsCloudflareIP(host) {
+		return classifyTarget(host, nil), nil
+	}
+	lookup, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	ips, err := net.DefaultResolver.LookupIP(lookupCtx, "ip", host)
-	if err == nil && len(ips) > 0 {
-		res.ResolvedIP = ips[0].String()
-		for _, ip := range ips {
-			if IsCloudflareIP(ip.String()) {
-				res.ResolvedIP = ip.String()
-				res.IsCloudflare = true
-				res.CDNProvider = "Cloudflare"
-				res.RiskLevel = "danger"
-				res.Reason = fmt.Sprintf("域名解析至 Cloudflare CDN 边缘 IP (%s)，极易被攻击者伪造 Host 头借你的 VPS 偷跑全网 CF 流量", ip.String())
-				return res
-			}
+	ips, err := net.DefaultResolver.LookupNetIP(lookup, "ip", host)
+	if err != nil {
+		ips = nil
+	}
+	return classifyTarget(host, ips), ips
+}
+
+func classifyTarget(host string, ips []netip.Addr) CDNRiskResult {
+	r := CDNRiskResult{Domain: host, RiskLevel: "safe"}
+	r.IsCloudflare = isCloudflareDomainSuffix(host) || IsCloudflareIP(host)
+	for _, ip := range ips {
+		if IsCloudflareIP(ip.String()) {
+			r.IsCloudflare = true
+			r.ResolvedIP = ip.String()
+			break
+		}
+		if !PublicEndpoint(ip) {
+			r.RiskLevel = "unknown"
+			r.Reason = "解析包含非公网地址，未验证"
+		}
+		if r.ResolvedIP == "" {
+			r.ResolvedIP = ip.String()
 		}
 	}
-	if isAppleOrICloudHost(host) {
-		res.CDNProvider = "Apple"
-		res.RiskLevel = "warn"
-		res.Reason = "Xray 官方提示偷取 Apple/iCloud 域名存在更高封禁风险，建议换用 aws.amazon.com / learn.microsoft.com 等"
+	if r.IsCloudflare {
+		r.CDNProvider = "Cloudflare"
+		r.RiskLevel = "danger"
+		r.Reason = "检测到 Cloudflare 网络，作为 REALITY 回落目标存在流量滥用风险"
+	} else if len(ips) == 0 {
+		r.RiskLevel = "unknown"
+		r.Reason = "DNS 解析失败，域名风险未验证"
+	} else if r.RiskLevel == "safe" {
+		switch {
+		case isAppleOrICloudHost(host):
+			r.CDNProvider = "Apple"
+		case strings.HasSuffix(host, ".cloudfront.net"):
+			r.CDNProvider = "CloudFront"
+		case strings.HasSuffix(host, ".fastly.net"):
+			r.CDNProvider = "Fastly"
+		case strings.HasSuffix(host, ".akamaiedge.net"):
+			r.CDNProvider = "Akamai"
+		}
+		if r.CDNProvider != "" {
+			r.RiskLevel = "warn"
+			r.Reason = "识别到 " + r.CDNProvider + " 托管域名，请核对回落风险"
+		}
 	}
-	return res
+	return r
+}
+
+// PublicEndpoint 仅允许对公网单播地址进行诊断。
+func PublicEndpoint(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return isPublicRoutableAddr(ip) && (!ip.Is4() || ip.As4()[0] != 0 && ip.As4()[0] < 240) && (!ip.Is6() || ip.As16()[0]>>5 == 1)
 }
 
 // SNICheckResult summarizes whether a candidate domain is suitable as a VLESS+REALITY camouflage target.
@@ -180,7 +204,7 @@ type SNICheckResult struct {
 	RTTMs          int64  `json:"rtt_ms"`
 	IsCloudflare   bool   `json:"is_cloudflare"`
 	CDNProvider    string `json:"cdn_provider,omitempty"`
-	RiskLevel      string `json:"risk_level"` // safe | warn | danger
+	RiskLevel      string `json:"risk_level"`  // safe | warn | danger
 	Recommended    bool   `json:"recommended"` // TLS 1.3 + H2 + Non-CF + CertChain <= 5200B DER
 	Warning        string `json:"warning,omitempty"`
 	Error          string `json:"error,omitempty"`
@@ -207,28 +231,33 @@ func CheckRealitySNI(ctx context.Context, domain string, timeout time.Duration) 
 		res.Domain = host
 	}
 
-	if isCloudflareDomainSuffix(host) {
-		res.IsCloudflare = true
-		res.CDNProvider = "Cloudflare"
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	risk, ips := resolveTarget(ctx, host)
+	res.IsCloudflare, res.CDNProvider, res.RiskLevel, res.Warning, res.ResolvedIP = risk.IsCloudflare, risk.CDNProvider, risk.RiskLevel, risk.Reason, risk.ResolvedIP
+	if risk.IsCloudflare || risk.RiskLevel == "unknown" {
+		return res
 	}
-
-	dialer := &net.Dialer{Timeout: timeout}
+	dialer := net.Dialer{}
 	start := time.Now()
-	rawConn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
-	if err != nil {
-		res.Error = fmt.Sprintf("tcp dial failed: %v", err)
+	var rawConn net.Conn
+	for i, ip := range ips {
+		left, _ := ctx.Deadline()
+		part, stop := context.WithTimeout(ctx, time.Until(left)/time.Duration(len(ips)-i))
+		conn, err := dialer.DialContext(part, "tcp", net.JoinHostPort(ip.String(), port))
+		stop()
+		if err == nil {
+			rawConn = conn
+			res.ResolvedIP = ip.String()
+			break
+		}
+	}
+	if rawConn == nil {
+		res.Error = "目标连接失败，请检查域名与端口"
 		res.RiskLevel = "warn"
 		return res
 	}
-	defer func() { _ = rawConn.Close() }()
-
-	if tcpAddr, ok := rawConn.RemoteAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
-		res.ResolvedIP = tcpAddr.IP.String()
-		if IsCloudflareIP(res.ResolvedIP) {
-			res.IsCloudflare = true
-			res.CDNProvider = "Cloudflare"
-		}
-	}
+	defer rawConn.Close()
 
 	tlsConn := tls.Client(rawConn, &tls.Config{
 		ServerName: host,
@@ -270,11 +299,8 @@ func CheckRealitySNI(ctx context.Context, domain string, timeout time.Duration) 
 	case res.CertChainBytes > 5200:
 		res.RiskLevel = "warn"
 		res.Warning = fmt.Sprintf("证书链过大 (%dB DER > 5200B 安全上限)，易触发 REALITY 8192B 握手记录超限导致连不上", res.CertChainBytes)
-	case isAppleOrICloudHost(host):
-		res.CDNProvider = "Apple"
-		res.RiskLevel = "warn"
-		res.Recommended = false
-		res.Warning = "Xray 官方提示偷取 Apple/iCloud 存在更高封禁风险，建议更换其他安全域名"
+	case risk.RiskLevel == "warn":
+		res.Warning = risk.Reason
 	case res.RTTMs > 120:
 		res.RiskLevel = "warn"
 		res.Warning = fmt.Sprintf("握手延迟偏高 (%dms)，建议优先选择与当前 VPS 延迟更低的目标", res.RTTMs)
@@ -305,16 +331,20 @@ func CheckBatch(ctx context.Context, domains []string, timeout time.Duration) []
 	}
 
 	out := make([]SNICheckResult, len(uniq))
-	ch := make(chan int, len(uniq))
-	for i, d := range uniq {
-		go func(idx int, dom string) {
-			out[idx] = CheckRealitySNI(ctx, dom, timeout)
-			ch <- idx
-		}(i, d)
+	var workers sync.WaitGroup
+	jobs := make(chan int, len(uniq))
+	for i := range uniq {
+		jobs <- i
 	}
-	for range uniq {
-		<-ch
+	close(jobs)
+	for range min(len(uniq), 6) {
+		workers.Go(func() {
+			for i := range jobs {
+				out[i] = CheckRealitySNI(ctx, uniq[i], timeout)
+			}
+		})
 	}
+	workers.Wait()
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].IsCloudflare != out[j].IsCloudflare {
 			return !out[i].IsCloudflare

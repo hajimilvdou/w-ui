@@ -24,6 +24,7 @@ import (
 func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
+	pr.Post("/api/nodes/{id}/network-check", networkCheck(deps))
 
 	// ---- Servers / Nodes (服务管理) ----
 	pr.Get("/api/nodes", func(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +61,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		liveMap := h.LiveNodeSnapshot(false)
 		fxRates := hub.LoadFXRates(r.Context(), st)
 		out := make([]map[string]any, 0, len(nodes))
+		autoFirewall := st.GetSetting(r.Context(), store.SettingAutoFirewall, "false") == "true"
 		for _, n := range nodes {
 			inbCnt := inbCounts[n.ID]
 			lv := liveMap[n.ID]
@@ -128,6 +130,8 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 				"tags_json":              n.TagsJSON,
 				"remark":                 n.Remark,
 				"monitor_only":           n.MonitorOnly,
+				"firewall_mode":          n.FirewallMode,
+				"auto_firewall":          n.ManagesPorts(autoFirewall),
 				"telemetry_sec":          n.TelemetrySec,
 				"report_sec":             n.ReportSec,
 				"ping_mode":              n.PingMode,
@@ -525,6 +529,10 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		req, err := protocol.ParseCommandRequest(raw)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.Action == "open_firewall_port" {
+			writeErr(w, 400, "请使用网络诊断中的端口托管，避免遗留临时放行规则")
 			return
 		}
 		res, err := h.SendCommand(r.Context(), id, req.Action, req.Payload)

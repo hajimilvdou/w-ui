@@ -74,7 +74,7 @@ var nodeColumns = func() map[string]string {
 		name group_name region_code sort_order public_host public_ipv4 public_ipv6 has_ipv4 has_ipv6
 		nic_interface traffic_multiplier monthly_quota_bytes traffic_calc_mode traffic_offset_rx traffic_offset_tx
 		quota_reset_day billing_currency billing_amount billing_cycle billing_expire_at billing_auto_renew
-		tags_json remark monitor_only telemetry_sec report_sec ping_mode custom_targets_json brutal_config_json public_visible
+		tags_json remark monitor_only firewall_mode telemetry_sec report_sec ping_mode custom_targets_json brutal_config_json public_visible
 	`) {
 		columns[strings.ReplaceAll(column, "_", "")] = column
 	}
@@ -96,6 +96,12 @@ func parseNodePatch(fields map[string]json.RawMessage) (map[string]any, error) {
 			return nil, invalid
 		}
 		switch field {
+		case "firewall_mode":
+			var mode string
+			if json.Unmarshal(raw, &mode) != nil || (mode != "" && mode != "on" && mode != "off") {
+				return nil, invalid
+			}
+			patch[field] = mode
 		case "traffic_calc_mode":
 			mode, err := readNodeTrafficMode(raw)
 			if err != nil {
@@ -185,7 +191,7 @@ func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, erro
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var node store.Node
 		// --- 旧库的非整数间隔不能扫描到 int。仅在比较时标记为无效，待提交新值时修复 ---
-		if err := tx.Select(`id, name, traffic_multiplier, nic_interface, monitor_only, ping_mode, public_host, public_ipv4, public_ipv6,
+		if err := tx.Select(`id, name, traffic_multiplier, nic_interface, monitor_only, firewall_mode, ping_mode, public_host, public_ipv4, public_ipv6,
 			CASE WHEN typeof(telemetry_sec) = 'integer' THEN telemetry_sec ELSE -1 END AS telemetry_sec,
 			CASE WHEN typeof(report_sec) = 'integer' THEN report_sec ELSE -1 END AS report_sec,
 			custom_targets_json, custom_target_next_id, brutal_config_json`).First(&node, id).Error; err != nil {
@@ -222,6 +228,7 @@ func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, erro
 		syncLocal := change.targets
 		for field, current := range map[string]any{
 			"nic_interface": node.NICInterface, "monitor_only": node.MonitorOnly,
+			"firewall_mode": node.FirewallMode,
 			"telemetry_sec": node.TelemetrySec, "report_sec": node.ReportSec,
 			"ping_mode": node.PingMode, "brutal_config_json": node.BrutalConfigJSON,
 		} {

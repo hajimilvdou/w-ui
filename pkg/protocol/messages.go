@@ -117,12 +117,16 @@ type ProbeTargetSpec struct {
 	IntervalSec int    `json:"interval_sec"`
 }
 
+// CloseNodeRemoved 仅在删除服务器事务提交后发送，普通断线保持服务。
+const CloseNodeRemoved = 4101
+
 // ConfigSyncPayload carries the complete authoritative node runtime configuration.
 type ConfigSyncPayload struct {
 	Version        int64                `json:"version"`
 	NodeID         uint                 `json:"node_id"`
 	NICInterface   string               `json:"nic_interface,omitempty"`
 	MonitorOnly    bool                 `json:"monitor_only,omitempty"`
+	AutoFirewall   bool                 `json:"auto_firewall,omitempty"`
 	TelemetrySec   int                  `json:"telemetry_sec,omitempty"`
 	ReportSec      int                  `json:"report_sec,omitempty"`
 	Inbounds       []InboundRuntimeSpec `json:"inbounds"`

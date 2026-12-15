@@ -131,7 +131,7 @@ func (cfg *ConfigSyncPayload) checkHopSpans(spans []hopSpan, ipv6 bool) error {
 
 // --- 仅对落入跳跃范围的 UDP 监听核对实际地址族，回环地址不接收外部流量 ---
 func (inb *InboundRuntimeSpec) listensOnUDP(ipv6 bool) bool {
-	_, udp, listen := inb.listenerNetworks()
+	_, udp, listen := inb.ListenerNetworks()
 	if !udp {
 		return false
 	}

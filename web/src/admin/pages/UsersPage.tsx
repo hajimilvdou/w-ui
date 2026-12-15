@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckSquare,
   Edit3,
-  KeyRound,
   Plus,
   Search,
   Trash2,
@@ -43,13 +42,13 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const writing = useRef(false)
   const [batchBusy, setBatchBusy] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
-  const [editing, setEditing] = useState<{ user: UserSummary; password: boolean } | null>(null)
+  const [editing, setEditing] = useState<UserSummary | null>(null)
   const [panel, setPanel] = useState<{ id: number; tab: UserTab } | null>(null)
   const managedUser = panel && users.find(user => user.id === panel.id)
   const [createdInfo, setCreatedInfo] = useState<CreatedUserInfo | null>(null)
 
   const load = async (fresh = true) => {
-    if (fresh) clearSwrCache(['./api/users'])
+    if (fresh) clearSwrCache(['./api/users', './api/plans'])
     if (!mounted.current) return
     const sequence = ++loadSequence.current
     try {
@@ -466,11 +465,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                               </button>
                             ))}
                             <div className="flex gap-0.5">
-                              <button type="button" onClick={() => setEditing({ user: u, password: false })} title="编辑昵称、备注和订阅开关" aria-label="编辑用户" className="p-2 rounded-lg m-muted hover:m-subtle cursor-pointer">
+                              <button type="button" onClick={() => setEditing(u)} title="编辑昵称、密码、备注和订阅开关" aria-label="编辑用户和密码" className="p-2 rounded-lg m-muted hover:m-subtle cursor-pointer">
                                 <Edit3 size={16} />
-                              </button>
-                              <button type="button" onClick={() => setEditing({ user: u, password: true })} title="修改用户中心密码" aria-label="修改用户中心密码" className="p-2 rounded-lg m-muted hover:m-subtle cursor-pointer">
-                                <KeyRound size={16} />
                               </button>
                               <button type="button" onClick={() => deleteUser(u)} title="删除用户" aria-label="删除用户" className="p-2 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer">
                                 <Trash2 size={16} />
@@ -508,8 +504,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
       {editing && (
         <EditUserModal
-          user={editing.user}
-          focusPassword={editing.password}
+          user={editing}
           notify={notify}
           onClose={() => setEditing(null)}
           onSaved={() => {
@@ -521,7 +516,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
       {panel && managedUser && (
         <UserManagementModal
-          key={panel.id}
+          key={`${panel.id}:${managedUser.plan_id}:${managedUser.expire_at}:${managedUser.enabled}`}
           user={managedUser}
           initialTab={panel.tab}
           plans={plans}
@@ -563,11 +558,10 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
 const EditUserModal: React.FC<{
   user: UserSummary
-  focusPassword: boolean
   notify: ToastFn
   onClose: () => void
   onSaved: () => void
-}> = ({ user, focusPassword, notify, onClose, onSaved }) => {
+}> = ({ user, notify, onClose, onSaved }) => {
   const [nickname, setNickname] = useState(user.nickname)
   const [remark, setRemark] = useState(user.remark)
   const [newPassword, setNewPassword] = useState('')
@@ -602,7 +596,6 @@ const EditUserModal: React.FC<{
               className="m-input w-full font-mono"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
-              autoFocus={focusPassword}
               aria-label="用户中心新密码"
               placeholder="留空保持原密码"
             />

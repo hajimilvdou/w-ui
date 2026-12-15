@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { NetworkButton } from './nodes/NetworkPanel'
 import {
   AlertTriangle,
   ArrowDown,
@@ -235,7 +236,8 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     try {
       if (action === 'delete' && !(await confirm({
         title: '删除服务器',
-        message: `确认删除服务器「${n.name}」？关联入站、链式路由、监控和延迟历史也会一起删除。`,
+        message: `确认删除服务器「${n.name}」？关联入站、链式路由、监控和延迟历史也会一起删除。` +
+          (n.is_standalone ? '' : (n.online ? '远程清理需节点收到退役通知。' : '节点离线，端口和离线配置仍待清理。') + '请在该服务器卸载 Agent 并核对防火墙。'),
         confirmLabel: '确认删除', danger: true,
       }))) return
       if (!mountedRef.current) return
@@ -452,6 +454,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t m-border">
+                <NetworkButton node={n} reload={load} />
                 <button
                   disabled={busy.has(n.id)}
                   onClick={() => setEditingNode(n)}
@@ -587,6 +590,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     </button>
                   </td>
                   <td className="py-2.5 text-right space-x-1">
+                    <NetworkButton node={n} reload={load} />
                     <button disabled={busy.has(n.id)} onClick={() => setEditingNode(n)} className="px-2 py-1 rounded m-subtle cursor-pointer">
                       编辑
                     </button>

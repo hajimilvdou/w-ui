@@ -70,7 +70,7 @@ export function wizardEndpoints(keys: ProtoKey[], ports: Ports, hop: string, sna
 
 /** 未知防火墙规则不能当作已放行。 */
 export function portAllowed(env: PreflightResp['env'], port: number, protocol: Transport) {
-  if (!env.ufw_active && !env.firewalld_active) return !env.firewall_active
+  if (!env.ufw_active && !env.firewalld_active) return !env.firewall_active && (!env.firewall_backend || env.firewall_backend === 'none')
   const ranges = env.ufw_active
     ? (protocol === 'udp' ? env.ufw_allowed_udp : env.ufw_allowed_tcp)
     : (protocol === 'udp' ? env.firewalld_allowed_udp : env.firewalld_allowed_tcp)

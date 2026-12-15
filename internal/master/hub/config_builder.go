@@ -170,6 +170,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		NodeID:       node.ID,
 		NICInterface: node.NICInterface,
 		MonitorOnly:  node.MonitorOnly,
+		AutoFirewall: node.ManagesPorts(snapshot.autoFirewall),
 		TelemetrySec: telSec,
 		ReportSec:    repSec,
 		ProbeTargets: probeSpecs,

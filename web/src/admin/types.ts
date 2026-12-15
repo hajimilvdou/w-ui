@@ -43,6 +43,8 @@ export interface NodeSummary {
   tags_json?: string
   remark?: string
   monitor_only?: boolean
+  firewall_mode?: '' | 'on' | 'off'
+  auto_firewall?: boolean
   telemetry_sec?: number
   report_sec?: number
   ping_mode?: string
@@ -159,6 +161,7 @@ export interface UserSummary {
   user_portal_url: string
   plan_id: number
   plan_name: string
+  plan_expiries?: Record<number, string | null> | null
   traffic_used_bytes: number
   quota_reset_version?: string
   traffic_limit_bytes: number

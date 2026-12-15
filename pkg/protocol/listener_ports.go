@@ -393,7 +393,7 @@ func (cfg *NodeBrutalConfig) ValidateCustomTCPPorts(inbounds []InboundRuntimeSpe
 
 // UsesTCPListener 判断入站是否需要 TCP 监听，包括额外的 TCP 接管。
 func (inb *InboundRuntimeSpec) UsesTCPListener() bool {
-	tcp, _, _ := inb.listenerNetworks()
+	tcp, _, _ := inb.ListenerNetworks()
 	return tcp
 }
 
@@ -407,12 +407,28 @@ func (inb *InboundRuntimeSpec) CheckTCPPortAvailable() error {
 
 // ListenerTransports 返回配置实际占用的传输协议，供向导和运行时共用。
 func (inb *InboundRuntimeSpec) ListenerTransports() (tcp, udp bool) {
-	tcp, udp, _ = inb.listenerNetworks()
+	tcp, udp, _ = inb.ListenerNetworks()
 	return tcp, udp
 }
 
-// --- TCP 接管会额外创建公开监听，纯 UDP 入站可以复用端口号 ---
-func (inb *InboundRuntimeSpec) listenerNetworks() (tcp, udp bool, listen string) {
+// WildcardFamilies 仅返回对外通配监听的地址族。切换单栈后，旧通配地址按新模式绑定。
+func (mode IPStackMode) WildcardFamilies(listen string) (v4, v6 bool) {
+	host, err := mode.EntryListenHost(listen)
+	if err != nil {
+		return false, false
+	}
+	switch host {
+	case "", "::":
+		return mode.PortHopFamilies()
+	case "0.0.0.0":
+		return true, false
+	default:
+		return false, false
+	}
+}
+
+// ListenerNetworks 统一端口冲突检查和防火墙的监听范围，含 TCP 接管。
+func (inb *InboundRuntimeSpec) ListenerNetworks() (tcp, udp bool, listen string) {
 	var opt struct {
 		Listen  string `json:"listen"`
 		Network string `json:"network"`

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,6 +160,9 @@ func handleWizardPreflight(st *store.Store, h *hub.Hub) http.HandlerFunc {
 						}
 					}
 				}
+				if !node.IsStandalone {
+					return
+				}
 				sniCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
 				sniResults = checker.CheckBatch(sniCtx, defaultWizardSNICandidates, 3500*time.Millisecond)
@@ -189,7 +193,7 @@ func handleWizardPreflight(st *store.Store, h *hub.Hub) http.HandlerFunc {
 		portMap["hysteria2"] = hy2Port
 		ufwAllowedMap["hysteria2"] = checker.IsPortAllowedByUFW(envRes, hy2Port, "udp")
 
-		recommendedSNI := "aws.amazon.com"
+		recommendedSNI := ""
 		for _, item := range sniResults {
 			if item.Recommended && !item.IsCloudflare {
 				recommendedSNI = item.Domain
@@ -328,11 +332,29 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 			}
 
 			if req.ExpectCloudflare {
+				if len(cfIPs) > 0 && len(cfIPs) != len(ips) {
+					writeJSON(w, 200, map[string]any{"passed": false, "status": "warn", "message": "解析结果同时包含 Cloudflare 和其他地址，请核对 A、AAAA 记录及代理状态。"})
+					return
+				}
 				if len(cfIPs) > 0 {
+					if req.Port != 0 {
+						if !slices.Contains([]int{443, 2053, 2083, 2087, 2096, 8443}, req.Port) {
+							writeJSON(w, 200, map[string]any{"passed": false, "status": "warn", "message": "请选择 Cloudflare 支持的 HTTPS 端口。"})
+							return
+						}
+						// --- 只验证解析出的边缘证书，不能据此推断源站可用 ---
+						dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: 4 * time.Second}, Config: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}}
+						conn, e := dialer.DialContext(ctx, "tcp", net.JoinHostPort(cfIPs[0], strconv.Itoa(req.Port)))
+						if e != nil {
+							writeJSON(w, 200, map[string]any{"passed": false, "status": "warn", "message": "已识别 Cloudflare，边缘 TLS 连接或证书校验失败，请确认代理端口、证书状态及主控网络。"})
+							return
+						}
+						conn.Close()
+					}
 					writeJSON(w, http.StatusOK, map[string]any{
 						"passed":  true,
 						"status":  "pass",
-						"message": fmt.Sprintf("检查通过！域名「%s」已命中 Cloudflare 边缘节点 (%s)，橙色小黄云已生效！", host, strings.Join(cfIPs, ", ")),
+						"message": fmt.Sprintf("域名「%s」解析至 Cloudflare 边缘地址 (%s)。源站连通性需另行核对。", host, strings.Join(cfIPs, ", ")),
 						"detail": map[string]any{
 							"domain":        host,
 							"resolved_ips":  ips,
@@ -476,18 +498,12 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 				listening = slices.Contains(envRes.ListeningTCP, req.Port)
 			}
 
-			// Case 0: Local host firewall (UFW or firewalld) is active and does NOT allow this port/protocol yet!
-			if envRes.FirewallActive && !checker.IsPortAllowedByFirewall(envRes, req.Port, proto) {
-				fwName := strings.ToUpper(envRes.FirewallBackend)
-				manualHint := fmt.Sprintf("ufw allow %d/%s", req.Port, proto)
-				if envRes.FirewallBackend == "firewalld" {
-					fwName = "firewalld"
-					manualHint = fmt.Sprintf("firewall-cmd --permanent --add-port=%d/%s && firewall-cmd --reload", req.Port, proto)
-				}
+			// --- 旧客户端的环境快照只能作为线索，不能确定云安全组或运行时规则 ---
+			if !checker.IsPortAllowedByFirewall(envRes, req.Port, proto) {
 				writeJSON(w, http.StatusOK, map[string]any{
 					"passed":  false,
 					"status":  "warn",
-					"message": fmt.Sprintf("检测到本机开启了 %s 防火墙，且尚未放行 %d/%s！请点击「一键放行本机 %s 端口」按钮（或运行 %s）后再检查。", fwName, req.Port, strings.ToUpper(proto), fwName, manualHint),
+					"message": fmt.Sprintf("未确认 %d/%s 的本机放行规则，请在服务管理中打开网络诊断。", req.Port, strings.ToUpper(proto)),
 					"detail": map[string]any{
 						"port":                req.Port,
 						"protocol":            proto,
@@ -496,7 +512,7 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 						"needs_firewall_open": true,
 						"ufw_active":          envRes.UFWActive,
 						"needs_ufw_open":      true,
-						"can_auto_open":       envRes.IsRoot,
+						"can_auto_open":       false,
 					},
 				})
 				return
@@ -534,19 +550,19 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 					})
 					return
 				}
-				targetHost := firstNonEmptyStr(node.PublicIPv4, node.PublicHost, node.PublicIPv6)
-				reachable := false
-				if targetHost != "" {
-					dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-					d := &net.Dialer{Timeout: 3 * time.Second}
-					c, derr := d.DialContext(dialCtx, "tcp", net.JoinHostPort(targetHost, strconv.Itoa(req.Port)))
-					cancel()
-					if derr == nil {
-						reachable = true
-						_ = c.Close()
-					}
+				remote, version, configErr := h.NetworkPeer(node.ID)
+				if version != node.ConfigVersion || configErr != "" || node.MonitorOnly {
+					writeJSON(w, 200, map[string]any{"passed": false, "status": "warn", "message": "请等待节点配置生效后重新诊断。"})
+					return
 				}
-				if reachable {
+				ip := networkPeer(node, remote)
+				result := tcpReachability(ctx, ip, req.Port)
+				if result == "unverified" {
+					writeJSON(w, 200, map[string]any{"passed": false, "status": "warn", "message": "已监听，缺少可验证的外部检查点。"})
+					return
+				}
+				targetHost := ip.String()
+				if result != "failed" {
 					writeJSON(w, http.StatusOK, map[string]any{
 						"passed":  true,
 						"status":  "pass",
@@ -564,7 +580,7 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 				writeJSON(w, http.StatusOK, map[string]any{
 					"passed":  false,
 					"status":  "warn",
-					"message": fmt.Sprintf("本机已在监听 %d/TCP，但尝试访问 %s:%d 超时。请检查云厂商安全组或防火墙是否已放行 TCP %d！", req.Port, targetHost, req.Port, req.Port),
+					"message": fmt.Sprintf("本机已在监听 %d/TCP，但主控未能连接 %s:%d，请检查 TCP %d 的本机规则、云安全组和路由。", req.Port, targetHost, req.Port, req.Port),
 					"detail": map[string]any{
 						"port":      req.Port,
 						"protocol":  "tcp",

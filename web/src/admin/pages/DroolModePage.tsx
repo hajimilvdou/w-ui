@@ -38,9 +38,12 @@ import { makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './dr
 import { createWizardUsers } from './drool/wizardUsers'
 import { saveWizardRecord, wizardTemplateID } from './drool/wizardRecords'
 import { wizardInboundStep, type WizardInbound } from './drool/wizardInbounds'
-import { verifyWizardClash, wizardPortResult } from './drool/wizardVerify'
+import { NetworkButton } from './nodes/NetworkPanel'
+import { checkNetwork, networkSummary } from './nodes/networkCheck'
+import { sniMessage, useSniCheck } from './nodes/useSniCheck'
+import { verifyWizardClash } from './drool/wizardVerify'
 import { wizardChainEntries, wizardLanding } from './drool/wizardChains'
-import { checkWizardPorts, portAllowed, transports, wizardEndpoints, wizardPorts, WizardRequest } from './drool/wizardPorts'
+import { checkWizardPorts, transports, wizardEndpoints, wizardPorts, WizardRequest } from './drool/wizardPorts'
 import { DroolCatIcon } from '@shared/CatArt'
 import { CatgirlGuide, CatgirlMood } from '@shared/CatgirlGuide'
 import { QrCodeBox } from '@shared/QrCodeBox'
@@ -125,15 +128,7 @@ export const DroolModePage: React.FC<{
   })
   // --- 端口复核只刷新环境，重新体检才更新推荐值和域名候选 ---
   const [recommendations, setRecommendations] = useState<PreflightResp | null>(null)
-  const [portSnapshot, setPortSnapshot] = useState<PreflightResp | null>(null)
-  const preflight = useMemo(() => {
-    if (!portSnapshot || !recommendations) return portSnapshot ?? recommendations
-    return {
-      ...portSnapshot,
-      sni_candidates: recommendations.sni_candidates,
-      recommended_sni: recommendations.recommended_sni,
-    }
-  }, [portSnapshot, recommendations])
+  const preflight = recommendations
   const [preflighting, setPreflighting] = useState(false)
   const [tuningBBR, setTuningBBR] = useState(false)
   const [showNewVpsBox, setShowNewVpsBox] = useState(false)
@@ -147,9 +142,6 @@ export const DroolModePage: React.FC<{
   const [checkingGate, setCheckingGate] = useState<string>('')
   const localTimerRef = useRef<number | null>(null)
 
-  // External check gates (Firewall + CF DNS)
-  const [enableFirewallGate, setEnableFirewallGate] = useState(false)
-  const [firewallCheck, setFirewallCheck] = useState<CheckGateResult | null>(null)
   const [enableCFCDN, setEnableCFCDN] = useState(false)
   const [cfDomain, setCfDomain] = useState('')
   const [cfPath, setCfPath] = useState('/w-cdn')
@@ -276,11 +268,9 @@ export const DroolModePage: React.FC<{
       setCheckingGate('')
       const current = preflightRequest.begin()
       setPreflighting(true)
-      setFirewallCheck(null)
       try {
         const res = await readPreflight(nodeId, checkSni)
         if (!current()) return
-        setPortSnapshot(null)
         setRecommendations(prev => !checkSni && prev?.node.id === nodeId
           ? { ...res, sni_candidates: prev.sni_candidates, recommended_sni: prev.recommended_sni }
           : res)
@@ -302,7 +292,6 @@ export const DroolModePage: React.FC<{
   useLayoutEffect(() => {
     nodeRef.current = selectedNodeId
     lastPreflightNodeRef.current = 0
-    setPortSnapshot(null)
     setRecommendations(null)
     setPreflighting(false)
     setPortOverrides({})
@@ -336,15 +325,12 @@ export const DroolModePage: React.FC<{
   ), [selectedProtos, recommendations, portOverrides, enableCFCDN])
   const portKey = selectedProtos.map(p => p + '=' + ports[p]).join(',')
   useLayoutEffect(() => {
-    setFirewallCheck(null)
-  }, [selectedNodeId, portKey, hy2PortHop, enableFirewallGate])
-  useLayoutEffect(() => {
     setDnsCheck(null)
-  }, [selectedNodeId, cfDomain, enableCFCDN])
+  }, [selectedNodeId, cfDomain, enableCFCDN, ports.vmess])
   useLayoutEffect(() => {
     setCheckingGate('')
     return () => gateRequest.invalidate()
-  }, [gateRequest, selectedNodeId, portKey, hy2PortHop, cfDomain, enableCFCDN, enableFirewallGate, pendingVps, stage])
+  }, [gateRequest, selectedNodeId, portKey, hy2PortHop, cfDomain, enableCFCDN, pendingVps, stage])
 
   const activeFirewallLabel = useMemo(() => {
     const b = (preflight?.env?.firewall_backend || '').toLowerCase()
@@ -352,17 +338,21 @@ export const DroolModePage: React.FC<{
     if (b === 'ufw' || preflight?.env?.ufw_active) return 'UFW'
     if (b === 'nftables') return 'nftables'
     if (b === 'iptables') return 'iptables'
-    return '本机防火墙'
+    return b === 'none' ? '未检测到防火墙' : '防火墙待检测'
   }, [preflight])
 
-  const isFirewallActive = Boolean(
-    preflight?.env?.firewall_active || preflight?.env?.ufw_active || preflight?.env?.firewalld_active,
-  )
-
-  // --- 一键操作只处理原有主端口，双协议的附加 UDP 端口另行提示 ---
-  const blockedPrimary = selectedProtos.filter(p => preflight?.env_checked &&
-    !portAllowed(preflight.env, ports[p], transports(p)[0]))
-  const canOpenPrimary = !!preflight?.env.is_root && !!(preflight.env.ufw_active || preflight.env.firewalld_active)
+  const portStatus = useMemo(() => {
+    if (!preflight?.env_checked) return '未收到目标节点的环境信息，端口占用情况尚未核实。'
+    try {
+      const result = checkWizardPorts(preflight, selectedProtos, ports, hy2PortHop)
+      return selectedNode?.auto_firewall ? '启动后按需放行并核对全部入口。云安全组需单独配置。' : result.message
+    } catch (err) {
+      return err instanceof Error ? err.message : '请核对端口设置'
+    }
+  }, [preflight, selectedProtos, ports, hy2PortHop, selectedNode?.auto_firewall])
+  const candidate = preflight?.sni_candidates?.find(item => item.domain === realitySni.trim().toLowerCase())
+  const typed = useSniCheck(selectedNodeId, realitySni, stage === 2 && selectedProtos.includes('vless') && !candidate)
+  const targetStatus = candidate ? sniMessage(candidate) : typed.sniStatus
 
   const applyPreset = (id: PresetID) => {
     resumeRef.current = null
@@ -375,14 +365,12 @@ export const DroolModePage: React.FC<{
     setExtSubName('备用机场')
     preflightRequest.invalidate()
     lastPreflightNodeRef.current = 0
-    setPortSnapshot(null)
     setRecommendations(null)
     setPortOverrides({})
     setRealitySni(undefined)
     setHy2PortHop('')
     setHoveredPreset(null)
     setPreset(id)
-    setFirewallCheck(null)
     setDnsCheck(null)
     setExecDone(false)
     setExecSteps([])
@@ -396,7 +384,6 @@ export const DroolModePage: React.FC<{
       case 'quick_vless':
         setSelectedProtos(['vless'])
         setShowMoreProtos(false)
-        setEnableFirewallGate(false)
         setEnableCFCDN(false)
         setEnableDualStackOpt(false)
         setEnableChain(false)
@@ -419,7 +406,6 @@ export const DroolModePage: React.FC<{
         setHy2UseObfs(true)
         setHy2ObfsPwd(randomAlphaNum(14))
         setHy2PortHop('')
-        setEnableFirewallGate(true)
         setEnableCFCDN(false)
         setEnableDualStackOpt(false)
         setEnableChain(false)
@@ -439,7 +425,6 @@ export const DroolModePage: React.FC<{
       case 'anytls_modern':
         setSelectedProtos(['anytls'])
         setShowMoreProtos(false)
-        setEnableFirewallGate(false)
         setEnableCFCDN(false)
         setEnableDualStackOpt(false)
         setEnableChain(false)
@@ -459,7 +444,6 @@ export const DroolModePage: React.FC<{
       case 'multi_share':
         setSelectedProtos(['vless', 'anytls'])
         setShowMoreProtos(false)
-        setEnableFirewallGate(false)
         setEnableCFCDN(false)
         setEnableDualStackOpt(false)
         setEnableChain(false)
@@ -480,7 +464,6 @@ export const DroolModePage: React.FC<{
       case 'chain_relay':
         setSelectedProtos(['vless'])
         setShowMoreProtos(false)
-        setEnableFirewallGate(false)
         setEnableCFCDN(false)
         setEnableDualStackOpt(false)
         setEnableChain(true)
@@ -503,7 +486,6 @@ export const DroolModePage: React.FC<{
       case 'cf_cdn_rescue':
         setSelectedProtos(['vmess'])
         setShowMoreProtos(true)
-        setEnableFirewallGate(false)
         setEnableCFCDN(true)
         setCfPath('/w-cdn')
         setEnableDualStackOpt(false)
@@ -524,7 +506,6 @@ export const DroolModePage: React.FC<{
       case 'custom':
         setSelectedProtos(['vless', 'anytls'])
         setShowMoreProtos(true)
-        setEnableFirewallGate(false)
         setEnableCFCDN(false)
         setEnableDualStackOpt(false)
         setEnableChain(false)
@@ -550,13 +531,7 @@ export const DroolModePage: React.FC<{
   }
 
   const toggleProto = (p: ProtoKey) => {
-    setSelectedProtos((prev) => {
-      const next = prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]
-      if (next.includes('hysteria2')) {
-        setEnableFirewallGate(true)
-      }
-      return next
-    })
+    setSelectedProtos(prev => prev.includes(p) ? prev.filter(x => x !== p) : [...prev, p])
   }
 
   // Trigger Agent TCPFit proxy-role BDP + BBR + initcwnd=32 tuning directly from Stage 1
@@ -707,48 +682,27 @@ export const DroolModePage: React.FC<{
     }
   })
 
-  const refreshPortCheck = async (current: () => boolean) => {
-    const snapshot = await readPreflight(selectedNodeId, false)
-    if (!current()) return
-    setPortSnapshot(snapshot)
-    setFirewallCheck(checkWizardPorts(snapshot, selectedProtos, ports, hy2PortHop))
-  }
-
-  const checkFirewallGate = () => runGate('firewall', async current => {
-    setFirewallCheck(null)
-    wizardEndpoints(selectedProtos, ports, hy2PortHop, null)
-    await refreshPortCheck(current)
-  })
-
-  const openLocalUFWPorts = () => runGate('ufw_open', async current => {
-    setFirewallCheck(null)
-    wizardEndpoints(selectedProtos, ports, hy2PortHop, preflight)
-    for (const p of blockedPrimary) {
-      if (!current()) return
-      const port = ports[p]
-      const protocol = transports(p)[0]
-      const res = await apiFetch(`./api/nodes/${selectedNodeId}/cmd`, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'open_firewall_port', payload: { port, protocol } }),
-      })
-      if (!res?.ok) throw new Error(res?.error || `放行 ${port}/${protocol} 失败`)
+  const [dnsRetry, setDnsRetry] = useState(0)
+  useEffect(() => {
+    if (!enableCFCDN || !selectedNodeId || !cfDomain.trim() || stage !== 1) return
+    if (!/^[a-z0-9.-]+\.[a-z0-9-]+$/i.test(cfDomain.trim())) {
+      setDnsCheck({ passed: false, status: 'warn', message: '请填写完整域名，无需协议、路径或端口。' })
+      return
     }
-    if (current()) await refreshPortCheck(current)
-  })
-
-  const checkCFDNSGate = () => runGate('dns', async current => {
-    setDnsCheck(null)
-    const res = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
-      method: 'POST',
-      body: JSON.stringify({
-        task: 'check_dns',
-        node_id: selectedNodeId,
-        domain: cfDomain.trim(),
-        expect_cloudflare: true,
-      }),
-    })
-    if (current()) setDnsCheck(res)
-  })
+    const ctrl = new AbortController()
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
+          method: 'POST', signal: ctrl.signal,
+          body: JSON.stringify({ task: 'check_dns', node_id: selectedNodeId, domain: cfDomain.trim(), expect_cloudflare: true, port: ports.vmess }),
+        })
+        if (!ctrl.signal.aborted) setDnsCheck(result)
+      } catch {
+        if (!ctrl.signal.aborted) setDnsCheck({ status: 'warn', passed: false, message: 'DNS 未验证，请稍后重试。' })
+      }
+    }, 650)
+    return () => { window.clearTimeout(timer); ctrl.abort() }
+  }, [enableCFCDN, selectedNodeId, cfDomain, stage, dnsRetry, ports.vmess])
 
   const activeUser = deliveredUsers[activeDeliveryIdx] || deliveredUsers[0] || null
   const copyText = useCopyWithToast(activeUser?.sub_url, notify)
@@ -790,7 +744,7 @@ export const DroolModePage: React.FC<{
       label: userMode === 'batch' ? `原子批量开通 ${batchCount} 位独立用户与订阅` : `创建自用账号「${soloUsername.trim() || 'me'}」并绑定套餐`,
       status: 'pending',
     })
-    steps.push({ id: 'verify_live', label: '检查首个账号的 Clash 订阅与首个节点的端口', status: 'pending' })
+    steps.push({ id: 'verify_live', label: '检查首个账号的 Clash 订阅和全部入口', status: 'pending' })
     return steps
   }
 
@@ -985,6 +939,16 @@ export const DroolModePage: React.FC<{
 
   const startPipeline = async () => {
     if (resumeRef.current || preflighting || checkingGate) return
+    if (enableCFCDN && selectedProtos.includes('vmess') && ![443, ...CF_HTTPS_PORTS].includes(ports.vmess)) {
+      notify('请在协议配置中选择兼容的 HTTPS 端口', 'err')
+      setStage(2)
+      return
+    }
+    if (enableCFCDN && selectedProtos.includes('vmess') && !dnsCheck?.passed) {
+      notify('请先在服务器设置中确认 Cloudflare 域名解析', 'err')
+      setStage(1)
+      return
+    }
     if (!selectedNode || selectedNode.monitor_only) {
       notify('请选择可部署代理的服务器，纯监控节点不能用于搭建', 'err')
       return
@@ -1154,23 +1118,13 @@ export const DroolModePage: React.FC<{
           if (!first) throw new Error('未收到已开通的用户信息')
           await verifyWizardClash(first.sub_token, memo.planTag, memo.createdInbounds)
           if (!mountedRef.current) throw new Error('已离开向导，停止校验')
-          const firstInb = memo.createdInbounds[0]
-          const protocol = firstInb.Protocol === 'hysteria2' ? 'udp' : 'tcp'
-          const pChk = await apiFetch<CheckGateResult>('./api/wizard/check-task', {
-            method: 'POST',
-            body: JSON.stringify({
-              task: 'check_port',
-              node_id: selectedNodeId,
-              port: firstInb.ListenPort,
-              expect_listening: true,
-              protocol,
-            }),
-          }).catch(() => null)
+          const check = await checkNetwork(selectedNodeId, undefined, memo.createdInbounds.map(inb => inb.ID))
+            .then(result => networkSummary(result, memo.createdInbounds))
+            .catch(() => ({ passed: false, status: 'warn' as const, message: '未收到网络诊断结果，请检查 Agent 版本和连接。' }))
           if (!mountedRef.current) throw new Error('已离开向导，停止校验')
-          const check = wizardPortResult(pChk, firstInb, protocol)
           setPostPortCheck(check)
           const summary = `首个账号的 Clash 订阅已包含本次 ${memo.createdInbounds.length} 个入口`
-          return check.passed ? summary : summary + '，首个端口仍需核对'
+          return check.passed ? summary : summary + '，入口网络状态仍需核对'
         }
         throw new Error('无法识别的搭建步骤')
       },
@@ -1292,7 +1246,7 @@ export const DroolModePage: React.FC<{
         return {
           mood: 'working',
           title: '正在帮你的 VPS 做全身网络体检...',
-          message: '小喵正在检查双栈 IP、BBR 加速、空闲防冲突端口以及最快非 Cloudflare 伪装域名，马上就好！',
+          message: '小喵正在检查双栈 IP、BBR 加速、空闲防冲突端口以及REALITY 域名兼容性，马上就好！',
         }
       }
       if (pendingVps && vpsOnlineCheck && !vpsOnlineCheck.passed) {
@@ -1333,28 +1287,8 @@ export const DroolModePage: React.FC<{
         return {
           mood: 'alert',
           title: '这里需要你去 Cloudflare 面板动一下小手！',
-          message: '面板没有权限替你改域名解析哦～请按下面 3 步把域名解析到这台 VPS 并点亮橙色小黄云，做好后回来点「我解析好了，点此检查 DNS」！',
+          message: '请按下方说明添加解析并开启代理，填好域名后会自动检查。',
           subtext: '检测通过后我会帮你自动配上 Cloudflare 兼容端口与 WebSocket + TLS 路径。',
-        }
-      }
-      if (enableFirewallGate && firewallCheck && !firewallCheck.passed) {
-        return {
-          mood: 'error',
-          title: '端口放行检查未通过，先检查一下安全组吧！',
-          message: firewallCheck.message,
-          subtext: selectedProtos.includes('hysteria2')
-            ? 'Hysteria2 走的是 UDP 协议，安全组规则一定要选 UDP（或 ALL）才通！'
-            : '请确认云厂商防火墙与本机端口均无冲突后重试。',
-        }
-      }
-      if (enableFirewallGate && !firewallCheck) {
-        return {
-          mood: 'alert',
-          title: '注意！云厂商安全组记得放行端口哦',
-          message: '阿里云 / 腾讯云 / AWS / Oracle / Vultr 等云服务器的外部安全组面板没法自动代开～请先放行下方标出的端口，放行完回来点「我放行好了，点此检查」！',
-          subtext: selectedProtos.includes('hysteria2')
-            ? 'Hysteria2 走的是 UDP 协议，安全组规则一定要选 UDP（或 ALL）才通！'
-            : '若你的 VPS 本身没开云防火墙，可以直接点检查确认本机端口无冲突后继续。',
         }
       }
       if (preflight?.env_checked && (!preflight.env.bbr_enabled || (preflight.env.rmem_max_bytes || 0) < 4 * 1024 * 1024)) {
@@ -1369,7 +1303,7 @@ export const DroolModePage: React.FC<{
         return {
           mood: 'thinking',
           title: `已选中「${selectedNode?.name || '本机'}」，点一下开始环境体检吧～`,
-          message: '体检会自动避开被占用的端口、识别双栈网络并测速挑出最快的安全伪装域名。',
+          message: '体检会自动避开被占用的端口、识别双栈网络并测速挑出目标域名兼容性。',
         }
       }
       return {
@@ -1455,7 +1389,7 @@ export const DroolModePage: React.FC<{
       return {
         mood: 'working',
         title: '戴好护目镜全速施工中，请稍等几秒喵～',
-        message: '正在创建节点、绑定套餐和开通订阅，随后会核对首个账号的 Clash 订阅和首个入口的端口。',
+        message: '正在创建节点、绑定套餐和开通订阅，随后会核对首个账号的 Clash 订阅和入口网络状态。',
       }
     }
     if (execFailedStepId) {
@@ -1470,7 +1404,7 @@ export const DroolModePage: React.FC<{
       if (postPortCheck && !postPortCheck.passed) {
         return {
           mood: 'alert',
-          title: '订阅已生成，首个入口的端口仍需核对',
+          title: '订阅已生成，入口网络状态仍需核对',
           message: postPortCheck.message,
           subtext: '订阅内容校验通过不代表网络可用。请在节点管理中确认配置和运行状态。',
         }
@@ -1478,7 +1412,7 @@ export const DroolModePage: React.FC<{
       return {
         mood: 'celebrate',
         title: `大功告成喵！${deliveredUsers.length > 1 ? `全部 ${deliveredUsers.length} 位成员的订阅都已出炉` : '你的专属订阅和二维码已经就绪'}！`,
-        message: '已核对首个账号的 Clash 订阅和首个入口的端口。可扫码或选择客户端导入订阅。',
+        message: '已核对首个账号的 Clash 订阅和入口网络状态。可扫码或选择客户端导入订阅。',
         subtext: onlyVless
           ? '本次仅创建了 VLESS 入口，面板的 Surge 订阅会跳过它。'
           : '随时可以点下方按钮跳去「用户管理 / 订阅界面」查看或续期，也能去「节点管理」随时微调。',
@@ -1503,8 +1437,6 @@ export const DroolModePage: React.FC<{
     enableCFCDN,
     cfDomain,
     dnsCheck,
-    enableFirewallGate,
-    firewallCheck,
     preflight,
     selectedProtos,
     selectedNode,
@@ -2105,7 +2037,7 @@ export const DroolModePage: React.FC<{
             {preflighting && !preflight ? (
               <div className="text-xs m-muted py-4 flex items-center gap-2">
                 <Loader2 className="w-4 h-4 animate-spin" />
-                正在检测双栈 IP、BBR 状态、空闲端口与最快安全伪装域名...
+                正在检测双栈 IP、BBR 状态、空闲端口与目标域名兼容性...
               </div>
             ) : preflight ? (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
@@ -2189,183 +2121,39 @@ export const DroolModePage: React.FC<{
                   <div className="font-mono font-semibold">
                     {selectedProtos.map((p) => `${p.toUpperCase()}:${ports[p] || '未填写'}`).join(' · ')}
                   </div>
-                  {!preflight.env_checked ? (
-                    <div className="text-[11px] m-muted">未收到目标节点的环境信息，端口占用情况尚未核实。</div>
-                  ) : isFirewallActive && blockedPrimary.length > 0 ? (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-amber-600 font-medium">本机 {activeFirewallLabel} 防火墙尚未放行该端口</div>
-                      {canOpenPrimary && (
-                        <button
-                          type="button"
-                          disabled={!!checkingGate || preflighting || !selectedNodeId}
-                          onClick={openLocalUFWPorts}
-                          data-open-ufw="true"
-                          className="px-2.5 py-1 rounded-lg m-cocoa text-[10px] font-semibold inline-flex items-center gap-1"
-                        >
-                          {checkingGate === 'ufw_open' ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <ShieldCheck className="w-3 h-3" />
-                          )}
-                          一键放行本机 {activeFirewallLabel} 主端口
-                        </button>
-                      )}
-                    </div>
-                  ) : isFirewallActive ? (
-                    <div className="text-[11px]" style={{ color: 'var(--m-teal)' }}>
-                      已核对主端口的 {activeFirewallLabel} 放行规则
-                    </div>
-                  ) : (
-                    <div className="text-[11px] m-muted">
-                      手动修改端口后请重新核对占用情况。
-                    </div>
-                  )}
+                  <div className="text-xs m-muted" role="status">{portStatus}</div>
                 </div>
-
-                {/* Safe Non-CF SNI */}
-                <div className="p-3 rounded-xl m-subtle space-y-1">
-                  <div className="text-[11px] m-muted">优选非 CF 安全伪装域名</div>
-                  <div className="font-mono font-semibold truncate" style={{ color: 'var(--m-teal)' }}>
-                    {realitySni}
+                {selectedProtos.includes('vless') && (
+                  <div className="p-3 rounded-xl m-subtle space-y-1">
+                    <div className="text-xs m-muted">REALITY 目标域名</div>
+                    <div className="font-mono font-semibold break-all">{realitySni}</div>
+                    <div className="text-xs m-muted">{targetStatus}</div>
                   </div>
-                  <div className="text-[11px] m-muted">
-                    {preflight.sni_candidates?.find((c) => c.domain === realitySni)?.rtt_ms
-                      ? `实测 TLS1.3+H2 · ${preflight.sni_candidates.find((c) => c.domain === realitySni)?.rtt_ms}ms · 非 CF 安全`
-                      : '已通过反 Cloudflare 偷流量校验'}
-                  </div>
-                </div>
+                )}
               </div>
             ) : null}
           </div>
 
-          {/* 1C: Human-in-the-Loop External Check Gates */}
-          <div className="m-card p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                {enableFirewallGate || enableCFCDN ? (
-                  <AlertTriangle className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />
-                ) : (
-                  <ShieldCheck className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
-                )}
-                <span className="text-sm font-bold">
-                  {enableFirewallGate || enableCFCDN
-                    ? '需要你在面板外配合的检查清单（做好回来点检查）'
-                    : '外部操作检查清单（当前方案免外部配置，可选展开）'}
-                </span>
-              </div>
-              <div className="flex items-center gap-3 text-xs">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={enableFirewallGate}
-                    onChange={(e) => setEnableFirewallGate(e.target.checked)}
-                  />
-                  <span>云防火墙放行检查</span>
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={enableCFCDN}
-                    onChange={(e) => {
-                      setEnableCFCDN(e.target.checked)
-                      if (e.target.checked && !selectedProtos.includes('vmess')) {
-                        setSelectedProtos((prev) => [...prev, 'vmess'])
-                      }
-                    }}
-                  />
-                  <span>套 Cloudflare CDN 域名检查</span>
-                </label>
-              </div>
+          <div className="m-card p-5 space-y-3 text-sm">
+            <div className="flex flex-wrap gap-2 items-center justify-between">
+              <strong>网络与防火墙</strong>
+              {selectedNode && <NetworkButton node={selectedNode} reload={loadInventory} />}
             </div>
-
-            {!enableFirewallGate && !enableCFCDN && (
-              <div className="p-3.5 rounded-xl m-subtle text-xs m-muted">
-                当前方案无需额外的外部域名配置！如果你的云服务器（阿里云 / 腾讯云 / AWS / Oracle / Vultr）有安全组防火墙，记得放行上方分配的端口，也可以勾选右上角开关进行一键检查。
-              </div>
+            <p className="m-muted text-xs">{activeFirewallLabel} · {selectedNode?.auto_firewall ? '自动管理' : '手动管理'} · {selectedProtos.map(p => transports(p).join('/').toUpperCase() + ' ' + (ports[p] || '未填写')).join('、')}</p>
+            {selectedProtos.includes('hysteria2') && hy2PortHop.trim() && <p className="text-xs m-muted">云安全组还需核对 UDP 跳跃范围 {hy2PortHop}</p>}
+            {preset !== 'cf_cdn_rescue' && (
+              <button type="button" className="text-xs underline m-muted" onClick={() => {
+                if (!enableCFCDN && !selectedProtos.includes('vmess')) setSelectedProtos(prev => [...prev, 'vmess'])
+                setEnableCFCDN(!enableCFCDN)
+              }}>{enableCFCDN ? '取消自有域名 CDN 配置' : '使用自有域名的 Cloudflare CDN'}</button>
             )}
-
-            {/* Gate 1: Cloud Firewall / Security Group */}
-            {enableFirewallGate && (
-              <div
-                className="p-4 rounded-2xl border space-y-3 text-xs"
-                style={{ background: 'var(--m-amber-soft)', borderColor: 'var(--m-amber)' }}
-              >
-                <div className="font-bold flex items-center justify-between gap-2">
-                  <span>检查节点监听端口与本机防火墙</span>
-                  {firewallCheck?.passed && (
-                    <span className="px-2 py-0.5 rounded-full m-teal-pill text-[10px]">监听端口检查通过</span>
-                  )}
-                </div>
-                <ol className="list-decimal pl-5 space-y-1 leading-relaxed m-0">
-                  <li>打开你的 VPS 控制台（阿里云 / 腾讯云 / AWS / Oracle / Vultr 等）→ 找到「安全组 / 防火墙 (Firewall)」。</li>
-                  <li>
-                    添加入站放行规则：
-                    {selectedProtos.map((p) => (
-                      <code key={p} className="mx-1 px-1.5 py-0.5 rounded bg-black/10 font-mono font-bold">
-                        {transports(p).join('/').toUpperCase()} {ports[p] || '未填写'}
-                      </code>
-                    ))}
-                    {selectedProtos.includes('hysteria2') && hy2PortHop.trim() && (
-                      <code className="mx-1 px-1.5 py-0.5 rounded bg-black/10 font-mono font-bold">
-                        UDP {hy2PortHop.trim()} (端口跳跃)
-                      </code>
-                    )}
-                    ，来源填 <code className="font-mono">0.0.0.0/0</code>（双栈可同时放行 <code className="font-mono">::/0</code>）。
-                  </li>
-                  <li>点击检查后会核对所选协议的监听端口。云安全组和跳跃范围请另行确认。</li>
-                </ol>
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    disabled={!!checkingGate || preflighting || !selectedNodeId}
-                    onClick={checkFirewallGate}
-                    data-check-gate="firewall"
-                    className="px-4 py-1.5 rounded-xl m-cocoa font-semibold inline-flex items-center gap-1.5"
-                  >
-                    {checkingGate === 'firewall' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                    )}
-                    我放行好了，点此检查
-                  </button>
-                  {blockedPrimary.length > 0 && canOpenPrimary && (
-                      <button
-                        type="button"
-                        disabled={!!checkingGate || preflighting || !selectedNodeId}
-                        onClick={openLocalUFWPorts}
-                        data-gate-open-ufw="true"
-                        className="skin-btn-rose px-3.5 py-1.5 rounded-xl font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        {checkingGate === 'ufw_open' ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Zap className="w-3.5 h-3.5" />
-                        )}
-                        一键放行本机 {activeFirewallLabel} 主端口
-                      </button>
-                    )}
-                  {firewallCheck && (
-                    <span
-                      className={`font-medium ${
-                        firewallCheck.passed ? 'text-emerald-700 dark:text-emerald-300' : 'text-red-600 dark:text-red-300'
-                      }`}
-                    >
-                      {firewallCheck.message}
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Gate 2: Cloudflare CDN DNS Check Gate */}
             {enableCFCDN && (
               <div
                 className="p-4 rounded-2xl border space-y-3 text-xs"
                 style={{ background: 'var(--m-violet-soft)', borderColor: 'var(--m-violet)' }}
               >
                 <div className="font-bold flex items-center justify-between gap-2">
-                  <span>检查门 B：Cloudflare 域名解析与橙色小黄云检查</span>
+                  <span>自有域名 · Cloudflare 代理检查</span>
                   {dnsCheck?.passed && (
                     <span className="px-2 py-0.5 rounded-full m-teal-pill text-[10px]">DNS 已命中 CF 橙云</span>
                   )}
@@ -2380,7 +2168,7 @@ export const DroolModePage: React.FC<{
                   <li>
                     确保该记录右侧的代理状态为 <b>橙色小黄云 (Proxied / 已代理)</b>，并在 SSL/TLS 页面设为 <b>Full（完全）</b>。
                   </li>
-                  <li>在下方填入你刚解析好的完整域名，点击检查按钮，后端会真实解析 DNS 验证是否命中 Cloudflare 网段！</li>
+                  <li>填写完整域名后自动核对解析和边缘证书。源站与云安全组需单独核对。</li>
                 </ol>
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                   <input
@@ -2401,16 +2189,16 @@ export const DroolModePage: React.FC<{
                   <button
                     type="button"
                     disabled={!!checkingGate || preflighting || !selectedNodeId}
-                    onClick={checkCFDNSGate}
+                    onClick={() => { setDnsCheck(null); setDnsRetry(v => v + 1) }}
                     data-check-gate="dns"
                     className="sm:col-span-3 px-3.5 py-2 rounded-xl m-cocoa font-semibold inline-flex items-center justify-center gap-1.5"
                   >
-                    {checkingGate === 'dns' ? (
+                    {!!cfDomain.trim() && !dnsCheck ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <Globe className="w-3.5 h-3.5" />
                     )}
-                    检查 DNS 解析
+                    复查 DNS 与证书
                   </button>
                 </div>
                 {dnsCheck && (
@@ -2532,17 +2320,18 @@ export const DroolModePage: React.FC<{
                         {p.id === 'vless' && (
                           <div className="space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="m-muted">安全伪装 SNI</span>
+                              <span className="m-muted">REALITY 目标域名</span>
                               <input
                                 className="m-input w-40 py-1 font-mono"
                                 value={realitySni}
                                 onChange={(e) => setRealitySni(e.target.value)}
                               />
                             </div>
+                            <p role="status" className="m-muted text-xs">{targetStatus}</p>
                             {preflight?.sni_candidates && preflight.sni_candidates.length > 0 && (
                               <div className="flex flex-wrap gap-1">
                                 {preflight.sni_candidates
-                                  .filter((c) => !c.is_cloudflare && c.reachable)
+                                  .filter((c) => !c.is_cloudflare && c.reachable && c.recommended)
                                   .slice(0, 3)
                                   .map((c) => (
                                     <button
@@ -3340,8 +3129,11 @@ export const DroolModePage: React.FC<{
           )}
           {(execDone || execFailedStepId === 'verify_live') && activeUser && deliveryLinks && (
             <div className="space-y-4" data-delivery-ready={execDone}>
-              {execDone && postPortCheck && !postPortCheck.passed && (
-                <div role="status" className="m-card p-4 text-sm text-amber-600">{postPortCheck.message}</div>
+              {execDone && postPortCheck && (
+                <div className="m-card p-4 flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <span role="status">{postPortCheck.message}</span>
+                  {selectedNode && <NetworkButton node={selectedNode} reload={loadInventory} />}
+                </div>
               )}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 {/* Left: Local Offline SVG QR Code Card */}

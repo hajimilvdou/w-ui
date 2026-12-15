@@ -41,7 +41,7 @@ func TestOfflinePlanRemovalRollback(t *testing.T) {
 
 func TestOfflinePlanSwitchAtomic(t *testing.T) {
 	st, send := offlinePlanRouter(t)
-	plans := []store.Plan{{Name: "old"}, {Name: "new"}}
+	plans := []store.Plan{{Name: "old"}, {Name: "new", DefaultExpireDays: 12}}
 	if err := st.DB().Create(&plans).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -58,10 +58,17 @@ func TestOfflinePlanSwitchAtomic(t *testing.T) {
 	for i := range users {
 		ids[i] = fmt.Sprint(users[i].ID)
 	}
+	start := time.Now().UTC()
 	check := func(plan uint) {
 		t.Helper()
 		var count int64
-		if err := st.DB().Model(&store.User{}).Where("plan_id = ? AND traffic_used_bytes = ? AND expire_at = ?", plan, 370, expiry).Count(&count).Error; err != nil || count != int64(len(users)) {
+		q := st.DB().Model(&store.User{}).Where("plan_id = ? AND traffic_used_bytes = ?", plan, 370)
+		if plan == plans[0].ID {
+			q = q.Where("expire_at = ?", expiry)
+		} else {
+			q = q.Where("expire_at BETWEEN ? AND ?", start.AddDate(0, 0, 12), time.Now().UTC().AddDate(0, 0, 12))
+		}
+		if err := q.Count(&count).Error; err != nil || count != int64(len(users)) {
 			t.Fatalf("换套餐后用户数量、已用流量或有效期不符: %d, %v", count, err)
 		}
 	}

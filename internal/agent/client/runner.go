@@ -54,6 +54,7 @@ type Runner struct {
 	tuner         *sysctl.Tuner
 	brutalMgr     *brutal.Manager
 	fwMgr         *firewall.Manager
+	access        *firewall.Access
 	processBootID string
 
 	mu               sync.RWMutex
@@ -131,6 +132,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		processBootID: "proc-" + uuid.NewString(),
 		trafficReady:  make(chan struct{}, 1),
 	}
+	r.access = firewall.NewAccess(cfg.DataDir, r.fwMgr)
 	r.monitorOnly.Store(cfg.MonitorOnly)
 	r.telemetrySec.Store(int64(cfg.TelemetrySec))
 	r.billingSec.Store(int64(cfg.BillingSec))
@@ -185,6 +187,7 @@ func (r *Runner) Run(parent context.Context) error {
 	r.tuner.StopTasks()
 	r.tuner.StopSink()
 	// --- 计费先落盘，防火墙清理失败时保留标记供新进程重试 ---
+	r.syncAccess(nil)
 	if err := r.syncPortHopping(nil); err != nil {
 		log.Printf("[agent] 停机清理跳跃端口失败: %v", err)
 	}
@@ -203,6 +206,7 @@ func (r *Runner) Run(parent context.Context) error {
 }
 
 func (r *Runner) run(ctx context.Context) error {
+	r.syncAccess(nil)
 	// --- 此时尚无活动内核。注册阻塞、身份变更或快照不可用时也要回收遗留规则 ---
 	if err := r.syncPortHopping(nil); err != nil {
 		log.Printf("[agent] 启动清理跳跃端口失败: %v", err)
@@ -266,6 +270,7 @@ func (r *Runner) run(ctx context.Context) error {
 				if hopErr := r.syncPortHopping(snap.Inbounds); hopErr != nil {
 					log.Printf("[agent] offline port-hop firewall sync warning: %v", hopErr)
 				}
+				r.syncAccess(snap)
 				log.Printf("[agent] booted embedded Xray from offline snapshot (version=%d)", snap.Version)
 			}
 		}
@@ -282,6 +287,19 @@ func (r *Runner) run(ctx context.Context) error {
 		<-billingDone
 	}()
 
+	// --- 运行时规则可能被防火墙重载清除。只核对本机，不做公网轮询 ---
+	r.commandWorkers.Go(func() {
+		tick := time.NewTicker(5 * time.Minute)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				r.access.Check()
+			}
+		}
+	})
 	// 3. Resilient WSS reconnect loop with exponential backoff (1s -> 30s max) + jitter.
 	backoff := time.Second
 	for {
@@ -392,6 +410,16 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 		err := wsjson.Read(readCtx, conn, &env)
 		finish()
 		if err != nil {
+			if websocket.CloseStatus(err) == protocol.CloseNodeRemoved {
+				// --- 主控已删除本节点，停用并覆盖离线快照，避免重启恢复过期入口 ---
+				cfg := protocol.ConfigSyncPayload{NodeID: creds.NodeID, MonitorOnly: true}
+				_, stopErr := r.applyProxyAndBrutal(r.daemonCtx(), &cfg, r.applyProxyCore)
+				r.monitorOnly.Store(true)
+				if e := errors.Join(stopErr, commitAppliedConfig(cfg, r.saveAppliedSnapshot, r.syncPortHopping)); e != nil {
+					log.Printf("[agent] 节点退役清理失败: %v", e)
+				}
+				r.syncAccess(nil)
+			}
 			session.cancel(&masterIOError{"读取主控消息失败", err})
 			return context.Cause(session.ctx)
 		}
@@ -479,6 +507,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		if applied {
 			r.monitorOnly.Store(cfg.MonitorOnly)
 			err = errors.Join(err, commitAppliedConfig(cfg, r.saveAppliedSnapshot, r.syncPortHopping))
+			r.syncAccess(&cfg)
 		}
 		ack := protocol.ConfigAckPayload{Version: cfg.Version, OK: err == nil}
 		if err != nil {
@@ -771,23 +800,13 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		b, _ := json.Marshal(env)
 		res.OK = true
 		res.Output = b
-	case "open_firewall_port":
-		env := checker.InspectHostEnv()
-		rule := fmt.Sprintf("%d/%s", network.Port, network.Protocol)
-		backend, out, err := checker.OpenFirewallPort(ctx, env, network.Port, network.Protocol, nil)
-		if err != nil {
-			res.Error = err.Error()
-			return res
-		}
-		updated := checker.InspectHostEnv()
-		b, _ := json.Marshal(map[string]any{
-			"backend": backend,
-			"rule":    rule,
-			"output":  out,
-			"env":     updated,
-		})
+	case "network_status":
+		report := r.access.Check()
+		b, _ := json.Marshal(map[string]any{"firewall": report, "env": checker.InspectHostEnv()})
 		res.OK = true
 		res.Output = b
+	case "open_firewall_port":
+		res.Error = "请使用新版面板的节点端口托管，旧版单次放行不记录规则归属"
 	case "self_update":
 		if r.cfg.Embedded {
 			res.Error = "内嵌 Agent 随 Master 一起升级"
@@ -1070,6 +1089,16 @@ func (r *Runner) collectCarrierSample(ctx context.Context, target protocol.Probe
 		}
 	}
 	r.lastCarriers = append(r.lastCarriers, sample)
+}
+
+func (r *Runner) syncAccess(cfg *protocol.ConfigSyncPayload) {
+	var custom map[string]protocol.CustomBrutalPort
+	if cfg != nil && cfg.AutoFirewall {
+		custom = r.brutalMgr.ActiveCustomPorts()
+	}
+	if report := r.access.Sync(firewall.Desired(cfg, custom)); report.Warning != "" {
+		log.Printf("[agent] 端口托管: %s", report.Warning)
+	}
 }
 
 func (r *Runner) syncPortHopping(inbounds []protocol.InboundRuntimeSpec) error {

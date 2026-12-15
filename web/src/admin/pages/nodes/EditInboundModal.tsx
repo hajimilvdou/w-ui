@@ -1,3 +1,4 @@
+import { useSniCheck } from './useSniCheck'
 import React, { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Eye, EyeOff, Flame, KeyRound, Lock, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react'
 import { apiFetch } from '@shared/format'
@@ -9,11 +10,7 @@ import {
   bandwidthModes,
   serverBandwidthMode,
   buildInboundEditRequest,
-  buildSniCheckDomains,
   createInboundEditInitial,
-  findFastestSafeSni,
-  findTypedSniResult,
-  parseSniCheckOutput,
 } from './inboundEdit'
 import { parseMasterBrutalConfig } from '../drool/brutalTask'
 import { TlsCertConfigPanel } from './TlsCertConfigPanel'
@@ -57,8 +54,6 @@ export const EditInboundModal: React.FC<{
   const [entryMode, setEntryMode] = useState(initial.draft.entryMode)
   const [exitMode, setExitMode] = useState(initial.draft.exitMode)
   const [tagsStr, setTagsStr] = useState(initial.draft.tagsStr)
-  const [sniCheckRes, setSniCheckRes] = useState<any[] | null>(null)
-  const [checkingSni, setCheckingSni] = useState(false)
   const [allowCdnSni, setAllowCdnSni] = useState(false)
   const [saving, setSaving] = useState(false)
 
@@ -67,33 +62,10 @@ export const EditInboundModal: React.FC<{
     setTlsKeyPemState(value)
   }
 
-  const checkEditSNI = async () => {
-    setCheckingSni(true)
-    const domains = buildSniCheckDomains(sni)
-    try {
-      const res = await apiFetch(`./api/nodes/${inb.NodeID}/cmd`, {
-        method: 'POST',
-        body: JSON.stringify({ action: 'check_sni', payload: { domains } }),
-      })
-      if (res?.ok !== false && res?.output) {
-        setSniCheckRes(parseSniCheckOutput(res.output))
-        return
-      }
-      throw new Error(res?.error || 'agent check_sni failed')
-    } catch {
-      try {
-        const fb = await apiFetch(`./api/tools/check-sni?domains=${encodeURIComponent(domains.join(','))}`)
-        setSniCheckRes(fb)
-      } catch (err: any) {
-        notify('SNI 检测失败: ' + err.message, 'err')
-      }
-    } finally {
-      setCheckingSni(false)
-    }
-  }
-
-  const typedSniRes = useMemo(() => findTypedSniResult(sniCheckRes, sni), [sniCheckRes, sni])
-  const fastestSafeSni = useMemo(() => findFastestSafeSni(sniCheckRes), [sniCheckRes])
+  const { typedSniRes, sniCheckRes, fastestSafeSni, checkingSni, sniStatus, checkSni } = useSniCheck(
+    inb.NodeID, sni, isReality,
+  )
+  useEffect(() => setAllowCdnSni(false), [inb.NodeID, isReality, sni])
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -217,7 +189,7 @@ export const EditInboundModal: React.FC<{
               <div className="flex items-end gap-2">
                 <div className="flex-1">
                   <label className="block m-muted mb-1">
-                    SNI / 伪装域名（REALITY 自动拦截 Cloudflare 防偷流量）
+                    REALITY 目标域名（SNI）
                   </label>
                   <input
                     className="m-input w-full font-mono"
@@ -230,15 +202,16 @@ export const EditInboundModal: React.FC<{
                 </div>
                 <button
                   type="button"
-                  onClick={checkEditSNI}
+                  onClick={checkSni}
                   disabled={checkingSni}
                   className="px-3 py-2 rounded-xl m-card border m-border font-medium inline-flex items-center gap-1 whitespace-nowrap"
                 >
                   <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--m-teal)' }} />
-                  {checkingSni ? '检测中...' : '一键测 SNI 延迟'}
+                  {checkingSni ? '检测中...' : '比较候选域名'}
                 </button>
               </div>
 
+              <p role="status" className="text-xs m-muted">{sniStatus}</p>
               {typedSniRes?.is_cloudflare && (
                 <div className="p-3 rounded-xl border border-red-400/50 bg-red-500/10 text-red-600 dark:text-red-300 space-y-2">
                   <div className="flex items-start gap-2 font-semibold">

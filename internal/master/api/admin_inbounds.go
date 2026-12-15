@@ -18,6 +18,43 @@ import (
 	"w-ui/pkg/protocol"
 )
 
+// --- 与内核保持一致，显式 SNI 优先，否则核对高级设置中的实际回落目标 ---
+func realityTarget(in store.Inbound) string {
+	var settings struct {
+		Stream struct {
+			Security string
+			Reality  struct{ Target, Dest string } `json:"realitySettings"`
+		} `json:"streamSettings"`
+	}
+	_ = json.Unmarshal([]byte(in.SettingsJSON), &settings)
+	mode := settings.Stream.Security
+	if mode == "" {
+		mode = in.TLSMode
+	}
+	if !strings.EqualFold(strings.TrimSpace(mode), "reality") {
+		return ""
+	}
+	for _, host := range []string{in.SNIOrDomain, settings.Stream.Reality.Target, settings.Stream.Reality.Dest} {
+		if h := strings.TrimSpace(host); h != "" {
+			return h
+		}
+	}
+	return ""
+}
+
+func checkInboundTarget(w http.ResponseWriter, r *http.Request, in store.Inbound) bool {
+	host := realityTarget(in)
+	if host == "" {
+		return true
+	}
+	risk := checker.CheckDomainCDNRisk(r.Context(), host)
+	if risk.IsCloudflare {
+		writeErr(w, http.StatusBadRequest, risk.Reason+"，请更换目标域名")
+		return false
+	}
+	return true
+}
+
 // --- 向导只需确认入站身份与状态，不读取或回传协议配置 ---
 type wizardInboundSummary struct {
 	ID, NodeID                    uint
@@ -124,18 +161,8 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			}
 		}
 		wantEnabled := inb.Enabled
-		if strings.EqualFold(inb.TLSMode, "reality") && strings.TrimSpace(inb.SNIOrDomain) != "" && !create.allowCDN {
-			if risk := checker.CheckDomainCDNRisk(r.Context(), inb.SNIOrDomain); risk.IsCloudflare {
-				ipNote := ""
-				if risk.ResolvedIP != "" {
-					ipNote = " (" + risk.ResolvedIP + ")"
-				}
-				writeErr(w, http.StatusBadRequest, fmt.Sprintf(
-					"安全拦截：SNI「%s」受 Cloudflare CDN 保护%s，存在被伪造 Host 头偷跑 VPS 流量的高危风险！请更换为非 CF 域名（如 aws.amazon.com / learn.microsoft.com），或勾选忽略风险后强制保存。",
-					inb.SNIOrDomain, ipNote,
-				))
-				return
-			}
+		if !create.allowCDN && !checkInboundTarget(w, r, inb) {
+			return
 		}
 		if inb.Tag == "" {
 			inb.Tag = fmt.Sprintf("%s-%d-%d", strings.ToLower(inb.Protocol), inb.ListenPort, time.Now().Unix()%10000)
@@ -205,7 +232,7 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		var existing store.Inbound
-		if err := st.ReadDB().WithContext(r.Context()).Select("id, node_id, updated_at, tls_mode, sni_or_domain").
+		if err := st.ReadDB().WithContext(r.Context()).Select("id, node_id, updated_at, enabled, tls_mode, sni_or_domain, settings_json").
 			First(&existing, id).Error; err != nil {
 			writeInboundError(w, err)
 			return
@@ -221,22 +248,21 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		nextTLS := existing.TLSMode
-		if edit.has("TLSMode") {
-			nextTLS = edit.row.TLSMode
-		}
-		sniVal := strings.TrimSpace(edit.row.SNIOrDomain)
-		sniChanged := edit.has("SNIOrDomain") && sniVal != strings.TrimSpace(existing.SNIOrDomain)
-		if sniVal != "" && strings.EqualFold(strings.TrimSpace(nextTLS), "reality") && !edit.allowCDN {
-			if risk := checker.CheckDomainCDNRisk(r.Context(), sniVal); risk.IsCloudflare {
-				ipNote := ""
-				if risk.ResolvedIP != "" {
-					ipNote = " (" + risk.ResolvedIP + ")"
-				}
-				writeErr(w, http.StatusBadRequest, fmt.Sprintf(
-					"安全拦截：SNI「%s」受 Cloudflare CDN 保护%s，存在被伪造 Host 头偷跑流量风险！请更换非 CF 安全域名。",
-					sniVal, ipNote,
-				))
+		// --- 局部补丁只允许证书、限速等字段，不能修改回落目标。合并留在写事务内 ---
+		sniChanged := edit.has("SNIOrDomain") && strings.TrimSpace(edit.row.SNIOrDomain) != strings.TrimSpace(existing.SNIOrDomain)
+		enabling := edit.has("Enabled") && edit.row.Enabled && !existing.Enabled
+		if !edit.allowCDN && (sniChanged || edit.has("TLSMode") || edit.has("SettingsJSON") || enabling) {
+			candidate := existing
+			if edit.has("TLSMode") {
+				candidate.TLSMode = edit.row.TLSMode
+			}
+			if edit.has("SNIOrDomain") {
+				candidate.SNIOrDomain = edit.row.SNIOrDomain
+			}
+			if edit.has("SettingsJSON") {
+				candidate.SettingsJSON = edit.row.SettingsJSON
+			}
+			if !checkInboundTarget(w, r, candidate) {
 				return
 			}
 		}

@@ -181,6 +181,38 @@ func runHermeticUninstall(t *testing.T, root string, mockLines []string, extraEn
 	}
 }
 
+// --- 内嵌节点的标记位于子目录，主控命令仍须接收原数据目录 ---
+func TestUninstallEmbeddedFirewall(t *testing.T) {
+	root := t.TempDir()
+	data := filepath.Join(root, "master-data")
+	bin := filepath.Join(root, "usr/local/bin/w-ui-master")
+	marker := filepath.Join(data, "local-agent/firewall-ports.json")
+	for _, dir := range []string{filepath.Dir(bin), filepath.Join(data, "local-agent")} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{bin, filepath.Join(data, "w-ui.db"), marker} {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// --- 模拟清理失败，必须留下重试所需的程序和数据 ---
+	res := runHermeticUninstall(t, root, []string{"--cleanup-firewall|1|"}, nil, "--master", "--data-dir", filepath.ToSlash(data), "--yes")
+	_, path, found := strings.Cut(res.execLog, "w-ui-master --cleanup-firewall --data-dir ")
+	if !found || !strings.HasSuffix(strings.TrimSpace(path), "/master-data") {
+		t.Fatalf("主控清理目录错误: %s\n%s", res.execLog, res.output)
+	}
+	if res.err == nil {
+		t.Fatal("清理失败后仍继续卸载")
+	}
+	for _, path := range []string{bin, marker} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("清理失败后未保留 %s: %v", path, err)
+		}
+	}
+}
+
 func TestUninstallHermeticSafetyBoundaries(t *testing.T) {
 	t.Run("F01-reject-generic-version-json-and-preserve-panel-keys-and-foreign-local-agent", func(t *testing.T) {
 		root := t.TempDir()

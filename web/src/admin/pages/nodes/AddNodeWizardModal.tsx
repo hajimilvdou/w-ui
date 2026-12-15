@@ -1,3 +1,4 @@
+import { useSniCheck } from './useSniCheck'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, ArrowRight, CheckCircle2, ChevronDown, ChevronUp, Eye, EyeOff, Globe, KeyRound, Lock, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react'
 import { apiFetch } from '@shared/format'
@@ -8,10 +9,6 @@ import { CertMetaSummary, DEFAULT_ANYTLS_PADDING, IP_MODE_OPTIONS, ManagedCertIt
 import { TlsCertConfigPanel } from './TlsCertConfigPanel'
 import { enableLocalServer } from '../servers/serverList'
 import {
-  buildSniCheckDomains,
-  findFastestSafeSni,
-  findTypedSniResult,
-  parseSniCheckOutput,
   validateStandardTlsCertInput,
 } from './inboundEdit'
 
@@ -53,7 +50,7 @@ export const AddNodeWizardModal: React.FC<{
   nodes: NodeSummary[]
   notify: ToastFn
   onClose: () => void
-  onCreated: () => void
+  onCreated: (nodeID: number, entry: number) => void
   onNodesChanged?: () => void
 }> = ({ nodes, notify, onClose, onCreated, onNodesChanged }) => {
   const defaultProxyNode = nodes.find((n) => !n.monitor_only) || nodes[0]
@@ -90,8 +87,6 @@ export const AddNodeWizardModal: React.FC<{
   const [entryMode, setEntryMode] = useState('dual_prefer_v4')
   const [exitMode, setExitMode] = useState('dual_prefer_v4')
   const [tagsStr, setTagsStr] = useState('自建')
-  const [sniCheckRes, setSniCheckRes] = useState<any[] | null>(null)
-  const [checkingSni, setCheckingSni] = useState(false)
   const [allowCdnSni, setAllowCdnSni] = useState(false)
   const [saving, setSaving] = useState(false)
   const [enablingLocal, setEnablingLocal] = useState(false)
@@ -228,37 +223,10 @@ export const AddNodeWizardModal: React.FC<{
     setHy2ObfsPwd(Array.from(buf, (b) => chars[b % chars.length]).join(''))
   }
 
-  const checkRemoteSNI = async () => {
-    if (!nodeId) return
-    setCheckingSni(true)
-    const domains = buildSniCheckDomains(sni)
-    try {
-      const res = await apiFetch(`./api/nodes/${nodeId}/cmd`, {
-        method: 'POST',
-        body: JSON.stringify({
-          action: 'check_sni',
-          payload: { domains },
-        }),
-      })
-      if (res?.ok !== false && res?.output) {
-        setSniCheckRes(parseSniCheckOutput(res.output))
-        return
-      }
-      throw new Error(res?.error || 'agent check_sni failed')
-    } catch {
-      try {
-        const fb = await apiFetch(`./api/tools/check-sni?domains=${encodeURIComponent(domains.join(','))}`)
-        setSniCheckRes(fb)
-      } catch (err: any) {
-        notify('检测失败: ' + err.message, 'err')
-      }
-    } finally {
-      setCheckingSni(false)
-    }
-  }
-
-  const typedSniRes = useMemo(() => findTypedSniResult(sniCheckRes, sni), [sniCheckRes, sni])
-  const fastestSafeSni = useMemo(() => findFastestSafeSni(sniCheckRes), [sniCheckRes])
+  const { typedSniRes, sniCheckRes, fastestSafeSni, checkingSni, sniStatus, checkSni } = useSniCheck(
+    nodeId, sni, supportsReality && step === 2,
+  )
+  useEffect(() => setAllowCdnSni(false), [nodeId, supportsReality, sni])
 
   const tlsCertSettingsFields = useMemo(() => {
     if (!usesStandardTls) return {}
@@ -500,7 +468,7 @@ export const AddNodeWizardModal: React.FC<{
       const effectiveSni = needsSNI
         ? sni.trim() || (usesStandardTls && certSource === 'self_signed' ? 'www.bing.com' : '')
         : ''
-      await apiFetch('./api/inbounds', {
+      const created = await apiFetch<{ ID: number }>('./api/inbounds?summary=1', {
         method: 'POST',
         body: JSON.stringify({
           NodeID: nodeId,
@@ -519,7 +487,7 @@ export const AddNodeWizardModal: React.FC<{
         }),
       })
       notify('代理节点已创建，等待节点同步')
-      onCreated()
+      onCreated(nodeId, created.ID)
     } catch (err: any) {
       notify(err.message, 'err')
     } finally {
@@ -975,12 +943,12 @@ export const AddNodeWizardModal: React.FC<{
                         </div>
                         <button
                           type="button"
-                          onClick={checkRemoteSNI}
+                          onClick={checkSni}
                           disabled={checkingSni}
                           className="px-3 py-2 rounded-xl m-card border m-border font-medium inline-flex items-center gap-1 whitespace-nowrap"
                         >
                           <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--m-teal)' }} />
-                          {checkingSni ? '测速中...' : '一键测 SNI 延迟'}
+                          {checkingSni ? '测速中...' : '比较候选域名'}
                         </button>
                         <button
                           type="button"
@@ -996,7 +964,7 @@ export const AddNodeWizardModal: React.FC<{
                     {supportsReality && (
                       <div className="flex items-center gap-1.5 text-[11px] m-muted">
                         <ShieldCheck className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--m-teal)' }} />
-                        <span>已启用双层防偷流量保护：自动拦截 Cloudflare 域名 + 内置 Xray 回落限速（超 1MB 限 16KB/s）</span>
+                        <span role="status">{sniStatus}</span>
                       </div>
                     )}
 

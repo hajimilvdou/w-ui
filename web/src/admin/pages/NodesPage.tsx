@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { NetworkButton } from './nodes/NetworkPanel'
+import { checkNetwork, networkAdvice } from './nodes/networkCheck'
 import {
   AlertTriangle,
   ArrowRight,
@@ -167,6 +169,22 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     })
   }
 
+  // --- 保存已完成，诊断失败只提示核对，避免管理员重复新建 ---
+  const diagnoseAfterSave = async (nodeID: number, entry: number) => {
+    try {
+      const report = await checkNetwork(nodeID, undefined, [entry])
+      if (!mountedRef.current) return
+      if (report.warning) return notify(report.warning, 'err')
+      if (!report.rows.length) return notify('未收到该入口的状态，请重新诊断')
+      for (const row of report.rows) {
+        const issue = row.risk || networkAdvice(row)
+        if (issue) return notify(`${row.port}/${row.protocol.toUpperCase()} · ${issue}`)
+      }
+    } catch {
+      if (mountedRef.current) notify('配置已保存，网络状态未确认，请点击网络诊断')
+    }
+  }
+
   // --- 订阅列表独立刷新，避免触发与其无关的主机检测 ---
   const loadExternal = async () => {
     try {
@@ -261,6 +279,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         body: JSON.stringify({ enabled: !inb.Enabled }),
       })
       notify(inb.Enabled ? '已保存停用设置，等待节点同步' : '已保存启用设置，等待节点同步')
+      if (!inb.Enabled) void diagnoseAfterSave(inb.NodeID, inb.ID)
       loadAll()
     } catch (err: any) {
       notify(err.message, 'err')
@@ -754,6 +773,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     </td>
                     <td className="py-3 pr-3 font-mono">
                       <div>:{inb.ListenPort}</div>
+                      {srv && inb.Enabled && <NetworkButton node={srv} entry={inb.ID} reload={loadAll} />}
                       {inb.PortHopRange && (
                         <div className="text-[10px] m-muted">跳跃 {inb.PortHopRange}</div>
                       )}
@@ -885,9 +905,10 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           onNodesChanged={() => {
             loadAll(true)
           }}
-          onCreated={() => {
+          onCreated={(nodeID, entry) => {
             setWizardOpen(false)
             loadAll()
+            void diagnoseAfterSave(nodeID, entry)
           }}
         />
       )}
@@ -900,6 +921,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           notify={notify}
           onClose={() => setEditingInb(null)}
           onSaved={() => {
+            if (editingInb.Enabled) void diagnoseAfterSave(editingInb.NodeID, editingInb.ID)
             setEditingInb(null)
             loadAll()
           }}

@@ -1185,6 +1185,30 @@ fi
 
 # ==============================================================================
 # PHASE 5: RESTORE ONLY W-UI-OWNED FIREWALL RULES (F09: NEVER DROP UN-REVOKED ROWS)
+# --- 正常停机已经回收。异常退出时用同一执行器核对标记，失败保留清单和重试工具 ---
+cleanup_node_ports() {
+  role_bin="${BIN_DIR}/w-ui-$1"
+  while IFS= read -r role_dir; do
+    [ -n "$role_dir" ] || continue
+    marker_dir="$role_dir"
+    if [ "$1" = master ]; then
+      is_safe_rel_dir "$role_dir" local-agent || continue
+      marker_dir="$role_dir/local-agent"
+    fi
+    for marker in firewall-ports.json snapshot.json.porthop.nft snapshot.json.porthop.iptables snapshot.json.porthop.ip6tables; do
+      is_safe_rel_regular_file "$marker_dir" "$marker" || continue
+      if [ -L "$role_bin" ] || [ ! -x "$role_bin" ] || ! run_host_cmd "$role_bin" --cleanup-firewall --data-dir "$role_dir" </dev/null; then
+        echo "节点规则未完全清理，已保留记录和程序。请核对 $marker_dir 后重新卸载。" >&2
+        exit 1
+      fi
+      break
+    done
+  done <<EOF
+$2
+EOF
+}
+cleanup_node_ports master "$MASTER_DIRS"
+cleanup_node_ports agent "$AGENT_DIRS"
 # ==============================================================================
 echo "[4/6] 复原防火墙端口规则..."
 cleanup_nft_wui_rules() {

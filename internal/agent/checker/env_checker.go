@@ -3,7 +3,6 @@ package checker
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"sort"
@@ -21,6 +20,7 @@ type PortRange struct {
 // EnvCheckResult reports Linux host networking, multi-backend firewall (UFW / firewalld / nftables / iptables),
 // and port occupancy facts for Drool Mode.
 type EnvCheckResult struct {
+	Container           bool        `json:"container,omitempty"`
 	BBRControl          string      `json:"bbr_control"`
 	BBREnabled          bool        `json:"bbr_enabled"`
 	DefaultQdisc        string      `json:"default_qdisc"`
@@ -48,7 +48,10 @@ type EnvCheckResult struct {
 // InspectHostEnv gathers kernel congestion control, UDP buffer ceiling, privilege level,
 // active firewall backend (UFW / firewalld / nftables / iptables) & allowed port ranges, and listening ports.
 func InspectHostEnv() EnvCheckResult {
+	_, docker := os.Stat("/.dockerenv")
+	_, podman := os.Stat("/run/.containerenv")
 	res := EnvCheckResult{
+		Container:       docker == nil || podman == nil,
 		BBRControl:      readTrimmedFile("/proc/sys/net/ipv4/tcp_congestion_control"),
 		DefaultQdisc:    readTrimmedFile("/proc/sys/net/core/default_qdisc"),
 		RmemMaxBytes:    parseInt64File("/proc/sys/net/core/rmem_max"),
@@ -138,90 +141,12 @@ func IsPortAllowedByFirewall(env EnvCheckResult, port int, proto string) bool {
 		}
 		return false
 	}
-	return true
+	return env.FirewallBackend == "none"
 }
 
 // IsPortAllowedByUFW keeps backward compatibility while delegating to multi-backend IsPortAllowedByFirewall.
 func IsPortAllowedByUFW(env EnvCheckResult, port int, proto string) bool {
 	return IsPortAllowedByFirewall(env, port, proto)
-}
-
-// FirewallCmdRunner abstracts command execution for deterministic unit tests.
-type FirewallCmdRunner func(ctx context.Context, name string, args ...string) (string, error)
-
-func defaultFirewallRunner(ctx context.Context, name string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	return strings.TrimSpace(string(out)), err
-}
-
-// OpenFirewallPort opens port/proto on the active Linux firewall backend (UFW -> firewalld -> nftables -> iptables).
-func OpenFirewallPort(ctx context.Context, env EnvCheckResult, port int, proto string, runner FirewallCmdRunner) (backend, output string, err error) {
-	if port < 1 || port > 65535 {
-		return "none", "", fmt.Errorf("invalid port %d (must be 1..65535)", port)
-	}
-	p := strings.ToLower(strings.TrimSpace(proto))
-	if p != "tcp" && p != "udp" {
-		p = "tcp"
-	}
-	if runner == nil {
-		runner = defaultFirewallRunner
-	}
-
-	rule := fmt.Sprintf("%d/%s", port, p)
-
-	switch {
-	case env.UFWActive:
-		out, rerr := runner(ctx, "ufw", "allow", rule)
-		if rerr != nil {
-			return "ufw", out, fmt.Errorf("ufw allow %s failed: %w (%s)", rule, rerr, out)
-		}
-		return "ufw", out, nil
-
-	case env.FirewalldActive:
-		out1, rerr1 := runner(ctx, "firewall-cmd", "--permanent", "--add-port="+rule)
-		if rerr1 != nil {
-			return "firewalld", out1, fmt.Errorf("firewall-cmd --add-port=%s failed: %w (%s)", rule, rerr1, out1)
-		}
-		out2, rerr2 := runner(ctx, "firewall-cmd", "--reload")
-		if rerr2 != nil {
-			return "firewalld", out2, fmt.Errorf("firewall-cmd --reload failed: %w (%s)", rerr2, out2)
-		}
-		return "firewalld", strings.TrimSpace(out1 + " " + out2), nil
-
-	case env.HasNFT:
-		// Create dedicated idempotent inet table & input chain (priority 0) accepting the requested port.
-		_, _ = runner(ctx, "nft", "add", "table", "inet", "w_ui_fw")
-		_, _ = runner(ctx, "nft", "add", "chain", "inet", "w_ui_fw", "input", "{ type filter hook input priority 0; policy accept; }")
-		if listed, lerr := runner(ctx, "nft", "list", "chain", "inet", "w_ui_fw", "input"); lerr == nil {
-			needle := fmt.Sprintf("%s dport %d accept", p, port)
-			if strings.Contains(listed, needle) {
-				return "nftables", "already allowed", nil
-			}
-		}
-		out, rerr := runner(ctx, "nft", "add", "rule", "inet", "w_ui_fw", "input", p, "dport", strconv.Itoa(port), "accept")
-		if rerr != nil {
-			return "nftables", out, fmt.Errorf("nft add rule %s failed: %w (%s)", rule, rerr, out)
-		}
-		return "nftables", out, nil
-
-	case env.HasIPTables:
-		// Check rule first to stay idempotent, then insert ACCEPT at top of INPUT.
-		if _, cerr := runner(ctx, "iptables", "-C", "INPUT", "-p", p, "--dport", strconv.Itoa(port), "-j", "ACCEPT"); cerr != nil {
-			out, rerr := runner(ctx, "iptables", "-I", "INPUT", "-p", p, "--dport", strconv.Itoa(port), "-j", "ACCEPT")
-			if rerr != nil {
-				return "iptables", out, fmt.Errorf("iptables allow %s failed: %w (%s)", rule, rerr, out)
-			}
-			// Best-effort IPv6 rule as well.
-			if _, cerr6 := runner(ctx, "ip6tables", "-C", "INPUT", "-p", p, "--dport", strconv.Itoa(port), "-j", "ACCEPT"); cerr6 != nil {
-				_, _ = runner(ctx, "ip6tables", "-I", "INPUT", "-p", p, "--dport", strconv.Itoa(port), "-j", "ACCEPT")
-			}
-			return "iptables", out, nil
-		}
-		return "iptables", "already allowed", nil
-
-	default:
-		return "none", "no active local firewall detected", nil
-	}
 }
 
 func detectFirewalldActive() bool {

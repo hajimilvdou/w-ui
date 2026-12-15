@@ -2,6 +2,7 @@ package checker
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 )
 
@@ -45,7 +46,7 @@ func TestCheckDomainCDNRisk(t *testing.T) {
 	if !workers.IsCloudflare || workers.RiskLevel != "danger" {
 		t.Fatalf("expected workers.dev to be flagged as CF danger, got %+v", workers)
 	}
-	apple := CheckDomainCDNRisk(ctx, "www.apple.com")
+	apple := classifyTarget("www.apple.com", []netip.Addr{netip.MustParseAddr("1.2.3.4")})
 	if apple.IsCloudflare || apple.RiskLevel != "warn" {
 		t.Fatalf("expected www.apple.com to be warn (not CF), got %+v", apple)
 	}

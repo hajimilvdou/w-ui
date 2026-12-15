@@ -1,4 +1,3 @@
-import type { CheckGateResult } from './droolPresets'
 import type { WizardInbound } from './wizardInbounds'
 
 type Entry = Pick<WizardInbound, 'Protocol' | 'ListenPort'>
@@ -35,15 +34,4 @@ export async function verifyWizardClash(subToken: string, planTag: string, entri
   } finally {
     clearTimeout(timer)
   }
-}
-
-/** 只采信与首个入口匹配的端口回执，不能把空闲或未知状态当作监听成功。 */
-export function wizardPortResult(result: CheckGateResult | null, entry: Entry, protocol: 'tcp' | 'udp'): CheckGateResult {
-  const detail = result?.detail
-  if (detail?.port === entry.ListenPort && detail.protocol === protocol) {
-    if (result?.passed === false && typeof result.message === 'string' && result.message.trim()) return result
-    if (result?.passed === true && result.status === 'pass' && detail.listening === true && !detail.port_free &&
-      (protocol === 'udp' ? detail.owned === true : detail.reachable === true)) return result
-  }
-  return { status: 'warn', passed: false, message: '未能确认首个入口的端口状态，请在节点管理中核对。' }
 }

@@ -450,7 +450,27 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 
-		if err := st.SetSettings(ctx, req); err != nil {
+		mode, hasMode := req[store.SettingAutoFirewall]
+		if hasMode && mode != "true" && mode != "false" {
+			writeErr(w, http.StatusBadRequest, "端口托管设置无效")
+			return
+		}
+		var syncIDs []uint
+		if err := st.UpdateWithSettings(ctx, req, func(tx *gorm.DB) error {
+			if !hasMode {
+				return nil
+			}
+			var prior store.SystemSetting
+			if err := tx.Where("key = ?", store.SettingAutoFirewall).First(&prior).Error; err != nil || prior.Value == mode {
+				return err
+			}
+			q := tx.Model(&store.Node{}).Where("firewall_mode = ? AND monitor_only = ?", "", false)
+			if err := q.Pluck("id", &syncIDs).Error; err != nil || len(syncIDs) == 0 {
+				return err
+			}
+			return tx.Model(&store.Node{}).Where("firewall_mode = ? AND monitor_only = ?", "", false).
+				Update("config_version", gorm.Expr("config_version + 1")).Error
+		}); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -499,6 +519,8 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			}
 			if _, ok := req[store.SettingProbeWSIntervalSec]; ok || probeToggled {
 				go h.BroadcastConfigSync(context.Background())
+			} else {
+				h.PushNodeConfigsAsync(syncIDs)
 			}
 			if probeEnabled {
 				go h.BroadcastProbeRefresh(context.Background())

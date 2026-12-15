@@ -59,6 +59,7 @@ type NodeLiveState struct {
 var errAgentRetired = errors.New("Agent 连接已结束")
 
 type agentConn struct {
+	remoteAddr       string
 	nodeID           uint
 	quotaGroups      bool
 	inboundGroups    bool
@@ -398,6 +399,7 @@ func (h *Hub) acceptAgent(w http.ResponseWriter, r *http.Request) *agentConn {
 	wsConn.SetReadLimit(protocol.ControlMessageLimit)
 
 	ac := &agentConn{
+		remoteAddr:    r.RemoteAddr,
 		nodeID:        nodeID,
 		quotaGroups:   r.Header.Get(protocol.HeaderQuotaGroups) == "1",
 		inboundGroups: r.Header.Get(protocol.HeaderInboundGroups) == "1",
@@ -664,7 +666,7 @@ func (h *Hub) RemoveNode(nodeID uint, deleteDB func() error) error {
 		return err
 	}
 	if ac != nil && ac.conn != nil {
-		_ = ac.conn.CloseNow()
+		_ = ac.conn.Close(protocol.CloseNodeRemoved, "node removed")
 	}
 	h.broadcastProbeSnapshot(context.Background())
 	return nil
@@ -1576,6 +1578,17 @@ func (h *Hub) LiveUserTotals() map[uint]protocol.UserLiveSpeed {
 		}
 	}
 	return totals
+}
+
+// NetworkPeer 返回已认证连接的直连地址和最近配置回执，不使用转发头。
+func (h *Hub) NetworkPeer(id uint) (string, int64, string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ac, st := h.agents[id], h.liveStates[id]
+	if ac == nil || st == nil {
+		return "", 0, ""
+	}
+	return ac.remoteAddr, st.AppliedConfigVersion, st.LastConfigError
 }
 
 // IsNodeOnline reports whether an Agent currently maintains an active WSS session.

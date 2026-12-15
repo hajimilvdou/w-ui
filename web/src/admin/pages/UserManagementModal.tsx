@@ -1,13 +1,15 @@
 import { useState } from 'react'
 import { CalendarPlus, Copy, FileDown, QrCode, RefreshCw, RotateCcw } from 'lucide-react'
-import { apiFetch, formatBytes, formatLimitSpeed, formatShortDate } from '@shared/format'
+import { ApiHTTPError, apiFetch, formatBytes, formatLimitSpeed, formatShortDate } from '@shared/format'
 import { Modal } from '@shared/Modal'
 import { SkinSelect } from '@shared/SkinSelect'
 import { useCopyWithToast } from '@shared/useScopedCopy'
 import { SubscriptionDelivery } from '../components/SubscriptionDelivery'
 import type { PlanModel, ToastFn, UserSummary } from '../types'
 import { planLimitDraft, userLimitFields } from './planLimits'
-import type { UserAction } from './userActions'
+import { renewalSnapshot, type UserAction } from './userActions'
+import { previewPlanTerm, termTime, unchangedTerm } from './userPlanTerm'
+import { useConfirm } from '@shared/ConfirmDialog'
 import { saveUserEdit } from './userForm'
 import { useUserSubmit } from './useUserSubmit'
 
@@ -57,16 +59,42 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
   const planId = selectedPlan ?? user.plan_id
   const [initialLimits] = useState(() => planLimitDraft(user.traffic_limit_override, user.speed_limit_override))
   const [limits, setLimits] = useState(initialLimits)
+  const [term, setTerm] = useState(unchangedTerm)
+  const confirm = useConfirm()
   const plan = plans.find(p => p.ID === planId)
+  const changedPlan = planId !== user.plan_id
+  const preview = plan && previewPlanTerm(user, plan, term)
   const { saving, submit, close } = useUserSubmit(onClose, notify, async () => {
-    const changedPlan = planId !== user.plan_id
-    if (changedPlan && !plan) throw new Error('请选择当前可用的套餐')
-    const patch = { plan_id: changedPlan ? planId : undefined, ...userLimitFields(limits, initialLimits) }
-    if (!(await saveUserEdit(user.id, patch))) {
-      notify('套餐和个人额度没有变化')
-      return
+    if (!plan || !preview) throw new Error('请选择当前可用的套餐')
+    if (preview.error) throw new Error(preview.error)
+    const { expiry, result } = preview
+    const warnings: string[] = []
+    if (preview.term && !user.enabled) warnings.push('续期会重新启用这个账号。')
+    if (preview.term && result !== null && (expiry === null || result < expiry)) {
+      warnings.push(`这会将${expiry === null ? '永久有效' : '原到期时间'}改为 ${termTime(result)}。`)
     }
-    notify('套餐与个人额度已保存')
+    if (changedPlan && result !== null && result <= Date.now()) warnings.push('目标套餐已过期，切换后将无法使用。')
+    if (warnings.length && !(await confirm({ title: `确认保存「${plan.Name}」`, message: warnings.join(''), confirmLabel: '确认保存' }))) return
+    const patch = {
+      plan_id: changedPlan ? planId : undefined,
+      expected_default_expire_days: changedPlan && user.plan_expiries?.[planId] === undefined ? plan.DefaultExpireDays : undefined,
+      plan_term: preview.term,
+      expected_renewals: changedPlan || preview.term ? renewalSnapshot([user]) : undefined,
+      ...userLimitFields(limits, initialLimits),
+    }
+    try {
+      if (!(await saveUserEdit(user.id, patch))) {
+        notify('套餐、有效期和个人额度没有变化')
+        return
+      }
+      notify('套餐设置已保存')
+    } catch (err) {
+      if (err instanceof ApiHTTPError && err.status !== 409) throw err
+      // --- 状态冲突或回包丢失，重新加载后再核对，防止旧草稿重复加天数 ---
+      onClose()
+      await reload()
+      throw err
+    }
     onClose()
     await reload()
   })
@@ -82,12 +110,12 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
       open
       title={<span className="text-base break-all">{user.username}</span>}
       subtitle={<span className="text-[13px] break-words">{user.plan_name || '未绑定套餐'} · {formatShortDate(user.expire_at)}</span>}
-      maxWidthClass="max-w-2xl"
+      maxWidthClass="max-w-2xl h-[min(90dvh,43rem)]"
       onClose={() => { if (!busy) close() }}
       hideCloseButton={locked}
     >
-      <div inert={locked} className="space-y-5">
-        <div className="flex rounded-2xl m-subtle p-1 gap-1" role="group" aria-label="管理内容">
+      <div inert={locked} className="flex h-full min-h-0 flex-col gap-4">
+        <div className="flex shrink-0 rounded-2xl m-subtle p-1 gap-1" role="group" aria-label="管理内容">
           {userSections.map(({ id, label, Icon }) => (
             <button
               type="button"
@@ -100,83 +128,118 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
             </button>
           ))}
         </div>
-        {loadError ? (
-          <div role="alert" className="text-sm flex gap-2 items-center justify-between">
-            用户信息刷新失败，请重新读取最新状态。
-            <button type="button" className="m-subtle px-3 py-2 rounded-lg" onClick={() => void reload()}>重新加载</button>
-          </div>
-        ) : tab === 'subscription' ? (
-          <>
-            {warning && <p className="m-amber-pill text-[13px] rounded-xl p-3">{warning}</p>}
-            <div hidden={busy}>
-              <SubscriptionDelivery username={user.username} url={user.sub_url} transportAllowed={user.sub_transport_allowed} notify={notify} />
+        <div key={tab} className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain -mx-2 px-2 pb-1 [scrollbar-gutter:stable]">
+          {loadError ? (
+            <div role="alert" className="text-sm flex gap-2 items-center justify-between">
+              用户信息刷新失败，请重新读取最新状态。
+              <button type="button" className="m-subtle px-3 py-2 rounded-lg" onClick={() => void reload()}>重新加载</button>
             </div>
-            {busy && <p role="status" className="text-sm m-muted">正在核对订阅链接…</p>}
-            <SubscriptionExtras user={user} notify={notify} onReset={() => onAction({ action: 'reset_link' })} />
-          </>
-        ) : (
-          <div className="space-y-5 text-sm">
-            <section className="space-y-2.5">
-              <div className="flex items-center gap-2 justify-between flex-wrap">
-                <h3 className="font-semibold">延长有效期</h3>
-                <span className="m-muted text-[13px]">{user.expire_at ? formatShortDate(user.expire_at) : '当前永久有效'}</span>
+          ) : tab === 'subscription' ? (
+            <>
+              {warning && <p className="m-amber-pill text-[13px] rounded-xl p-3">{warning}</p>}
+              <div hidden={busy}>
+                <SubscriptionDelivery username={user.username} url={user.sub_url} transportAllowed={user.sub_transport_allowed} notify={notify} />
               </div>
-              <div className="flex gap-2 flex-wrap">
-                <RenewalButtons disabled={locked} onRenew={days => onAction({ action: 'renew_days', days, single: true })} />
-                {user.expire_at && (
-                  <button type="button" className="px-3 py-2 m-subtle rounded-xl text-[13px] cursor-pointer" onClick={() => onAction({ action: 'never_expire' })}>
-                    设为永久
-                  </button>
-                )}
-              </div>
-              <p className="text-xs m-muted leading-relaxed">
-                {user.expire_at ? '点选天数直接续期，已过期的从今天算。' : '选择天数会把永久有效改为限时有效。'}
-                续期不会清空已用流量。
-              </p>
-            </section>
-            <form onSubmit={submit} className="border-t m-border pt-4 space-y-3.5">
-              <div>
-                <h3 className="font-semibold mb-2">更换套餐</h3>
+              {busy && <p role="status" className="text-sm m-muted">正在核对订阅链接…</p>}
+              <SubscriptionExtras user={user} notify={notify} onReset={() => onAction({ action: 'reset_link' })} />
+            </>
+          ) : (
+            <form id="user-plan-form" onSubmit={submit} className="space-y-4 text-sm">
+              <section className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-semibold">绑定套餐</h3>
+                  {plan && <span className="m-muted text-xs">默认有效期 · {plan.DefaultExpireDays ? `${plan.DefaultExpireDays} 天` : '永久'}</span>}
+                </div>
                 <SkinSelect
                   value={planId}
-                  onChange={v => setSelectedPlan(Number(v))}
+                  onChange={v => {
+                    if (Number(v) !== planId) {
+                      setSelectedPlan(Number(v))
+                      setTerm(unchangedTerm)
+                    }
+                  }}
                   options={plans.map(p => ({ value: p.ID, label: p.Name }))}
                   testId="user-edit-plan"
                   ariaLabel="选择套餐"
                   className="w-full"
                 />
                 {plan && (
-                  <p className="mt-2 text-[13px] m-muted">
-                    套餐默认 · {plan.TrafficLimitBytes ? formatBytes(plan.TrafficLimitBytes) + ' 流量' : '不限流量'} · {formatLimitSpeed(plan.SpeedLimitKbps, '每节点 ')}
-                    {plan.Description && <span className="block mt-1 break-words">{plan.Description}</span>}
+                  <p className="text-xs m-muted break-words">
+                    {plan.TrafficLimitBytes ? formatBytes(plan.TrafficLimitBytes) + ' 流量' : '不限流量'} · {formatLimitSpeed(plan.SpeedLimitKbps, '每节点 ')}
+                    {plan.Description && <span className="ml-2">{plan.Description}</span>}
                   </p>
                 )}
+              </section>
+
+              {preview && (
+                <section className="border-t m-border pt-3 space-y-2.5">
+                  <div className="flex items-center justify-between flex-wrap gap-1">
+                    <h3 className="font-semibold">套餐有效期</h3>
+                    <span className="m-muted text-xs tabular-nums">{preview.source} · {termTime(preview.expiry)}</span>
+                  </div>
+                  <div className="grid grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-3">
+                    <label className="min-w-0">
+                      <span className="block mb-1 text-xs m-muted">起算日期（可选）</span>
+                      <input type="date" className="m-input w-full min-w-0" value={term.start} min="0001-01-01" max="9999-12-31"
+                        onChange={e => setTerm({ ...term, start: e.target.value, permanent: false })} />
+                    </label>
+                    <label className="min-w-0">
+                      <span className="block mb-1 text-xs m-muted">增加天数</span>
+                      <input type="number" className="m-input w-full min-w-0" min={1} max={36500} step={1} value={term.days}
+                        placeholder={term.permanent ? '永久' : '输入天数'}
+                        onChange={e => setTerm({ ...term, days: e.target.value, permanent: false })} />
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <RenewalButtons disabled={locked} onRenew={days => setTerm(prev => ({
+                      ...prev, days: String(Number(prev.days) + days), permanent: false,
+                    }))} />
+                    <button type="button" aria-pressed={term.permanent} onClick={() => setTerm({ ...unchangedTerm, permanent: true })}
+                      className={`px-3 py-2 text-[13px] rounded-xl cursor-pointer ${term.permanent ? 'm-cocoa' : 'm-subtle'}`}>永久</button>
+                    <button type="button" className="px-2 py-2 ml-auto m-muted text-xs cursor-pointer hover:underline"
+                      onClick={() => setTerm(unchangedTerm)}>重置</button>
+                  </div>
+                  <p className="text-xs m-muted leading-relaxed">
+                    {term.start ? '从所选日期的本地零点起算。保存后立即可用，不会等到起算日。'
+                      : '起算日留空时从到期日顺延，已过期或永久套餐从现在算。天数可叠加。'}
+                  </p>
+                </section>
+              )}
+              <div className="border-t m-border pt-3 space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label>
+                    <span className="block mb-1 text-xs m-muted">个人流量额度 (GB)</span>
+                    <input className="m-input w-full" type="number" min={0} step="any" value={limits.quotaGB}
+                      onChange={e => setLimits({ ...limits, quotaGB: e.target.value })} placeholder="跟随套餐" />
+                  </label>
+                  <label>
+                    <span className="block mb-1 text-xs m-muted">个人限速 (Mbps)</span>
+                    <input className="m-input w-full" type="number" min={0} step="0.001" value={limits.speedMbps}
+                      onChange={e => setLimits({ ...limits, speedMbps: e.target.value })} placeholder="跟随套餐" />
+                  </label>
+                </div>
+                <p className="text-xs m-muted">留空跟随套餐，填 0 表示不限。换套餐和续期都保留已用流量。</p>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label>
-                  <span className="block mb-1.5">个人流量额度 (GB)</span>
-                  <input className="m-input w-full" type="number" min={0} step="any" value={limits.quotaGB}
-                    onChange={e => setLimits({ ...limits, quotaGB: e.target.value })} placeholder="跟随套餐" />
-                </label>
-                <label>
-                  <span className="block mb-1.5">个人限速 (Mbps)</span>
-                  <input className="m-input w-full" type="number" min={0} step="0.001" value={limits.speedMbps}
-                    onChange={e => setLimits({ ...limits, speedMbps: e.target.value })} placeholder="跟随套餐" />
-                </label>
-              </div>
-              <p className="text-xs m-muted leading-relaxed">留空跟随套餐，填 0 表示不限。更换套餐会保留个人设置和到期时间。</p>
-              <div className="flex justify-end">
-                <button type="submit" disabled={locked} className="m-cocoa rounded-xl px-4 py-2.5 font-semibold cursor-pointer">
-                  {saving ? '正在保存…' : '保存套餐与额度'}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
+                <span>本周期已用 {formatBytes(user.traffic_used_bytes)}</span>
+                <button type="button" className="inline-flex items-center gap-1.5 m-subtle px-3 py-2 rounded-xl cursor-pointer" onClick={() => onAction({ action: 'reset_traffic' })}>
+                  <RotateCcw size={15} />清空已用流量
                 </button>
               </div>
             </form>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t m-border text-[13px]">
-              <span>本周期已用 {formatBytes(user.traffic_used_bytes)}</span>
-              <button type="button" className="inline-flex items-center gap-1.5 m-subtle px-3 py-2 rounded-xl cursor-pointer" onClick={() => onAction({ action: 'reset_traffic' })}>
-                <RotateCcw size={15} />清空已用流量
-              </button>
+          )}
+        </div>
+        {tab === 'plan' && !loadError && (
+          <div className="flex shrink-0 items-center justify-between gap-2 pt-3 border-t m-border">
+            <div className="min-w-0" aria-live="polite">
+              <p className="text-xs m-muted">保存后到期时间</p>
+              {preview?.error ? <p role="alert" className="text-xs text-red-500">{preview.error}</p> :
+                <p className="tabular-nums text-sm font-semibold">{preview ? termTime(preview.result) : '请选择套餐'}</p>}
             </div>
+            <button type="submit" form="user-plan-form" disabled={locked || !preview || !!preview.error}
+              className="m-cocoa rounded-xl px-4 py-2.5 shrink-0 font-semibold text-sm cursor-pointer disabled:opacity-50">
+              {saving ? '正在保存…' : '保存设置'}
+            </button>
           </div>
         )}
       </div>

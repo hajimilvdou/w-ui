@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { wizardRun } from '../src/admin/pages/drool/wizardRun.ts'
-import { verifyWizardClash, wizardPortResult } from '../src/admin/pages/drool/wizardVerify.ts'
+import { verifyWizardClash } from '../src/admin/pages/drool/wizardVerify.ts'
 
 const tag = 'drool-abcdefghijklmnop'
 const entries = [{ Protocol: 'vless', ListenPort: 443 }, { Protocol: 'trojan', ListenPort: 8443 }]
@@ -63,18 +63,4 @@ test('只重试校验，不重复开户，网络错误不回显订阅地址', as
   assert.match((await run()).error, /TROJAN .*8443/)
   assert.equal(await run(), null)
   assert.equal(users, 1)
-})
-
-test('端口提醒与订阅结果分开，缺少监听证据或回执错配时保留提醒', () => {
-  const tcp = { status: 'pass', passed: true, detail: { protocol: 'tcp', port: 443, listening: true, reachable: true } }
-  const udp = { status: 'pass', passed: true, detail: { protocol: 'udp', port: 443, listening: true, owned: true } }
-  const warn = { status: 'warn', passed: false, message: '尚未监听', detail: { protocol: 'tcp', port: 443 } }
-  assert.equal(wizardPortResult(tcp, entries[0], 'tcp').passed, true)
-  assert.equal(wizardPortResult(udp, entries[0], 'udp').passed, true)
-  assert.equal(wizardPortResult(warn, entries[0], 'tcp').message, warn.message)
-  for (const row of [null, {}, udp, { ...tcp, status: 'warn' }, ...[
-    { port: 444 }, { listening: false }, { reachable: false }, { port_free: true },
-  ].map(detail => ({ ...tcp, detail: { ...tcp.detail, ...detail } }))]) {
-    assert.equal(wizardPortResult(row, entries[0], 'tcp').passed, false)
-  }
 })

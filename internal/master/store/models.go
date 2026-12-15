@@ -75,6 +75,15 @@ type Plan struct {
 	UpdatedAt             time.Time `gorm:"autoUpdateTime"`
 }
 
+// UserPlanTerm 保存已切出的套餐期限。当前套餐仍以 User.ExpireAt 为准，自动续期无需双写。
+type UserPlanTerm struct {
+	UserID   uint `gorm:"primaryKey;autoIncrement:false"`
+	PlanID   uint `gorm:"primaryKey;autoIncrement:false;index"`
+	ExpireAt *time.Time
+	User     *User `gorm:"constraint:OnDelete:CASCADE" json:"-"`
+	Plan     *Plan `gorm:"constraint:OnDelete:CASCADE" json:"-"`
+}
+
 // User represents a proxy subscriber with optional self-service portal login.
 type User struct {
 	ID                   uint       `gorm:"primaryKey"`
@@ -217,6 +226,7 @@ type Node struct {
 	BillingAutoRenew   bool       `gorm:"not null;default:false"`          // Auto-rollover expiry when due (CF auto_renewal)
 	TagsJSON           string     `gorm:"type:text;not null;default:'[]'"` // Public probe badges e.g. ["CN2 GIA","BGP"]
 	Remark             string     `gorm:"type:text;not null;default:''"`   // Internal admin remark ONLY (never exposed on public probe)
+	FirewallMode       string     `gorm:"not null;default:''"`             // 空值继承全局，on/off 为单机覆盖
 	MonitorOnly        bool       `gorm:"not null;default:false"`          // Pure monitoring agent mode (skips proxy core)
 	TelemetrySec       int        `gorm:"not null;default:0"`              // 0 = inherit global WSS telemetry push interval
 	ReportSec          int        `gorm:"not null;default:0"`              // 0 = inherit default 30s traffic accounting interval

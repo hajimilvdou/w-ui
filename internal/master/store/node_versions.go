@@ -9,6 +9,11 @@ import (
 	"gorm.io/gorm"
 )
 
+// ManagesPorts 合并全局和单机设置，监控节点不需要公网入口。
+func (node Node) ManagesPorts(global bool) bool {
+	return !node.MonitorOnly && (node.FirewallMode == "on" || (node.FirewallMode == "" && global))
+}
+
 // LandingHost 返回服务端链路实际使用的落地地址，优先级与下发配置一致。
 func (node *Node) LandingHost() string {
 	return cmp.Or(strings.TrimSpace(node.PublicHost), strings.TrimSpace(node.PublicIPv4), strings.TrimSpace(node.PublicIPv6))

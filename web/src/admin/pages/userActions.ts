@@ -1,13 +1,18 @@
 import { apiFetch } from '../../shared/format.ts'
 import type { BatchUserActionResponse } from '../../shared/apiTypes'
-import type { UserSummary } from '../types'
+import type { PlanModel, UserSummary } from '../types'
 
-type Member = Pick<UserSummary, 'id' | 'username' | 'enabled' | 'expire_at' | 'quota_reset_version'>
+type Member = Pick<UserSummary, 'id' | 'username' | 'enabled' | 'expire_at' | 'quota_reset_version' | 'plan_id'>
+
+/** 续期和切换套餐共用绑定快照，保留服务端时间精度。 */
+export function renewalSnapshot(users: Member[]) {
+  return Object.fromEntries(users.map(({ id, enabled, expire_at, plan_id }) => [id, { enabled, expire_at, plan_id }]))
+}
 const validDate = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value))
 export type UserAction =
   | { action: 'reset_traffic' | 'reset_link' }
   | { action: 'renew_days'; days: number; single?: boolean }
-  | { action: 'set_plan'; plan: { ID: number; Name: string } }
+  | { action: 'set_plan'; plan: Pick<PlanModel, 'ID' | 'Name' | 'DefaultExpireDays'> }
   | { action: 'never_expire' | 'enable' | 'disable' | 'delete' }
 
 /** 保留跨筛选的勾选，单独统计当前看不到的用户。 */
@@ -52,6 +57,7 @@ export function prepareUserAction(input: UserAction, users: Member[], hidden = 0
       break
     case 'set_plan':
       label = `将${who}切换到套餐「${input.plan.Name}」`
+      notes.push(`首次绑定${input.plan.DefaultExpireDays ? '有效期为 ' + input.plan.DefaultExpireDays + ' 天' : '永久有效'}。切回时恢复原到期日，已用流量不变。`)
       break
     case 'enable':
       label = `启用${who}`
@@ -76,13 +82,12 @@ export function prepareUserAction(input: UserAction, users: Member[], hidden = 0
     if (action === 'renew_days' && permanent) notes.push(`${permanent} 名永久用户将改为从现在起 ${input.days} 天有效。`)
     if (disabled) notes.push(`${disabled} 名已停用用户将重新启用。`)
   }
-  const expected = renewal
-    ? Object.fromEntries(users.map(({ id, enabled, expire_at }) => [id, { enabled, expire_at }]))
-    : undefined
+  const expected = renewal || action === 'set_plan' ? renewalSnapshot(users) : undefined
   const body = reset ? undefined : JSON.stringify({
     ...(!single && { user_ids: ids, action }),
     days: action === 'renew_days' ? input.days : undefined,
     plan_id: action === 'set_plan' ? input.plan.ID : undefined,
+    expected_default_expire_days: action === 'set_plan' ? input.plan.DefaultExpireDays : undefined,
     expected_renewals: expected,
   })
   // --- 请求只含 ASCII 字段和数值、日期，大小上限与管理接口 readJSON 一致 ---

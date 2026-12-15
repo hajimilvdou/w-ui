@@ -19,6 +19,7 @@ import (
 
 	"w-ui/internal/agent/checker"
 	agentclient "w-ui/internal/agent/client"
+	"w-ui/internal/agent/firewall"
 	"w-ui/internal/master/alert"
 	"w-ui/internal/master/api"
 	"w-ui/internal/master/gateway"
@@ -54,7 +55,14 @@ func main() {
 	setProbe := flag.String("set-probe", "", "one-shot: set optional public probe module 'on' or 'off' in SQLite and exit")
 	purgeProbe := flag.Bool("purge-probe", false, "one-shot: disable probe module and purge all probe latency/metrics history & custom skins, then exit")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	cleanup := flag.Bool("cleanup-firewall", false, "清理已停止的内嵌节点托管规则并退出")
 	flag.Parse()
+	if *cleanup {
+		if err := firewall.Cleanup(filepath.Join(*dataDir, "local-agent")); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	if *showVersion {
 		fmt.Printf("w-ui-master %s (%s)\n", version.Version, version.BuildTime)
