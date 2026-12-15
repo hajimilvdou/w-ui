@@ -23,6 +23,10 @@ interface SkinSelectProps {
   testId?: string
 }
 
+const MENU_MAX_HEIGHT = 280
+const MENU_GAP = 6
+const VIEWPORT_MARGIN = 8
+
 export const SkinSelect: React.FC<SkinSelectProps> = ({
   value,
   onChange,
@@ -39,7 +43,8 @@ export const SkinSelect: React.FC<SkinSelectProps> = ({
   const [activeIdx, setActiveIdx] = useState(-1)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
-  const [pos, setPos] = useState<{ top: number; left: number; width: number; openUp: boolean }>({
+  const [pos, setPos] = useState({
+    maxHeight: MENU_MAX_HEIGHT,
     top: 0,
     left: 0,
     width: 180,
@@ -57,14 +62,16 @@ export const SkinSelect: React.FC<SkinSelectProps> = ({
     const el = triggerRef.current
     if (!el) return
     const rect = el.getBoundingClientRect()
-    const spaceBelow = window.innerHeight - rect.bottom
-    const estHeight = Math.min(280, options.length * 38 + 16)
-    const openUp = spaceBelow < estHeight + 12 && rect.top > spaceBelow
-    const left = Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 160) - 8))
+    // --- 说明文字可能换行，按实际可用空间决定方向和滚动高度 ---
+    const below = window.innerHeight - rect.bottom - MENU_GAP - VIEWPORT_MARGIN
+    const above = rect.top - MENU_GAP - VIEWPORT_MARGIN
+    const openUp = below < MENU_MAX_HEIGHT && above > below
+    const width = Math.min(Math.max(rect.width, 160), window.innerWidth - 2 * VIEWPORT_MARGIN)
     setPos({
-      top: openUp ? rect.top - 6 : rect.bottom + 6,
-      left,
-      width: Math.max(rect.width, 160),
+      top: openUp ? rect.top - MENU_GAP : rect.bottom + MENU_GAP,
+      left: Math.max(VIEWPORT_MARGIN, Math.min(rect.left, window.innerWidth - width - VIEWPORT_MARGIN)),
+      width,
+      maxHeight: Math.min(MENU_MAX_HEIGHT, openUp ? above : below),
       openUp,
     })
   }
@@ -88,6 +95,8 @@ export const SkinSelect: React.FC<SkinSelectProps> = ({
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // --- Esc 先收起当前菜单，避免同时关掉外层编辑窗口 ---
+        e.stopPropagation()
         e.preventDefault()
         setOpen(false)
         triggerRef.current?.focus()
@@ -185,7 +194,7 @@ export const SkinSelect: React.FC<SkinSelectProps> = ({
               left: pos.left,
               width: pos.width,
               maxWidth: 'calc(100vw - 16px)',
-              maxHeight: 280,
+              maxHeight: pos.maxHeight,
               transform: pos.openUp ? 'translateY(-100%)' : undefined,
             }}
           >

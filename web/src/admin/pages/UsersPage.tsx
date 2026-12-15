@@ -1,18 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  CalendarPlus,
   CheckSquare,
-  Copy,
   Edit3,
   KeyRound,
-  Link2,
   Plus,
-  RotateCcw,
   Search,
   Trash2,
   UserPlus,
 } from 'lucide-react'
-import { ApiHTTPError, apiFetch, copyToClipboard, formatBytes, formatLimitSpeed, formatNodeLimits, formatShortDate, formatSpeed } from '@shared/format'
+import { ApiHTTPError, apiFetch, formatBytes, formatLimitSpeed, formatNodeLimits, formatShortDate, formatSpeed } from '@shared/format'
+import { SubscriptionDelivery } from '../components/SubscriptionDelivery'
 import { prepareUserAction, userSelection, type UserAction } from './userActions'
 import { createUser, enrollmentExpiry, saveUserEdit, userPassword, type CreatedUserInfo } from './userForm'
 import { useConfirm } from '@shared/ConfirmDialog'
@@ -22,7 +19,9 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { SkinMeterBar } from '@shared/StatusBlocks'
 import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, ToastFn, UserSummary } from '../types'
-import { changedFields, planLimitDraft, userLimitFields } from './planLimits'
+import { changedFields } from './planLimits'
+import { RenewalButtons, UserManagementModal, userSections, type UserTab } from './UserManagementModal'
+import { useUserSubmit } from './useUserSubmit'
 
 function cachedList<T>(url: string): T[] | undefined {
   const rows = readSwrCache<T[]>(url)
@@ -44,9 +43,10 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const writing = useRef(false)
   const [batchBusy, setBatchBusy] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
-  const [editingUser, setEditingUser] = useState<UserSummary | null>(null)
+  const [editing, setEditing] = useState<{ user: UserSummary; password: boolean } | null>(null)
+  const [panel, setPanel] = useState<{ id: number; tab: UserTab } | null>(null)
+  const managedUser = panel && users.find(user => user.id === panel.id)
   const [createdInfo, setCreatedInfo] = useState<CreatedUserInfo | null>(null)
-  const [uriModal, setUriModal] = useState<{ username: string; base64: string; count: number } | null>(null)
 
   const load = async (fresh = true) => {
     if (fresh) clearSwrCache(['./api/users'])
@@ -128,29 +128,6 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   const renew = (user: UserSummary, days: number) => runAction({ action: 'renew_days', days, single: true }, user)
 
-  const copy = async (txt: string, label: string) => {
-    const ok = await copyToClipboard(txt)
-    if (ok) notify(`已复制${label}`)
-    else notify('复制失败，请手动选中复制', 'err')
-  }
-
-  const resetToken = async (u: UserSummary) => {
-    const ok = await confirm({
-      title: '轮换订阅链接 Token',
-      message: `确认重置「${u.username}」的订阅链接 Token？旧订阅链接将立即失效。`,
-      confirmLabel: '确认轮换',
-      danger: true,
-    })
-    if (!ok) return
-    try {
-      await apiFetch(`./api/users/${u.id}/reset-token`, { method: 'POST' })
-      notify('订阅 Token 已轮换')
-      load()
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
-  }
-
   // U5: Provide an instant Undo button inside the stacked toast when toggling a user's enabled status.
   const toggleEnable = async (u: UserSummary) => {
     const prevEnabled = u.enabled
@@ -185,18 +162,9 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     }
   }
 
-  const openUris = async (u: UserSummary) => {
-    try {
-      const res = await apiFetch(`./api/users/${u.id}/uris`)
-      setUriModal({ username: u.username, base64: res.base64 || '', count: res.count || 0 })
-    } catch (err: any) {
-      notify(err.message, 'err')
-    }
-  }
-
   const deleteUser = async (u: UserSummary) => {
     const ok = await confirm({
-      title: '删除好友用户',
+      title: '删除用户',
       message: `确认删除用户「${u.username}」？将同步从所有节点剔除。`,
       confirmLabel: '确认删除',
       danger: true,
@@ -217,16 +185,18 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex items-center p-1 rounded-full m-card">
             <button
+              aria-pressed={view === 'full'}
               onClick={() => setView('full')}
-              className={`px-3.5 py-1 rounded-full text-xs font-medium cursor-pointer ${view === 'full' ? 'm-cocoa' : 'm-muted'}`}
+              className={`px-4 py-2 rounded-full text-sm font-medium cursor-pointer ${view === 'full' ? 'm-cocoa' : 'm-muted'}`}
             >
-              完整管理
+              全部用户
             </button>
             <button
+              aria-pressed={view === 'renew'}
               onClick={() => setView('renew')}
-              className={`px-3.5 py-1 rounded-full text-xs font-medium cursor-pointer ${view === 'renew' ? 'm-cocoa' : 'm-muted'}`}
+              className={`px-4 py-2 rounded-full text-sm font-medium cursor-pointer ${view === 'renew' ? 'm-cocoa' : 'm-muted'}`}
             >
-              快速续期视图
+              快速续期
             </button>
           </div>
           <div className="relative">
@@ -235,17 +205,18 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索用户名 / 备注 / 套餐..."
-              className="m-input pl-9 w-56"
+              aria-label="搜索用户、备注或套餐"
+              className="m-input pl-9 w-full sm:w-64"
             />
           </div>
         </div>
 
         <button
           onClick={() => setAddOpen(true)}
-          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium shadow-sm cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl m-cocoa text-sm font-medium shadow-sm cursor-pointer"
         >
           <Plus className="w-3.5 h-3.5" />
-          新增好友用户
+          新增用户
         </button>
       </div>
 
@@ -370,194 +341,145 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         </div>
       )}
 
-      <div className="m-card p-5 overflow-x-auto">
+      <div className="m-card px-4 py-2 sm:px-5">
         {!loaded ? (
           !loadError && <TableSkeleton rows={5} cols={6} bare />
         ) : filtered.length === 0 ? (
           <div className="py-12 text-center space-y-2">
             <div className="text-sm font-medium">{users.length ? '没有符合搜索条件的用户' : '暂无代理用户'}</div>
-            {!users.length && <div className="text-xs m-muted">请先在「套餐管理」创建套餐，然后点击「新增好友用户」发放订阅</div>}
+            {!users.length && <div className="text-xs m-muted">请先在「套餐管理」创建套餐，然后点击「新增用户」发放订阅</div>}
           </div>
         ) : (
-          <table inert={batchBusy} className="w-full text-xs text-left">
-            <thead>
-              <tr className="m-muted border-b m-border">
-                <th className="py-2 pr-2 w-8">
-                  <input
-                    type="checkbox"
-                    aria-label="全选用户"
-                    data-users-select-all="true"
-                    checked={allFilteredSelected}
-                    disabled={batchBusy}
-                    onChange={() => toggleSelected(filtered, !allFilteredSelected)}
-                  />
+          <table inert={batchBusy} className="block xl:table w-full text-[13px] text-left">
+            <thead className="block xl:table-header-group">
+              <tr className="flex xl:table-row m-muted border-b m-border">
+                <th className="py-3 pr-2 xl:w-8">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      aria-label="全选用户"
+                      data-users-select-all="true"
+                      checked={allFilteredSelected}
+                      onChange={() => toggleSelected(filtered, !allFilteredSelected)}
+                    />
+                    <span className="xl:hidden">全选当前结果</span>
+                  </label>
                 </th>
-                <th className="py-2 pr-3">用户 / 备注</th>
-                <th className="py-2 pr-3">套餐与流控</th>
-                <th className="py-2 pr-3">已用 / 配额</th>
-                {view === 'full' ? (
-                  <>
-                    <th className="py-2 pr-3">实时状态</th>
-                    <th className="py-2 pr-3">到期</th>
-                    <th className="py-2 pr-3">启用</th>
-                    <th className="py-2 text-right">操作</th>
-                  </>
-                ) : (
-                  <>
-                    <th className="py-2 pr-3">当前到期</th>
-                    <th className="py-2 text-right">快捷续期</th>
-                  </>
-                )}
+                <th className="hidden xl:table-cell py-3 pr-3">用户与备注</th>
+                <th className="hidden xl:table-cell py-3 pr-3">套餐与限速</th>
+                <th className="hidden xl:table-cell py-3 pr-3">已用流量 / 总额度</th>
+                <th className="hidden xl:table-cell py-3 pr-3">到期时间</th>
+                {view === 'full' && <th className="hidden xl:table-cell py-3 pr-3">账号状态</th>}
+                <th className="hidden xl:table-cell py-3 text-right">{view === 'full' ? '管理用户' : '快速续期'}</th>
               </tr>
             </thead>
-            <tbody className="divide-y m-border">
+            <tbody className="block xl:table-row-group divide-y m-border">
               {filtered.map((u) => {
-                const pct =
-                  u.traffic_limit_bytes > 0 ? Math.min(100, (u.traffic_used_bytes / u.traffic_limit_bytes) * 100) : 0
+                const pct = u.traffic_limit_bytes > 0 ? Math.min(100, u.traffic_used_bytes / u.traffic_limit_bytes * 100) : 0
                 const checked = selectedIds.has(u.id)
                 return (
-                  <tr key={u.id} data-user-row={u.username}>
-                    <td className="py-3 pr-2">
+                  <tr
+                    key={u.id}
+                    data-user-row={u.username}
+                    className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-3 py-4 xl:table-row xl:[&>td]:py-4"
+                  >
+                    <td className="xl:pr-2">
                       <input
                         type="checkbox"
                         aria-label={`选择用户 ${u.username}`}
                         data-user-select={u.id}
                         checked={checked}
-                        disabled={batchBusy}
                         onChange={() => toggleSelected([u], !checked)}
                       />
                     </td>
-                    <td className="py-3 pr-3">
-                      <div className="font-semibold">
+                    <td className="min-w-0 xl:max-w-52 xl:pr-4 break-words">
+                      <div className="font-semibold text-[15px]">
                         {u.username}
-                        {u.nickname && <span className="ml-1.5 font-normal m-muted">({u.nickname})</span>}
+                        {u.nickname && u.nickname !== u.username && <span className="ml-1.5 text-[13px] font-normal m-muted">({u.nickname})</span>}
                       </div>
-                      {u.remark && <div className="text-[10px] m-muted">{u.remark}</div>}
+                      {u.remark && <p className="text-xs m-muted mt-1">{u.remark}</p>}
                     </td>
-                    <td className="py-3 pr-3">
-                      <span className="px-2 py-0.5 rounded-full text-[10px] m-rose-pill font-medium">
-                        {u.plan_name || '未绑定'}
-                      </span>
-                      <div className="text-[10px] m-muted mt-1">
-                        {formatLimitSpeed(u.speed_limit_kbps, '每节点限速 ')}
-                        <div>{formatNodeLimits(u)}</div>
+                    <td className="col-span-3 xl:max-w-56 xl:pr-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-1 rounded-lg m-rose-pill text-xs font-medium break-all">{u.plan_name || '未绑定套餐'}</span>
+                        <span className="text-xs">{formatLimitSpeed(u.speed_limit_kbps, '每节点 ')}</span>
                       </div>
+                      <p className="text-xs m-muted mt-1">{formatNodeLimits(u)}</p>
                     </td>
-                    <td className="py-3 pr-3 min-w-[140px]">
-                      <div className="font-mono text-[11px]">
-                        {formatBytes(u.traffic_used_bytes)} /{' '}
-                        {u.traffic_limit_bytes > 0 ? formatBytes(u.traffic_limit_bytes) : '不限'}
+                    <td className="col-span-3 xl:pr-5">
+                      <div className="tabular-nums">
+                        <span className="xl:hidden m-muted">已用流量　</span>
+                        {formatBytes(u.traffic_used_bytes)} / {u.traffic_limit_bytes > 0 ? formatBytes(u.traffic_limit_bytes) : '不限'}
                       </div>
                       {u.traffic_limit_bytes > 0 && (
-                        <div className="mt-1">
+                        <div className="mt-1.5">
                           <SkinMeterBar
                             pct={pct}
                             color={pct >= 100 ? 'var(--m-danger)' : pct >= 80 ? 'var(--m-amber)' : 'var(--m-teal)'}
-                            label={`${u.username} · 配额消耗`}
+                            label={`${u.username} · 已用流量`}
                             valueText={`${formatBytes(u.traffic_used_bytes)} / ${formatBytes(u.traffic_limit_bytes)}`}
                             detailText={`已用 ${pct.toFixed(1)}%`}
                           />
                         </div>
                       )}
                     </td>
-
-                    {view === 'full' ? (
-                      <>
-                        <td className="py-3 pr-3 font-mono text-[11px]">
-                          {u.active_conns > 0 ? (
-                            <span style={{ color: 'var(--m-teal)' }}>
-                              ↓{formatSpeed(u.live_down_bps)} · {u.online_ips} IP
-                            </span>
-                          ) : (
-                            <span className="m-muted">离线</span>
-                          )}
-                        </td>
-                        <td className="py-3 pr-3 text-[11px] m-muted">{formatShortDate(u.expire_at)}</td>
-                        <td className="py-3 pr-3">
-                          <button
-                            type="button"
-                            data-user-toggle-enable={u.username}
-                            onClick={() => toggleEnable(u)}
-                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-medium cursor-pointer ${
-                              u.enabled ? 'm-teal-pill' : 'bg-red-500/15 text-red-500'
-                            }`}
-                          >
-                            {u.enabled ? '已启用' : '已停用'}
-                          </button>
-                        </td>
-                        <td className="py-3 text-right">
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              onClick={() => setEditingUser(u)}
-                              title="编辑用户"
-                              className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              onClick={() => copy(u.sub_url, '订阅链接')}
-                              title="复制通用订阅链接"
-                              className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer"
-                            >
-                              <Copy className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              onClick={() => openUris(u)}
-                              title="查看节点 URI"
-                              className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer"
-                            >
-                              <Link2 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              disabled={batchBusy || loadError}
-                              onClick={() => renew(u, 30)}
-                              title="续期 30 天"
-                              className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer"
-                            >
-                              <CalendarPlus className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              disabled={batchBusy || loadError}
-                              onClick={() => runAction({ action: 'reset_traffic' }, u)}
-                              title="清空已用流量"
-                              className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              onClick={() => resetToken(u)}
-                              title="轮换订阅 Token"
-                              className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer"
-                            >
-                              <KeyRound className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              onClick={() => deleteUser(u)}
-                              title="删除用户"
-                              className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </>
-                    ) : (
-                      <>
-                        <td className="py-3 pr-3 font-mono text-[11px]">{formatShortDate(u.expire_at)}</td>
-                        <td className="py-3 text-right space-x-1.5">
-                          {[30, 60, 90, 365].map((d) => (
-                            <button
-                              key={d}
-                              disabled={batchBusy || loadError}
-                              onClick={() => renew(u, d)}
-                              className="px-2.5 py-1 rounded-lg m-rose-pill font-medium hover:opacity-85 cursor-pointer"
-                            >
-                              +{d}天
-                            </button>
-                          ))}
-                        </td>
-                      </>
+                    <td className="col-span-3 xl:pr-3 tabular-nums">
+                      <span className="xl:hidden m-muted">到期时间　</span>
+                      {formatShortDate(u.expire_at)}
+                    </td>
+                    {view === 'full' && (
+                      <td className="row-start-1 col-start-3 text-right xl:text-left xl:pr-3">
+                        <button
+                          type="button"
+                          data-user-toggle-enable={u.username}
+                          aria-pressed={u.enabled}
+                          title={u.enabled ? '点击停用账号' : '点击启用账号'}
+                          onClick={() => toggleEnable(u)}
+                          className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap cursor-pointer ${
+                            u.enabled ? 'm-teal-pill' : 'bg-red-500/15 text-red-500'
+                          }`}
+                        >
+                          {u.enabled ? '已启用' : '已停用'}
+                        </button>
+                        <div className="mt-1 text-xs m-muted">
+                          {u.active_conns > 0 ? `↓ ${formatSpeed(u.live_down_bps)} · ${u.online_ips} IP` : '离线'}
+                        </div>
+                      </td>
                     )}
+                    <td className="col-span-3">
+                      <div className="flex flex-wrap items-center gap-1.5 xl:justify-end">
+                        {view === 'renew' ? (
+                          <RenewalButtons disabled={loadError} onRenew={days => renew(u, days)} />
+                        ) : (
+                          <>
+                            {userSections.map(({ id, Icon, label, hint }) => (
+                              <button
+                                key={id}
+                                type="button"
+                                onClick={() => setPanel({ id: u.id, tab: id })}
+                                title={hint}
+                                className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-sm font-semibold cursor-pointer ${
+                                  id === 'subscription' ? 'm-cocoa' : 'm-subtle'
+                                }`}
+                              >
+                                <Icon size={17} />{label}
+                              </button>
+                            ))}
+                            <div className="flex gap-0.5">
+                              <button type="button" onClick={() => setEditing({ user: u, password: false })} title="编辑昵称、备注和订阅开关" aria-label="编辑用户" className="p-2 rounded-lg m-muted hover:m-subtle cursor-pointer">
+                                <Edit3 size={16} />
+                              </button>
+                              <button type="button" onClick={() => setEditing({ user: u, password: true })} title="修改用户中心密码" aria-label="修改用户中心密码" className="p-2 rounded-lg m-muted hover:m-subtle cursor-pointer">
+                                <KeyRound size={16} />
+                              </button>
+                              <button type="button" onClick={() => deleteUser(u)} title="删除用户" aria-label="删除用户" className="p-2 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer">
+                                <Trash2 size={16} />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </td>
                   </tr>
                 )
               })}
@@ -584,17 +506,31 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         />
       )}
 
-      {/* Edit User Modal */}
-      {editingUser && (
+      {editing && (
         <EditUserModal
-          user={editingUser}
+          user={editing.user}
+          focusPassword={editing.password}
+          notify={notify}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null)
+            void load()
+          }}
+        />
+      )}
+
+      {panel && managedUser && (
+        <UserManagementModal
+          key={panel.id}
+          user={managedUser}
+          initialTab={panel.tab}
           plans={plans}
           notify={notify}
-          onClose={() => setEditingUser(null)}
-          onSaved={() => {
-            setEditingUser(null)
-            load()
-          }}
+          busy={batchBusy}
+          loadError={loadError}
+          reload={load}
+          onAction={action => runAction(action, managedUser)}
+          onClose={() => setPanel(null)}
         />
       )}
 
@@ -602,127 +538,46 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       <Modal
         open={!!createdInfo}
         onClose={() => setCreatedInfo(null)}
-        title="用户创建成功 · 凭证信息"
-        maxWidthClass="max-w-xl"
-        footer={
-          createdInfo && (
-            <>
-              <button
-                onClick={() => copy(createdInfo.subUrl, '订阅链接')}
-                className="px-4 py-2 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
-              >
-                复制订阅链接
-              </button>
-              <button
-                onClick={() => setCreatedInfo(null)}
-                className="px-4 py-2 rounded-xl m-subtle text-xs cursor-pointer"
-              >
-                完成
-              </button>
-            </>
-          )
-        }
+        title="已创建用户"
+        maxWidthClass="max-w-2xl"
       >
         {createdInfo && (
-          <div className="rounded-xl m-subtle p-4 space-y-2.5 font-mono text-[13px]">
-            <div className="flex justify-between">
-              <span className="m-muted font-sans">登录账号</span>
-              <span className="font-semibold">{createdInfo.username}</span>
+          <div className="space-y-5">
+            <div className="m-subtle rounded-xl p-4 grid sm:grid-cols-3 gap-3 text-sm">
+              <div><p className="text-xs m-muted mb-1">登录账号</p><strong className="break-all">{createdInfo.username}</strong></div>
+              <div><p className="text-xs m-muted mb-1">初始密码（只显示这一次）</p><strong className="select-all font-mono break-all">{createdInfo.password}</strong></div>
+              <div><p className="text-xs m-muted mb-1">到期时间</p>{formatShortDate(createdInfo.expireAt)}</div>
             </div>
-            <div className="flex justify-between">
-              <span className="m-muted font-sans">到期时间</span>
-              <span>{formatShortDate(createdInfo.expireAt)}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="m-muted font-sans">自助门户初始密码</span>
-              <span className="font-semibold" style={{ color: 'var(--m-rose)' }}>
-                {createdInfo.password}
-              </span>
-            </div>
-            <div className="pt-2.5 border-t m-border">
-              <div className="m-muted font-sans mb-1">通用订阅链接 (Clash / sing-box / v2ray 自动识别)</div>
-              <div className="break-all select-all text-xs">{createdInfo.subUrl}</div>
+            <SubscriptionDelivery username={createdInfo.username} url={createdInfo.subUrl} transportAllowed={createdInfo.subTransportAllowed} notify={notify} />
+            <div className="flex justify-end border-t m-border pt-3">
+              <button type="button" onClick={() => setCreatedInfo(null)} className="px-4 py-2 rounded-xl m-subtle text-sm cursor-pointer">
+                完成
+              </button>
             </div>
           </div>
-        )}
-      </Modal>
-
-      {/* Node URIs Modal */}
-      <Modal
-        open={!!uriModal}
-        onClose={() => setUriModal(null)}
-        title={uriModal ? `${uriModal.username} 的节点链接 (${uriModal.count} 条)` : ''}
-        maxWidthClass="max-w-2xl"
-        footer={
-          uriModal && (
-            <button
-              onClick={() => copy(uriModal.base64, 'Base64 订阅内容')}
-              className="px-4 py-2 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
-            >
-              复制 Base64
-            </button>
-          )
-        }
-      >
-        {uriModal && (
-          <textarea
-            readOnly
-            rows={8}
-            className="m-input w-full font-mono text-xs"
-            value={uriModal.base64}
-          />
         )}
       </Modal>
     </div>
   )
 }
 
-// --- 提交期间锁定本次草稿与所有关闭入口，失败后继续编辑原值 ---
-function useUserSubmit(onClose: () => void, notify: ToastFn, save: () => Promise<void>) {
-  const pending = useRef(false)
-  const [saving, setSaving] = useState(false)
-  const close = () => {
-    if (!pending.current) onClose()
-  }
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault()
-    if (pending.current) return
-    pending.current = true
-    setSaving(true)
-    try {
-      await save()
-    } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : '用户保存失败', 'err')
-    } finally {
-      pending.current = false
-      setSaving(false)
-    }
-  }
-  return { saving, close, submit }
-}
-
 const EditUserModal: React.FC<{
   user: UserSummary
-  plans: PlanModel[]
+  focusPassword: boolean
   notify: ToastFn
   onClose: () => void
   onSaved: () => void
-}> = ({ user, plans, notify, onClose, onSaved }) => {
-  const [nickname, setNickname] = useState(user.nickname || '')
-  const [remark, setRemark] = useState(user.remark || '')
-  const [planId, setPlanId] = useState(user.plan_id)
+}> = ({ user, focusPassword, notify, onClose, onSaved }) => {
+  const [nickname, setNickname] = useState(user.nickname)
+  const [remark, setRemark] = useState(user.remark)
   const [newPassword, setNewPassword] = useState('')
   const [subEnabled, setSubEnabled] = useState(user.sub_enabled)
-  const [initialLimits] = useState(() => planLimitDraft(user.traffic_limit_override, user.speed_limit_override))
-  const [limits, setLimits] = useState(initialLimits)
-  const plan = plans.find((p) => p.ID === planId)
   const { saving, close, submit } = useUserSubmit(onClose, notify, async () => {
-    if (planId !== user.plan_id && !plan) throw new Error('请选择当前可用的套餐')
     const profile = changedFields(
-      { nickname: nickname.trim(), remark: remark.trim(), plan_id: planId, sub_enabled: subEnabled },
-      { nickname: user.nickname.trim(), remark: user.remark.trim(), plan_id: user.plan_id, sub_enabled: user.sub_enabled }
+      { nickname: nickname.trim(), remark: remark.trim(), sub_enabled: subEnabled },
+      { nickname: user.nickname.trim(), remark: user.remark.trim(), sub_enabled: user.sub_enabled }
     )
-    const patch = { ...profile, ...userLimitFields(limits, initialLimits), password: userPassword(newPassword) || undefined }
+    const patch = { ...profile, password: userPassword(newPassword) || undefined }
     if (!(await saveUserEdit(user.id, patch))) {
       notify('当前用户没有待保存的修改')
       return
@@ -735,69 +590,30 @@ const EditUserModal: React.FC<{
     <Modal open onClose={close} hideCloseButton={saving} title={`编辑用户 · ${user.username}`} maxWidthClass="max-w-xl">
       <form inert={saving} onSubmit={submit} className="space-y-4 text-[13px]">
         <div className="space-y-3.5">
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block m-muted mb-1">好友昵称</label>
-              <input className="m-input w-full" value={nickname} onChange={(e) => setNickname(e.target.value)} />
-            </div>
-            <div>
-              <label className="block m-muted mb-1">所属套餐</label>
-              <SkinSelect
-                value={planId}
-                onChange={(v) => setPlanId(Number(v))}
-                options={plans.map((p) => ({ value: p.ID, label: p.Name }))}
-                className="w-full"
-                testId="user-edit-plan"
-              />
-            </div>
-          </div>
-          <fieldset>
-            <div className="grid grid-cols-2 gap-3">
-              <label className="min-w-0">
-                <span className="block m-muted mb-1">个人流量额度 (GB)</span>
-                <input
-                  className="m-input w-full font-mono"
-                  type="number"
-                  min={0}
-                  step="any"
-                  value={limits.quotaGB}
-                  onChange={(e) => setLimits({ ...limits, quotaGB: e.target.value })}
-                  placeholder={plan ? (plan.TrafficLimitBytes ? formatBytes(plan.TrafficLimitBytes) : '不限') : '继承套餐'}
-                />
-              </label>
-              <label className="min-w-0">
-                <span className="block m-muted mb-1">个人限速 (Mbps)</span>
-                <input
-                  className="m-input w-full font-mono"
-                  type="number"
-                  min={0}
-                  step="0.001"
-                  value={limits.speedMbps}
-                  onChange={(e) => setLimits({ ...limits, speedMbps: e.target.value })}
-                  placeholder={plan ? formatLimitSpeed(plan.SpeedLimitKbps) : '继承套餐'}
-                />
-              </label>
-            </div>
-            <p className="mt-1.5 text-xs m-muted">留空继承所选套餐，填 0 表示不限。切换套餐会保留个人设置。</p>
-          </fieldset>
+          <label className="block">
+            <span className="block m-muted mb-1">昵称</span>
+            <input className="m-input w-full" value={nickname} onChange={(e) => setNickname(e.target.value)} />
+          </label>
           <div>
-            <label className="block m-muted mb-1">重置门户密码 (留空不修改，至少 4 位)</label>
+            <label className="block m-muted mb-1">用户中心密码（至少 4 位，留空不修改）</label>
             <input
               type="password"
               autoComplete="new-password"
               className="m-input w-full font-mono"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
+              autoFocus={focusPassword}
+              aria-label="用户中心新密码"
               placeholder="留空保持原密码"
             />
           </div>
           <div>
-            <label className="block m-muted mb-1">管理员备注</label>
-            <input className="m-input w-full" value={remark} onChange={(e) => setRemark(e.target.value)} />
+            <label className="block m-muted mb-1" htmlFor="edit-user-remark">管理员备注</label>
+            <input id="edit-user-remark" className="m-input w-full" value={remark} onChange={(e) => setRemark(e.target.value)} />
           </div>
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={subEnabled} onChange={(e) => setSubEnabled(e.target.checked)} />
-            <span>允许通过 /s/&lt;token&gt; 拉取订阅</span>
+            <span>允许用户通过订阅链接更新节点</span>
           </label>
         </div>
         <div className="flex justify-end gap-2.5 pt-2">
@@ -846,7 +662,7 @@ const AddUserModal: React.FC<{
       title={
         <div className="flex items-center gap-2">
           <UserPlus className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
-          <span>新增好友用户</span>
+          <span>新增用户</span>
         </div>
       }
       maxWidthClass="max-w-xl"
@@ -907,8 +723,8 @@ const AddUserModal: React.FC<{
             <span>设为长期永久有效（忽略套餐默认到期天数）</span>
           </label>
           <div>
-            <label className="block m-muted mb-1">管理员备注</label>
-            <input className="m-input w-full" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder="仅管理员可见" />
+            <label className="block m-muted mb-1" htmlFor="edit-user-remark">管理员备注</label>
+            <input id="edit-user-remark" className="m-input w-full" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder="仅管理员可见" />
           </div>
         </div>
         <div className="flex justify-end gap-2.5 pt-2">

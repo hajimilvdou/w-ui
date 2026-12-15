@@ -5,7 +5,7 @@ import type { UserSummary } from '../types'
 type Member = Pick<UserSummary, 'id' | 'username' | 'enabled' | 'expire_at' | 'quota_reset_version'>
 const validDate = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value))
 export type UserAction =
-  | { action: 'reset_traffic' }
+  | { action: 'reset_traffic' | 'reset_link' }
   | { action: 'renew_days'; days: number; single?: boolean }
   | { action: 'set_plan'; plan: { ID: number; Name: string } }
   | { action: 'never_expire' | 'enable' | 'disable' | 'delete' }
@@ -20,7 +20,7 @@ export function userSelection<T extends Member>(users: T[], filtered: T[], ids: 
 /** 确认框与请求共用一次选择快照，避免确认后重新计算对象和续期基准。 */
 export function prepareUserAction(input: UserAction, users: Member[], hidden = 0) {
   const { action } = input
-  const reset = action === 'reset_traffic'
+  const reset = action === 'reset_traffic' || action === 'reset_link'
   const single = reset || (action === 'renew_days' && input.single)
   const count = users.length
   const ids = users.map(u => u.id)
@@ -33,6 +33,10 @@ export function prepareUserAction(input: UserAction, users: Member[], hidden = 0
   let label: string
   const version = users[0].quota_reset_version
   switch (action) {
+    case 'reset_link':
+      label = `重置${who}的订阅链接`
+      notes.push('旧链接和二维码会立即失效，请把新链接发给本人重新导入。')
+      break
     case 'reset_traffic':
       if (typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version)) {
         throw new Error('无法确认流量周期，请刷新页面后重试')
@@ -83,11 +87,12 @@ export function prepareUserAction(input: UserAction, users: Member[], hidden = 0
   })
   // --- 请求只含 ASCII 字段和数值、日期，大小上限与管理接口 readJSON 一致 ---
   if (body && body.length > 2 * 1024 * 1024) throw new Error('选中人数过多，请分批操作')
-  const url = single ? `./api/users/${ids[0]}/${reset ? 'reset-traffic' : 'renew'}` : './api/users/batch-action'
+  const endpoint = action === 'reset_link' ? 'reset-token' : action === 'reset_traffic' ? 'reset-traffic' : 'renew'
+  const url = single ? `./api/users/${ids[0]}/${endpoint}` : './api/users/batch-action'
   const prompt = notes.length ? { title: label, message: `确认${label}？${notes.join('')}`, danger: reset || action === 'delete' } : null
 
   const submit = async () => {
-    const headers = reset ? { 'If-Match': JSON.stringify(version) } : undefined
+    const headers = action === 'reset_traffic' ? { 'If-Match': JSON.stringify(version) } : undefined
     const reply = await apiFetch<Partial<BatchUserActionResponse> & { expire_at?: string }>(url, { method: 'POST', body, headers })
     if (reply?.ok !== true || (!reset && (single ? !validDate(reply.expire_at) : reply.affected !== count))) {
       throw new Error('操作结果未能确认，请先刷新核对，避免重复操作')

@@ -1,12 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Activity,
   Bell,
   CornerDownLeft,
   Database,
-  FileCode2,
-  GitFork,
-  Layers,
   Moon,
   Package,
   Palette,
@@ -15,13 +11,13 @@ import {
   Server,
   Settings,
   Shield,
-  ShieldCheck,
   Sliders,
   Sparkles,
   Sun,
   Users,
   X,
 } from 'lucide-react'
+import { NAV_ITEMS } from '../navigation'
 import { apiFetch } from '@shared/format'
 import { InboundModel, NodeSummary, PlanModel, UserSummary } from '../types'
 
@@ -96,87 +92,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     const base: CommandItem[] = [
-      {
-        id: 'nav-traffic',
+      ...NAV_ITEMS.map(({ id, label, Icon, sublabel, keywords }) => ({
+        id: `nav-${id}`,
         group: '控制台页面',
-        label: '流量信息',
-        sublabel: '全局速率、在线节点与拓扑总览',
-        keywords: 'traffic dashboard home 流量 首页 概览',
-        icon: <Activity className="w-4 h-4" />,
-        run: () => go({ nav: 'traffic' }),
-      },
-      {
-        id: 'nav-detail',
-        group: '控制台页面',
-        label: '流量明细',
-        sublabel: '按用户/节点查看实时与周期流量',
-        keywords: 'detail usage 流量明细 统计',
-        icon: <Layers className="w-4 h-4" />,
-        run: () => go({ nav: 'detail' }),
-      },
-      {
-        id: 'nav-nodes',
-        group: '控制台页面',
-        label: '节点管理',
-        sublabel: 'VLESS / AnyTLS / Hysteria2 / 外部订阅节点',
-        keywords: 'nodes inbound proxy 节点 入站 vless anytls hy2',
-        icon: <Radio className="w-4 h-4" />,
-        run: () => go({ nav: 'nodes' }),
-      },
-      {
-        id: 'nav-servers',
-        group: '控制台页面',
-        label: '服务管理',
-        sublabel: 'VPS 服务器、探针 Agent 与硬件指标',
-        keywords: 'servers vps agent 服务器 探针 机器',
-        icon: <Server className="w-4 h-4" />,
-        run: () => go({ nav: 'servers' }),
-      },
-      {
-        id: 'nav-users',
-        group: '控制台页面',
-        label: '用户管理',
-        sublabel: '好友账号、批量续期与订阅 Token',
-        keywords: 'users friends 订阅 用户 续期 批量',
-        icon: <Users className="w-4 h-4" />,
-        run: () => go({ nav: 'users' }),
-      },
-      {
-        id: 'nav-plans',
-        group: '控制台页面',
-        label: '套餐管理',
-        sublabel: '配额、限速、月重置与节点分组',
-        keywords: 'plans quota 套餐 配额 限速',
-        icon: <Package className="w-4 h-4" />,
-        run: () => go({ nav: 'plans' }),
-      },
-      {
-        id: 'nav-certs',
-        group: '控制台页面',
-        label: '证书管理',
-        sublabel: 'ACME 自动续签、DNS 提供商与 HTTPS 接入',
-        keywords: 'certs ssl tls acme https 域名 证书',
-        icon: <ShieldCheck className="w-4 h-4" />,
-        run: () => go({ nav: 'certs' }),
-      },
-      {
-        id: 'nav-chains',
-        group: '控制台页面',
-        label: '转发管理',
-        sublabel: '两机中转、落地代理与链式路由',
-        keywords: 'chains relay transit 转发 链式 中转',
-        icon: <GitFork className="w-4 h-4" />,
-        run: () => go({ nav: 'chains' }),
-      },
-      {
-        id: 'nav-templates',
-        group: '控制台页面',
-        label: '模板管理',
-        sublabel: 'Clash / sing-box / Surge 分流规则模板',
-        keywords: 'templates clash singbox surge 模板 规则',
-        icon: <FileCode2 className="w-4 h-4" />,
-        run: () => go({ nav: 'templates' }),
-      },
+        label, sublabel, keywords,
+        icon: <Icon className="w-4 h-4" />,
+        run: () => go({ nav: id }),
+      })),
       {
         id: 'nav-drool',
         group: '快捷操作',

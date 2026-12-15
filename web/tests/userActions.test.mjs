@@ -94,3 +94,23 @@ test('空选择、重复用户和未确认的批量回包均不能视为成功',
     await assert.rejects(prepareUserAction(input, members).submit(), /未能确认/)
   }
 })
+
+test('重置链接仅处理当前用户，确认旧二维码失效，不带流量版本或批量参数', async t => {
+  const input = { action: 'reset_link' }
+  assert.throws(() => prepareUserAction(input, members), /选择无效/)
+  const request = prepareUserAction(input, [active])
+  assert.equal(request.prompt.danger, true)
+  assert.match(request.prompt.message, /「A」.*二维码.*失效/)
+  let result = {}
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, './api/users/1/reset-token')
+    assert.equal(init.method, 'POST')
+    assert.equal(init.body, undefined)
+    assert.equal(init.headers['If-Match'], undefined)
+    return Response.json(result)
+  })
+  await assert.rejects(request.submit(), /未能确认/)
+  assert.equal(fetch.mock.callCount(), 1)
+  result = { ok: true }
+  await request.submit()
+})

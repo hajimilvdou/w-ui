@@ -9,6 +9,7 @@ import {
   findFastestSafeSni,
   findTypedSniResult,
   parseInboundSettings,
+  serverBandwidthMode,
   parseSniCheckOutput,
   validateStandardTlsCertInput,
 } from '../src/admin/pages/nodes/inboundEdit.ts'
@@ -205,4 +206,25 @@ test('端口限速只能继承或填写 5–20000 的整数，旧值不妨碍改
   const start = createInboundEditInitial(legacy)
   assert.equal(buildInboundBrutalTogglePatch(legacy, true).ok, false)
   assert.equal(buildInboundEditRequest(legacy, start, { ...start.draft, name: '新名字' }).ok, true)
+})
+
+test('分配方式跟随服务器，切换成单独设置再切回时移除覆盖值', () => {
+  assert.equal(serverBandwidthMode(), 'smart_auto')
+  assert.equal(serverBandwidthMode('active_fair'), 'smart_auto')
+  assert.equal(serverBandwidthMode('global_pool'), 'global_pool')
+
+  const inb = baseInbound({ SettingsJSON: JSON.stringify({ tcpBrutal: { enabled: true, rate_mbps: 50 } }) })
+  const start = createInboundEditInitial(inb)
+  assert.equal(start.draft.brutalStrategy, '')
+  for (const mode of ['smart_auto', 'global_pool']) {
+    const custom = buildInboundEditRequest(inb, start, { ...start.draft, brutalStrategy: mode })
+    assert.equal(custom.ok, true)
+    const spec = custom.patch.settings_patch.tcpBrutal
+    assert.equal(spec.strategy, mode)
+    const stored = { ...inb, SettingsJSON: JSON.stringify({ tcpBrutal: spec }) }
+    const current = createInboundEditInitial(stored)
+    assert.equal(current.draft.brutalStrategy, mode)
+    const follow = buildInboundEditRequest(stored, current, { ...current.draft, brutalStrategy: '' })
+    assert.deepEqual(follow.patch.settings_patch.tcpBrutal, { enabled: true, rate_mbps: 50 })
+  }
 })

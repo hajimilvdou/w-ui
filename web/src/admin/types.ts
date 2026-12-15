@@ -155,6 +155,7 @@ export interface UserSummary {
   uuid: string
   sub_token: string
   sub_url: string
+  sub_transport_allowed: boolean
   user_portal_url: string
   plan_id: number
   plan_name: string

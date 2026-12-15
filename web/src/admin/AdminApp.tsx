@@ -1,20 +1,10 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Activity,
   ArrowRight,
-  FileCode2,
-  GitFork,
-  Layers,
   LogOut,
   Moon,
-  Package,
-  Radio,
   Search,
-  Server,
-  Settings,
-  ShieldCheck,
   Sun,
-  Users,
   X,
 } from 'lucide-react'
 import { apiFetch } from '@shared/format'
@@ -39,8 +29,7 @@ import { externalSummaryURL } from './pages/nodes/externalSources'
 import { chainSummaryURL } from './pages/chainRoutes'
 import { CommandPalette, CommandPaletteTarget } from './components/CommandPalette'
 import type { SettingsSubTab } from './pages/SettingsPage'
-
-type NavID = 'traffic' | 'detail' | 'nodes' | 'users' | 'servers' | 'plans' | 'certs' | 'chains' | 'templates' | 'settings'
+import { NAV_ITEMS, type NavID } from './navigation'
 
 // A1 + Plan A: Shared chunk loaders power both React.lazy(), hover preloading, and post-login idle warmup.
 const CHUNK_LOADERS = {
@@ -114,18 +103,7 @@ const ALL_ROUTE_KEYS: (NavID | 'drool')[] = [
   'drool',
 ]
 
-const VALID_NAVS = new Set<NavID>([
-  'traffic',
-  'detail',
-  'nodes',
-  'users',
-  'servers',
-  'plans',
-  'certs',
-  'chains',
-  'templates',
-  'settings',
-])
+const VALID_NAVS = new Set<NavID>(NAV_ITEMS.map(item => item.id))
 
 const VALID_SETTINGS_TABS = new Set<SettingsSubTab>([
   'probe',
@@ -157,19 +135,6 @@ function buildAdminHash(nav: NavID, settingsTab: SettingsSubTab, drool: boolean)
   if (nav === 'settings' && settingsTab !== 'probe') return `#settings/${settingsTab}`
   return `#${nav}`
 }
-
-const NAV_ITEMS: { id: NavID; label: string; icon: React.ReactNode }[] = [
-  { id: 'traffic', label: '流量信息', icon: <Activity className="w-3.5 h-3.5" /> },
-  { id: 'detail', label: '流量明细', icon: <Layers className="w-3.5 h-3.5" /> },
-  { id: 'nodes', label: '节点管理', icon: <Radio className="w-3.5 h-3.5" /> },
-  { id: 'servers', label: '服务管理', icon: <Server className="w-3.5 h-3.5" /> },
-  { id: 'users', label: '用户管理', icon: <Users className="w-3.5 h-3.5" /> },
-  { id: 'plans', label: '套餐管理', icon: <Package className="w-3.5 h-3.5" /> },
-  { id: 'certs', label: '证书管理', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
-  { id: 'chains', label: '转发管理', icon: <GitFork className="w-3.5 h-3.5" /> },
-  { id: 'templates', label: '模板管理', icon: <FileCode2 className="w-3.5 h-3.5" /> },
-  { id: 'settings', label: '系统设置', icon: <Settings className="w-3.5 h-3.5" /> },
-]
 
 const PageFallback: React.FC = () => <DashboardSkeleton />
 
@@ -261,28 +226,24 @@ export const AdminApp: React.FC = () => {
     }
   }, [skin, dark])
 
-  // Sync liquid-latte gooey metaball pill indicator behind active nav tab.
+  // --- 用搜索或快捷键切页时，仅在导航栏内滚动到当前项 ---
   useEffect(() => {
-    if (skin !== 'liquid-latte' || droolMode) {
-      setGooeyRect({ left: 0, width: 0 })
-      return
-    }
-    const updatePill = () => {
+    if (droolMode) return
+    const updateNav = () => {
       const el = navRef.current
-      if (!el) return
-      const activeBtn = el.querySelector('[data-nav-active="true"]') as HTMLElement | null
-      if (!activeBtn) {
-        setGooeyRect({ left: 0, width: 0 })
-        return
-      }
-      setGooeyRect({ left: activeBtn.offsetLeft, width: activeBtn.offsetWidth })
+      const btn = el?.querySelector<HTMLElement>('[data-nav-active="true"]')
+      if (!el || !btn) return
+      const left = btn.offsetLeft
+      const width = btn.offsetWidth
+      if (left < el.scrollLeft) el.scrollLeft = left
+      else if (left + width > el.scrollLeft + el.clientWidth) el.scrollLeft = left + width - el.clientWidth
+      if (skin === 'liquid-latte') setGooeyRect({ left, width })
     }
-    updatePill()
-    const raf = window.requestAnimationFrame(updatePill)
-    window.addEventListener('resize', updatePill)
+    const raf = window.requestAnimationFrame(updateNav)
+    window.addEventListener('resize', updateNav)
     return () => {
       window.cancelAnimationFrame(raf)
-      window.removeEventListener('resize', updatePill)
+      window.removeEventListener('resize', updateNav)
     }
   }, [skin, nav, droolMode, auth?.authed])
 
@@ -509,8 +470,8 @@ export const AdminApp: React.FC = () => {
         <SkinSvgFilters />
         <StatusTooltipHost />
         {/* Top Floating Pill Navigation Bar */}
-        <header className="sticky top-0 z-40 pt-3 px-4 sm:px-6">
-          <div className="max-w-[1680px] mx-auto m-card skin-header-card px-3.5 2xl:px-4 py-2.5 flex items-center justify-between gap-2 2xl:gap-3">
+        <header className="sticky top-0 z-40 pt-2 px-2 sm:pt-3 sm:px-6">
+          <div className="max-w-[1840px] mx-auto m-card skin-header-card px-2.5 sm:px-4 py-2.5 2xl:py-3.5 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-2 2xl:gap-3">
             {/* Left Brand + Prominent Drool Mode Entry Pill */}
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -521,10 +482,11 @@ export const AdminApp: React.FC = () => {
                   setDroolMode(false)
                   setNav('traffic')
                 }}
+                aria-label="W-UI 首页"
                 className="flex items-center gap-1.5 cursor-pointer"
               >
-                <SmilingCatLogo size={26} />
-                <span className="text-[15px] font-bold tracking-tight">W-UI</span>
+                <SmilingCatLogo size={30} />
+                <span className="hidden min-[400px]:inline text-[17px] font-bold tracking-tight">W-UI</span>
               </button>
 
               <button
@@ -533,14 +495,14 @@ export const AdminApp: React.FC = () => {
                 onFocus={() => preloadRoute('drool')}
                 onClick={() => setDroolMode((v) => !v)}
                 data-drool-mode-toggle="true"
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap transition-opacity shadow-sm border cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-2 sm:px-3 py-1.5 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap transition-opacity shadow-sm border cursor-pointer ${
                   droolMode
                     ? 'skin-btn-rose border-transparent'
                     : 'm-rose-pill border-transparent hover:opacity-90'
                 }`}
-                title="一键进入新手流口水傻瓜引导模式"
+                title={droolMode ? '返回管理页面' : '跟随向导创建订阅'}
               >
-                <DroolCatIcon size={17} />
+                <span className="hidden min-[380px]:inline-flex"><DroolCatIcon size={19} /></span>
                 <span>流口水模式</span>
               </button>
             </div>
@@ -548,7 +510,8 @@ export const AdminApp: React.FC = () => {
             {/* Center Nav Pills */}
             <nav
               ref={navRef}
-              className={`relative flex items-center gap-0.5 2xl:gap-1 overflow-x-auto no-scrollbar py-0.5 ${
+              aria-label="管理页面"
+              className={`relative order-last basis-full 2xl:order-none 2xl:basis-auto min-w-0 flex items-center justify-between gap-1 overflow-x-auto no-scrollbar py-0.5 ${
                 skin === 'liquid-latte' && !droolMode && gooeyRect.width > 0 ? 'skin-nav-has-gooey' : ''
               }`}
             >
@@ -571,6 +534,7 @@ export const AdminApp: React.FC = () => {
                     key={item.id}
                     type="button"
                     data-nav-id={item.id}
+                    aria-current={active ? 'page' : undefined}
                     data-nav-active={active ? 'true' : undefined}
                     onMouseEnter={() => preloadRoute(item.id)}
                     onFocus={() => preloadRoute(item.id)}
@@ -578,11 +542,11 @@ export const AdminApp: React.FC = () => {
                       setDroolMode(false)
                       setNav(item.id)
                     }}
-                    className={`relative z-10 inline-flex items-center gap-1 2xl:gap-1.5 px-2.5 2xl:px-3 py-1.5 rounded-full text-[12.5px] 2xl:text-[13px] font-medium whitespace-nowrap transition cursor-pointer ${
+                    className={`relative z-10 inline-flex shrink-0 items-center gap-1.5 px-2.5 min-[1800px]:px-3.5 py-2 rounded-full text-sm min-[1800px]:text-[15px] font-semibold whitespace-nowrap transition cursor-pointer ${
                       active ? 'm-cocoa shadow-sm skin-nav-active' : 'm-muted hover:opacity-80'
                     }`}
                   >
-                    {item.icon}
+                    <item.Icon className="w-4 h-4" aria-hidden="true" />
                     {item.label}
                   </button>
                 )
@@ -590,15 +554,15 @@ export const AdminApp: React.FC = () => {
             </nav>
 
             {/* Right Quick Search (Ctrl+K) + Skin Picker + Night Toggle + Admin Pill + Logout */}
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
               <button
                 type="button"
                 data-command-palette-trigger="true"
                 onClick={() => setPaletteOpen(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full m-subtle m-muted hover:opacity-85 cursor-pointer text-[11px] font-mono"
+                className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-2 rounded-full m-subtle m-muted hover:opacity-85 cursor-pointer text-xs font-mono"
                 title="全局快捷搜索跳转 (Ctrl+K / ⌘K)"
               >
-                <Search className="w-3.5 h-3.5" />
+                <Search className="w-4 h-4" />
                 <span className="hidden xl:inline">⌘K</span>
               </button>
               <SkinPicker
@@ -615,10 +579,10 @@ export const AdminApp: React.FC = () => {
                 className="p-2 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer"
                 title="切换日间 / 夜间模式"
               >
-                {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
-              <div className="hidden 2xl:flex items-center gap-1.5 px-3 py-1 rounded-full m-rose-pill text-xs font-medium">
-                <span>{auth.username}</span>
+              <div className="hidden min-[1700px]:flex max-w-28 px-3 py-1.5 rounded-full m-rose-pill text-sm font-medium">
+                <span className="truncate">{auth.username}</span>
               </div>
               <button
                 type="button"
@@ -626,7 +590,7 @@ export const AdminApp: React.FC = () => {
                 className="p-2 rounded-full m-subtle m-muted hover:text-red-500 cursor-pointer"
                 title="退出登录"
               >
-                <LogOut className="w-3.5 h-3.5" />
+                <LogOut className="w-4 h-4" />
               </button>
             </div>
           </div>

@@ -45,7 +45,7 @@ import { DroolCatIcon } from '@shared/CatArt'
 import { CatgirlGuide, CatgirlMood } from '@shared/CatgirlGuide'
 import { QrCodeBox } from '@shared/QrCodeBox'
 import { subscriptionLinks, type ClientLinkKind } from '@shared/subscriptionLinks'
-import { useScopedCopy } from '@shared/useScopedCopy'
+import { useCopyWithToast } from '@shared/useScopedCopy'
 import { SkinSelect } from '@shared/SkinSelect'
 import { clearSwrCache, fetchSwr, hasSwrCache, readSwrCache } from '@shared/swrCache'
 import { NodeSummary, SubTemplateModel, ToastFn } from '../types'
@@ -751,12 +751,7 @@ export const DroolModePage: React.FC<{
   })
 
   const activeUser = deliveredUsers[activeDeliveryIdx] || deliveredUsers[0] || null
-  const copy = useScopedCopy(activeUser?.sub_url)
-  const copyText = async (txt: string, label = '已复制到剪贴板') => {
-    const ok = await copy(txt)
-    if (ok === undefined) return
-    notify(ok ? label : '复制失败，请手动选中复制', ok ? 'ok' : 'err')
-  }
+  const copyText = useCopyWithToast(activeUser?.sub_url, notify)
 
   // ---- Stage 4: Step-by-Step Orchestrator with Single-Step Retry ----
   const reviewQuota = () => {

@@ -34,7 +34,7 @@ test('开户核对提交的账号与套餐，只交付所需字段，回执异�
   const draft = { username: ' member ', password: crypto.randomUUID(), nickname: '', remark: ' note ' }
   const expiry = enrollmentExpiry(plan, '', false)
   const user = { ID: 4, Username: 'member', PlanID: 3, ExpireAt: '2030-01-01T00:00:00Z' }
-  const complete = { user, initial_password: draft.password, sub_url: 'example.invalid' }
+  const complete = { user, initial_password: draft.password, sub_url: 'example.invalid', sub_transport_allowed: false }
   let reply = complete
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     assert.equal(url, './api/users')
@@ -43,7 +43,7 @@ test('开户核对提交的账号与套餐，只交付所需字段，回执异�
     return Response.json(reply)
   })
   assert.deepEqual(await createUser(draft, expiry), {
-    username: 'member', password: draft.password, subUrl: complete.sub_url, expireAt: user.ExpireAt,
+    username: 'member', password: draft.password, subUrl: complete.sub_url, subTransportAllowed: false, expireAt: user.ExpireAt,
   })
   for (reply of [null, {}, { ...complete, initial_password: '' }, { ...complete, sub_url: null },
     ...[{ ID: 0 }, { Username: 'other' }, { PlanID: 7 }, { ExpireAt: 'bad' }].map(fields => ({ ...complete, user: { ...user, ...fields } }))]) {

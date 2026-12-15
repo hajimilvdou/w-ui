@@ -7,6 +7,7 @@ export interface CreatedUserInfo {
   username: string
   password: string
   subUrl: string
+  subTransportAllowed: boolean
   expireAt: string | null
 }
 
@@ -14,6 +15,7 @@ interface CreateReply {
   user: { ID: number; Username: string; PlanID: number; ExpireAt: string | null }
   initial_password: string
   sub_url: string
+  sub_transport_allowed: boolean
 }
 
 /** 空白或 0 跟随套餐，明确选择永久和指定天数时不依赖默认值。 */
@@ -65,7 +67,13 @@ export async function createUser(
       typeof reply.sub_url !== 'string' || !reply.sub_url.trim()) {
     throw new Error('开户回执不完整，请先核对用户列表，避免重复创建')
   }
-  return { username, password: reply.initial_password, subUrl: reply.sub_url, expireAt: u.ExpireAt }
+  return {
+    username,
+    password: reply.initial_password,
+    subUrl: reply.sub_url,
+    subTransportAllowed: reply.sub_transport_allowed,
+    expireAt: u.ExpireAt,
+  }
 }
 
 /** 空补丁不发请求，非空补丁必须收到保存确认。 */

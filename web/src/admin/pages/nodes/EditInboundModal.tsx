@@ -5,6 +5,9 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { InboundModel, NodeSummary, ToastFn } from '../../types'
 import { CertMetaSummary, DEFAULT_ANYTLS_PADDING, IP_MODE_OPTIONS, ManagedCertItem, TlsCertSource } from './nodeTypes'
 import {
+  accelerationLevels,
+  bandwidthModes,
+  serverBandwidthMode,
   buildInboundEditRequest,
   buildSniCheckDomains,
   createInboundEditInitial,
@@ -12,14 +15,20 @@ import {
   findTypedSniResult,
   parseSniCheckOutput,
 } from './inboundEdit'
+import { parseMasterBrutalConfig } from '../drool/brutalTask'
 import { TlsCertConfigPanel } from './TlsCertConfigPanel'
 
 export const EditInboundModal: React.FC<{
   inb: InboundModel
+  server?: NodeSummary
   notify: ToastFn
   onClose: () => void
   onSaved: () => void
-}> = ({ inb, notify, onClose, onSaved }) => {
+}> = ({ inb, server, notify, onClose, onSaved }) => {
+  const defaults = useMemo(() => parseMasterBrutalConfig(server?.brutal_config_json), [server?.brutal_config_json])
+  const mode = serverBandwidthMode(defaults?.strategy)
+  const modeLabel = bandwidthModes.find(item => item.value === mode)?.label
+  const inheritedGain = ((defaults?.cwnd_gain || 20) / 10).toFixed(1)
   const initial = useMemo(() => createInboundEditInitial(inb), [inb])
   const { settingsValid, isStandardTls, supportsTcpBrutal, protoLower } = initial
   const isReality = inb.TLSMode?.toLowerCase() === 'reality'
@@ -364,9 +373,9 @@ export const EditInboundModal: React.FC<{
                 <div className="flex items-center gap-2">
                   <Flame className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />
                   <div>
-                    <div className="text-xs font-bold">节点提速抗丢包（S13 自适应 TCP Brutal v2）</div>
-                    <div className="text-[11px] m-muted">
-                      晚高峰丢包提速，手机/电脑订阅不用改；如所属服务器还没装引擎或还没填带宽，点「节点管理」右上角「狂暴加速」设置一次即可。
+                    <div className="text-sm font-bold">节点加速 · S13 TCP Brutal</div>
+                    <div className="text-xs m-muted mt-1">
+                      先在「节点管理」右上角的「狂暴加速」里安装加速引擎、设置服务器带宽。开启后不用重新导入订阅。
                     </div>
                   </div>
                 </div>
@@ -383,27 +392,28 @@ export const EditInboundModal: React.FC<{
               </div>
 
               {brutalEnabled && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1 text-xs">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1 text-xs">
                   <div>
-                    <label className="block text-[11px] m-muted mb-1">多人分速方式</label>
+                    <label className="block text-[13px] mb-1.5">带宽分配方式</label>
                     <SkinSelect
+                      ariaLabel="节点带宽分配方式"
                       value={brutalStrategy}
                       onChange={setBrutalStrategy}
                       options={[
-                        { value: '', label: '跟本机统一设置' },
-                        { value: 'smart_auto', label: '多人自动公平分速（推荐）' },
-                        { value: 'global_pool', label: '纯单人独享模式' },
+                        { value: '', label: server ? `跟随服务器 · ${modeLabel}` : '跟随服务器', description: '服务器改设置时一起更新。' },
+                        ...bandwidthModes,
                       ]}
                       className="w-full"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] m-muted mb-1">单节点限速（5–20000 Mbps，留空共用）</label>
+                    <label className="block text-[13px] mb-1.5" htmlFor="node-rate">节点限速 (Mbps)</label>
                     <input
                       type="number"
                       min={0}
                       max={20000}
-                      placeholder="留空=共用本机带宽"
+                      id="node-rate"
+                      placeholder="留空共用服务器带宽"
                       className="m-input w-full font-mono"
                       value={brutalRateMbps ? String(brutalRateMbps) : ''}
                       onChange={(e) => {
@@ -413,20 +423,23 @@ export const EditInboundModal: React.FC<{
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] m-muted mb-1">发包积极程度</label>
+                    <label className="block text-[13px] mb-1.5">加速力度</label>
                     <SkinSelect
+                      ariaLabel="节点加速力度"
                       value={String(brutalCwndGain || 0)}
-                      onChange={(v) => setBrutalCwndGain(Number(v) || 0)}
+                      onChange={(v) => setBrutalCwndGain(Number(v))}
                       options={[
-                        { value: '0', label: '跟本机统一设置' },
-                        { value: '15', label: '1.5× 温和标准' },
-                        { value: '20', label: '2.0× 推荐' },
-                        { value: '25', label: '2.5× 偏强抢速' },
-                        { value: '30', label: '3.0× 强力抢速' },
+                        { value: '0', label: server ? `跟随服务器 · ${inheritedGain}×` : '跟随服务器' },
+                        ...accelerationLevels,
                       ]}
                       className="w-full"
                     />
                   </div>
+                  <p className="md:col-span-3 text-xs m-muted leading-relaxed">
+                    {server && <>「{server.name}」默认采用{modeLabel}。 </>}
+                    {brutalStrategy ? '已单独指定分配方式，服务器改设置时不跟着变。' : '在「狂暴加速」里修改服务器默认分配方式。'}
+                    节点限速留空就共用服务器带宽，单独限速可填 5–20000 的整数。
+                  </p>
                 </div>
               )}
             </div>

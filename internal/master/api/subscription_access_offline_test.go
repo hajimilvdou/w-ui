@@ -3,6 +3,7 @@ package api
 import (
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -242,4 +243,43 @@ func TestOfflineSubscriptionBoundaries(t *testing.T) {
 			t.Fatal("流量提示、订阅和节点封锁规则不一致")
 		}
 	}
+}
+
+// --- 管理员保留手动导出能力，但不应把已暂停的订阅当作可直接导入 ---
+func TestOfflineAdminSubscriptionDelivery(t *testing.T) {
+	st, send := offlinePlanRouter(t)
+	plan := store.Plan{Name: "delivery"}
+	if err := st.DB().Create(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	set := func(key, value string) {
+		t.Helper()
+		if err := st.SetSetting(t.Context(), key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type delivery struct {
+		URL     string `json:"sub_url"`
+		Allowed bool   `json:"sub_transport_allowed"`
+	}
+	set(store.SettingSubForceHTTPS, "true")
+	body := fmt.Sprintf(`{"username":"delivery","plan_id":%d}`, plan.ID)
+	res := send(http.MethodPost, "users", body, http.StatusCreated)
+	var created delivery
+	if err := json.Unmarshal(res.Body.Bytes(), &created); err != nil || created.Allowed || !strings.HasPrefix(created.URL, "http://") {
+		t.Fatal("开户时明文地址不应标为可用")
+	}
+	check := func(allowed bool) {
+		t.Helper()
+		var rows []delivery
+		res := send(http.MethodGet, "users", "", http.StatusOK)
+		if err := json.Unmarshal(res.Body.Bytes(), &rows); err != nil || len(rows) != 1 || rows[0].URL != created.URL || rows[0].Allowed != allowed {
+			t.Fatalf("订阅地址或状态不一致，预期可用 %t", allowed)
+		}
+	}
+	check(false)
+	set(store.SettingSubForceHTTPS, "false")
+	check(true)
+	set(store.SettingSubGlobalEnabled, "false")
+	check(false)
 }

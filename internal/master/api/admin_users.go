@@ -33,6 +33,12 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		}
 	}
 
+	// --- 管理员仍能导出地址。按生成的地址判断能否订阅，整张用户表只查一次 ---
+	subscriptionOrigin := func(r *http.Request) (string, bool) {
+		origin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
+		return origin, subscriptionTransportAllowed(r.Context(), st, strings.HasPrefix(origin, "https://"))
+	}
+
 	// ---- Users (用户管理) ----
 	pr.Get("/api/users", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.User
@@ -53,7 +59,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			liveByUser = h.LiveUserTotals()
 		}
 		userPath := st.GetSetting(r.Context(), store.SettingUserPath, "")
-		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
+		subOrigin, allowed := subscriptionOrigin(r)
 
 		out := make([]map[string]any, 0, len(list))
 		for _, u := range list {
@@ -66,6 +72,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				"uuid":                   u.UUID,
 				"sub_token":              u.SubToken,
 				"sub_url":                subOrigin + "/s/" + u.SubToken,
+				"sub_transport_allowed":  allowed,
 				"user_portal_url":        subOrigin + userPath,
 				"plan_id":                u.PlanID,
 				"plan_name":              u.Plan.Name,
@@ -167,11 +174,12 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		pushCommittedUser(u, nodeIDs)
 		auditAdmin(r, st, "user.create", u.Username, fmt.Sprintf("创建用户 id=%d plan=%s", u.ID, u.Plan.Name))
-		subOrigin := ResolveSubscriptionOrigin(r.Context(), st, deps.HTTPSRuntime, deps.SubIPCert, r)
+		subOrigin, allowed := subscriptionOrigin(r)
 		writeUserDetails(w, http.StatusCreated, map[string]any{
-			"user":             u,
-			"initial_password": req.Password,
-			"sub_url":          subOrigin + "/s/" + u.SubToken,
+			"user":                  u,
+			"initial_password":      req.Password,
+			"sub_url":               subOrigin + "/s/" + u.SubToken,
+			"sub_transport_allowed": allowed,
 		})
 	})
 

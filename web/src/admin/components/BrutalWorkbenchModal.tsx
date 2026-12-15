@@ -23,19 +23,10 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
   // M04: 统一排除纯监控节点，全部为监控节点时显示空状态而非回退显示监控节点
   const selectableNodes = useMemo(() => filterBrutalEligibleNodes(nodes), [nodes])
 
-  const [activeNodeId, setActiveNodeId] = useState<number>(() => {
-    if (initialNodeId && selectableNodes.some((n) => n.id === initialNodeId)) {
-      return initialNodeId
-    }
-    const online = selectableNodes.find((n) => n.online)
-    return online?.id || selectableNodes[0]?.id || 0
-  })
-
-  useEffect(() => {
-    if (initialNodeId && selectableNodes.some((n) => n.id === initialNodeId)) {
-      setActiveNodeId(initialNodeId)
-    }
-  }, [initialNodeId, selectableNodes])
+  // --- 入口只决定初始选择，刷新列表时保留手动选中的服务器 ---
+  const [activeNodeId, setActiveNodeId] = useState(() =>
+    initialNodeId ?? selectableNodes.find(n => n.online)?.id ?? selectableNodes[0]?.id
+  )
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -45,10 +36,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  const activeNode = useMemo(
-    () => selectableNodes.find((n) => n.id === activeNodeId) || selectableNodes[0] || null,
-    [selectableNodes, activeNodeId],
-  )
+  const activeNode = selectableNodes.find(n => n.id === activeNodeId) ?? selectableNodes[0]
 
   return (
     <div
@@ -69,7 +57,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
                 <Flame className="w-4 h-4" />
               </div>
               <div className="text-base font-bold tracking-tight">
-                节点加速控制台 · S13 自适应 TCP Brutal v2
+                节点加速 · S13 TCP Brutal
               </div>
               {activeNode && (
                 <span
@@ -82,7 +70,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
               )}
             </div>
             <div className="text-xs m-muted">
-              融合首包双发秒开 · 晚高峰抗丢包拉满网速 · 手机/电脑订阅不用重导 · 多人共用自动公平分速
+              先选服务器，再设置带宽和分配方式。保存后，手机和电脑不用重新导入订阅。
             </div>
           </div>
 
@@ -101,7 +89,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
           <div className="flex items-center gap-2 py-3 border-b m-border overflow-x-auto no-scrollbar shrink-0">
             <span className="text-[11px] m-muted inline-flex items-center gap-1 shrink-0 mr-1">
               <Server className="w-3.5 h-3.5" />
-              选择节点所属服务器：
+              选择服务器
             </span>
             {selectableNodes.map((srv) => {
               const selected = activeNode?.id === srv.id

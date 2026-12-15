@@ -896,6 +896,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       {editingInb && (
         <EditInboundModal
           inb={editingInb}
+          server={nodeById[editingInb.NodeID]}
           notify={notify}
           onClose={() => setEditingInb(null)}
           onSaved={() => {

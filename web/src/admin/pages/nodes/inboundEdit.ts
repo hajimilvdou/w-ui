@@ -137,6 +137,24 @@ export function normalizeBrutalStrategy(raw?: string): '' | 'smart_auto' | 'glob
   return s === 'global_pool' ? 'global_pool' : 'smart_auto'
 }
 
+// --- 服务器和单个节点共用选项，空值始终表示跟随，不能写成当前的默认值 ---
+export const bandwidthModes = [
+  { value: 'smart_auto', label: '多人公平分配', description: '适合多人使用。按来源 IP 分带宽，同一网络下的设备可能算作一组。空闲带宽可以让其他人用。' },
+  { value: 'global_pool', label: '自由共用', description: '适合自己使用。所有连接一起用，不按人分配。大文件下载可能影响其他设备。' },
+] as const
+
+export function serverBandwidthMode(strategy?: string) {
+  return normalizeBrutalStrategy(strategy) || 'smart_auto'
+}
+
+export const accelerationLevels = [
+  { value: '15', label: '1.5× 温和' },
+  { value: '20', label: '2.0× 推荐' },
+  { value: '25', label: '2.5× 较强' },
+  { value: '30', label: '3.0× 强' },
+  { value: '40', label: '4.0× 最强' },
+]
+
 export function normalizeInboundTags(raw: string): string[] {
   return raw
     .split(/[,，]/)
