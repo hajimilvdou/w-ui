@@ -633,8 +633,9 @@ func (h *Hub) unregisterAgent(ac *agentConn) {
 	h.mu.Lock()
 	disconnected := h.detachAgentLocked(ac, now)
 	h.mu.Unlock()
-	_ = ac.conn.Close(websocket.StatusNormalClosure, "")
+	// --- 谁将连接移出在线表，谁负责关闭，避免普通断开抢先覆盖退役码 ---
 	if disconnected {
+		_ = ac.conn.Close(websocket.StatusNormalClosure, "")
 		h.broadcastProbeSnapshot(context.Background())
 	}
 }
@@ -666,7 +667,8 @@ func (h *Hub) RemoveNode(nodeID uint, deleteDB func() error) error {
 		return err
 	}
 	if ac != nil && ac.conn != nil {
-		_ = ac.conn.Close(protocol.CloseNodeRemoved, "node removed")
+		// --- 退役已提交。关闭握手有独立超时，不能让慢节点阻塞删除请求 ---
+		go ac.conn.Close(protocol.CloseNodeRemoved, "node removed")
 	}
 	h.broadcastProbeSnapshot(context.Background())
 	return nil

@@ -231,7 +231,7 @@ func handleWizardPreflight(st *store.Store, h *hub.Hub) http.HandlerFunc {
 
 // --- 部署前空闲是候选端口，部署后空闲意味着尚未监听 ---
 func wizardIdlePort(port int, proto string, expected bool) map[string]any {
-	status, message := "pass", fmt.Sprintf("本机端口 %d/%s 空闲，请另行核对云安全组。", port, strings.ToUpper(proto))
+	status, message := "pass", fmt.Sprintf("本机端口 %d/%s 空闲。部署后请核对本机防火墙和云安全组。", port, strings.ToUpper(proto))
 	if expected {
 		status, message = "warn", fmt.Sprintf("节点端口 %d/%s 尚未监听，请核对配置下发和启动状态。", port, strings.ToUpper(proto))
 	}
@@ -239,6 +239,42 @@ func wizardIdlePort(port int, proto string, expected bool) map[string]any {
 		"passed": !expected, "status": status, "message": message,
 		"detail": map[string]any{"port": port, "protocol": proto, "listening": false, "port_free": !expected},
 	}
+}
+
+// --- 先核对本机占用，再判断已部署入口的放行状态。只有托管的 TCP 监听需要后续连通性检查 ---
+func wizardLocalPort(env checker.EnvCheckResult, port int, proto string, owned, expectListening bool) map[string]any {
+	ports := env.ListeningTCP
+	if proto == "udp" {
+		ports = env.ListeningUDP
+	}
+	if !slices.Contains(ports, port) {
+		return wizardIdlePort(port, proto, owned || expectListening)
+	}
+	detail := map[string]any{"port": port, "protocol": proto, "listening": true, "owned": owned}
+	switch {
+	case !owned:
+		return map[string]any{
+			"passed": false, "status": "warn", "detail": detail,
+			"message": fmt.Sprintf("本机端口 %d/%s 已被其他服务占用，请选择空闲端口。", port, strings.ToUpper(proto)),
+		}
+	case !checker.IsPortAllowedByFirewall(env, port, proto):
+		detail["firewall_backend"] = env.FirewallBackend
+		detail["firewall_active"] = env.FirewallActive
+		detail["needs_firewall_open"] = true
+		detail["ufw_active"] = env.UFWActive
+		detail["needs_ufw_open"] = env.UFWActive
+		detail["can_auto_open"] = false
+		return map[string]any{
+			"passed": false, "status": "warn", "detail": detail,
+			"message": fmt.Sprintf("未确认 %d/%s 的本机放行规则，请在服务管理中打开网络诊断。", port, strings.ToUpper(proto)),
+		}
+	case proto == "udp":
+		return map[string]any{
+			"passed": true, "status": "pass", "detail": detail,
+			"message": fmt.Sprintf("本机已监听 %d/UDP。外网可达性未验证，请另行核对云安全组。", port),
+		}
+	}
+	return nil
 }
 
 func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
@@ -467,14 +503,14 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 				envOK = true
 			}
 
-			var dbInbCount int
+			var owned bool
 			if node.ID > 0 {
 				listeners, err := wizardListeners(st.ReadDB().WithContext(ctx), node.ID, req.Port)
 				if err != nil {
 					writeErr(w, http.StatusInternalServerError, "无法核对节点端口占用情况")
 					return
 				}
-				dbInbCount = len(listeners[proto])
+				owned = len(listeners[proto]) > 0
 			}
 
 			if !envOK {
@@ -491,108 +527,50 @@ func handleWizardCheckTask(st *store.Store, h *hub.Hub) http.HandlerFunc {
 				return
 			}
 
-			listening := false
-			if proto == "udp" {
-				listening = slices.Contains(envRes.ListeningUDP, req.Port)
-			} else {
-				listening = slices.Contains(envRes.ListeningTCP, req.Port)
-			}
-
-			// --- 旧客户端的环境快照只能作为线索，不能确定云安全组或运行时规则 ---
-			if !checker.IsPortAllowedByFirewall(envRes, req.Port, proto) {
-				writeJSON(w, http.StatusOK, map[string]any{
-					"passed":  false,
-					"status":  "warn",
-					"message": fmt.Sprintf("未确认 %d/%s 的本机放行规则，请在服务管理中打开网络诊断。", req.Port, strings.ToUpper(proto)),
-					"detail": map[string]any{
-						"port":                req.Port,
-						"protocol":            proto,
-						"firewall_backend":    envRes.FirewallBackend,
-						"firewall_active":     true,
-						"needs_firewall_open": true,
-						"ufw_active":          envRes.UFWActive,
-						"needs_ufw_open":      true,
-						"can_auto_open":       false,
-					},
-				})
+			if local := wizardLocalPort(envRes, req.Port, proto, owned, req.ExpectListening); local != nil {
+				writeJSON(w, http.StatusOK, local)
 				return
 			}
 
-			// Case 1: Port is already occupied by a non-W-UI service before deployment.
-			if listening && dbInbCount == 0 {
-				writeJSON(w, http.StatusOK, map[string]any{
-					"passed":  false,
-					"status":  "warn",
-					"message": fmt.Sprintf("检测到本机端口 %d/%s 已被其他服务（如 Nginx/系统程序）占用！建议换用上方推荐的空闲端口，避免启动冲突。", req.Port, strings.ToUpper(proto)),
-					"detail": map[string]any{
-						"port":      req.Port,
-						"protocol":  proto,
-						"listening": true,
-						"owned":     false,
-					},
-				})
+			remote, version, configErr := h.NetworkPeer(node.ID)
+			if version != node.ConfigVersion || configErr != "" || node.MonitorOnly {
+				writeJSON(w, 200, map[string]any{"passed": false, "status": "warn", "message": "请等待节点配置生效后重新诊断。"})
 				return
 			}
-
-			// Case 2: Port is actively listening for a W-UI inbound (post-deploy reachability probe).
-			if listening && dbInbCount > 0 {
-				if proto == "udp" {
-					writeJSON(w, http.StatusOK, map[string]any{
-						"passed":  true,
-						"status":  "pass",
-						"message": fmt.Sprintf("检查通过！本机已正常监听 %d/UDP。因 UDP 协议无握手回包，请确保云厂商安全组已放行 UDP %d。", req.Port, req.Port),
-						"detail": map[string]any{
-							"port":      req.Port,
-							"protocol":  "udp",
-							"listening": true,
-							"owned":     true,
-						},
-					})
-					return
-				}
-				remote, version, configErr := h.NetworkPeer(node.ID)
-				if version != node.ConfigVersion || configErr != "" || node.MonitorOnly {
-					writeJSON(w, 200, map[string]any{"passed": false, "status": "warn", "message": "请等待节点配置生效后重新诊断。"})
-					return
-				}
-				ip := networkPeer(node, remote)
-				result := tcpReachability(ctx, ip, req.Port)
-				if result == "unverified" {
-					writeJSON(w, 200, map[string]any{"passed": false, "status": "warn", "message": "已监听，缺少可验证的外部检查点。"})
-					return
-				}
-				targetHost := ip.String()
-				if result != "failed" {
-					writeJSON(w, http.StatusOK, map[string]any{
-						"passed":  true,
-						"status":  "pass",
-						"message": fmt.Sprintf("公网连通测试通过！%s:%d (TCP) 已正常监听且外部可直连。", targetHost, req.Port),
-						"detail": map[string]any{
-							"port":      req.Port,
-							"protocol":  "tcp",
-							"listening": true,
-							"reachable": true,
-							"host":      targetHost,
-						},
-					})
-					return
-				}
+			ip := networkPeer(node, remote)
+			result := tcpReachability(ctx, ip, req.Port)
+			if result == "unverified" {
+				writeJSON(w, 200, map[string]any{"passed": false, "status": "warn", "message": "已监听，缺少可验证的外部检查点。"})
+				return
+			}
+			targetHost := ip.String()
+			if result != "failed" {
 				writeJSON(w, http.StatusOK, map[string]any{
-					"passed":  false,
-					"status":  "warn",
-					"message": fmt.Sprintf("本机已在监听 %d/TCP，但主控未能连接 %s:%d，请检查 TCP %d 的本机规则、云安全组和路由。", req.Port, targetHost, req.Port, req.Port),
+					"passed":  true,
+					"status":  "pass",
+					"message": fmt.Sprintf("公网连通测试通过！%s:%d (TCP) 已正常监听且外部可直连。", targetHost, req.Port),
 					"detail": map[string]any{
 						"port":      req.Port,
 						"protocol":  "tcp",
 						"listening": true,
-						"reachable": false,
+						"reachable": true,
 						"host":      targetHost,
 					},
 				})
 				return
 			}
-
-			writeJSON(w, http.StatusOK, wizardIdlePort(req.Port, proto, req.ExpectListening || dbInbCount > 0))
+			writeJSON(w, http.StatusOK, map[string]any{
+				"passed":  false,
+				"status":  "warn",
+				"message": fmt.Sprintf("本机已在监听 %d/TCP，但主控未能连接 %s:%d，请检查 TCP %d 的本机规则、云安全组和路由。", req.Port, targetHost, req.Port, req.Port),
+				"detail": map[string]any{
+					"port":      req.Port,
+					"protocol":  "tcp",
+					"listening": true,
+					"reachable": false,
+					"host":      targetHost,
+				},
+			})
 
 		case "check_bbr":
 			var node store.Node

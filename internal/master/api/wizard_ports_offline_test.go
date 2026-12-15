@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"w-ui/internal/agent/checker"
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
 )
@@ -73,5 +74,30 @@ func TestOfflineWizardIdlePort(t *testing.T) {
 		if result["passed"] != !expected || result["detail"].(map[string]any)["port_free"] != !expected {
 			t.Fatalf("未监听时部署后检查结果错误 %v", expected)
 		}
+	}
+}
+
+func TestOfflineWizardPortState(t *testing.T) {
+	// --- 安装了 nft 命令不能推断端口是否空闲，也不能据此宣布规则已放行 ---
+	env := checker.EnvCheckResult{FirewallBackend: "nftables", ListeningTCP: []int{39443}}
+	free := wizardLocalPort(env, 39443, "udp", false, false)
+	if free["passed"] != true || free["detail"].(map[string]any)["port_free"] != true {
+		t.Fatalf("同号 TCP 监听不占用 UDP 端口: %v", free)
+	}
+	if wizardLocalPort(env, 39443, "udp", true, false)["passed"] != false || wizardLocalPort(env, 39443, "udp", false, true)["passed"] != false {
+		t.Fatal("已部署的入口尚未监听，不能按空闲端口通过")
+	}
+	busy := wizardLocalPort(env, 39443, "tcp", false, false)
+	if busy["passed"] != false || busy["detail"].(map[string]any)["owned"] != false {
+		t.Fatalf("未提示其他程序占用端口: %v", busy)
+	}
+	managed := wizardLocalPort(env, 39443, "tcp", true, true)
+	info := managed["detail"].(map[string]any)
+	if managed["passed"] != false || info["needs_firewall_open"] != true || info["firewall_active"] != false || info["needs_ufw_open"] != false {
+		t.Fatalf("未正确区分规则未知和防火墙已启用: %v", managed)
+	}
+	env.FirewallBackend = "none"
+	if wizardLocalPort(env, 39443, "tcp", true, true) != nil {
+		t.Fatal("已监听的 TCP 入口仍需后续检查")
 	}
 }
