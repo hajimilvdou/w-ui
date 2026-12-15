@@ -33,11 +33,20 @@ export default defineConfig({
       app === 'admin'
         ? {
             output: {
-              // Consolidate lucide-react icons & shared UI modules into a single shared chunk
-              // so lazy-loaded admin pages never trigger HTTP/1.1 waterfalls of tiny 0.4KB icon chunks.
+              // Keep chunk dependencies strictly acyclic (DAG):
+              // react-vendor (react/react-dom/scheduler) <- icons (lucide-react) <- shared (src/shared/*) <- pages.
+              // Putting react in its own base chunk prevents icons <-> shared circular ESM TDZ crashes.
               manualChunks(id) {
-                if (id.includes('node_modules/lucide-react')) return 'icons'
-                if (id.includes('/src/shared/')) return 'shared'
+                const norm = id.replace(/\\/g, '/')
+                if (
+                  norm.includes('/node_modules/react/') ||
+                  norm.includes('/node_modules/react-dom/') ||
+                  norm.includes('/node_modules/scheduler/')
+                ) {
+                  return 'react-vendor'
+                }
+                if (norm.includes('/node_modules/lucide-react/')) return 'icons'
+                if (norm.includes('/src/shared/')) return 'shared'
                 return undefined
               },
             },

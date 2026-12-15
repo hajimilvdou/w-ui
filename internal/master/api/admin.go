@@ -86,6 +86,7 @@ func validatePortalPath(raw string) (string, error) {
 type LocalAgentController interface {
 	Enable(ctx context.Context) (node *store.Node, alreadyRunning bool, online bool, err error)
 	Stop(ctx context.Context) error
+	StopIfNodeID(ctx context.Context, nodeID uint) error
 	Running() bool
 }
 
@@ -265,14 +266,17 @@ const installPrivilegePrefix = `$([ "$(id -u)" -eq 0 ] || echo sudo)`
 
 func buildAgentInstallCommand(r *http.Request, installToken string, monitorOnly bool) string {
 	script, args := agentInstallArgs(r, monitorOnly)
-	return fmt.Sprintf("curl -fsSL %s | %s env WUI_INSTALL_TOKEN=%s sh -s -- %s",
-		script, installPrivilegePrefix, quoteInstallArg(installToken), args)
+	// --- 令牌作为脚本首行从标准输入送入，不进入 sudo / env 的参数 ---
+	assignment := "WUI_INSTALL_TOKEN=" + quoteInstallArg(installToken)
+	return fmt.Sprintf(`curl -fsSL %s | { printf '%%s\n' %s; cat; } | %s sh -s -- %s`,
+		script, quoteInstallArg(assignment), installPrivilegePrefix, args)
 }
 
 func buildAgentDockerCommand(r *http.Request, installToken string, monitorOnly bool) string {
 	_, args := agentInstallArgs(r, monitorOnly)
 	// --- 宿主机先写私有文件，容器的参数、环境和重启配置均不保存令牌；自动兼容 root 与非 root sudo ---
-	return fmt.Sprintf(`%s env WUI_INSTALL_TOKEN=%s sh -eu -c 'umask 077
+	return fmt.Sprintf(`printf '%%s\n' %s | %s sh -eu -c 'umask 077
+  IFS= read -r WUI_INSTALL_TOKEN
   dir=/var/lib/w-ui-agent
   mkdir -p "$dir"
   file="$dir/w-ui-install.token"
@@ -284,7 +288,7 @@ func buildAgentDockerCommand(r *http.Request, installToken string, monitorOnly b
   -v /var/lib/w-ui-agent:/data \
   -v /usr/local/bin/w-ui-agent:/usr/local/bin/w-ui-agent:ro \
   debian:bookworm-slim /usr/local/bin/w-ui-agent --data-dir /data %s --bootstrap-token`,
-		installPrivilegePrefix, quoteInstallArg(installToken), installPrivilegePrefix, args)
+		quoteInstallArg(installToken), installPrivilegePrefix, installPrivilegePrefix, args)
 }
 
 func fetchRemoteSubscription(ctx context.Context, subURL, ua string) (string, error) {

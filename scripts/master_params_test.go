@@ -205,6 +205,10 @@ fake_ss() { echo 'LISTEN 0 4096 *:22 *:*'; }
 		if got != ":12889" {
 			t.Fatalf("已有旧库但无服务单元时应回退保留 :12889，实际: %q", got)
 		}
+		busy := runCase(t, dir, "fake_ss() { echo 'LISTEN 0 4096 *:12889 *:*'; }")
+		if busy == ":12889" || busy == "" {
+			t.Fatalf("旧库回退选到了已占用端口 %q", busy)
+		}
 	})
 
 	t.Run("explicit-random-overrides-existing-unit", func(t *testing.T) {

@@ -1237,8 +1237,8 @@ export const DroolModePage: React.FC<{
       if (droolToolView === 'brutal') {
         return {
           mood: 'drool',
-          title: '节点加速（Brutal / Skyline）！专治晚高峰丢包卡顿～',
-          message: '挑好服务器和要加速的 TCP 节点，首次填一下这台机器的带宽（测过速可直接点采用），以后本机节点一键秒开，手机电脑订阅完全不用改！',
+          title: '节点加速（S13 自适应 Brutal v2）！专治晚高峰丢包卡顿～',
+          message: '统一主力加速引擎，可选叠加「首包双发秒开」让网页打开更跟手！每台服务器首次填一下带宽（测过速可直接点采用），以后本机节点一键秒开，订阅不用改！',
           subtext: '多人一起用会自动公平分速，线路真堵死也会自动保护防断网～',
         }
       }
@@ -1253,8 +1253,8 @@ export const DroolModePage: React.FC<{
       if (hoveredPreset === 'brutal') {
         return {
           mood: 'drool',
-          title: '晚高峰 TCP 节点丢包卡顿？来给节点套加速！',
-          message: '专门给选中的 TCP 节点提速抗丢包（支持 TCP Brutal 拉满网速，高内核还可选免填速率的 Skyline），手机电脑订阅链接不用改！',
+          title: '晚高峰 TCP 节点丢包卡顿？来给节点套 S13 加速！',
+          message: '统一主力引擎 S13 自适应 TCP Brutal v2，可选开启内置「首包双发秒开」抢跑加速，无需纠结选哪套引擎，手机电脑订阅链接完全不用改！',
           subtext: '每台服务器填一次带宽就能一直用，多人共用也不互抢～',
         }
       }
@@ -1819,11 +1819,11 @@ export const DroolModePage: React.FC<{
                 </div>
                 <div className="min-w-0">
                   <div className="text-sm font-bold flex items-center gap-1.5 flex-wrap">
-                    <span>节点狂暴加速（Brutal / Skyline）</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full m-rose-pill font-semibold">节点级提速</span>
+                    <span>节点狂暴加速（S13 Brutal）</span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full m-rose-pill font-semibold">融合首包秒开</span>
                   </div>
                   <div className="text-xs m-muted mt-1 leading-relaxed">
-                    专治晚高峰丢包卡顿！勾选 TCP 节点一键开启提速，支持按服务器设一次带宽自动共用，订阅零改动。
+                    统一主力加速引擎！晚高峰抗丢包拉满网速，可选融合首包双发抢跑，每台机器填一次带宽即可长期共用。
                   </div>
                 </div>
               </div>

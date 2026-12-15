@@ -8,7 +8,7 @@ import (
 	"w-ui/internal/master/store"
 )
 
-const customTCPFixture = `{"custom_ports":[{"enabled":true,"listen_port":15001,"target_addr":"service.invalid:443"}]}`
+const customTCPFixture = `{"total_rate_mbps":100,"custom_ports":[{"enabled":true,"listen_port":15001,"target_addr":"service.invalid:443"}]}`
 
 func TestOfflineCustomTCPInboundWrite(t *testing.T) {
 	st, send := offlineInboundRouter(t)
@@ -53,7 +53,7 @@ func TestOfflineCustomTCPInboundWrite(t *testing.T) {
 
 func TestOfflineCustomTCPBatch(t *testing.T) {
 	st, send := offlineNodeRouter(t, "nodes")
-	node := store.Node{Name: "batch", ConfigVersion: 3}
+	node := store.Node{Name: "batch", ConfigVersion: 3, BrutalConfigJSON: `{"rate_configured":true,"total_rate_mbps":100}`}
 	db := st.DB()
 	if err := db.Create(&node).Error; err != nil {
 		t.Fatal(err)
@@ -90,7 +90,7 @@ func TestOfflineCustomTCPBatch(t *testing.T) {
 		t.Errorf("错误配置未回滚，节点版本 %d: %v", got.ConfigVersion, err)
 	}
 	// --- 同一笔操作可以释放接管的 TCP 端口并交给自定义转发 ---
-	post(`{"config":{},"toggle_all_tcp":true}`, http.StatusOK)
+	post(`{"config":{"total_rate_mbps":100},"toggle_all_tcp":true}`, http.StatusOK)
 	post(`{"config":`+customTCPFixture+`}`, http.StatusBadRequest)
 	post(`{"config":`+customTCPFixture+`,"toggle_all_tcp":false}`, http.StatusOK)
 }

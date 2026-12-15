@@ -13,7 +13,7 @@ import (
 	"w-ui/pkg/protocol"
 )
 
-// brutalInboundManager manages transparent zero-copy TCP Brutal / Skyline listeners sitting in front
+// brutalInboundManager manages transparent zero-copy TCP Brutal v2 listeners sitting in front
 // of embedded Xray TCP inbounds. Xray listens on an ephemeral 127.0.0.1 port with acceptProxyProtocol=true
 // so real client IP:port is preserved 100% for WuiDispatcher IP limits, online tracking, and audit logs.
 type brutalInboundManager struct {
@@ -42,10 +42,21 @@ func (m *brutalInboundManager) Stop() {
 	m.mu.Lock()
 	proxies := m.proxies
 	m.proxies = nil
+	ctrl := m.ctrl
 	m.mu.Unlock()
-	for _, p := range proxies {
-		p.Close()
+	if len(proxies) == 0 {
+		return
 	}
+	closeAll := func() {
+		for _, p := range proxies {
+			p.Close()
+		}
+	}
+	if ctrl != nil {
+		ctrl.WithDeferredPortsSync(closeAll)
+		return
+	}
+	closeAll()
 }
 
 type brutalInboundPlan struct {
@@ -179,21 +190,36 @@ func prepareBrutalInbounds(cfg *protocol.ConfigSyncPayload, allocate func() (int
 }
 
 // StartPlanned binds all planned public transparent Brutal listeners (called after Xray inst.Start()).
+// Coalesces all RegisterPort calls into a single port-change notification (M03).
 func (m *brutalInboundManager) StartPlanned(ctx context.Context, planned []brutal.ProxySpec) error {
 	if len(planned) == 0 {
 		return nil
 	}
 	ctrl := m.Controller()
-	started := make([]*brutal.TransparentProxy, 0, len(planned))
-	for _, sp := range planned {
-		prx, err := brutal.StartTransparentProxy(ctx, ctrl, sp)
-		if err != nil {
-			for _, s := range started {
-				s.Close()
+	var started []*brutal.TransparentProxy
+	var startErr error
+	run := func() {
+		started = make([]*brutal.TransparentProxy, 0, len(planned))
+		for _, sp := range planned {
+			prx, err := brutal.StartTransparentProxy(ctx, ctrl, sp)
+			if err != nil {
+				for _, s := range started {
+					s.Close()
+				}
+				started = nil
+				startErr = fmt.Errorf("start brutal transparent listener for %q (:%d): %w", sp.Name, sp.ListenPort, err)
+				return
 			}
-			return fmt.Errorf("start brutal transparent listener for %q (:%d): %w", sp.Name, sp.ListenPort, err)
+			started = append(started, prx)
 		}
-		started = append(started, prx)
+	}
+	if ctrl != nil {
+		ctrl.WithDeferredPortsSync(run)
+	} else {
+		run()
+	}
+	if startErr != nil {
+		return startErr
 	}
 	m.mu.Lock()
 	m.proxies = append(m.proxies, started...)

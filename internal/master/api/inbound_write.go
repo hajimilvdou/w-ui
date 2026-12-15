@@ -132,6 +132,22 @@ func inboundEditVersion(row *store.Inbound) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+// --- 校验新提交的限速，保留未编辑的历史配置 ---
+func validateSubmittedInboundBrutalRate(rawSettings string) error {
+	if strings.TrimSpace(rawSettings) == "" {
+		return nil
+	}
+	var wrapper struct {
+		TCPBrutal struct {
+			RateMbps int `json:"rate_mbps"`
+		} `json:"tcpBrutal"`
+	}
+	if err := json.Unmarshal([]byte(rawSettings), &wrapper); err != nil {
+		return protocol.ErrInboundSettings
+	}
+	return protocol.ValidatePortBrutalRate(wrapper.TCPBrutal.RateMbps)
+}
+
 func applyInboundSettingsPatch(currentRaw string, patch map[string]json.RawMessage) (string, error) {
 	fields := map[string]json.RawMessage{}
 	trimmed := strings.TrimSpace(currentRaw)
@@ -154,6 +170,11 @@ func applyInboundSettingsPatch(currentRaw string, patch map[string]json.RawMessa
 	next := string(encoded)
 	if err := validateSettingsText(next); err != nil {
 		return "", err
+	}
+	if _, touchedBrutal := patch["tcpBrutal"]; touchedBrutal {
+		if err := validateSubmittedInboundBrutalRate(next); err != nil {
+			return "", err
+		}
 	}
 	return next, nil
 }
@@ -225,6 +246,9 @@ func readInboundFields(r *http.Request, allowSettingsPatch bool) (inboundEdit, e
 	}
 	if edit.has("SettingsJSON") {
 		if err := validateSettingsText(row.SettingsJSON); err != nil {
+			return inboundEdit{}, err
+		}
+		if err := validateSubmittedInboundBrutalRate(row.SettingsJSON); err != nil {
 			return inboundEdit{}, err
 		}
 	}

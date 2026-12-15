@@ -71,7 +71,7 @@ func NewEngine() *Engine {
 	}
 }
 
-// SetBrutalController injects the shared TCP Brutal v2 / Skyline controller into both
+// SetBrutalController injects the shared S13 TCP Brutal v2 controller into both
 // AnyTLS direct listeners and Xray transparent port-takeover wrappers.
 func (e *Engine) SetBrutalController(ctrl *brutal.Controller) {
 	e.anytlsMgr.SetBrutalController(ctrl)
@@ -178,7 +178,7 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 	xrayCfg := *cfg
 	xrayCfg.ChainOutbounds = rewrittenChains
 
-	// Prepare transparent zero-copy TCP Brutal / Skyline listeners for flagged Xray TCP inbounds.
+	// Prepare transparent zero-copy TCP Brutal listeners for flagged Xray TCP inbounds.
 	brutalCfg, plannedBrutal, err := e.brutalMgr.PrepareInbounds(&xrayCfg)
 	if err != nil {
 		return err
@@ -226,7 +226,7 @@ func (e *Engine) startLocked(ctx context.Context, cfg *protocol.ConfigSyncPayloa
 		return fmt.Errorf("start xray instance: %w", err)
 	}
 
-	// Start public transparent TCP Brutal / Skyline listeners forwarding into Xray loopback ports.
+	// Start public transparent TCP Brutal listeners forwarding into Xray loopback ports.
 	if err := e.brutalMgr.StartPlanned(runCtx, plannedBrutal.proxies); err != nil {
 		return err
 	}

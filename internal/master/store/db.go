@@ -716,6 +716,22 @@ func (s *Store) UpdateWithSettings(ctx context.Context, kv map[string]string, up
 	if len(kv) == 0 && update == nil {
 		return nil
 	}
+	return s.UpdateWithDynamicSettings(ctx, func(tx *gorm.DB) (map[string]string, error) {
+		if update != nil {
+			if err := update(tx); err != nil {
+				return nil, err
+			}
+		}
+		return kv, nil
+	})
+}
+
+// UpdateWithDynamicSettings runs update inside a SQLite transaction and atomically persists any
+// SystemSetting key-values returned by update within the SAME transaction before refreshing cache (L01).
+func (s *Store) UpdateWithDynamicSettings(ctx context.Context, update func(*gorm.DB) (map[string]string, error)) error {
+	if update == nil {
+		return nil
+	}
 	s.settingsWriteMu.Lock()
 	defer s.settingsWriteMu.Unlock()
 	s.dbMu.RLock()
@@ -724,11 +740,12 @@ func (s *Store) UpdateWithSettings(ctx context.Context, kv map[string]string, up
 		return errors.New("active database unavailable")
 	}
 	now := time.Now().UTC()
+	var kv map[string]string
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if update != nil {
-			if err := update(tx); err != nil {
-				return err
-			}
+		var uerr error
+		kv, uerr = update(tx)
+		if uerr != nil {
+			return uerr
 		}
 		for key, value := range kv {
 			row := SystemSetting{Key: key, Value: value, UpdatedAt: now}
@@ -741,11 +758,13 @@ func (s *Store) UpdateWithSettings(ctx context.Context, kv map[string]string, up
 	if err != nil {
 		return err
 	}
-	s.settingsMu.Lock()
-	for key, value := range kv {
-		s.settingsCache[key] = value
+	if len(kv) > 0 {
+		s.settingsMu.Lock()
+		for key, value := range kv {
+			s.settingsCache[key] = value
+		}
+		s.settingsMu.Unlock()
 	}
-	s.settingsMu.Unlock()
 	return nil
 }
 

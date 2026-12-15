@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Database,
   Download,
   Edit3,
@@ -1926,6 +1927,89 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 {updatingAgents ? '分发校验中...' : '上传 w-ui-agent 并分发'}
               </label>
             </div>
+          </div>
+
+          {/* Safe Uninstaller & Port Restore */}
+          <div className="m-card p-6 space-y-3.5">
+            <div>
+              <div className="text-sm font-semibold flex items-center gap-2">
+                <Trash2 className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
+                <span>安全卸载命令（先预览逐项清单，再按角色清理 W-UI 文件与端口）</span>
+              </div>
+              <div className="text-[11px] m-muted mt-1 leading-relaxed">
+                推荐先将卸载脚本下载到本地再预览与执行，确保预览清单和正式执行为同一份文件。卸载前会逐级校验非符号链接路径、核对目录与角色归属，仅删除属于当前角色的 W-UI 文件并以非递归 <code className="font-mono">rmdir</code> 清理空目录；主机 TCP Brutal 模块仅在核实为 W-UI 独占安装（非安装前已有）时才会移除，未知或第三方文件一律保留。
+              </div>
+            </div>
+
+            {(() => {
+              const scriptUrl = `${window.location.origin}/scripts/uninstall.sh`
+              const previewCmd = `curl -fsSL '${scriptUrl}' -o /tmp/w-ui-uninstall.sh && $([ "$(id -u)" -eq 0 ] || echo sudo) sh /tmp/w-ui-uninstall.sh --dry-run`
+              const fullCmd = `$([ "$(id -u)" -eq 0 ] || echo sudo) sh /tmp/w-ui-uninstall.sh --yes`
+              const agentCmd = `curl -fsSL '${scriptUrl}' -o /tmp/w-ui-uninstall.sh && $([ "$(id -u)" -eq 0 ] || echo sudo) sh /tmp/w-ui-uninstall.sh --agent --yes`
+              const copyCmd = async (text: string, label: string) => {
+                try {
+                  await navigator.clipboard.writeText(text)
+                  notify(`已复制${label}命令`)
+                } catch {
+                  notify('浏览器拒绝剪贴板访问，请手动框选复制', 'err')
+                }
+              }
+              return (
+                <div className="space-y-2.5 text-xs">
+                  <div className="p-3 rounded-xl m-subtle border m-border space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold">推荐第一步：下载同源脚本并只读预览逐项清理清单</span>
+                      <button
+                        type="button"
+                        onClick={() => copyCmd(previewCmd, '只读预览卸载')}
+                        className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" /> 复制命令
+                      </button>
+                    </div>
+                    <pre className="text-[11px] font-mono overflow-x-auto whitespace-pre-wrap break-all m-0 opacity-85 select-all">
+                      {previewCmd}
+                    </pre>
+                  </div>
+
+                  <div className="p-3 rounded-xl m-subtle border m-border space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold">第二步：复用已核对脚本执行整机卸载（主控 + 节点 + 已核实归属组件）</span>
+                      <button
+                        type="button"
+                        onClick={() => copyCmd(fullCmd, '整机卸载')}
+                        className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" /> 复制命令
+                      </button>
+                    </div>
+                    <pre className="text-[11px] font-mono overflow-x-auto whitespace-pre-wrap break-all m-0 opacity-85 select-all">
+                      {fullCmd}
+                    </pre>
+                  </div>
+
+                  <div className="p-3 rounded-xl m-subtle border m-border space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold">仅卸载远端节点 Agent（同机仍有主控时自动保留共用内核与主控数据）</span>
+                      <button
+                        type="button"
+                        onClick={() => copyCmd(agentCmd, '仅卸载节点 Agent')}
+                        className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" /> 复制命令
+                      </button>
+                    </div>
+                    <pre className="text-[11px] font-mono overflow-x-auto whitespace-pre-wrap break-all m-0 opacity-85 select-all">
+                      {agentCmd}
+                    </pre>
+                  </div>
+
+                  <div className="text-[11px] m-muted">
+                    可选参数：<code className="font-mono">--keep-data</code> 保留全部数据与加速模块；<code className="font-mono">--keep-identity</code> 保留节点凭据 (<code className="font-mono">agent_auth.json</code>) 便于重装沿用旧身份；<code className="font-mono">--keep-pending-traffic</code> 保留未上报流量队列。
+                  </div>
+                </div>
+              )
+            })()}
           </div>
         </div>
       )}

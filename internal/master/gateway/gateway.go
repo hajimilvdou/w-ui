@@ -155,7 +155,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			setSecurityHeaders(w, r, host)
 			serveOr404(g.handlers.AgentWS, w, r)
 			return
-		case path == "/scripts/install-agent.sh":
+		case path == "/scripts/install-agent.sh" || path == "/scripts/uninstall.sh":
 			setSecurityHeaders(w, r, host)
 			serveOr404(g.handlers.ScriptsHandler, w, r)
 			return

@@ -11,11 +11,21 @@ import (
 	"sync"
 	"time"
 
+	"gorm.io/gorm"
+
 	"w-ui/internal/agent/checker"
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 	"w-ui/pkg/version"
+)
+
+type runnerState int
+
+const (
+	stateStopped runnerState = iota
+	stateRunning
+	stateStopping
 )
 
 // Runner abstracts the embedded Agent lifecycle for production and offline tests.
@@ -59,7 +69,7 @@ type Manager struct {
 
 	opMu    sync.Mutex // Serializes Enable / Stop transitions against local-agent state.
 	stateMu sync.Mutex // Protects live runner state for non-blocking queries.
-	running bool
+	state   runnerState
 	nodeID  uint
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -80,7 +90,7 @@ func NewManager(cfg Config) *Manager {
 func (m *Manager) Running() bool {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
-	return m.running
+	return m.state == stateRunning
 }
 
 // StartOnBoot starts the embedded local agent according to persisted setting and --standalone flag.
@@ -89,6 +99,11 @@ func (m *Manager) Running() bool {
 func (m *Manager) StartOnBoot(ctx context.Context, cliStandalone bool) (*store.Node, bool, error) {
 	raw := strings.ToLower(strings.TrimSpace(m.cfg.Store.GetSetting(ctx, store.SettingStandaloneEnabled, "")))
 	shouldStart := raw == "true" || (raw == "" && cliStandalone)
+	source := "启动参数"
+	if raw != "" {
+		source = "面板已保存设置"
+	}
+	log.Printf("[standalone-agent] 本机节点启动选择 enabled=%t source=%s", shouldStart, source)
 	if !shouldStart {
 		return nil, false, nil
 	}
@@ -105,6 +120,28 @@ func (m *Manager) Enable(ctx context.Context) (*store.Node, bool, bool, error) {
 	return m.enable(ctx, true)
 }
 
+var errStandaloneNodeDeleted = errors.New("本机内置节点刚刚已被删除，已中止启用")
+
+// persistStandaloneEnabledIfNodeExists verifies inside the SAME serialized dynamic-settings
+// write transaction that nodeID still exists as a standalone node before writing "true" (B09).
+// This eliminates the Enable-vs-Delete race where Enable could overwrite standalone_enabled="false"
+// back to "true" after Delete had already committed row removal.
+func (m *Manager) persistStandaloneEnabledIfNodeExists(ctx context.Context, nodeID uint) error {
+	return m.cfg.Store.UpdateWithDynamicSettings(ctx, func(tx *gorm.DB) (map[string]string, error) {
+		var check store.Node
+		if err := tx.Select("id", "is_standalone").First(&check, nodeID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, errStandaloneNodeDeleted
+			}
+			return nil, err
+		}
+		if !check.IsStandalone {
+			return nil, errStandaloneNodeDeleted
+		}
+		return map[string]string{store.SettingStandaloneEnabled: "true"}, nil
+	})
+}
+
 func (m *Manager) enable(ctx context.Context, waitOnline bool) (*store.Node, bool, bool, error) {
 	if m.cfg.Store == nil {
 		return nil, false, false, errors.New("store 未初始化")
@@ -115,16 +152,31 @@ func (m *Manager) enable(ctx context.Context, waitOnline bool) (*store.Node, boo
 
 	m.opMu.Lock()
 	m.stateMu.Lock()
-	wasRunning := m.running
+	curState := m.state
 	activeID := m.nodeID
 	activeDone := m.done
 	m.stateMu.Unlock()
 
-	if wasRunning && activeID != 0 {
+	// L02: Never spawn an overlapping runner if a previous stop timed out and the old runner hasn't exited yet.
+	if curState == stateStopping && activeDone != nil {
+		select {
+		case <-activeDone:
+			// Old runner exited cleanly; proceed to fresh startup.
+		case <-ctx.Done():
+			m.opMu.Unlock()
+			return nil, false, false, fmt.Errorf("上一本机内置节点仍在停止中，请稍候重试: %w", ctx.Err())
+		}
+	}
+
+	if curState == stateRunning && activeID != 0 {
 		var existing store.Node
-		if err := m.cfg.Store.DB().WithContext(ctx).First(&existing, activeID).Error; err == nil && existing.IsStandalone {
-			if err := m.cfg.Store.SetSetting(ctx, store.SettingStandaloneEnabled, "true"); err != nil {
+		err := m.cfg.Store.DB().WithContext(ctx).First(&existing, activeID).Error
+		if err == nil && existing.IsStandalone {
+			if err := m.persistStandaloneEnabledIfNodeExists(ctx, existing.ID); err != nil {
 				m.opMu.Unlock()
+				if errors.Is(err, errStandaloneNodeDeleted) {
+					return nil, false, false, err
+				}
 				return nil, false, false, fmt.Errorf("保存本机节点启用状态失败: %w", err)
 			}
 			m.opMu.Unlock()
@@ -134,8 +186,15 @@ func (m *Manager) enable(ctx context.Context, waitOnline bool) (*store.Node, boo
 			}
 			return &existing, true, online, nil
 		}
-		// Standalone node record disappeared while runner was still alive; stop stale runner first.
-		m.stopLocked(ctx)
+		// L02: Only stop & recreate if the standalone record is actually gone (NOT on transient DB error!).
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			m.opMu.Unlock()
+			return nil, false, false, fmt.Errorf("查询本机节点状态失败: %w", err)
+		}
+		if stopErr := m.stopLocked(ctx, activeID); stopErr != nil {
+			m.opMu.Unlock()
+			return nil, false, false, fmt.Errorf("停止旧本机内置节点超时: %w", stopErr)
+		}
 	}
 
 	localNode, err := m.ensureStandaloneNode(ctx)
@@ -160,8 +219,15 @@ func (m *Manager) enable(ctx context.Context, waitOnline bool) (*store.Node, boo
 		return nil, false, false, fmt.Errorf("初始化本机内置节点失败: %w", err)
 	}
 
-	if err := m.cfg.Store.SetSetting(ctx, store.SettingStandaloneEnabled, "true"); err != nil {
+	if err := m.persistStandaloneEnabledIfNodeExists(ctx, localNode.ID); err != nil {
+		// L02/B09: Release resources created inside NewRunner (e.g. brutal controller loop) before returning!
+		if closer, ok := runner.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
 		m.opMu.Unlock()
+		if errors.Is(err, errStandaloneNodeDeleted) {
+			return nil, false, false, err
+		}
 		return nil, false, false, fmt.Errorf("保存本机节点启用状态失败: %w", err)
 	}
 
@@ -170,14 +236,13 @@ func (m *Manager) enable(ctx context.Context, waitOnline bool) (*store.Node, boo
 	errCh := make(chan error, 1)
 
 	m.stateMu.Lock()
-	m.running = true
+	m.state = stateRunning
 	m.nodeID = localNode.ID
 	m.cancel = cancel
 	m.done = done
 	m.stateMu.Unlock()
 
 	go func() {
-		defer close(done)
 		runErr := runner.Run(runCtx)
 		if runErr != nil && runCtx.Err() == nil {
 			log.Printf("[standalone-agent] stopped: %v", runErr)
@@ -185,12 +250,13 @@ func (m *Manager) enable(ctx context.Context, waitOnline bool) (*store.Node, boo
 		}
 		m.stateMu.Lock()
 		if m.done == done {
-			m.running = false
+			m.state = stateStopped
 			m.nodeID = 0
 			m.cancel = nil
 			m.done = nil
 		}
 		m.stateMu.Unlock()
+		close(done)
 	}()
 	log.Printf("[master] Standalone local Agent enabled (node_id=%d, ws=%s)", localNode.ID, m.cfg.LocalWSURL)
 	m.opMu.Unlock()
@@ -213,23 +279,39 @@ func (m *Manager) enable(ctx context.Context, waitOnline bool) (*store.Node, boo
 func (m *Manager) Stop(ctx context.Context) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	return m.stopLocked(ctx)
+	return m.stopLocked(ctx, 0)
 }
 
-func (m *Manager) stopLocked(ctx context.Context) error {
-	m.stateMu.Lock()
-	cancel := m.cancel
-	done := m.done
-	m.running = false
-	m.nodeID = 0
-	m.cancel = nil
-	m.done = nil
-	m.stateMu.Unlock()
-
-	if cancel == nil || done == nil {
+// StopIfNodeID stops the active embedded standalone runner ONLY if it owns the exact nodeID (L01).
+// Prevents a stale node-delete handler from stopping a freshly re-enabled standalone instance.
+func (m *Manager) StopIfNodeID(ctx context.Context, nodeID uint) error {
+	if nodeID == 0 {
 		return nil
 	}
-	cancel()
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.stopLocked(ctx, nodeID)
+}
+
+func (m *Manager) stopLocked(ctx context.Context, onlyNodeID uint) error {
+	m.stateMu.Lock()
+	if m.state == stateStopped || m.done == nil {
+		m.stateMu.Unlock()
+		return nil
+	}
+	if onlyNodeID != 0 && m.nodeID != onlyNodeID {
+		m.stateMu.Unlock()
+		return nil
+	}
+	// L02: Mark stopping while preserving done & ownership until runner goroutine actually exits!
+	m.state = stateStopping
+	cancel := m.cancel
+	done := m.done
+	m.stateMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 	select {
 	case <-done:
 		return nil
@@ -396,6 +478,9 @@ func (m *Manager) ensureStandaloneNode(ctx context.Context) (*store.Node, error)
 			}
 		}
 		return &node, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("查询本机节点记录失败: %w", err)
 	}
 
 	name, err := m.pickUniqueName(ctx, m.hostname())

@@ -4,7 +4,7 @@ import "runtime"
 
 // Build-time metadata injectable via -ldflags.
 var (
-	Version   = "v2.2.20"
+	Version   = "v2.2.21"
 	Commit    = "local"
 	BuildTime = "dev"
 )

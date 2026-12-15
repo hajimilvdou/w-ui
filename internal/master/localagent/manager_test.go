@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/gorm"
+
 	"w-ui/internal/agent/checker"
 	"w-ui/internal/master/store"
 )
@@ -212,5 +214,154 @@ func TestLocalAgentHostnameCollisionAndFatalStart(t *testing.T) {
 	}
 	if mgrFail.Running() {
 		t.Fatal("failed Enable must not leave Running()=true")
+	}
+}
+
+type blockingRunner struct {
+	release chan struct{}
+	closed  atomic.Bool
+}
+
+func (b *blockingRunner) Run(ctx context.Context) error {
+	<-ctx.Done()
+	<-b.release
+	return ctx.Err()
+}
+
+func (b *blockingRunner) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestLocalAgentAuditL01_L02_StopTimeoutNodeIDAndCleanup(t *testing.T) {
+	st := openTestStore(t)
+	release := make(chan struct{})
+	var starts atomic.Int32
+
+	mgr := NewManager(Config{
+		ParentCtx:  t.Context(),
+		Store:      st,
+		DataDir:    t.TempDir(),
+		LocalWSURL: "ws://127.0.0.1:12889/ws/agent",
+		WaitOnline: 20 * time.Millisecond,
+		NewRunner: func(RunnerSpec) (Runner, error) {
+			starts.Add(1)
+			return &blockingRunner{release: release}, nil
+		},
+		DetectIPs:    func(context.Context) checker.PublicIPInfo { return checker.PublicIPInfo{IPv4: "203.0.113.40"} },
+		DetectRegion: func(context.Context) string { return "US" },
+		Hostname:     func() (string, error) { return "guard-host", nil },
+	})
+
+	node, _, _, err := mgr.Enable(t.Context())
+	if err != nil {
+		t.Fatalf("Enable failed: %v", err)
+	}
+
+	// L01: StopIfNodeID with wrong nodeID must NOT stop the active runner!
+	if err := mgr.StopIfNodeID(t.Context(), node.ID+999); err != nil {
+		t.Fatalf("StopIfNodeID mismatched err: %v", err)
+	}
+	if !mgr.Running() {
+		t.Fatal("StopIfNodeID with mismatched nodeID stopped active runner")
+	}
+
+	// L02: Stop timing out while runner is still exiting must NOT allow a second overlapping Enable!
+	shortCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	if err := mgr.StopIfNodeID(shortCtx, node.ID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded on blocked Stop, got %v", err)
+	}
+	enableCtx, enableCancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	defer enableCancel()
+	if _, _, _, err := mgr.Enable(enableCtx); err == nil {
+		t.Fatal("Enable must refuse overlapping start while previous runner is still stopping")
+	}
+	if starts.Load() != 1 {
+		t.Fatalf("expected only 1 runner started during blocked stop, got %d", starts.Load())
+	}
+
+	// Once the old runner exits, Enable succeeds cleanly.
+	close(release)
+	if err := mgr.Stop(t.Context()); err != nil {
+		t.Fatalf("Stop after release failed: %v", err)
+	}
+	if mgr.Running() {
+		t.Fatal("expected Running()=false after release")
+	}
+
+	// L02: If SetSetting fails after NewRunner, Close() MUST be called to avoid leaking goroutines.
+	st2 := openTestStore(t)
+	if err := st2.DB().Exec(`CREATE TRIGGER deny_standalone_setting BEFORE INSERT ON system_settings WHEN NEW.key='standalone_enabled' BEGIN SELECT RAISE(ABORT,'boom'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	var built *blockingRunner
+	mgrLeak := NewManager(Config{
+		ParentCtx:  t.Context(),
+		Store:      st2,
+		DataDir:    t.TempDir(),
+		LocalWSURL: "ws://127.0.0.1:12889/ws/agent",
+		WaitOnline: 20 * time.Millisecond,
+		NewRunner: func(RunnerSpec) (Runner, error) {
+			built = &blockingRunner{release: make(chan struct{})}
+			return built, nil
+		},
+		DetectIPs:    func(context.Context) checker.PublicIPInfo { return checker.PublicIPInfo{IPv4: "203.0.113.41"} },
+		DetectRegion: func(context.Context) string { return "US" },
+		Hostname:     func() (string, error) { return "leak-host", nil },
+	})
+	if _, _, _, err := mgrLeak.Enable(t.Context()); err == nil {
+		t.Fatal("expected Enable to fail when SetSetting aborts")
+	}
+	if built == nil || !built.closed.Load() {
+		t.Fatal("expected Close() to be called on discarded Runner when SetSetting fails")
+	}
+}
+
+// TestLocalAgentAuditB09_ConcurrentDeleteDuringEnableCannotFlipSettingBackToTrue deterministically
+// reproduces the B09 interleaving: Enable creates/reads standalone node -> concurrent Delete commits
+// row removal + standalone_enabled="false" BEFORE Enable persists "true" -> Enable MUST see missing
+// row inside UpdateWithDynamicSettings, close the discarded runner, and leave standalone_enabled="false".
+func TestLocalAgentAuditB09_ConcurrentDeleteDuringEnableCannotFlipSettingBackToTrue(t *testing.T) {
+	st := openTestStore(t)
+	var built *blockingRunner
+
+	mgr := NewManager(Config{
+		ParentCtx:  t.Context(),
+		Store:      st,
+		DataDir:    t.TempDir(),
+		LocalWSURL: "ws://127.0.0.1:12889/ws/agent",
+		WaitOnline: 20 * time.Millisecond,
+		NewRunner: func(spec RunnerSpec) (Runner, error) {
+			// Simulate concurrent DELETE /api/nodes/{id} committing right after ensureStandaloneNode
+			// and BEFORE Enable persists SettingStandaloneEnabled="true"!
+			err := st.UpdateWithDynamicSettings(t.Context(), func(tx *gorm.DB) (map[string]string, error) {
+				if derr := tx.Delete(&store.Node{}, spec.NodeID).Error; derr != nil {
+					return nil, derr
+				}
+				return map[string]string{store.SettingStandaloneEnabled: "false"}, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			built = &blockingRunner{release: make(chan struct{})}
+			return built, nil
+		},
+		DetectIPs:    func(context.Context) checker.PublicIPInfo { return checker.PublicIPInfo{IPv4: "203.0.113.55"} },
+		DetectRegion: func(context.Context) string { return "US" },
+		Hostname:     func() (string, error) { return "race-host", nil },
+	})
+
+	if _, _, _, err := mgr.Enable(t.Context()); !errors.Is(err, errStandaloneNodeDeleted) {
+		t.Fatalf("B09: expected errStandaloneNodeDeleted when node deleted concurrently, got %v", err)
+	}
+	if mgr.Running() {
+		t.Fatal("B09: Enable left manager Running()=true after concurrent delete")
+	}
+	if built == nil || !built.closed.Load() {
+		t.Fatal("B09: Enable did not Close() discarded runner after concurrent delete")
+	}
+	if got := st.GetSetting(t.Context(), store.SettingStandaloneEnabled, ""); got != "false" {
+		t.Fatalf("B09: standalone_enabled was overwritten to %q after delete (want \"false\")", got)
 	}
 }

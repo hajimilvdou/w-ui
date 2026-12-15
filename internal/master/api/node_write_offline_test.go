@@ -303,13 +303,13 @@ func TestOfflineNodeWriteInstallCommands(t *testing.T) {
 			if strings.Contains(cmd, "--token ") || strings.Count(cmd, value) != 1 || strings.Contains(cmd, "--monitor-only") != monitor {
 				t.Fatal("安装参数或监控模式不正确")
 			}
-			if !strings.Contains(cmd, installPrivilegePrefix) || !strings.Contains(cmd, "env WUI_INSTALL_TOKEN="+quoteInstallArg(value)) {
-				t.Fatalf("安装命令未准备自动提权和环境变量透传: %s", cmd)
+			if !strings.Contains(cmd, installPrivilegePrefix) || strings.Contains(cmd, "env WUI_INSTALL_TOKEN=") || strings.Contains(cmd[strings.LastIndex(cmd, installPrivilegePrefix):], value) {
+				t.Fatalf("安装凭据出现在提权指令的参数中: %s", cmd)
 			}
 		}
 		_, run, ok := strings.Cut(docker, "docker run")
 		if !ok || strings.Contains(run, value) || !strings.Contains(run, "--bootstrap-token") || !strings.Contains(docker, "umask 077") ||
-			!strings.Contains(install, "WUI_INSTALL_TOKEN="+quoteInstallArg(value)) {
+			!strings.Contains(install, quoteInstallArg("WUI_INSTALL_TOKEN="+quoteInstallArg(value))) {
 			t.Fatal("安装凭据没有与常驻命令分离")
 		}
 	}
@@ -428,6 +428,12 @@ func (f *fakeLocalController) Stop(context.Context) error {
 	return nil
 }
 
+func (f *fakeLocalController) StopIfNodeID(_ context.Context, _ uint) error {
+	f.stopCalls++
+	f.running = false
+	return nil
+}
+
 func (f *fakeLocalController) Running() bool { return f.running }
 
 func TestOfflineNodeLocalEnableAndDelete(t *testing.T) {
@@ -481,7 +487,14 @@ func TestOfflineNodeLocalEnableAndDelete(t *testing.T) {
 		t.Fatalf("删除远程节点不应影响本机节点状态: code=%d stops=%d setting=%q", delRemote.Code, ctrl.stopCalls, st.GetSetting(t.Context(), store.SettingStandaloneEnabled, ""))
 	}
 
-	// 4. Deleting the standalone node stops LocalAgent and persists standalone_enabled=false.
+	// 4. L04: Standalone node MUST reject external install token issuance with 400!
+	tokRec := httptest.NewRecorder()
+	r.ServeHTTP(tokRec, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/nodes/%d/token", resp.Node.ID), nil))
+	if tokRec.Code != http.StatusBadRequest {
+		t.Fatalf("本机内置节点应拒绝签发外置安装令牌 (400)，实际 %d: %s", tokRec.Code, tokRec.Body.String())
+	}
+
+	// 5. Deleting the standalone node stops LocalAgent and atomically persists standalone_enabled=false.
 	delLocal := httptest.NewRecorder()
 	r.ServeHTTP(delLocal, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/nodes/%d", resp.Node.ID), nil))
 	if delLocal.Code != http.StatusOK || ctrl.stopCalls != 1 || st.GetSetting(t.Context(), store.SettingStandaloneEnabled, "") != "false" {

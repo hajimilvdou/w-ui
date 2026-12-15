@@ -3,6 +3,7 @@ import { Flame, Server, WifiOff, X } from 'lucide-react'
 import { RegionFlag } from '@shared/Flags'
 import { NodeSummary, ToastFn } from '../types'
 import { BrutalWorkbenchPanel } from './BrutalWorkbenchPanel'
+import { filterBrutalEligibleNodes } from '../pages/drool/brutalTask'
 
 export interface BrutalWorkbenchModalProps {
   nodes: NodeSummary[]
@@ -19,10 +20,8 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
   onClose,
   onUpdated,
 }) => {
-  const selectableNodes = useMemo(() => {
-    const proxyNodes = nodes.filter((n) => !n.monitor_only)
-    return proxyNodes.length > 0 ? proxyNodes : nodes
-  }, [nodes])
+  // M04: 统一排除纯监控节点，全部为监控节点时显示空状态而非回退显示监控节点
+  const selectableNodes = useMemo(() => filterBrutalEligibleNodes(nodes), [nodes])
 
   const [activeNodeId, setActiveNodeId] = useState<number>(() => {
     if (initialNodeId && selectableNodes.some((n) => n.id === initialNodeId)) {
@@ -70,7 +69,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
                 <Flame className="w-4 h-4" />
               </div>
               <div className="text-base font-bold tracking-tight">
-                节点加速控制台 · TCP Brutal / Skyline
+                节点加速控制台 · S13 自适应 TCP Brutal v2
               </div>
               {activeNode && (
                 <span
@@ -83,7 +82,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
               )}
             </div>
             <div className="text-xs m-muted">
-              给 TCP 节点提速抗丢包 · 手机/电脑订阅不用重导 · 多人共用自动公平分速
+              融合首包双发秒开 · 晚高峰抗丢包拉满网速 · 手机/电脑订阅不用重导 · 多人共用自动公平分速
             </div>
           </div>
 

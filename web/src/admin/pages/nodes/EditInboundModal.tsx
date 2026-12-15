@@ -42,7 +42,6 @@ export const EditInboundModal: React.FC<{
   const [hy2UpMbps, setHy2UpMbps] = useState<number>(initial.draft.hy2UpMbps)
   const [hy2DownMbps, setHy2DownMbps] = useState<number>(initial.draft.hy2DownMbps)
   const [brutalEnabled, setBrutalEnabled] = useState<boolean>(initial.draft.brutalEnabled)
-  const [brutalEngine, setBrutalEngine] = useState<string>(initial.draft.brutalEngine)
   const [brutalStrategy, setBrutalStrategy] = useState<string>(initial.draft.brutalStrategy)
   const [brutalRateMbps, setBrutalRateMbps] = useState<number>(initial.draft.brutalRateMbps)
   const [brutalCwndGain, setBrutalCwndGain] = useState<number>(initial.draft.brutalCwndGain)
@@ -110,7 +109,7 @@ export const EditInboundModal: React.FC<{
         hy2UpMbps,
         hy2DownMbps,
         brutalEnabled,
-        brutalEngine,
+        brutalEngine: '',
         brutalStrategy,
         brutalRateMbps,
         brutalCwndGain,
@@ -365,7 +364,7 @@ export const EditInboundModal: React.FC<{
                 <div className="flex items-center gap-2">
                   <Flame className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />
                   <div>
-                    <div className="text-xs font-bold">节点提速抗丢包（TCP Brutal / Skyline）</div>
+                    <div className="text-xs font-bold">节点提速抗丢包（S13 自适应 TCP Brutal v2）</div>
                     <div className="text-[11px] m-muted">
                       晚高峰丢包提速，手机/电脑订阅不用改；如所属服务器还没装引擎或还没填带宽，点「节点管理」右上角「狂暴加速」设置一次即可。
                     </div>
@@ -384,20 +383,7 @@ export const EditInboundModal: React.FC<{
               </div>
 
               {brutalEnabled && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1 text-xs">
-                  <div>
-                    <label className="block text-[11px] m-muted mb-1">加速引擎</label>
-                    <SkinSelect
-                      value={brutalEngine}
-                      onChange={setBrutalEngine}
-                      options={[
-                        { value: '', label: '跟本机统一设置' },
-                        { value: 'brutal', label: 'TCP Brutal（主力）' },
-                        { value: 'skyline', label: 'Skyline（免填速率）' },
-                      ]}
-                      className="w-full"
-                    />
-                  </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1 text-xs">
                   <div>
                     <label className="block text-[11px] m-muted mb-1">多人分速方式</label>
                     <SkinSelect
@@ -412,7 +398,7 @@ export const EditInboundModal: React.FC<{
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] m-muted mb-1">单节点限速 (留空=共用本机)</label>
+                    <label className="block text-[11px] m-muted mb-1">单节点限速（5–20000 Mbps，留空共用）</label>
                     <input
                       type="number"
                       min={0}
@@ -422,7 +408,7 @@ export const EditInboundModal: React.FC<{
                       value={brutalRateMbps ? String(brutalRateMbps) : ''}
                       onChange={(e) => {
                         const v = e.target.value.trim()
-                        setBrutalRateMbps(v ? Math.max(0, Number(v) || 0) : 0)
+                        setBrutalRateMbps(Number(v))
                       }}
                     />
                   </div>

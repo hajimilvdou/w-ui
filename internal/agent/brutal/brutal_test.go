@@ -30,8 +30,9 @@ func TestControllerConfigIsolation(t *testing.T) {
 	if got.CustomPorts[0].Name != "example" || !got.AutoProtectEnabled() {
 		t.Error("外部修改影响了运行配置")
 	}
-	*got.SkylineRedundancy = false
-	if !*ctrl.Config().SkylineRedundancy {
+	*got.AutoProtect = false
+	got2 := ctrl.Config()
+	if !got2.AutoProtectEnabled() {
 		t.Error("读取结果与运行配置共享开关")
 	}
 }
@@ -504,9 +505,9 @@ func TestBuildDepsInstallScriptPOSIXSyntax(t *testing.T) {
 	}
 }
 
-func TestBuildShellEnvAndSkylineScripts(t *testing.T) {
-	// Root env must always force HOME=/root and deduplicate stale HOME / SKYLINE_FEEDBACK.
-	rootEnv := buildShellEnv([]string{"PATH=/usr/bin", "HOME=/home/ubuntu", "USER=ubuntu", "SKYLINE_FEEDBACK=yes"}, true)
+func TestBuildShellEnv(t *testing.T) {
+	// Root env must always force HOME=/root and deduplicate stale HOME.
+	rootEnv := buildShellEnv([]string{"PATH=/usr/bin", "HOME=/home/ubuntu", "USER=ubuntu"}, true)
 	envMap := make(map[string]string, len(rootEnv))
 	for _, kv := range rootEnv {
 		k, v, ok := strings.Cut(kv, "=")
@@ -521,7 +522,7 @@ func TestBuildShellEnvAndSkylineScripts(t *testing.T) {
 	if envMap["HOME"] != "/root" || envMap["USER"] != "root" || envMap["LOGNAME"] != "root" {
 		t.Fatalf("expected root HOME/USER/LOGNAME, got %v", envMap)
 	}
-	if envMap["SKYLINE_FEEDBACK"] != "no" || envMap["DEBIAN_FRONTEND"] != "noninteractive" {
+	if envMap["DEBIAN_FRONTEND"] != "noninteractive" {
 		t.Fatalf("expected noninteractive env, got %v", envMap)
 	}
 
@@ -535,23 +536,5 @@ func TestBuildShellEnvAndSkylineScripts(t *testing.T) {
 	}
 	if foundHome != "/home/alice" {
 		t.Fatalf("expected non-root HOME preserved, got %q", foundHome)
-	}
-
-	// Verify Skyline install & failure cleanup scripts have valid POSIX syntax and no fmt errors.
-	for name, script := range map[string]string{
-		"skyline_install": buildSkylineInstallScript(skylineBootstrap),
-		"skyline_cleanup": buildSkylineFailureCleanupScript(),
-	} {
-		if strings.Contains(script, "%!") {
-			t.Fatalf("%s has fmt error: %s", name, script)
-		}
-		if !strings.Contains(script, "HOME=/root") {
-			t.Fatalf("%s must export HOME=/root", name)
-		}
-		cmd := exec.Command("sh", "-n")
-		cmd.Stdin = strings.NewReader(script)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("sh -n failed for %s: %v\n%s", name, err, string(out))
-		}
 	}
 }

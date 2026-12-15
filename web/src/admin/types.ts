@@ -252,7 +252,7 @@ export interface CustomBrutalPort {
   enabled: boolean
   listen_port: number
   target_addr: string
-  engine?: '' | 'brutal' | 'skyline'
+  engine?: '' | 'brutal'
   strategy?: '' | 'smart_auto' | 'global_pool' | 'active_fair' | 'extreme_auto'
   rate_mbps?: number
   cwnd_gain?: number
@@ -261,7 +261,7 @@ export interface CustomBrutalPort {
 
 export interface NodeBrutalConfig {
   enabled: boolean
-  default_engine?: 'brutal' | 'skyline' | 'auto'
+  default_engine?: 'brutal'
   strategy?: 'smart_auto' | 'global_pool' | 'active_fair' | 'extreme_auto'
   auto_protect?: boolean
   rate_configured?: boolean
@@ -270,14 +270,13 @@ export interface NodeBrutalConfig {
   cwnd_gain: number
   overbook_pct?: number
   kernel_profile?: 'standard' | 'extreme'
-  skyline_preset?: 'default' | 'aggressive' | 'high_loss'
-  skyline_redundancy?: boolean
+  first_packet_redundancy?: boolean
   custom_ports?: CustomBrutalPort[]
 }
 
 export interface InboundBrutalSpec {
   enabled: boolean
-  engine?: '' | 'brutal' | 'skyline'
+  engine?: '' | 'brutal'
   strategy?: '' | 'smart_auto' | 'global_pool' | 'active_fair' | 'extreme_auto'
   rate_mbps?: number
   cwnd_gain?: number
@@ -285,7 +284,7 @@ export interface InboundBrutalSpec {
 
 export interface BrutalInstallTask {
   task_id?: string
-  engine?: 'brutal' | 'skyline' | string
+  engine?: 'brutal' | string
   op?: 'install' | 'uninstall' | 'configure' | string
   profile?: string
   status: 'idle' | 'running' | 'done' | 'error'
@@ -304,20 +303,26 @@ export interface BrutalPortMetric {
   listen_port: number
   target_addr?: string
   engine_requested: string
-  engine_active: 'brutal' | 'skyline' | 'fallback' | string
+  engine_active: 'brutal' | 'mixed' | 'fallback' | string
   strategy: string
+  custom_pool?: boolean
   active_conns: number
+  brutal_conns?: number
+  fallback_conns: number
+  loopback_conns?: number
   active_groups: number
   target_rate_mbps: number
   delivery_rate_mbps: number
   avg_rtt_ms: number
   min_rtt_ms: number
   retrans_pct: number
-  fallback_conns: number
   last_error?: string
 }
 
 export interface BrutalRuntimeSnapshot {
+  unverified_param_writes?: number
+  group_floor_overbooked?: boolean
+  group_floor_sum_mbps?: number
   strategy: string
   auto_protect: boolean
   configured_total_mbps: number
@@ -334,11 +339,23 @@ export interface BrutalRuntimeSnapshot {
   avg_min_rtt_ms: number
   avg_retrans_pct: number
   anti_collapse_count: number
+  anti_collapse_hit_count?: number
   guard_state: 'idle' | 'aggressive' | 'protecting' | 'recovering' | string
+  first_packet_active?: boolean
+  first_packet_degraded?: boolean
+  first_packet_active_ports?: number
+  first_packet_cloned_pkts?: number
+  first_packet_cloned_bytes?: number
+  first_packet_clone_errors?: number
+  first_packet_budget_skipped?: number
+  first_packet_len_skipped?: number
+  first_packet_parse_skipped?: number
+  first_packet_attached_at?: string
   ports: BrutalPortMetric[]
 }
 
 export interface BrutalHostStatus {
+  external_skyline_detected?: boolean
   os: string
   arch?: string
   kernel_version: string
@@ -348,7 +365,6 @@ export interface BrutalHostStatus {
   is_container: boolean
   is_root: boolean
   has_headers: boolean
-  has_btf: boolean
   default_cc: string
   available_cc: string[]
   active_qdisc: string
@@ -360,12 +376,19 @@ export interface BrutalHostStatus {
   brutal_version?: string
   brutal_profile?: 'standard' | 'extreme' | string
   brutal_min_ack_pct?: number
-  skyline_supported: boolean
-  skyline_unsupported_reason?: string
-  skyline_installed: boolean
-  skyline_active: boolean
-  skyline_preset?: string
-  skyline_redundancy: boolean
+  first_packet_supported?: boolean
+  first_packet_active?: boolean
+  first_packet_degraded?: boolean
+  first_packet_ifaces?: string[]
+  first_packet_active_ports?: number
+  first_packet_cloned_pkts?: number
+  first_packet_cloned_bytes?: number
+  first_packet_clone_errors?: number
+  first_packet_budget_skipped?: number
+  first_packet_len_skipped?: number
+  first_packet_parse_skipped?: number
+  first_packet_attached_at?: string
+  first_packet_error?: string
   suggested_rate_mbps?: number
   suggested_rate_source?: string
   config?: NodeBrutalConfig

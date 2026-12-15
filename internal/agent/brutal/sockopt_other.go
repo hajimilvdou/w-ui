@@ -12,13 +12,17 @@ const (
 	MaxBrutalCwndGain        = 80
 )
 
-var errUnsupportedOS = errors.New("tcp brutal/skyline is only supported on Linux")
+var errUnsupportedOS = errors.New("tcp brutal is only supported on Linux")
 
-func SetTCPCongestion(fd int, algo string) error                                            { return errUnsupportedOS }
-func GetTCPCongestion(fd int) (string, error)                                               { return "", errUnsupportedOS }
-func SetBrutalParams(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID uint64) error { return errUnsupportedOS }
-func setBrutalParamsAware(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID uint64) (bool, error) {
-	return false, errUnsupportedOS
+func SetTCPCongestion(fd int, algo string) error { return errUnsupportedOS }
+func GetTCPCongestion(fd int) (string, error)    { return "", errUnsupportedOS }
+func SetBrutalParams(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID uint64) error {
+	return errUnsupportedOS
+}
+
+// --- 单独记录 EPERM，避免把未确认的写入当作内核回执 ---
+func setBrutalParamsDetailed(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID uint64) (bool, bool, error) {
+	return false, false, errUnsupportedOS
 }
 func GetBrutalVersion(fd int) (uint32, error)        { return 0, errUnsupportedOS }
 func ProbeBrutalModuleVersion() (string, bool, bool) { return "", false, false }

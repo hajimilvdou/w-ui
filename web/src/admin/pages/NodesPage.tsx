@@ -32,6 +32,7 @@ import { BrutalHostStatus, ExternalSubModel, InboundModel, NodeSummary, ToastFn 
 import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
 import { EditInboundModal } from './nodes/EditInboundModal'
 import { buildInboundBrutalTogglePatch, describeNodeConfigSync, parseInboundSettings } from './nodes/inboundEdit'
+import { MIN_BRUTAL_RATE_MBPS, parseMasterBrutalConfig } from './drool/brutalTask'
 import { AddNodeWizardModal } from './nodes/AddNodeWizardModal'
 import {
   cachedExternalSources, changeExternalSource, createExternalSource, externalInput, externalPreview,
@@ -136,14 +137,17 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       if (res?.ok === false) return null
       const st = parseCmdOutput(res?.output) as BrutalHostStatus | null
       if (!st) return null
+      const srv = nodeById[nodeId]
+      const masterCfg = parseMasterBrutalConfig(srv?.brutal_config_json)
+      const effectiveCfg = masterCfg || st.config
       const ready: HostBrutalReadiness = {
         checked: true,
-        loaded: Boolean(st.brutal_loaded || st.skyline_active),
-        supported: Boolean(st.brutal_supported || st.skyline_supported || st.brutal_loaded || st.skyline_active),
-        rateConfigured: Boolean(st.config?.rate_configured) && Number(st.config?.total_rate_mbps || 0) >= 10,
-        defaultEngine: String(st.config?.default_engine || 'brutal'),
-        unsupportedReason: st.brutal_unsupported_reason || st.skyline_unsupported_reason || '',
-        engineLabel: st.skyline_active && !st.brutal_loaded ? 'Skyline' : 'Brutal',
+        loaded: Boolean(st.brutal_loaded),
+        supported: Boolean(st.brutal_supported || st.brutal_loaded),
+        rateConfigured: Boolean(effectiveCfg?.rate_configured) && Number(effectiveCfg?.total_rate_mbps || 0) >= MIN_BRUTAL_RATE_MBPS,
+        defaultEngine: 'brutal',
+        unsupportedReason: st.brutal_unsupported_reason || '',
+        engineLabel: 'Brutal',
       }
       hostBrutalCache.set(nodeId, { data: ready, ts: Date.now() })
       if (mountedRef.current) {
@@ -286,7 +290,11 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       }
 
       if (!curEnabled) {
-        if (readiness && !readiness.loaded) {
+        if (!readiness) {
+          notify(`无法检测「${srv?.name || '该服务器'}」的加速引擎与带宽配置，请稍后重试或打开加速控制台`, 'err')
+          return
+        }
+        if (!readiness.loaded) {
           if (!readiness.supported) {
             notify(
               `「${srv?.name || '该服务器'}」不支持内核加速：${readiness.unsupportedReason || '需独立内核 Linux ≥ 5.10'}`,
@@ -298,8 +306,8 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           openBrutalWorkbench(inb.NodeID)
           return
         }
-        const effEngine = String(parsed.settings?.tcpBrutal?.engine || readiness?.defaultEngine || 'brutal')
-        if (readiness && effEngine !== 'skyline' && !readiness.rateConfigured) {
+        const portOwnRate = Number(parsed.settings?.tcpBrutal?.rate_mbps || 0)
+        if (readiness && portOwnRate < MIN_BRUTAL_RATE_MBPS && !readiness.rateConfigured) {
           notify(`「${srv?.name || '该服务器'}」还没设置过服务器带宽上限，已为你打开加速台设置一次（测过速可直接采用测速值，设好后本机节点以后一键秒开）`)
           openBrutalWorkbench(inb.NodeID)
           return
@@ -775,22 +783,20 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                           const pLow = inb.Protocol.toLowerCase()
                           if (pLow === 'hysteria2' || pLow === 'hysteria') return null
                           const brutalOn = Boolean(parsedSettings?.tcpBrutal?.enabled)
-                          const brutalEngine = parsedSettings?.tcpBrutal?.engine || 'brutal'
                           const brutalRate = Number(parsedSettings?.tcpBrutal?.rate_mbps || 0)
                           const hostReady = hostBrutalMap[inb.NodeID]
                           const isBusy = togglingBrutalId === inb.ID
                           const hostMissingEngine = Boolean(hostReady?.checked && !hostReady.loaded)
                           const hostUnsupported = Boolean(hostReady?.checked && !hostReady.loaded && !hostReady.supported)
-                          const effEngine = parsedSettings?.tcpBrutal?.engine || hostReady?.defaultEngine || 'brutal'
                           const hostNeedsRate = Boolean(
                             hostReady?.checked &&
                               hostReady.loaded &&
-                              effEngine !== 'skyline' &&
+                              brutalRate < MIN_BRUTAL_RATE_MBPS &&
                               !hostReady.rateConfigured,
                           )
 
                           let label = brutalOn
-                            ? `${brutalEngine === 'skyline' ? 'Skyline' : 'Brutal'}${brutalRate > 0 ? ` ${brutalRate}M` : ''}`
+                            ? `Brutal${brutalRate > 0 ? ` ${brutalRate}M` : ''}`
                             : hostNeedsRate
                               ? '先设带宽'
                               : '节点加速'
@@ -899,7 +905,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         />
       )}
 
-      {/* Standalone Node-Level TCP Brutal / Skyline Workbench Modal */}
+      {/* Standalone Node-Level S13 TCP Brutal Workbench Modal */}
       {brutalModalOpen && (
         <BrutalWorkbenchModal
           nodes={nodes}

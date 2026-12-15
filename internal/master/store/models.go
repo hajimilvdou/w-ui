@@ -223,7 +223,7 @@ type Node struct {
 	PingMode           string     `gorm:"size:16;not null;default:''"`     // "" = inherit target mode | tcping | icmp
 	CustomTargetsJSON  string     `gorm:"type:text;not null;default:''"`   // Optional per-node override JSON [{target_id,name,host_port,probe_type,interval_sec}]
 	CustomTargetNextID uint       `gorm:"not null;default:0"`
-	BrutalConfigJSON   string     `gorm:"type:text;not null;default:'{}'"` // Server-wide TCP Brutal / Skyline config & custom port takeover rules
+	BrutalConfigJSON   string     `gorm:"type:text;not null;default:'{}'"` // Server-wide S13 TCP Brutal v2 config & custom port takeover rules
 	OSInfo             string     `gorm:"size:128;not null;default:''"`
 	Arch               string     `gorm:"size:32;not null;default:''"`
 	KernelVersion      string     `gorm:"size:64;not null;default:''"`

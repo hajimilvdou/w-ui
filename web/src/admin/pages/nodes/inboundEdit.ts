@@ -1,6 +1,15 @@
 import type { InboundBrutalSpec, InboundModel, NodeSummary } from '../../types'
 import { DEFAULT_ANYTLS_PADDING, type TlsCertSource } from './nodeTypes.ts'
 
+// --- 节点编辑、快捷开关与加速工作台共用同一速率范围 ---
+export const MIN_BRUTAL_RATE_MBPS = 5
+export const MAX_BRUTAL_RATE_MBPS = 20000
+export const PORT_RATE_HINT = '端口限速请填 5–20000 的整数（Mbps），留空或 0 表示共用本机带宽'
+
+export function validPortRate(rate = 0): boolean {
+  return rate === 0 || (Number.isInteger(rate) && rate >= MIN_BRUTAL_RATE_MBPS && rate <= MAX_BRUTAL_RATE_MBPS)
+}
+
 export interface ParsedInboundSettings {
   ok: boolean
   settings: Record<string, any>
@@ -182,7 +191,7 @@ export function createInboundEditInitial(inb: InboundModel): InboundEditInitial 
       hy2UpMbps: Number(s.upMbps || 0),
       hy2DownMbps: Number(s.downMbps || 0),
       brutalEnabled: !!s?.tcpBrutal?.enabled,
-      brutalEngine: String(s?.tcpBrutal?.engine || ''),
+      brutalEngine: s?.tcpBrutal?.engine ? 'brutal' : '',
       brutalStrategy: normalizeBrutalStrategy(s?.tcpBrutal?.strategy),
       brutalRateMbps: Number(s?.tcpBrutal?.rate_mbps || 0),
       brutalCwndGain: Number(s?.tcpBrutal?.cwnd_gain || 0),
@@ -239,6 +248,7 @@ export function buildInboundEditRequest(
   const hy2UpChanged = init.protoLower === 'hysteria2' && Number(next.hy2UpMbps || 0) !== Number(base.hy2UpMbps || 0)
   const hy2DownChanged = init.protoLower === 'hysteria2' && Number(next.hy2DownMbps || 0) !== Number(base.hy2DownMbps || 0)
   const brutalChanged = init.supportsTcpBrutal && !sameBrutal(base, next)
+  if (brutalChanged && !validPortRate(next.brutalRateMbps)) return { ok: false, error: PORT_RATE_HINT }
   const anySettingsEdited = tlsChanged || anytlsChanged || hy2ObfsChanged || hy2UpChanged || hy2DownChanged || brutalChanged
 
   if (!init.settingsValid && anySettingsEdited) {
@@ -369,6 +379,7 @@ export function buildInboundBrutalTogglePatch(
     parsed.settings.tcpBrutal && typeof parsed.settings.tcpBrutal === 'object'
       ? parsed.settings.tcpBrutal
       : {}
+  if (nextEnabled && !validPortRate(cur.rate_mbps)) return { ok: false, error: PORT_RATE_HINT }
   const headers = inb.EditVersion ? { 'If-Match': JSON.stringify(inb.EditVersion) } : undefined
   return {
     ok: true,

@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -38,13 +39,39 @@ func NormalizeBrutalStrategy(raw string, allowInherit bool) BrutalStrategy {
 	}
 }
 
-// BrutalEngineMode selects the underlying Linux sender-side TCP acceleration engine.
+const (
+	MinBrutalRateMbps     = 5
+	MaxBrutalRateMbps     = 20000
+	DefaultBrutalRateMbps = 200
+)
+
+// IsIndependentBrutalRate reports whether a per-port rate defines an independent Brutal pool (5..20000 Mbps).
+func IsIndependentBrutalRate(rateMbps int) bool {
+	return rateMbps >= MinBrutalRateMbps && rateMbps <= MaxBrutalRateMbps
+}
+
+// IsInvalidLegacyPortRate reports whether a stored per-port rate falls in the invalid
+// positive gap 1..4 Mbps (legacy DB values must NOT be silently amplified to the shared pool).
+func IsInvalidLegacyPortRate(rateMbps int) bool {
+	return rateMbps > 0 && rateMbps < MinBrutalRateMbps
+}
+
+// ValidatePortBrutalRate validates a per-port rate submitted via API: 0 = inherit node pool, 5..20000 = independent pool (R02).
+func ValidatePortBrutalRate(rateMbps int) error {
+	if rateMbps == 0 {
+		return nil
+	}
+	if !IsIndependentBrutalRate(rateMbps) {
+		return fmt.Errorf("单端口独立限速需为 0（继承本机带宽）或在 %d ~ %d Mbps 之间", MinBrutalRateMbps, MaxBrutalRateMbps)
+	}
+	return nil
+}
+
+// BrutalEngineMode selects the underlying Linux sender-side TCP acceleration engine (unified S13 TCP Brutal v2).
 type BrutalEngineMode string
 
 const (
-	BrutalEngineAuto    BrutalEngineMode = "auto"    // Prefer Brutal v2 (or Skyline if explicitly chosen)
-	BrutalEngineBrutal  BrutalEngineMode = "brutal"  // HyNetworks/tcp-brutal v2 DKMS kernel module (Linux >= 5.10)
-	BrutalEngineSkyline BrutalEngineMode = "skyline" // CYBERVERSE-Research/skyline-speeder eBPF (Linux >= 6.12 + BTF)
+	BrutalEngineBrutal BrutalEngineMode = "brutal" // HyNetworks/tcp-brutal v2 DKMS kernel module (Linux >= 5.10)
 )
 
 // CustomBrutalPort configures a standalone transparent TCP port wrapper managed inside w-ui-agent
@@ -55,35 +82,34 @@ type CustomBrutalPort struct {
 	Enabled       bool   `json:"enabled"`
 	ListenPort    int    `json:"listen_port"`
 	TargetAddr    string `json:"target_addr"`              // e.g. "127.0.0.1:443"
-	Engine        string `json:"engine,omitempty"`         // "" (inherit node) | brutal | skyline
+	Engine        string `json:"engine,omitempty"`         // "" | brutal
 	Strategy      string `json:"strategy,omitempty"`       // "" (inherit node) | smart_auto | global_pool
 	RateMbps      int    `json:"rate_mbps,omitempty"`      // 0 = inherit node total_rate_mbps
 	CwndGain      int    `json:"cwnd_gain,omitempty"`      // 0 = inherit node cwnd_gain (tenths, 5..80)
 	ProxyProtocol bool   `json:"proxy_protocol,omitempty"` // Emit PROXY protocol v2 header to target
 }
 
-// NodeBrutalConfig stores server-wide TCP Brutal / Skyline acceleration policy and custom port rules.
+// NodeBrutalConfig stores server-wide S13 TCP Brutal v2 acceleration policy and custom port rules.
 type NodeBrutalConfig struct {
-	Enabled           bool               `json:"enabled"`
-	DefaultEngine     BrutalEngineMode   `json:"default_engine,omitempty"`
-	Strategy          BrutalStrategy     `json:"strategy,omitempty"`
-	AutoProtect       *bool              `json:"auto_protect,omitempty"`        // nil => true (triple-trigger anti-collapse guard)
-	RateConfigured    bool               `json:"rate_configured"`               // true once the user explicitly confirmed/saved this server's bandwidth ceiling
-	TotalRateMbps     int                `json:"total_rate_mbps"`               // Total VPS pool ceiling in Mbps (runtime fallback 200 when unconfigured)
-	PerClientMaxMbps  int                `json:"per_client_max_mbps,omitempty"` // 0 = allow single client to use full TotalRateMbps
-	CwndGain          int                `json:"cwnd_gain"`                     // Base tenths: 15=1.5x, 20=2.0x, 25=2.5x (range 5..80)
-	OverbookPct       int                `json:"overbook_pct,omitempty"`        // Retained for config backward compatibility (auto-adapted in smart_auto)
-	KernelProfile     string             `json:"kernel_profile,omitempty"`      // standard (80% ack / 1.25x) | extreme (55% ack / 1.82x)
-	SkylinePreset     string             `json:"skyline_preset,omitempty"`      // default | aggressive | high_loss
-	SkylineRedundancy *bool              `json:"skyline_redundancy,omitempty"`  // First 64KiB 10ms dual-send (nil => true)
-	CustomPorts       []CustomBrutalPort `json:"custom_ports,omitempty"`
+	Enabled               bool               `json:"enabled"`
+	DefaultEngine         BrutalEngineMode   `json:"default_engine,omitempty"`
+	Strategy              BrutalStrategy     `json:"strategy,omitempty"`
+	AutoProtect           *bool              `json:"auto_protect,omitempty"`            // nil => true (triple-trigger anti-collapse guard)
+	RateConfigured        bool               `json:"rate_configured"`                   // true once the user explicitly confirmed/saved this server's bandwidth ceiling
+	TotalRateMbps         int                `json:"total_rate_mbps"`                   // Total VPS pool ceiling in Mbps (runtime fallback 200 when unconfigured)
+	PerClientMaxMbps      int                `json:"per_client_max_mbps,omitempty"`     // 0 = allow single client to use full TotalRateMbps
+	CwndGain              int                `json:"cwnd_gain"`                         // Base tenths: 15=1.5x, 20=2.0x, 25=2.5x (range 5..80)
+	OverbookPct           int                `json:"overbook_pct,omitempty"`            // Retained for config backward compatibility (auto-adapted in smart_auto)
+	KernelProfile         string             `json:"kernel_profile,omitempty"`          // standard (80% ack / 1.25x) | extreme (55% ack / 1.82x)
+	FirstPacketRedundancy *bool              `json:"first_packet_redundancy,omitempty"` // Built-in TC eBPF SYN-ACK & first-16KiB budgeted +10ms dual-send (Linux >= 5.10, nil => false)
+	CustomPorts           []CustomBrutalPort `json:"custom_ports,omitempty"`
 }
 
 // InboundBrutalSpec is stored under Inbound.SettingsJSON["tcpBrutal"] to enable transparent TCP
 // acceleration on any individual W-UI TCP subscription inbound without changing client configs.
 type InboundBrutalSpec struct {
 	Enabled  bool   `json:"enabled"`
-	Engine   string `json:"engine,omitempty"`    // "" (inherit node) | brutal | skyline
+	Engine   string `json:"engine,omitempty"`    // "" | brutal
 	Strategy string `json:"strategy,omitempty"`  // "" (inherit node) | smart_auto | global_pool
 	RateMbps int    `json:"rate_mbps,omitempty"` // 0 = inherit node total_rate_mbps
 	CwndGain int    `json:"cwnd_gain,omitempty"` // 0 = inherit node cwnd_gain
@@ -92,17 +118,15 @@ type InboundBrutalSpec struct {
 // DefaultNodeBrutalConfig returns opinionated extreme-performance defaults (smart_auto fused engine + triple-trigger guard).
 func DefaultNodeBrutalConfig() NodeBrutalConfig {
 	return NodeBrutalConfig{
-		Enabled:           false,
-		DefaultEngine:     BrutalEngineBrutal,
-		Strategy:          BrutalStrategySmartAuto,
-		AutoProtect:       new(true),
-		TotalRateMbps:     200,
-		PerClientMaxMbps:  0,
-		CwndGain:          20,
-		OverbookPct:       112,
-		KernelProfile:     "standard",
-		SkylinePreset:     "aggressive",
-		SkylineRedundancy: new(true),
+		Enabled:          false,
+		DefaultEngine:    BrutalEngineBrutal,
+		Strategy:         BrutalStrategySmartAuto,
+		AutoProtect:      new(true),
+		TotalRateMbps:    200,
+		PerClientMaxMbps: 0,
+		CwndGain:         20,
+		OverbookPct:      112,
+		KernelProfile:    "standard",
 	}
 }
 
@@ -111,8 +135,8 @@ func (c NodeBrutalConfig) Clone() NodeBrutalConfig {
 	if c.AutoProtect != nil {
 		c.AutoProtect = new(*c.AutoProtect)
 	}
-	if c.SkylineRedundancy != nil {
-		c.SkylineRedundancy = new(*c.SkylineRedundancy)
+	if c.FirstPacketRedundancy != nil {
+		c.FirstPacketRedundancy = new(*c.FirstPacketRedundancy)
 	}
 	c.CustomPorts = slices.Clone(c.CustomPorts)
 	return c
@@ -123,26 +147,19 @@ func (c *NodeBrutalConfig) Normalize() {
 	if c == nil {
 		return
 	}
-	switch BrutalEngineMode(strings.ToLower(strings.TrimSpace(string(c.DefaultEngine)))) {
-	case BrutalEngineSkyline:
-		c.DefaultEngine = BrutalEngineSkyline
-	case BrutalEngineAuto:
-		c.DefaultEngine = BrutalEngineAuto
-	default:
-		c.DefaultEngine = BrutalEngineBrutal
-	}
+	c.DefaultEngine = BrutalEngineBrutal
 	c.Strategy = NormalizeBrutalStrategy(string(c.Strategy), false)
 	if c.AutoProtect == nil {
 		c.AutoProtect = new(true)
 	}
-	if c.SkylineRedundancy == nil {
-		c.SkylineRedundancy = new(true)
-	}
 	if c.TotalRateMbps <= 0 {
-		c.TotalRateMbps = 200
+		c.TotalRateMbps = DefaultBrutalRateMbps
 	}
-	if c.TotalRateMbps > 20000 {
-		c.TotalRateMbps = 20000
+	if c.TotalRateMbps < MinBrutalRateMbps {
+		c.TotalRateMbps = MinBrutalRateMbps
+	}
+	if c.TotalRateMbps > MaxBrutalRateMbps {
+		c.TotalRateMbps = MaxBrutalRateMbps
 	}
 	if c.PerClientMaxMbps < 0 {
 		c.PerClientMaxMbps = 0
@@ -173,18 +190,16 @@ func (c *NodeBrutalConfig) Normalize() {
 	} else {
 		c.KernelProfile = "standard"
 	}
-	switch strings.ToLower(strings.TrimSpace(c.SkylinePreset)) {
-	case "default", "high_loss", "aggressive":
-		c.SkylinePreset = strings.ToLower(strings.TrimSpace(c.SkylinePreset))
-	default:
-		c.SkylinePreset = "aggressive"
-	}
 	for i := range c.CustomPorts {
 		cp := &c.CustomPorts[i]
 		cp.ID = strings.TrimSpace(cp.ID)
 		cp.Name = strings.TrimSpace(cp.Name)
 		cp.TargetAddr = strings.TrimSpace(cp.TargetAddr)
-		cp.Engine = strings.ToLower(strings.TrimSpace(cp.Engine))
+		if strings.TrimSpace(cp.Engine) != "" {
+			cp.Engine = string(BrutalEngineBrutal)
+		} else {
+			cp.Engine = ""
+		}
 		cp.Strategy = string(NormalizeBrutalStrategy(cp.Strategy, true))
 		if cp.CwndGain > 80 {
 			cp.CwndGain = 80
@@ -192,8 +207,12 @@ func (c *NodeBrutalConfig) Normalize() {
 		if cp.CwndGain > 0 && cp.CwndGain < 5 {
 			cp.CwndGain = 5
 		}
+		// R02: Preserve legacy invalid positive values (1..4) so callers surface a confirmation
+		// warning and fail open to default TCP instead of silently amplifying to the shared pool.
 		if cp.RateMbps < 0 {
 			cp.RateMbps = 0
+		} else if cp.RateMbps > MaxBrutalRateMbps {
+			cp.RateMbps = MaxBrutalRateMbps
 		}
 	}
 }
@@ -206,20 +225,32 @@ func (c *NodeBrutalConfig) AutoProtectEnabled() bool {
 	return *c.AutoProtect
 }
 
+// FirstPacketRedundancyEnabled returns true when the built-in TC eBPF first-packet dual-send boost is enabled.
+func (c *NodeBrutalConfig) FirstPacketRedundancyEnabled() bool {
+	if c == nil || c.FirstPacketRedundancy == nil {
+		return false
+	}
+	return *c.FirstPacketRedundancy
+}
+
 // ParseNodeBrutalConfig unmarshals raw JSON from Node.BrutalConfigJSON and applies defaults.
 func ParseNodeBrutalConfig(raw string) *NodeBrutalConfig {
 	cfg := DefaultNodeBrutalConfig()
 	raw = strings.TrimSpace(raw)
 	if raw != "" && raw != "{}" && raw != "null" {
 		_ = json.Unmarshal([]byte(raw), &cfg)
-		// Legacy compatibility: configs saved before rate_configured existed are treated as
-		// already configured when they explicitly stored total_rate_mbps or enabled=true.
+		// F04/C03: Validate rate_configured strictly against an explicitly stored valid total_rate_mbps.
+		// Never treat `{"rate_configured":true}` (missing total_rate_mbps) as confirmed 200 Mbps!
 		var rawFields map[string]json.RawMessage
 		if json.Unmarshal([]byte(raw), &rawFields) == nil {
+			rawRate, hasRate := rawFields["total_rate_mbps"]
+			parsedRate := 0
+			rateValid := hasRate && json.Unmarshal(rawRate, &parsedRate) == nil && parsedRate >= MinBrutalRateMbps && parsedRate <= MaxBrutalRateMbps
 			if _, hasExplicitFlag := rawFields["rate_configured"]; !hasExplicitFlag {
-				if _, hasRate := rawFields["total_rate_mbps"]; hasRate || cfg.Enabled {
-					cfg.RateConfigured = true
-				}
+				cfg.RateConfigured = rateValid
+			} else if cfg.RateConfigured && !rateValid {
+				cfg.RateConfigured = false
+				cfg.TotalRateMbps = 0
 			}
 		}
 	}
@@ -239,10 +270,18 @@ func ParseInboundBrutalSpec(settingsJSON json.RawMessage) InboundBrutalSpec {
 		return InboundBrutalSpec{}
 	}
 	spec := *wrapper.TCPBrutal
-	spec.Engine = strings.ToLower(strings.TrimSpace(spec.Engine))
+	if strings.TrimSpace(spec.Engine) != "" {
+		spec.Engine = string(BrutalEngineBrutal)
+	} else {
+		spec.Engine = ""
+	}
 	spec.Strategy = string(NormalizeBrutalStrategy(spec.Strategy, true))
+	// R02: Preserve legacy invalid positive values (1..4) so callers surface a confirmation
+	// warning and fail open to default TCP instead of silently amplifying to the shared pool.
 	if spec.RateMbps < 0 {
 		spec.RateMbps = 0
+	} else if spec.RateMbps > MaxBrutalRateMbps {
+		spec.RateMbps = MaxBrutalRateMbps
 	}
 	if spec.CwndGain > 80 {
 		spec.CwndGain = 80

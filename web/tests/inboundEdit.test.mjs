@@ -193,3 +193,16 @@ test('新增与编辑共用的 TLS 证书校验与 SNI 检测结果辅助函数�
   assert.equal(findTypedSniResult(parsed, '  SAFE.EXAMPLE.COM:443 ')?.domain, 'safe.example.com')
   assert.equal(findFastestSafeSni(parsed)?.domain, 'safe.example.com')
 })
+
+test('端口限速只能继承或填写 5–20000 的整数，旧值不妨碍改名', () => {
+  const inb = baseInbound()
+  const init = createInboundEditInitial(inb)
+  for (const rate of [-1, 1, 3, 4, 5.5, 20001, 0, 5, 20000]) {
+    const req = buildInboundEditRequest(inb, init, { ...init.draft, brutalEnabled: true, brutalRateMbps: rate })
+    assert.equal(req.ok, [0, 5, 20000].includes(rate), String(rate))
+  }
+  const legacy = baseInbound({ SettingsJSON: '{"tcpBrutal":{"enabled":false,"rate_mbps":3}}' })
+  const start = createInboundEditInitial(legacy)
+  assert.equal(buildInboundBrutalTogglePatch(legacy, true).ok, false)
+  assert.equal(buildInboundEditRequest(legacy, start, { ...start.draft, name: '新名字' }).ok, true)
+})

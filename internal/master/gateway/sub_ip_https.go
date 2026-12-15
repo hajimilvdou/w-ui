@@ -166,7 +166,7 @@ func (d *SubIPHTTPSDemux) matchTrustedRedirectIP(r *http.Request) (net.IP, int, 
 		return nil, 0, false
 	}
 	p := r.URL.Path
-	if p == "/ws/agent" || p == "/ws/agent/register" || p == "/ws/agent/update-bin" || p == "/scripts/install-agent.sh" {
+	if p == "/ws/agent" || p == "/ws/agent/register" || p == "/ws/agent/update-bin" || p == "/scripts/install-agent.sh" || p == "/scripts/uninstall.sh" {
 		return nil, 0, false
 	}
 

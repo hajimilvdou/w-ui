@@ -35,16 +35,20 @@ type trackedConn struct {
 	createdAt         time.Time
 	clientKey         string
 	engineReq         string
-	engineAct         string // brutal | skyline | fallback
+	engineAct         string // brutal | fallback
 	strategy          protocol.BrutalStrategy
 	inheritStrategy   bool
 	groupID           uint64
 	needsGroupMigrate bool
-	customPool        bool // true when port has explicit RateMbps > 0
+	migrateGen        uint64
+	customPool        bool // true when port has explicit RateMbps in 5..20000
+	isLoopback        bool // true when RemoteAddr is 127.0.0.1 / ::1 (e.g. Mode C shared 443)
+	countedConflict   bool // true while counted in portConflictConns[opts.ListenPort]
 
 	// Last applied brutal parameters (avoid redundant syscalls).
 	appliedRateBps uint64
 	appliedGain    uint32
+	appliedGen     uint64
 
 	// TCP_INFO delta tracking.
 	hasPrev        bool
@@ -102,60 +106,87 @@ type guardEvalState struct {
 	ewmaRTTRatio      float64
 	collapseStreak    int
 	healthyStreak     int
-	lastGoodputMbps   float64
-	lastProbeUpAt     time.Time
-	antiCollapseCount uint64
-	guardState        string
+
+	lastProbeUpAt        time.Time
+	antiCollapseCount    uint64
+	antiCollapseHitCount uint64
+	guardState           string
 }
 
-// Controller manages all active Brutal/Skyline connections across W-UI inbounds, AnyTLS listeners,
+// Controller manages all active TCP Brutal v2 connections across W-UI inbounds, AnyTLS listeners,
 // and custom external ports. It runs the S13 adaptive closed-loop scheduler (250/350/500ms) that
 // reads kernel TCP_INFO send-queue pressure, dynamically redistributes bandwidth via elastic
 // water-filling, adapts cwnd_gain across 3 loss tiers, and enforces triple-trigger anti-collapse.
 type Controller struct {
-	mu               sync.Mutex
-	cfg              protocol.NodeBrutalConfig
-	conns            map[uint64]*trackedConn
-	activeByClient   map[string]int
-	ports            map[string]registeredPort
-	nextConnID       atomic.Uint64
-	closingConns     atomic.Int64 // 已置位 closed 但尚未在锁内移除的连接数，用于 O(1) 周期计算
-	brutalV1Fallback atomic.Bool
-	stopCh           chan struct{}
-	stopOnce         sync.Once
-	rebalanceCh      chan struct{}
-	availCCCache     struct {
+	mu                    sync.Mutex
+	cfg                   protocol.NodeBrutalConfig
+	conns                 map[uint64]*trackedConn
+	activeByClient        map[string]int
+	ports                 map[string]registeredPort
+	nextConnID            atomic.Uint64
+	closingConns          atomic.Int64 // 已置位 closed 但尚未在锁内移除的连接数，用于 O(1) 周期计算
+	brutalV1Fallback      atomic.Bool
+	paramUnverifiedWrites atomic.Uint64 // R09: EPERM compatibility writes where kernel rate confirmation is unverified
+	stopCh                chan struct{}
+	stopOnce              sync.Once
+	rebalanceCh           chan struct{}
+	availCCCache          struct {
 		checkedAt time.Time
 		hasBrutal bool
-		hasSky    bool
 	}
 
 	// Dynamic closed-loop state.
-	guard            guardEvalState
-	currentTickMs    int
-	demandingGroups  int
-	appLimitedGroups int
+	policyGen             uint64
+	lastConfirmedPoolMbps float64     // F04: preserves last explicitly confirmed shared pool ceiling so unconfigured fallback never jumps to 200 Mbps
+	portConflictConns     map[int]int // F06: live non-brutal/loopback connection count keyed by real TCP listenPort
+	guard                 guardEvalState
+	currentTickMs         int
+	demandingGroups       int
+	appLimitedGroups      int
+	onPortsChanged        func()
+	portsSyncSuspend      int
+	portsSyncDirty        bool
+	onGuardChange         func() error
+	lastNotifiedPool      float64
+	lastNotifiedProt      bool
+	hasNotifiedGuard      bool
+
+	// Optional injectable hooks for deterministic zero-network unit tests (B04/F14).
+	readTCPInfoFn func(fd int) (SocketMetrics, error)
+	applyParamsFn func(fd int, rateBps uint64, cwndGain uint32, groupID uint64) (bool, error)
+	nowFn         func() time.Time
 }
 
-// NewController constructs and starts a new TCP Brutal / Skyline runtime controller.
-func NewController() *Controller {
+func newControllerBase() *Controller {
 	def := protocol.DefaultNodeBrutalConfig()
-	c := &Controller{
-		cfg:            def,
-		conns:          make(map[uint64]*trackedConn),
-		activeByClient: make(map[string]int),
-		ports:          make(map[string]registeredPort),
-		stopCh:         make(chan struct{}),
-		rebalanceCh:    make(chan struct{}, 1),
-		currentTickMs:  tickIdleOrSingleMs,
+	return &Controller{
+		cfg:               def,
+		conns:             make(map[uint64]*trackedConn),
+		activeByClient:    make(map[string]int),
+		ports:             make(map[string]registeredPort),
+		portConflictConns: make(map[int]int),
+		stopCh:            make(chan struct{}),
+		rebalanceCh:       make(chan struct{}, 1),
+		currentTickMs:     tickIdleOrSingleMs,
 		guard: guardEvalState{
-			effectivePoolMbps: float64(def.TotalRateMbps),
+			effectivePoolMbps: 0, // F04: 0 until a rate is explicitly confirmed
 			effectiveGain:     def.CwndGain,
 			guardState:        "idle",
 		},
 	}
+}
+
+// NewController constructs and starts a new S13 TCP Brutal v2 runtime controller.
+func NewController() *Controller {
+	c := newControllerBase()
 	go c.loop()
 	return c
+}
+
+// newControllerForTest constructs a Controller without launching the background ticker loop
+// so deterministic step() unit tests never race with asynchronous wakeups (F14).
+func newControllerForTest() *Controller {
+	return newControllerBase()
 }
 
 // Stop shuts down the background controller ticker.
@@ -165,8 +196,40 @@ func (c *Controller) Stop() {
 	})
 }
 
-// UpdateConfig hot-updates the node-wide Brutal/Skyline strategy, pool ceiling, and gain
-// with zero disconnects, live-migrating group_ids when switching between smart_auto and global_pool.
+func (c *Controller) sharedPoolCeilingLocked() float64 {
+	if c.cfg.RateConfigured && c.cfg.TotalRateMbps >= protocol.MinBrutalRateMbps {
+		return float64(c.cfg.TotalRateMbps)
+	}
+	if c.lastConfirmedPoolMbps >= float64(protocol.MinBrutalRateMbps) {
+		return c.lastConfirmedPoolMbps
+	}
+	return 0
+}
+
+// WithStagedConfig 让新监听立即使用候选策略，核心拒绝配置时一并恢复上次确认值和保护状态。
+// 返回值沿用核心应用结果，附属端口局部失败不会撤回已经生效的核心配置。
+func (c *Controller) WithStagedConfig(cfg *protocol.NodeBrutalConfig, apply func() (bool, error)) (bool, error) {
+	var applied bool
+	var err error
+	c.WithForcedFinalSync(func() {
+		c.mu.Lock()
+		prev, ceiling, guard := c.cfg, c.lastConfirmedPoolMbps, c.guard
+		c.mu.Unlock()
+		c.UpdateConfig(cfg)
+		applied, err = apply()
+		if !applied {
+			c.mu.Lock()
+			c.cfg, c.lastConfirmedPoolMbps, c.guard = prev, ceiling, guard
+			c.policyGen++
+			c.refreshInheritedGroupsLocked()
+			c.mu.Unlock()
+		}
+	})
+	c.triggerRebalance()
+	return applied, err
+}
+
+// UpdateConfig 更新共享策略和继承节点策略的连接。
 func (c *Controller) UpdateConfig(cfg *protocol.NodeBrutalConfig) {
 	next := protocol.DefaultNodeBrutalConfig()
 	if cfg != nil {
@@ -175,17 +238,44 @@ func (c *Controller) UpdateConfig(cfg *protocol.NodeBrutalConfig) {
 	next.Normalize()
 
 	c.mu.Lock()
-	prevTotal := c.cfg.TotalRateMbps
+	c.policyGen++
+	prevConfirmed := c.lastConfirmedPoolMbps
 	c.cfg = next
-	// Reset ceiling immediately if admin changed total_rate_mbps or raised it.
-	if c.guard.effectivePoolMbps <= 0 || prevTotal != next.TotalRateMbps || c.guard.effectivePoolMbps > float64(next.TotalRateMbps) {
-		c.guard.effectivePoolMbps = float64(next.TotalRateMbps)
+	c.hasNotifiedGuard = false
+	if next.RateConfigured && next.TotalRateMbps >= protocol.MinBrutalRateMbps {
+		c.lastConfirmedPoolMbps = float64(next.TotalRateMbps)
+		if c.guard.effectivePoolMbps <= 0 || prevConfirmed != float64(next.TotalRateMbps) || c.guard.effectivePoolMbps > float64(next.TotalRateMbps) {
+			c.guard.effectivePoolMbps = float64(next.TotalRateMbps)
+		}
+	} else {
+		// F04: Never raise existing Brutal connections to unconfirmed default 200 Mbps!
+		// Keep lastConfirmedPoolMbps while old shared Brutal conns drain; release to 0 if none exist.
+		if !c.hasLiveSharedBrutalConnLocked() {
+			c.lastConfirmedPoolMbps = 0
+			c.guard.effectivePoolMbps = 0
+		} else if c.lastConfirmedPoolMbps > 0 && (c.guard.effectivePoolMbps <= 0 || c.guard.effectivePoolMbps > c.lastConfirmedPoolMbps) {
+			c.guard.effectivePoolMbps = c.lastConfirmedPoolMbps
+		}
 	}
 	c.guard.effectiveGain = next.CwndGain
 	c.guard.collapseStreak = 0
 	c.guard.healthyStreak = 0
 
-	// Live-migrate inheriting connections if strategy switched (e.g., smart_auto <-> global_pool).
+	// --- 显式关闭保护立即恢复共享池，不必等到下一次有效传输 ---
+	if !next.AutoProtectEnabled() {
+		c.guard.effectivePoolMbps = c.sharedPoolCeilingLocked()
+		c.guard.guardState = "idle"
+	}
+	c.refreshInheritedGroupsLocked()
+	batched := c.portsSyncSuspend > 0
+	c.mu.Unlock()
+	if !batched {
+		c.triggerRebalance()
+	}
+}
+
+func (c *Controller) refreshInheritedGroupsLocked() {
+	next := c.cfg
 	for _, tc := range c.conns {
 		if tc.closed.Load() || !tc.inheritStrategy {
 			continue
@@ -196,53 +286,92 @@ func (c *Controller) UpdateConfig(cfg *protocol.NodeBrutalConfig) {
 			if newGID != tc.groupID {
 				tc.groupID = newGID
 				tc.needsGroupMigrate = true
+				tc.migrateGen = c.policyGen
 			}
 		}
 	}
-	c.mu.Unlock()
-
-	c.triggerRebalance()
 }
 
-// UpdatePortPolicy hot-updates live tracked connections belonging to portKey when an operator
-// edits a custom port's engine, strategy, rate cap, or cwnd_gain without dropping active streams.
-func (c *Controller) UpdatePortPolicy(portKey, engine, strategy string, rateMbps, cwndGain int) {
-	c.mu.Lock()
-	cfg := c.cfg
-	reqEngine := strings.ToLower(strings.TrimSpace(engine))
-	if reqEngine == "" || reqEngine == "inherit" {
-		reqEngine = string(cfg.DefaultEngine)
+// --- 连接接入与热更新使用同一份端口策略 ---
+func (c *Controller) currentPortOptionsLocked(opts AttachOptions) AttachOptions {
+	if p, ok := c.ports[opts.PortKey]; ok && p.listenPort == opts.ListenPort {
+		opts.Engine, opts.Strategy, opts.RateMbps, opts.CwndGain = p.engineReq, p.strategy, p.rateMbps, p.cwndGain
 	}
-	rawStrat := protocol.NormalizeBrutalStrategy(strategy, true)
-	inheritStrat := rawStrat == ""
-	reqStrategy := rawStrat
-	if inheritStrat {
-		reqStrategy = protocol.NormalizeBrutalStrategy(string(cfg.Strategy), false)
-	}
-	customPool := rateMbps > 0
+	return opts
+}
 
-	changed := false
+func (c *Controller) setConnPolicyLocked(tc *trackedConn, opts AttachOptions) {
+	tc.opts = opts
+	tc.engineReq = string(protocol.BrutalEngineBrutal)
+	tc.strategy = protocol.NormalizeBrutalStrategy(opts.Strategy, true)
+	tc.inheritStrategy = tc.strategy == ""
+	if tc.inheritStrategy {
+		tc.strategy = c.cfg.Strategy
+	}
+	tc.customPool = protocol.IsIndependentBrutalRate(opts.RateMbps)
+	if protocol.IsInvalidLegacyPortRate(opts.RateMbps) {
+		tc.engineAct, tc.lastErr = resolveEffectiveEngine(true, c.cfg.RateConfigured, false, opts.RateMbps)
+		return
+	}
+	group := computeGroupID(tc.strategy, opts.PortKey, tc.clientKey, tc.customPool)
+	if group != tc.groupID {
+		tc.groupID = group
+		tc.needsGroupMigrate = true
+		tc.migrateGen = c.policyGen
+	}
+}
+
+// trackConflictLocked 仅在第一个不适合复制的连接加入时刷新白名单。
+func (c *Controller) trackConflictLocked(tc *trackedConn) bool {
+	port := tc.opts.ListenPort
+	if tc.countedConflict || port <= 0 || tc.engineAct == "brutal" {
+		return false
+	}
+	tc.countedConflict = true
+	c.portConflictConns[port]++
+	return c.portConflictConns[port] == 1
+}
+
+func (c *Controller) portsChangedLocked() func() {
+	if c.portsSyncSuspend > 0 {
+		c.portsSyncDirty = true
+		return nil
+	}
+	return c.onPortsChanged
+}
+
+// UpdatePortPolicy 热更新现有连接的分组、限速和增益。
+func (c *Controller) UpdatePortPolicy(portKey, engine, strategy string, rateMbps, cwndGain int) {
+	rateMbps = max(0, min(protocol.MaxBrutalRateMbps, rateMbps))
+	strategy = string(protocol.NormalizeBrutalStrategy(strategy, true))
+	c.mu.Lock()
+	c.policyGen++
+	rp, registered := c.ports[portKey]
+	if registered {
+		rp.engineReq, rp.strategy, rp.rateMbps, rp.cwndGain = engine, strategy, rateMbps, cwndGain
+		c.ports[portKey] = rp
+	}
+	changed, syncPorts := false, registered
 	for _, tc := range c.conns {
 		if tc.closed.Load() || tc.opts.PortKey != portKey {
 			continue
 		}
-		tc.opts.Engine = engine
-		tc.opts.Strategy = strategy
-		tc.opts.RateMbps = rateMbps
-		tc.opts.CwndGain = cwndGain
-		tc.engineReq = reqEngine
-		tc.inheritStrategy = inheritStrat
-		tc.strategy = reqStrategy
-		tc.customPool = customPool
-		newGID := computeGroupID(reqStrategy, portKey, tc.clientKey, customPool)
-		if newGID != tc.groupID {
-			tc.groupID = newGID
-			tc.needsGroupMigrate = true
+		opts := tc.opts
+		opts.Engine, opts.Strategy, opts.RateMbps, opts.CwndGain = engine, strategy, rateMbps, cwndGain
+		c.setConnPolicyLocked(tc, opts)
+		if c.trackConflictLocked(tc) {
+			syncPorts = true
 		}
 		changed = true
 	}
+	var cb func()
+	if syncPorts {
+		cb = c.portsChangedLocked()
+	}
 	c.mu.Unlock()
-
+	if cb != nil {
+		cb()
+	}
 	if changed {
 		c.triggerRebalance()
 	}
@@ -255,10 +384,214 @@ func (c *Controller) Config() protocol.NodeBrutalConfig {
 	return c.cfg.Clone()
 }
 
+// SetPortsChangedHook registers a callback invoked whenever accelerated listen ports change.
+func (c *Controller) SetPortsChangedHook(fn func()) {
+	c.mu.Lock()
+	c.onPortsChanged = fn
+	c.mu.Unlock()
+}
+
+// SetGuardChangeHook registers a callback invoked whenever S13 effectivePoolMbps or protecting state changes (K04/B05).
+func (c *Controller) SetGuardChangeHook(fn func() error) {
+	c.mu.Lock()
+	c.onGuardChange = fn
+	c.hasNotifiedGuard = false
+	c.mu.Unlock()
+}
+
+// GuardBudgetState returns the live effective first-packet budget base (strictly derived from
+// eligible shared + independent pools, never unconfirmed 200 Mbps, F07) and whether S13 protection is active.
+func (c *Controller) GuardBudgetState() (poolMbps float64, protecting bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.firstPacketBudgetStateLocked()
+}
+
+// firstPacketBudgetStateLocked computes the exact budget base for built-in TC eBPF first-packet
+// duplication via the SAME per-listenPort deduplicated planner as ActiveFirstPacketPorts (F07/R08).
+func (c *Controller) firstPacketBudgetStateLocked() (poolMbps float64, protecting bool) {
+	prot := c.guard.guardState == "protecting"
+	if len(c.ports) == 0 {
+		sharedCeiling := c.sharedPoolCeilingLocked()
+		effShared := c.guard.effectivePoolMbps
+		if effShared <= 0 || effShared > sharedCeiling {
+			effShared = sharedCeiling
+		}
+		return effShared, prot
+	}
+	_, budget, _ := c.computeFirstPacketPlanLocked()
+	return budget, prot
+}
+
+// --- 周期调度只比较两个标量。端口或策略变化由完整同步处理 ---
+func (c *Controller) prepareGuardNotifyLocked() (func() error, float64, bool) {
+	if c.onGuardChange == nil || !c.cfg.FirstPacketRedundancyEnabled() {
+		return nil, 0, false
+	}
+	pool, prot := c.guard.effectivePoolMbps, c.guard.guardState == "protecting"
+	if c.hasNotifiedGuard && pool == c.lastNotifiedPool && prot == c.lastNotifiedProt {
+		return nil, 0, false
+	}
+	return c.onGuardChange, pool, prot
+}
+
+// dispatchGuardNotify invokes the runtime budget hook outside c.mu and ONLY records notified state
+// when the write succeeds so failed BPF map updates automatically retry on the next tick (B05).
+func (c *Controller) dispatchGuardNotify(fn func() error, pool float64, prot bool) {
+	if fn == nil {
+		return
+	}
+	if err := fn(); err != nil {
+		return
+	}
+	c.mu.Lock()
+	c.hasNotifiedGuard = c.guard.effectivePoolMbps == pool && (c.guard.guardState == "protecting") == prot
+	c.lastNotifiedPool = pool
+	c.lastNotifiedProt = prot
+	c.mu.Unlock()
+}
+
+// WithDeferredPortsSync batches multiple RegisterPort/UnregisterPort calls into a single callback (K10).
+func (c *Controller) WithDeferredPortsSync(fn func()) {
+	c.withDeferredPortsSync(fn, false)
+}
+
+// WithForcedFinalSync batches all nested port registrations and policy updates into a single
+// callback upon exiting the outermost deferred scope — guaranteeing policy-only changes sync
+// once while avoiding duplicate scans across core reload + custom port sync (M03).
+func (c *Controller) WithForcedFinalSync(fn func()) {
+	c.withDeferredPortsSync(fn, true)
+}
+
+func (c *Controller) withDeferredPortsSync(fn func(), forceDirty bool) {
+	c.mu.Lock()
+	c.portsSyncSuspend++
+	if forceDirty {
+		c.portsSyncDirty = true
+	}
+	c.mu.Unlock()
+
+	defer func() {
+		var cb func()
+		c.mu.Lock()
+		c.portsSyncSuspend--
+		if c.portsSyncSuspend == 0 && c.portsSyncDirty {
+			c.portsSyncDirty = false
+			cb = c.onPortsChanged
+		}
+		c.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
+	}()
+
+	fn()
+}
+
+// resolveEffectiveEngine determines whether a port/connection may activate S13 TCP Brutal v2
+// or must fail open to system default TCP ("fallback") when Brutal is unloaded, rate is unconfirmed,
+// or a legacy DB port rate falls in the invalid 1..4 Mbps range (B03/F04/R02).
+func resolveEffectiveEngine(hasBrutal, rateConfigured, customPool bool, rawPortRate int) (engineAct string, errMsg string) {
+	if protocol.IsInvalidLegacyPortRate(rawPortRate) {
+		return "fallback", fmt.Sprintf("旧配置的 %d Mbps 无效，已暂停调度。请改为 0（共享）或 %d–%d Mbps 后保存", rawPortRate, protocol.MinBrutalRateMbps, protocol.MaxBrutalRateMbps)
+	}
+	if hasBrutal && (rateConfigured || customPool) {
+		return "brutal", ""
+	}
+	if hasBrutal {
+		return "fallback", "未确认服务器目标带宽，已保持系统默认拥塞控制（请先填写服务器带宽或为端口设置独立限速）"
+	}
+	return "fallback", "TCP Brutal 内核模块未加载，已自动回退系统默认拥塞控制"
+}
+
+// --- 预算与内核白名单共用相同的端口升序前缀 ---
+func selectedFirstPacketPorts(sorted []int) []int {
+	return sorted[:min(len(sorted), firstPktPortsMapMaxEntries)]
+}
+
+const firstPacketBrutalUnavailable = "TCP Brutal 内核模块未加载，暂不挂载内置首包双发"
+
+// ActiveFirstPacketPorts 返回可写入内核的监听端口及其对应的副本预算基数。
+func (c *Controller) ActiveFirstPacketPorts(hasBrutal bool) (ports []int, budgetPoolMbps float64, blockedReason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !hasBrutal && len(c.ports) > 0 {
+		return nil, 0, firstPacketBrutalUnavailable
+	}
+	ports, budgetPoolMbps, blockedReason = c.computeFirstPacketPlanLocked()
+	return selectedFirstPacketPorts(ports), budgetPoolMbps, blockedReason
+}
+
+// --- 仅汇总策略，内核能力由调用方在锁外探测。超出容量的端口只用于提示 ---
+func (c *Controller) computeFirstPacketPlanLocked() (ports []int, budgetPoolMbps float64, blockedReason string) {
+	if len(c.ports) == 0 {
+		return nil, 0, ""
+	}
+
+	type portAgg struct {
+		blocked       bool
+		usesShared    bool
+		customRateMax float64
+	}
+	byPort := make(map[int]portAgg, len(c.ports))
+	skippedConflict := 0
+	for _, p := range c.ports {
+		if p.listenPort <= 0 || p.listenPort > 65535 {
+			continue
+		}
+		agg := byPort[p.listenPort]
+		customPool := protocol.IsIndependentBrutalRate(p.rateMbps)
+		engAct, _ := resolveEffectiveEngine(true, c.cfg.RateConfigured, customPool, p.rateMbps)
+		switch {
+		case engAct != "brutal":
+			agg.blocked = true
+		case customPool:
+			agg.customRateMax = max(agg.customRateMax, float64(p.rateMbps))
+		default:
+			agg.usesShared = true
+		}
+		byPort[p.listenPort] = agg
+	}
+
+	sharedCeiling := c.sharedPoolCeilingLocked()
+	effShared := c.guard.effectivePoolMbps
+	if effShared <= 0 || effShared > sharedCeiling {
+		effShared = sharedCeiling
+	}
+
+	out := make([]int, 0, len(byPort))
+	for lp, agg := range byPort {
+		if c.portConflictConns[lp] > 0 || agg.blocked {
+			skippedConflict++
+			continue
+		}
+		out = append(out, lp)
+	}
+	sort.Ints(out)
+	if len(out) == 0 {
+		if skippedConflict > 0 {
+			return nil, 0, "当前端口存在非 Brutal（未设带宽/回退/回环）连接或策略冲突，暂不挂载内置首包双发"
+		}
+		return nil, 0, ""
+	}
+	// --- 白名单按端口升序截取，未入选端口不能贡献副本预算 ---
+	var budget float64
+	anyUsesShared := false
+	for _, port := range selectedFirstPacketPorts(out) {
+		agg := byPort[port]
+		anyUsesShared = anyUsesShared || agg.usesShared
+		budget += agg.customRateMax
+	}
+	if anyUsesShared {
+		budget += effShared
+	}
+	return out, budget, ""
+}
+
 // RegisterPort records a taken-over port so it appears in RuntimeSnapshot even with 0 active connections.
 func (c *Controller) RegisterPort(key, kind, name string, listenPort int, targetAddr, engine, strategy string, rateMbps, cwndGain int) {
-	c.mu.Lock()
-	c.ports[key] = registeredPort{
+	rateMbps = max(0, min(rateMbps, protocol.MaxBrutalRateMbps))
+	next := registeredPort{
 		key:        key,
 		kind:       kind,
 		name:       name,
@@ -269,25 +602,50 @@ func (c *Controller) RegisterPort(key, kind, name string, listenPort int, target
 		rateMbps:   rateMbps,
 		cwndGain:   cwndGain,
 	}
+	var cb func()
+	c.mu.Lock()
+	if prev, ok := c.ports[key]; !ok || prev != next {
+		c.ports[key] = next
+		cb = c.portsChangedLocked()
+	}
 	c.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 // UnregisterPort removes a stopped port listener from telemetry tracking.
 func (c *Controller) UnregisterPort(key string) {
+	var cb func()
 	c.mu.Lock()
-	delete(c.ports, key)
+	if _, ok := c.ports[key]; ok {
+		delete(c.ports, key)
+		cb = c.portsChangedLocked()
+	}
 	c.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 // ClearPortsByKind removes all registered ports of the given kind ("inbound" or "custom").
 func (c *Controller) ClearPortsByKind(kind string) {
+	var cb func()
 	c.mu.Lock()
+	deleted := false
 	for k, p := range c.ports {
 		if p.kind == kind {
 			delete(c.ports, k)
+			deleted = true
 		}
 	}
+	if deleted {
+		cb = c.portsChangedLocked()
+	}
 	c.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 func (c *Controller) triggerRebalance() {
@@ -297,42 +655,38 @@ func (c *Controller) triggerRebalance() {
 	}
 }
 
-func readAvailableCCProc() (hasBrutal, hasSky bool) {
+func readAvailableCCProc() (hasBrutal bool) {
 	raw, err := os.ReadFile("/proc/sys/net/ipv4/tcp_available_congestion_control")
 	if err == nil {
 		for _, tok := range strings.Fields(string(raw)) {
-			switch tok {
-			case "brutal":
-				hasBrutal = true
-			case "skyline_cc":
-				hasSky = true
+			if tok == "brutal" {
+				return true
 			}
 		}
 	}
-	return hasBrutal, hasSky
+	return false
 }
 
-func (c *Controller) probeAvailableCC() (hasBrutal, hasSky bool) {
+func (c *Controller) probeAvailableCC() bool {
 	c.mu.Lock()
 	if time.Since(c.availCCCache.checkedAt) < 3*time.Second {
-		hb, hs := c.availCCCache.hasBrutal, c.availCCCache.hasSky
+		hb := c.availCCCache.hasBrutal
 		c.mu.Unlock()
-		return hb, hs
+		return hb
 	}
 	c.mu.Unlock()
 
-	hasBrutal, hasSky = readAvailableCCProc()
+	hasBrutal := readAvailableCCProc()
 
 	c.mu.Lock()
 	c.availCCCache.checkedAt = time.Now()
 	c.availCCCache.hasBrutal = hasBrutal
-	c.availCCCache.hasSky = hasSky
 	c.mu.Unlock()
-	return hasBrutal, hasSky
+	return hasBrutal
 }
 
 // InvalidateCCCache forces an immediate refresh of available congestion control algorithms
-// (called right after installing or uninstalling tcp-brutal / skyline-speeder).
+// (called right after installing or uninstalling tcp-brutal).
 func (c *Controller) InvalidateCCCache() {
 	c.mu.Lock()
 	c.availCCCache.checkedAt = time.Time{}
@@ -341,7 +695,7 @@ func (c *Controller) InvalidateCCCache() {
 
 // AttachConn configures TCP_CONGESTION & initial TCP_BRUTAL_PARAMS on an accepted client TCPConn
 // and registers it for live TCP_INFO closed-loop scheduling. Always fails open if kernel module
-// is not loaded yet so user proxy connections are never disrupted.
+// is not loaded yet or rate is unconfirmed so user proxy connections are never disrupted.
 func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 	if conn == nil {
 		return func() {}
@@ -351,33 +705,42 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 	if err != nil {
 		return func() {}
 	}
+	_, detach := c.attachRawConn(rc, conn.RemoteAddr(), opts)
+	return detach
+}
 
-	hasBrutal, hasSky := c.probeAvailableCC()
+func (c *Controller) attachRawConn(rc syscall.RawConn, remoteAddr net.Addr, opts AttachOptions) (uint64, func()) {
+	if rc == nil {
+		return 0, func() {}
+	}
+	hasBrutal := c.probeAvailableCC()
 
 	clientKey := strings.TrimSpace(opts.ClientKey)
-	if clientKey == "" {
-		if ta, ok := conn.RemoteAddr().(*net.TCPAddr); ok && ta != nil && ta.IP != nil {
+	isLoopback := false
+	if ta, ok := remoteAddr.(*net.TCPAddr); ok && ta != nil && ta.IP != nil {
+		isLoopback = ta.IP.IsLoopback()
+		if clientKey == "" {
 			clientKey = ta.IP.String()
-		} else if conn.RemoteAddr() != nil {
-			clientKey = conn.RemoteAddr().String()
 		}
+	} else if clientKey == "" && remoteAddr != nil {
+		clientKey = remoteAddr.String()
 	}
 
 	c.mu.Lock()
 	cfg := c.cfg
+	curGen := c.policyGen
+	opts = c.currentPortOptionsLocked(opts)
+	sharedCeiling := c.sharedPoolCeilingLocked()
 	effPoolMbps := c.guard.effectivePoolMbps
-	if effPoolMbps <= 0 {
-		effPoolMbps = float64(cfg.TotalRateMbps)
+	if effPoolMbps <= 0 || effPoolMbps > sharedCeiling {
+		effPoolMbps = sharedCeiling
 	}
 	effGain := c.guard.effectiveGain
 	if effGain <= 0 {
 		effGain = cfg.CwndGain
 	}
 
-	reqEngine := strings.ToLower(strings.TrimSpace(opts.Engine))
-	if reqEngine == "" || reqEngine == "inherit" {
-		reqEngine = string(cfg.DefaultEngine)
-	}
+	reqEngine := string(protocol.BrutalEngineBrutal)
 	rawStrat := protocol.NormalizeBrutalStrategy(opts.Strategy, true)
 	inheritStrat := rawStrat == ""
 	reqStrategy := rawStrat
@@ -385,68 +748,61 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 		reqStrategy = protocol.NormalizeBrutalStrategy(string(cfg.Strategy), false)
 	}
 
-	customPool := opts.RateMbps > 0
+	opts.RateMbps = max(0, min(opts.RateMbps, protocol.MaxBrutalRateMbps))
+	customPool := protocol.IsIndependentBrutalRate(opts.RateMbps)
 	groupID := computeGroupID(reqStrategy, opts.PortKey, clientKey, customPool)
 
 	initRateMbps := effPoolMbps
 	if customPool {
 		initRateMbps = float64(opts.RateMbps)
-	} else if cfg.PerClientMaxMbps > 0 && float64(cfg.PerClientMaxMbps) < initRateMbps {
-		initRateMbps = float64(cfg.PerClientMaxMbps)
+	} else {
+		initRateMbps = sharedRateCap(initRateMbps, cfg.PerClientMaxMbps)
 	}
 	initGain := effGain
 	if opts.CwndGain >= MinBrutalCwndGain && opts.CwndGain <= MaxBrutalCwndGain {
 		initGain = opts.CwndGain
 	}
-	initRateBps := mbpsToBytesPerSec(initRateMbps)
+	ceilingRateBps := mbpsToBytesPerSec(initRateMbps)
+	initRateBps := ceilingRateBps
+	connAppliedGen := curGen
 
-	// If another live socket already belongs to this kernel v2 group_id, inherit its current
-	// scheduled rate so opening a parallel connection (e.g. browser tab / multi-thread download)
-	// never clobbers the kernel group's pacing ceiling back to effPoolMbps.
+	// --- 同组连接沿用已分配额度。保留原策略版本，下轮才能绕开 5% 抖动过滤 ---
 	for _, existing := range c.conns {
 		if !existing.closed.Load() && existing.engineAct == "brutal" && existing.groupID == groupID && existing.appliedRateBps > 0 {
-			initRateBps = existing.appliedRateBps
+			initRateBps = min(existing.appliedRateBps, ceilingRateBps)
 			if opts.CwndGain < MinBrutalCwndGain && existing.appliedGain >= MinBrutalCwndGain {
 				initGain = int(existing.appliedGain)
 			}
+			connAppliedGen = existing.appliedGen
 			break
 		}
 	}
 	c.mu.Unlock()
 
-	// Resolve active engine with graceful fail-open.
-	engineAct := "fallback"
-	switch reqEngine {
-	case string(protocol.BrutalEngineSkyline):
-		if hasSky {
-			engineAct = "skyline"
-		} else if hasBrutal {
-			engineAct = "brutal"
-		}
-	case string(protocol.BrutalEngineAuto):
-		if hasBrutal {
-			engineAct = "brutal"
-		} else if hasSky {
-			engineAct = "skyline"
-		}
-	default: // brutal
-		if hasBrutal {
-			engineAct = "brutal"
-		} else if hasSky {
-			engineAct = "skyline"
-		}
+	// F06: Mode C shared-443 loopback legs do NOT represent public-Internet RTT or client isolation;
+	// keep them cleanly on system default TCP instead of attaching Brutal to 127.0.0.1!
+	var engineAct, lastErr string
+	if isLoopback {
+		engineAct = "fallback"
+		lastErr = "回环分流入口（如共用 443），不在回环段启用 Brutal"
+	} else {
+		engineAct, lastErr = resolveEffectiveEngine(hasBrutal, cfg.RateConfigured, customPool, opts.RateMbps)
 	}
-
-	var lastErr string
 	if engineAct == "brutal" {
 		var setErr error
 		var usedV2 bool
+		var unverified bool
+		applyFn := c.applyParamsFn
 		ctrlErr := rc.Control(func(fd uintptr) {
+			if applyFn != nil {
+				usedV2, setErr = applyFn(int(fd), initRateBps, uint32(initGain), groupID)
+				return
+			}
 			if err := SetTCPCongestion(int(fd), "brutal"); err != nil {
 				setErr = err
 				return
 			}
-			usedV2, setErr = setBrutalParamsAware(int(fd), initRateBps, uint32(initGain), groupID)
+			usedV2, unverified, setErr = setBrutalParamsDetailed(int(fd), initRateBps, uint32(initGain), groupID)
 		})
 		if ctrlErr != nil {
 			engineAct = "fallback"
@@ -454,23 +810,18 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 		} else if setErr != nil {
 			engineAct = "fallback"
 			lastErr = setErr.Error()
-		} else if !usedV2 {
-			c.brutalV1Fallback.Store(true)
+		} else {
+			if unverified {
+				c.paramUnverifiedWrites.Add(1)
+			}
+			if !usedV2 {
+				c.brutalV1Fallback.Store(true)
+			}
 		}
-	} else if engineAct == "skyline" {
-		var setErr error
-		ctrlErr := rc.Control(func(fd uintptr) {
-			setErr = SetTCPCongestion(int(fd), "skyline_cc")
-		})
-		if ctrlErr != nil {
-			engineAct = "fallback"
-			lastErr = ctrlErr.Error()
-		} else if setErr != nil {
-			engineAct = "fallback"
-			lastErr = setErr.Error()
-		}
-	} else {
-		lastErr = "内核加速模块未加载，已自动回退系统默认拥塞控制"
+	}
+	if engineAct != "brutal" {
+		initRateBps = 0
+		initGain = 0
 	}
 
 	id := c.nextConnID.Add(1)
@@ -488,26 +839,43 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 		inheritStrategy: inheritStrat,
 		groupID:         groupID,
 		customPool:      customPool,
+		isLoopback:      isLoopback,
 		appliedRateBps:  initRateBps,
 		appliedGain:     uint32(initGain),
+		appliedGen:      connAppliedGen,
 		lastErr:         lastErr,
 	}
 
+	var portsChangedCB func()
 	c.mu.Lock()
+	// --- 首写不占用控制器锁。接入途中发生换代时，禁止把旧策略登记成最新策略 ---
+	latest := c.currentPortOptionsLocked(opts)
+	stale := curGen != c.policyGen || latest.RateMbps != opts.RateMbps || latest.Strategy != opts.Strategy || latest.CwndGain != opts.CwndGain
+	if stale {
+		c.setConnPolicyLocked(tc, latest)
+		tc.appliedGen = 0
+	}
 	c.conns[id] = tc
 	c.activeByClient[clientKey]++
-	needWake := c.currentTickMs > tickMultiUserMs && len(c.activeByClient) >= 2
+	if c.trackConflictLocked(tc) {
+		portsChangedCB = c.portsChangedLocked()
+	}
+	needWake := stale || (c.currentTickMs > tickMultiUserMs && len(c.activeByClient) >= 2)
 	c.mu.Unlock()
 
+	if portsChangedCB != nil {
+		go portsChangedCB()
+	}
 	if needWake {
 		c.triggerRebalance()
 	}
 
 	var detachOnce sync.Once
-	return func() {
+	return id, func() {
 		detachOnce.Do(func() {
 			c.closingConns.Add(1)
 			tc.closed.Store(true)
+			var detachPortsCB func()
 			c.mu.Lock()
 			if _, ok := c.conns[id]; ok {
 				delete(c.conns, id)
@@ -516,11 +884,37 @@ func (c *Controller) AttachConn(conn *net.TCPConn, opts AttachOptions) func() {
 				} else {
 					c.activeByClient[clientKey] = cnt - 1
 				}
+				if tc.countedConflict {
+					tc.countedConflict = false
+					if cnt := c.portConflictConns[opts.ListenPort]; cnt <= 1 {
+						delete(c.portConflictConns, opts.ListenPort)
+						detachPortsCB = c.portsChangedLocked()
+					} else {
+						c.portConflictConns[opts.ListenPort] = cnt - 1
+					}
+				}
+				// F04: Release drained lastConfirmedPoolMbps once the last live shared Brutal connection exits!
+				if !c.cfg.RateConfigured && !c.hasLiveSharedBrutalConnLocked() {
+					c.lastConfirmedPoolMbps = 0
+					c.guard.effectivePoolMbps = 0
+				}
 			}
 			c.closingConns.Add(-1)
 			c.mu.Unlock()
+			if detachPortsCB != nil {
+				go detachPortsCB()
+			}
 		})
 	}
+}
+
+func (c *Controller) hasLiveSharedBrutalConnLocked() bool {
+	for _, tc := range c.conns {
+		if !tc.closed.Load() && !tc.isLoopback && !tc.customPool && tc.engineAct == "brutal" {
+			return true
+		}
+	}
+	return false
 }
 
 // computeAdaptiveTickMs chooses the empirically optimal S13 scheduling cadence:
@@ -614,7 +1008,12 @@ func evaluateGuardAndGain(
 			st.ewmaRetransPct = 0
 		}
 		st.ewmaRTTRatio = 0
-		st.guardState = "idle"
+		// B05: If S13 is actively protecting with a contracted pool, do NOT prematurely exit "protecting"
+		// on a brief zero-delta/sub-50ms tick (which would re-enable first-packet data copies too early!).
+		// True zero-connection idle is reset directly in Controller.step() when len(c.conns) == 0.
+		if !autoProtect || st.guardState != "protecting" || st.effectivePoolMbps >= ceilingMbps {
+			st.guardState = "idle"
+		}
 		return
 	}
 
@@ -649,7 +1048,7 @@ func evaluateGuardAndGain(
 		st.healthyStreak = 0
 		st.effectiveGain = computeAdaptiveGain()
 		st.guardState = "aggressive"
-		st.lastGoodputMbps = aggDeliveryMbps
+
 		return
 	}
 
@@ -676,8 +1075,13 @@ func evaluateGuardAndGain(
 			if st.ewmaRetransPct > 50.0 || (triggerC && aggDeliveryMbps < st.effectivePoolMbps*0.26) {
 				factor = 0.68
 			}
-			st.effectivePoolMbps = math.Min(ceilingMbps, math.Max(floorMbps, st.effectivePoolMbps*factor))
-			st.antiCollapseCount++
+			prevPool := st.effectivePoolMbps
+			nextPool := math.Min(ceilingMbps, math.Max(floorMbps, st.effectivePoolMbps*factor))
+			st.effectivePoolMbps = nextPool
+			st.antiCollapseHitCount++
+			if nextPool < prevPool-0.01 {
+				st.antiCollapseCount++
+			}
 			st.collapseStreak = 0
 			st.guardState = "protecting"
 			st.effectiveGain = baseGain
@@ -701,7 +1105,7 @@ func evaluateGuardAndGain(
 			st.guardState = "aggressive"
 		}
 	}
-	st.lastGoodputMbps = aggDeliveryMbps
+
 }
 
 // allocateSmartAutoRates executes the S13 Kernel-Queue-Pressure-Aware Elastic Water-Filling
@@ -808,10 +1212,20 @@ func allocateSmartAutoRates(
 
 func (c *Controller) step() {
 	c.mu.Lock()
+	if c.portsSyncSuspend > 0 {
+		c.mu.Unlock()
+		return
+	}
 	if len(c.conns) == 0 {
-		// Restore effectivePoolMbps when idle so new traffic starts at full configured speed.
-		if c.guard.effectivePoolMbps < float64(c.cfg.TotalRateMbps) {
-			c.guard.effectivePoolMbps = float64(c.cfg.TotalRateMbps)
+		// Restore effectivePoolMbps when idle ONLY from a confirmed ceiling (F04: release if unconfigured!).
+		if c.cfg.RateConfigured && c.cfg.TotalRateMbps >= protocol.MinBrutalRateMbps {
+			c.lastConfirmedPoolMbps = float64(c.cfg.TotalRateMbps)
+			if c.guard.effectivePoolMbps < float64(c.cfg.TotalRateMbps) {
+				c.guard.effectivePoolMbps = float64(c.cfg.TotalRateMbps)
+			}
+		} else {
+			c.lastConfirmedPoolMbps = 0
+			c.guard.effectivePoolMbps = 0
 		}
 		c.guard.effectiveGain = c.cfg.CwndGain
 		c.guard.collapseStreak = 0
@@ -821,28 +1235,48 @@ func (c *Controller) step() {
 		c.guard.guardState = "idle"
 		c.demandingGroups = 0
 		c.appLimitedGroups = 0
+		guardFn, guardPool, guardProt := c.prepareGuardNotifyLocked()
 		c.mu.Unlock()
+		c.dispatchGuardNotify(guardFn, guardPool, guardProt)
 		return
 	}
 	snapshot := make([]*trackedConn, 0, len(c.conns))
 	for _, tc := range c.conns {
 		snapshot = append(snapshot, tc)
 	}
-	cfg := c.cfg
 	tickMs := c.currentTickMs
 	if tickMs <= 0 {
 		tickMs = tickMultiUserMs
 	}
+	readInfo := c.readTCPInfoFn
+	if readInfo == nil {
+		readInfo = ReadTCPInfo
+	}
+	applyParams := c.applyParamsFn
+	if applyParams == nil {
+		applyParams = func(fd int, rateBps uint64, cwndGain uint32, groupID uint64) (bool, error) {
+			usedV2, unverified, err := setBrutalParamsDetailed(fd, rateBps, cwndGain, groupID)
+			if err == nil && unverified {
+				c.paramUnverifiedWrites.Add(1)
+			}
+			return usedV2, err
+		}
+	}
+	nowClock := c.nowFn
 	c.mu.Unlock()
 
 	now := time.Now()
+	if nowClock != nil {
+		now = nowClock()
+	}
 	type sampleResult struct {
-		tc       *trackedConn
-		metrics  SocketMetrics
-		dtSec    float64
-		dAcked   uint64
-		dSent    uint64
-		dRetrans uint32
+		tc         *trackedConn
+		metrics    SocketMetrics
+		dtSec      float64
+		tooShortDt bool
+		dAcked     uint64
+		dSent      uint64
+		dRetrans   uint32
 	}
 	samples := make([]sampleResult, 0, len(snapshot))
 	for _, tc := range snapshot {
@@ -852,7 +1286,7 @@ func (c *Controller) step() {
 		var m SocketMetrics
 		var readErr error
 		ctrlErr := tc.rawConn.Control(func(fd uintptr) {
-			m, readErr = ReadTCPInfo(int(fd))
+			m, readErr = readInfo(int(fd))
 		})
 		if ctrlErr != nil || readErr != nil {
 			continue
@@ -871,36 +1305,49 @@ func (c *Controller) step() {
 				if m.TotalRetrans >= tc.prevRetrans {
 					sr.dRetrans = m.TotalRetrans - tc.prevRetrans
 				}
+			} else {
+				sr.tooShortDt = true
 			}
 		}
 		samples = append(samples, sr)
 	}
 
 	// Update per-connection metrics and aggregate per-client signals.
+	// B04: Always read the LATEST c.cfg and c.policyGen AFTER re-acquiring c.mu so any concurrent
+	// UpdateConfig during TCP_INFO sampling is applied with its matching generation (never tagging stale values!).
 	c.mu.Lock()
+	if c.portsSyncSuspend > 0 {
+		c.mu.Unlock()
+		return
+	}
+	cfg := c.cfg
+	curGen := c.policyGen
 
 	// Scale active byte threshold cleanly with current adaptive tick cadence (~256 Kbps equivalent).
 	activeMinDeltaB := uint64(math.Max(4096, (float64(tickMs)/500.0)*16384.0))
 
-	var aggDeliveryMbps float64
-	var aggSentBytes uint64
-	var aggRetransBytes uint64
-	var rttSum, minRTTSum float64
-	var rttCount int
+	// K06: Isolate S13 anti-collapse guard input strictly to shared-pool Brutal connections
+	// (exclude fallback, loopback, and independent customPool ports so non-shared traffic never distorts the shared pool).
+	var sharedDeliveryMbps float64
+	var sharedSentBytes uint64
+	var sharedRetransBytes uint64
+	var sharedRTTSum, sharedMinRTTSum float64
+	var sharedRTTCount int
 
 	sharedSmartClients := make(map[string]*smartClientAgg)
-	sharedGlobalFlows := make([]*trackedConn, 0)
-	var sharedGlobalMigrate bool
-	var sharedGlobalOverrideGain int
+
+	var sharedGlobalAgg *smartClientAgg
 
 	type customPortBucket struct {
-		rateMbps     float64
-		globalPool   bool
+		rateMbps float64
+
 		globalGID    uint64
 		globalFlows  []*trackedConn
 		globalMig    bool
 		globalGain   int
 		smartClients map[string]*smartClientAgg
+		sentBytes    uint64
+		retransBytes uint64
 	}
 	customBuckets := make(map[string]*customPortBucket)
 
@@ -935,9 +1382,7 @@ func (c *Controller) step() {
 		if tc.needsGroupMigrate {
 			ca.needsMigrate = true
 		}
-		if tc.opts.CwndGain >= MinBrutalCwndGain && tc.opts.CwndGain <= MaxBrutalCwndGain && ca.overrideGain == 0 {
-			ca.overrideGain = tc.opts.CwndGain
-		}
+		ca.overrideGain = groupGain(ca.overrideGain, tc.opts.CwndGain)
 	}
 
 	for _, sr := range samples {
@@ -946,11 +1391,15 @@ func (c *Controller) step() {
 			continue
 		}
 		m := sr.metrics
-		tc.prevBytesAcked = m.BytesAcked
-		tc.prevBytesSent = m.BytesSent
-		tc.prevRetrans = m.TotalRetrans
-		tc.prevSampleTime = now
-		tc.hasPrev = true
+		// B05/K11: When a wake-up happens <50ms after the previous sample, keep previous byte baseline intact
+		// so accumulated deltas are preserved for the next valid tick instead of being dropped!
+		if !sr.tooShortDt {
+			tc.prevBytesAcked = m.BytesAcked
+			tc.prevBytesSent = m.BytesSent
+			tc.prevRetrans = m.TotalRetrans
+			tc.prevSampleTime = now
+			tc.hasPrev = true
+		}
 
 		if m.RTTMs > 0 {
 			tc.rttMs = m.RTTMs
@@ -992,8 +1441,6 @@ func (c *Controller) step() {
 			tc.retransPct = pct
 			tc.lastSentBytes = sr.dSent
 			tc.lastRetransBytes = retransB
-			aggSentBytes += sr.dSent
-			aggRetransBytes += retransB
 		} else {
 			tc.retransPct *= 0.7
 			tc.lastSentBytes = 0
@@ -1001,20 +1448,13 @@ func (c *Controller) step() {
 		}
 
 		isActive := now.Sub(tc.lastActiveAt) <= activeWindow
-		if isActive {
-			aggDeliveryMbps += tc.deliveryRateMbps
-			if tc.rttMs > 0 {
-				rttSum += tc.rttMs
-				if tc.minRTTMs > 0 {
-					minRTTSum += tc.minRTTMs
-				} else {
-					minRTTSum += tc.rttMs
-				}
-				rttCount++
-			}
-		}
 
 		if tc.engineAct != "brutal" {
+			continue
+		}
+		// B07: Mode C shared-443 loopback legs do NOT represent public-Internet RTT or client separation;
+		// exclude them from shared S13 pool guard signals and group scheduling!
+		if tc.isLoopback {
 			continue
 		}
 
@@ -1022,67 +1462,114 @@ func (c *Controller) step() {
 			b, ok := customBuckets[tc.opts.PortKey]
 			if !ok {
 				b = &customPortBucket{
-					rateMbps:     float64(tc.opts.RateMbps),
-					globalPool:   tc.strategy == protocol.BrutalStrategyGlobalPool,
+					rateMbps: float64(tc.opts.RateMbps),
+
 					globalGID:    tc.groupID,
 					smartClients: make(map[string]*smartClientAgg),
 				}
 				customBuckets[tc.opts.PortKey] = b
 			}
+			b.sentBytes += tc.lastSentBytes
+			b.retransBytes += tc.lastRetransBytes
 			if tc.strategy == protocol.BrutalStrategyGlobalPool {
 				b.globalFlows = append(b.globalFlows, tc)
 				if tc.needsGroupMigrate {
 					b.globalMig = true
 				}
-				if tc.opts.CwndGain >= MinBrutalCwndGain && tc.opts.CwndGain <= MaxBrutalCwndGain && b.globalGain == 0 {
-					b.globalGain = tc.opts.CwndGain
-				}
+				b.globalGain = groupGain(b.globalGain, tc.opts.CwndGain)
 			} else {
 				addToSmartMap(b.smartClients, tc, m, isActive)
 			}
-		} else if tc.strategy == protocol.BrutalStrategyGlobalPool {
-			sharedGlobalFlows = append(sharedGlobalFlows, tc)
-			if tc.needsGroupMigrate {
-				sharedGlobalMigrate = true
-			}
-			if tc.opts.CwndGain >= MinBrutalCwndGain && tc.opts.CwndGain <= MaxBrutalCwndGain && sharedGlobalOverrideGain == 0 {
-				sharedGlobalOverrideGain = tc.opts.CwndGain
-			}
 		} else {
-			addToSmartMap(sharedSmartClients, tc, m, isActive)
+			sharedSentBytes += tc.lastSentBytes
+			sharedRetransBytes += tc.lastRetransBytes
+			if isActive {
+				sharedDeliveryMbps += tc.deliveryRateMbps
+				if tc.rttMs > 0 {
+					sharedRTTSum += tc.rttMs
+					if tc.minRTTMs > 0 {
+						sharedMinRTTSum += tc.minRTTMs
+					} else {
+						sharedMinRTTSum += tc.rttMs
+					}
+					sharedRTTCount++
+				}
+			}
+			if tc.strategy == protocol.BrutalStrategyGlobalPool {
+
+				if sharedGlobalAgg == nil {
+					sharedGlobalAgg = &smartClientAgg{
+						clientKey:      "__global_pool__",
+						groupID:        globalPoolGroupID,
+						newestConnAge:  time.Hour,
+						appliedRateBps: tc.appliedRateBps,
+					}
+				}
+				sharedGlobalAgg.flows = append(sharedGlobalAgg.flows, tc)
+				sharedGlobalAgg.instMbps += tc.deliveryRateMbps
+				sharedGlobalAgg.ewmaMbps += tc.ewmaDeliveryMbps
+				sharedGlobalAgg.notsentBytes += uint64(m.NotsentBytes)
+				if m.SndCwnd > 0 {
+					ur := float64(m.Unacked) / float64(m.SndCwnd)
+					if ur > sharedGlobalAgg.maxUnackedRatio {
+						sharedGlobalAgg.maxUnackedRatio = ur
+					}
+				}
+				if isActive {
+					sharedGlobalAgg.active = true
+				}
+				if age := now.Sub(tc.createdAt); age < sharedGlobalAgg.newestConnAge {
+					sharedGlobalAgg.newestConnAge = age
+				}
+				if tc.needsGroupMigrate {
+
+					sharedGlobalAgg.needsMigrate = true
+				}
+				sharedGlobalAgg.overrideGain = groupGain(sharedGlobalAgg.overrideGain, tc.opts.CwndGain)
+			} else {
+				addToSmartMap(sharedSmartClients, tc, m, isActive)
+			}
 		}
 	}
 
-	// Closed-loop triple-trigger anti-collapse & 3-tier loss-adaptive cwnd_gain.
+	// Closed-loop triple-trigger anti-collapse & 3-tier loss-adaptive cwnd_gain (shared Brutal pool only, K06).
 	var instRetransPct float64
-	if aggSentBytes > 0 {
-		instRetransPct = math.Min(100.0, (float64(aggRetransBytes)/float64(aggSentBytes))*100.0)
+	if sharedSentBytes > 0 {
+		instRetransPct = math.Min(100.0, (float64(sharedRetransBytes)/float64(sharedSentBytes))*100.0)
 	}
 	var instRTTRatio float64
-	if rttCount > 0 {
-		avgRTT := rttSum / float64(rttCount)
-		avgMinRTT := minRTTSum / float64(rttCount)
+	if sharedRTTCount > 0 {
+		avgRTT := sharedRTTSum / float64(sharedRTTCount)
+		avgMinRTT := sharedMinRTTSum / float64(sharedRTTCount)
 		instRTTRatio = avgRTT / math.Max(avgMinRTT, 5.0)
 	}
-	hasActiveTraffic := aggSentBytes >= activeMinDeltaB
-	evaluateGuardAndGain(
-		&c.guard,
-		float64(cfg.TotalRateMbps),
-		cfg.CwndGain,
-		cfg.AutoProtectEnabled(),
-		hasActiveTraffic,
-		aggDeliveryMbps,
-		instRetransPct,
-		instRTTRatio,
-		now,
-	)
+	hasActiveTraffic := sharedSentBytes >= activeMinDeltaB
+	sharedCeiling := c.sharedPoolCeilingLocked()
+	if sharedCeiling > 0 {
+		evaluateGuardAndGain(
+			&c.guard,
+			sharedCeiling,
+			cfg.CwndGain,
+			cfg.AutoProtectEnabled(),
+			hasActiveTraffic,
+			sharedDeliveryMbps,
+			instRetransPct,
+			instRTTRatio,
+			now,
+		)
+	} else {
+		c.guard.effectivePoolMbps = 0
+		c.guard.guardState = "idle"
+	}
 
 	type groupUpdate struct {
-		flows   []*trackedConn
-		rateBps uint64
-		gain    uint32
-		groupID uint64
-		migrate bool
+		flows      []*trackedConn
+		rateBps    uint64
+		gain       uint32
+		groupID    uint64
+		migrate    bool
+		migrateGen uint64
+		policyGen  uint64
 	}
 	var updates []groupUpdate
 	enqueueGroup := func(flows []*trackedConn, gid uint64, targetMbps float64, overrideGain int, migrate bool) {
@@ -1095,36 +1582,51 @@ func (c *Controller) step() {
 		}
 		targetBps := mbpsToBytesPerSec(targetMbps)
 		needUpdate := migrate
-		if !needUpdate {
-			for _, f := range flows {
-				if f.closed.Load() {
-					continue
-				}
-				rateDiff := math.Abs(float64(targetBps)-float64(f.appliedRateBps)) / math.Max(1.0, float64(f.appliedRateBps))
-				if rateDiff > 0.05 || uint32(targetGain) != f.appliedGain {
+		var maxMigGen uint64
+		for _, f := range flows {
+			if f.closed.Load() {
+				continue
+			}
+			if f.migrateGen > maxMigGen {
+				maxMigGen = f.migrateGen
+			}
+			if !needUpdate {
+				// Bypass 5% deadband when an explicit admin config change occurred (K11).
+				if f.appliedGen != curGen {
 					needUpdate = true
-					break
+				} else {
+					rateDiff := math.Abs(float64(targetBps)-float64(f.appliedRateBps)) / math.Max(1.0, float64(f.appliedRateBps))
+					if rateDiff > 0.05 || uint32(targetGain) != f.appliedGain {
+						needUpdate = true
+					}
 				}
 			}
 		}
 		if needUpdate {
 			updates = append(updates, groupUpdate{
-				flows:   flows,
-				rateBps: targetBps,
-				gain:    uint32(targetGain),
-				groupID: gid,
-				migrate: migrate,
+				flows:      flows,
+				rateBps:    targetBps,
+				gain:       uint32(targetGain),
+				groupID:    gid,
+				migrate:    migrate,
+				migrateGen: maxMigGen,
+				policyGen:  curGen,
 			})
 		}
 	}
 
-	// 1. Shared-pool S13 smart_auto clients.
+	// 1. Shared-pool S13 smart_auto + optional global_pool unified budget allocation (F04, R09).
+	// When smart_auto and global_pool coexist on the same shared pool, allocate from the SAME
+	// effectivePoolMbps via S13 elastic water-filling so mixed strategies never double-book 2x pool.
 	totalDemanding := 0
 	totalAppLimited := 0
-	if len(sharedSmartClients) > 0 {
-		list := make([]*smartClientAgg, 0, len(sharedSmartClients))
+	if len(sharedSmartClients) > 0 && sharedCeiling > 0 && c.guard.effectivePoolMbps > 0 {
+		list := make([]*smartClientAgg, 0, len(sharedSmartClients)+1)
 		for _, ca := range sharedSmartClients {
 			list = append(list, ca)
+		}
+		if sharedGlobalAgg != nil {
+			list = append(list, sharedGlobalAgg)
 		}
 		targets, dCnt, aCnt := allocateSmartAutoRates(
 			c.guard.effectivePoolMbps,
@@ -1137,14 +1639,11 @@ func (c *Controller) step() {
 		for _, ca := range list {
 			enqueueGroup(ca.flows, ca.groupID, targets[ca.groupID], ca.overrideGain, ca.needsMigrate)
 		}
+	} else if sharedGlobalAgg != nil && sharedCeiling > 0 {
+		enqueueGroup(sharedGlobalAgg.flows, globalPoolGroupID, sharedRateCap(c.guard.effectivePoolMbps, cfg.PerClientMaxMbps), sharedGlobalAgg.overrideGain, sharedGlobalAgg.needsMigrate)
 	}
 
-	// 2. Shared-pool optional global_pool clients (still protected by triple-trigger guard & 3-tier gain).
-	if len(sharedGlobalFlows) > 0 {
-		enqueueGroup(sharedGlobalFlows, globalPoolGroupID, c.guard.effectivePoolMbps, sharedGlobalOverrideGain, sharedGlobalMigrate)
-	}
-
-	// 3. Per-port custom-capped pools.
+	// 3. Per-port custom-capped pools (use each bucket's own loss ratio, isolated from shared pool, K06).
 	for _, b := range customBuckets {
 		if len(b.globalFlows) > 0 {
 			enqueueGroup(b.globalFlows, b.globalGID, b.rateMbps, b.globalGain, b.globalMig)
@@ -1154,7 +1653,11 @@ func (c *Controller) step() {
 			for _, ca := range b.smartClients {
 				list = append(list, ca)
 			}
-			targets, dCnt, aCnt := allocateSmartAutoRates(b.rateMbps, 0, c.guard.ewmaRetransPct, list)
+			var bucketRetransPct float64
+			if b.sentBytes > 0 {
+				bucketRetransPct = math.Min(100.0, (float64(b.retransBytes)/float64(b.sentBytes))*100.0)
+			}
+			targets, dCnt, aCnt := allocateSmartAutoRates(b.rateMbps, 0, bucketRetransPct, list)
 			totalDemanding += dCnt
 			totalAppLimited += aCnt
 			for _, ca := range list {
@@ -1166,7 +1669,10 @@ func (c *Controller) step() {
 	c.demandingGroups = totalDemanding
 	c.appLimitedGroups = totalAppLimited
 	isV1 := c.brutalV1Fallback.Load()
+	guardFn, guardPool, guardProt := c.prepareGuardNotifyLocked()
 	c.mu.Unlock()
+
+	c.dispatchGuardNotify(guardFn, guardPool, guardProt)
 
 	// Apply syscalls cleanly OUTSIDE c.mu so new accepts/detaches never block on kernel setsockopt.
 	// On tcp-brutal v2, updating 1 live representative socket updates the entire kernel group_id;
@@ -1176,6 +1682,8 @@ func (c *Controller) step() {
 		rateBps    uint64
 		gain       uint32
 		clearMig   bool
+		migrateGen uint64
+		policyGen  uint64
 		groupFlows []*trackedConn
 	}
 	commits := make([]appliedFlowCommit, 0, len(updates))
@@ -1189,7 +1697,7 @@ func (c *Controller) step() {
 				var applyErr error
 				var usedV2 bool
 				ctrlErr := tc.rawConn.Control(func(fd uintptr) {
-					usedV2, applyErr = setBrutalParamsAware(int(fd), u.rateBps, u.gain, u.groupID)
+					usedV2, applyErr = applyParams(int(fd), u.rateBps, u.gain, u.groupID)
 				})
 				if ctrlErr == nil && applyErr == nil {
 					if !usedV2 && !isV1 {
@@ -1197,10 +1705,12 @@ func (c *Controller) step() {
 						isV1 = true
 					}
 					commits = append(commits, appliedFlowCommit{
-						tc:       tc,
-						rateBps:  u.rateBps,
-						gain:     u.gain,
-						clearMig: u.migrate,
+						tc:         tc,
+						rateBps:    u.rateBps,
+						gain:       u.gain,
+						clearMig:   u.migrate,
+						migrateGen: u.migrateGen,
+						policyGen:  u.policyGen,
 					})
 				}
 			}
@@ -1208,7 +1718,7 @@ func (c *Controller) step() {
 		}
 
 		// Try live flows in the v2 group until one socket succeeds (handles concurrent FD close gracefully).
-		appliedV2 := false
+
 		for idx, tc := range u.flows {
 			if tc.closed.Load() || tc.rawConn == nil {
 				continue
@@ -1216,7 +1726,7 @@ func (c *Controller) step() {
 			var applyErr error
 			var usedV2 bool
 			ctrlErr := tc.rawConn.Control(func(fd uintptr) {
-				usedV2, applyErr = setBrutalParamsAware(int(fd), u.rateBps, u.gain, u.groupID)
+				usedV2, applyErr = applyParams(int(fd), u.rateBps, u.gain, u.groupID)
 			})
 			if ctrlErr != nil || applyErr != nil {
 				continue
@@ -1225,74 +1735,98 @@ func (c *Controller) step() {
 				// Kernel module is legacy v1 (no kernel group_id): mark v1 mode and also update remaining flows now.
 				c.brutalV1Fallback.Store(true)
 				isV1 = true
-				commits = append(commits, appliedFlowCommit{tc: tc, rateBps: u.rateBps, gain: u.gain})
+				commits = append(commits, appliedFlowCommit{tc: tc, rateBps: u.rateBps, gain: u.gain, policyGen: u.policyGen})
 				for _, rest := range u.flows[idx+1:] {
 					if rest.closed.Load() || rest.rawConn == nil {
 						continue
 					}
 					var rErr error
 					rCtrlErr := rest.rawConn.Control(func(fd uintptr) {
-						_, rErr = setBrutalParamsAware(int(fd), u.rateBps, u.gain, u.groupID)
+						_, rErr = applyParams(int(fd), u.rateBps, u.gain, u.groupID)
 					})
 					if rCtrlErr == nil && rErr == nil {
-						commits = append(commits, appliedFlowCommit{tc: rest, rateBps: u.rateBps, gain: u.gain})
+						commits = append(commits, appliedFlowCommit{tc: rest, rateBps: u.rateBps, gain: u.gain, policyGen: u.policyGen})
 					}
 				}
-				appliedV2 = true
+
 				break
 			}
 			commits = append(commits, appliedFlowCommit{
 				rateBps:    u.rateBps,
 				gain:       u.gain,
+				policyGen:  u.policyGen,
 				groupFlows: u.flows,
 			})
-			appliedV2 = true
+
 			break
 		}
-		_ = appliedV2
+
 	}
 
+	needFollowUpRebalance := false
 	if len(commits) > 0 {
 		c.mu.Lock()
+		// B04: If policyGen advanced while syscalls were running outside c.mu, do NOT tag appliedGen with
+		// the newer generation; keep it older and trigger an immediate follow-up rebalance!
+		latestGen := c.policyGen
 		for _, cm := range commits {
+			commitGen := cm.policyGen
+			if commitGen != latestGen {
+				needFollowUpRebalance = true
+			}
 			if cm.groupFlows != nil {
 				for _, tc := range cm.groupFlows {
 					tc.appliedRateBps = cm.rateBps
 					tc.appliedGain = cm.gain
+					if commitGen == latestGen {
+						tc.appliedGen = commitGen
+					}
 				}
 			} else if cm.tc != nil {
 				cm.tc.appliedRateBps = cm.rateBps
 				cm.tc.appliedGain = cm.gain
-				if cm.clearMig {
+				if commitGen == latestGen {
+					cm.tc.appliedGen = commitGen
+				}
+				if cm.clearMig && cm.tc.migrateGen <= cm.migrateGen {
 					cm.tc.needsGroupMigrate = false
 				}
 			}
 		}
 		c.mu.Unlock()
 	}
+	if needFollowUpRebalance {
+		c.triggerRebalance()
+	}
 }
 
 // Snapshot returns live node-wide and per-port telemetry for the panel UI.
 func (c *Controller) Snapshot() RuntimeSnapshot {
-	hasBrutal, hasSky := c.probeAvailableCC()
+	hasBrutal := c.probeAvailableCC()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	now := time.Now()
+	configuredMbps := 0
+	if c.cfg.RateConfigured {
+		configuredMbps = c.cfg.TotalRateMbps
+	}
 
 	snap := RuntimeSnapshot{
-		Strategy:            string(c.cfg.Strategy),
-		AutoProtect:         c.cfg.AutoProtectEnabled(),
-		ConfiguredTotalMbps: c.cfg.TotalRateMbps,
-		EffectivePoolMbps:   round1(c.guard.effectivePoolMbps),
-		EffectiveCwndGain:   c.guard.effectiveGain,
-		CurrentTickMs:       c.currentTickMs,
-		DemandingGroups:     c.demandingGroups,
-		AppLimitedGroups:    c.appLimitedGroups,
-		AntiCollapseCount:   c.guard.antiCollapseCount,
-		GuardState:          c.guard.guardState,
-		Ports:               make([]PortRuntimeMetric, 0, len(c.ports)),
+		Strategy:              string(c.cfg.Strategy),
+		AutoProtect:           c.cfg.AutoProtectEnabled(),
+		ConfiguredTotalMbps:   configuredMbps,
+		EffectivePoolMbps:     round1(c.guard.effectivePoolMbps),
+		EffectiveCwndGain:     c.guard.effectiveGain,
+		CurrentTickMs:         c.currentTickMs,
+		DemandingGroups:       c.demandingGroups,
+		AppLimitedGroups:      c.appLimitedGroups,
+		AntiCollapseCount:     c.guard.antiCollapseCount,
+		AntiCollapseHitCount:  c.guard.antiCollapseHitCount,
+		GuardState:            c.guard.guardState,
+		UnverifiedParamWrites: c.paramUnverifiedWrites.Load(),
+		Ports:                 make([]PortRuntimeMetric, 0, len(c.ports)),
 	}
 
 	type portAcc struct {
@@ -1308,25 +1842,19 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 	}
 	portMap := make(map[string]*portAcc, len(c.ports))
 	for key, rp := range c.ports {
-		engReq := rp.engineReq
-		if engReq == "" {
-			engReq = string(c.cfg.DefaultEngine)
-		}
+		engReq := string(protocol.BrutalEngineBrutal)
 		strat := rp.strategy
 		if strat == "" {
 			strat = string(c.cfg.Strategy)
 		}
-		engAct := "fallback"
-		if engReq == "skyline" && hasSky {
-			engAct = "skyline"
-		} else if hasBrutal {
-			engAct = "brutal"
-		} else if hasSky {
-			engAct = "skyline"
-		}
-		targetRate := c.guard.effectivePoolMbps
-		if rp.rateMbps > 0 {
-			targetRate = float64(rp.rateMbps)
+		customPool := protocol.IsIndependentBrutalRate(rp.rateMbps)
+		engAct, engErr := resolveEffectiveEngine(hasBrutal, c.cfg.RateConfigured, customPool, rp.rateMbps)
+		targetRate := 0.0
+		if engAct == "brutal" {
+			targetRate = c.guard.effectivePoolMbps
+			if customPool {
+				targetRate = float64(rp.rateMbps)
+			}
 		}
 		portMap[key] = &portAcc{
 			metric: PortRuntimeMetric{
@@ -1338,13 +1866,16 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 				EngineRequested: engReq,
 				EngineActive:    engAct,
 				Strategy:        strat,
+				CustomPool:      customPool,
 				TargetRateMbps:  round1(targetRate),
+				LastError:       engErr,
 			},
 			groups: make(map[uint64]struct{}),
 		}
 	}
 
 	globalGroups := make(map[uint64]struct{})
+	sharedGroupRates := make(map[uint64]uint64) // R09: deduplicated per-group target rate for overbook visibility
 	var globalRTTSum, globalMinSum float64
 	var globalRTTCnt int
 	var globalSentBytes, globalRetransBytes uint64
@@ -1352,6 +1883,11 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 	for _, tc := range c.conns {
 		if tc.closed.Load() {
 			continue
+		}
+		if !tc.isLoopback && !tc.customPool && tc.engineAct == "brutal" && tc.appliedRateBps > 0 {
+			if tc.appliedRateBps > sharedGroupRates[tc.groupID] {
+				sharedGroupRates[tc.groupID] = tc.appliedRateBps
+			}
 		}
 		snap.TotalConns++
 		isActive := now.Sub(tc.lastActiveAt) <= activeWindow
@@ -1392,16 +1928,20 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 			portMap[tc.opts.PortKey] = acc
 		}
 		acc.metric.ActiveConns++
-		acc.metric.EngineActive = tc.engineAct
-		if tc.engineAct == "fallback" {
+		if tc.engineAct == "brutal" {
+			acc.metric.BrutalConns++
+		} else {
 			acc.metric.FallbackConns++
+		}
+		if tc.isLoopback {
+			acc.metric.LoopbackConns++
 		}
 		if tc.lastErr != "" {
 			acc.metric.LastError = tc.lastErr
 		}
 		acc.groups[tc.groupID] = struct{}{}
 		acc.metric.DeliveryRateMbps += tc.deliveryRateMbps
-		if tc.appliedRateBps > 0 {
+		if tc.engineAct == "brutal" && tc.appliedRateBps > 0 {
 			acc.rateSum += (float64(tc.appliedRateBps) * 8.0) / 1e6
 			acc.rateCnt++
 		}
@@ -1421,6 +1961,16 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 	}
 
 	snap.ActiveGroups = len(globalGroups)
+	var sharedGroupSumBps uint64
+	for _, bps := range sharedGroupRates {
+		sharedGroupSumBps += bps
+	}
+	if sharedGroupSumBps > 0 {
+		snap.GroupFloorSumMbps = round1((float64(sharedGroupSumBps) * 8.0) / 1e6)
+		if len(sharedGroupRates) > 1 && snap.EffectivePoolMbps > 0 && snap.GroupFloorSumMbps > snap.EffectivePoolMbps*1.05 {
+			snap.GroupFloorOverbooked = true
+		}
+	}
 	snap.AggregateDeliveryMbs = round1(snap.AggregateDeliveryMbs)
 	if globalRTTCnt > 0 {
 		snap.AvgRTTMs = round1(globalRTTSum / float64(globalRTTCnt))
@@ -1434,10 +1984,19 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 	}
 
 	for _, acc := range portMap {
+		if acc.metric.ActiveConns > 0 {
+			if acc.metric.BrutalConns > 0 {
+				acc.metric.EngineActive = "brutal"
+			} else {
+				acc.metric.EngineActive = "fallback"
+			}
+		}
 		acc.metric.ActiveGroups = len(acc.groups)
 		acc.metric.DeliveryRateMbps = round1(acc.metric.DeliveryRateMbps)
 		if acc.rateCnt > 0 {
 			acc.metric.TargetRateMbps = round1(acc.rateSum / float64(acc.rateCnt))
+		} else if acc.metric.EngineActive != "brutal" {
+			acc.metric.TargetRateMbps = 0
 		}
 		if acc.rttCnt > 0 {
 			acc.metric.AvgRTTMs = round1(acc.rttSum / float64(acc.rttCnt))
@@ -1457,6 +2016,24 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 	return snap
 }
 
+// --- 同一组只有一份内核参数，多个显式增益冲突时取较低值 ---
+func groupGain(current, next int) int {
+	if next < MinBrutalCwndGain || next > MaxBrutalCwndGain {
+		return current
+	}
+	if current == 0 {
+		return next
+	}
+	return min(current, next)
+}
+
+func sharedRateCap(pool float64, limit int) float64 {
+	if limit > 0 {
+		return min(pool, float64(limit))
+	}
+	return pool
+}
+
 func computeGroupID(strategy protocol.BrutalStrategy, portKey, clientKey string, customPool bool) uint64 {
 	if strategy == protocol.BrutalStrategyGlobalPool && !customPool {
 		return globalPoolGroupID
@@ -1467,19 +2044,11 @@ func computeGroupID(strategy protocol.BrutalStrategy, portKey, clientKey string,
 		_, _ = h.Write([]byte("|"))
 		if strategy == protocol.BrutalStrategyGlobalPool {
 			// Port-wide shared pool.
-			v := h.Sum64() | 2
-			if v == globalPoolGroupID {
-				v = 3
-			}
-			return v
+			return h.Sum64() | 2
 		}
 	}
 	_, _ = h.Write([]byte(clientKey))
-	v := h.Sum64() | 2 // Always non-zero and never collides with globalPoolGroupID (1).
-	if v == globalPoolGroupID {
-		v = 3
-	}
-	return v
+	return h.Sum64() | 2
 }
 
 func mbpsToBytesPerSec(mbps float64) uint64 {

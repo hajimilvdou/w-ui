@@ -97,21 +97,21 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	brutalMgr := brutal.NewManager(cfg.DataDir)
 	brutalMgr.SetSuggestedRateProvider(func() (int, string) {
 		if task := tuner.GetTaskStatus(); task.Status == "done" {
-			if task.VerifyMulti != nil && task.VerifyMulti.GoodputMbps >= 10 {
+			if task.VerifyMulti != nil && task.VerifyMulti.GoodputMbps >= protocol.MinBrutalRateMbps {
 				return int(task.VerifyMulti.GoodputMbps + 0.5), "TCPFit 并发复验实测"
 			}
-			if task.RecommendedShapeMbit >= 10 {
+			if task.RecommendedShapeMbit >= protocol.MinBrutalRateMbps {
 				return task.RecommendedShapeMbit, "TCPFit 拐点扫描建议"
 			}
-			if task.UnshapedProbe != nil && task.UnshapedProbe.GoodputMbps >= 10 {
+			if task.UnshapedProbe != nil && task.UnshapedProbe.GoodputMbps >= protocol.MinBrutalRateMbps {
 				return int(task.UnshapedProbe.GoodputMbps + 0.5), "TCPFit 出口探测实测"
 			}
 		}
 		st := tuner.Detect()
-		if st.Profile.ShaperRateMbit >= 10 {
+		if st.Profile.ShaperRateMbit >= protocol.MinBrutalRateMbps {
 			return st.Profile.ShaperRateMbit, "TCPFit 当前整形带宽"
 		}
-		if st.Derived.BWMbps >= 10 && st.Applied {
+		if st.Derived.BWMbps >= protocol.MinBrutalRateMbps && st.Applied {
 			return st.Derived.BWMbps, "TCPFit 已应用调优档位"
 		}
 		return 0, ""
@@ -140,6 +140,25 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 // Engine exposes the embedded Xray engine (useful for integration tests and standalone SNI lookup).
 func (r *Runner) Engine() *xray.Engine {
 	return r.engine
+}
+
+// Close releases background controller/engine/tuner resources if a constructed Runner is
+// discarded before Run() is invoked (L02).
+func (r *Runner) Close() error {
+	if r == nil {
+		return nil
+	}
+	if r.brutalMgr != nil {
+		r.brutalMgr.Stop()
+	}
+	if r.engine != nil {
+		_ = r.engine.Stop()
+	}
+	if r.tuner != nil {
+		r.tuner.StopTasks()
+		r.tuner.StopSink()
+	}
+	return nil
 }
 
 // Run starts offline Xray (if snapshot exists and not monitor-only), ensures registration credentials,
@@ -234,7 +253,7 @@ func (r *Runner) run(ctx context.Context) error {
 			}
 			log.Printf("[agent] loaded monitor-only offline snapshot (version=%d)", snap.Version)
 		} else {
-			started, startErr := switchProxyServices(ctx, snap, r.engine.Start, r.brutalMgr.ApplyConfig)
+			started, startErr := r.applyProxyAndBrutal(ctx, snap, r.engine.Start)
 			if !started {
 				log.Printf("[agent] offline snapshot boot warning: %v", startErr)
 			} else {
@@ -389,6 +408,19 @@ func (r *Runner) runSession(ctx context.Context, creds *AuthCredentials) error {
 	}
 }
 
+// --- 在新监听接入前暂存策略，只在核心明确拒绝时撤销 ---
+func (r *Runner) applyProxyAndBrutal(ctx context.Context, cfg *protocol.ConfigSyncPayload, applyCore func(context.Context, *protocol.ConfigSyncPayload) error) (bool, error) {
+	policy := cfg.BrutalConfig
+	if cfg.MonitorOnly {
+		policy = nil
+	}
+	return r.brutalMgr.Controller().WithStagedConfig(policy, func() (bool, error) {
+		return switchProxyServices(ctx, cfg, applyCore, func(ctx context.Context, _ *protocol.NodeBrutalConfig) error {
+			return r.brutalMgr.SyncCustomPorts(ctx)
+		})
+	})
+}
+
 // --- 配置相同也要确认内核仍持有该版本，避免错误复用上次的哈希 ---
 func (r *Runner) applyProxyCore(ctx context.Context, cfg *protocol.ConfigSyncPayload) error {
 	if cfg.MonitorOnly {
@@ -443,7 +475,7 @@ func (r *Runner) handleMasterFrame(ctx context.Context, env *protocol.Envelope, 
 		}
 
 		// --- 监听器使用节点生命周期，控制连接重连时继续服务 ---
-		applied, err := switchProxyServices(r.daemonCtx(), &cfg, r.applyProxyCore, r.brutalMgr.ApplyConfig)
+		applied, err := r.applyProxyAndBrutal(r.daemonCtx(), &cfg, r.applyProxyCore)
 		if applied {
 			r.monitorOnly.Store(cfg.MonitorOnly)
 			err = errors.Join(err, commitAppliedConfig(cfg, r.saveAppliedSnapshot, r.syncPortHopping))
@@ -708,46 +740,6 @@ func (r *Runner) execCommand(ctx context.Context, cmd protocol.CmdExecPayload) c
 		st := r.brutalMgr.TaskStatus()
 		b, _ := json.Marshal(st)
 		res.OK = true
-		res.Output = b
-	case "skyline_install":
-		var req struct {
-			Preset     string `json:"preset"`
-			Redundancy *bool  `json:"redundancy"`
-		}
-		_ = json.Unmarshal(cmd.Payload, &req)
-		red := true
-		if req.Redundancy != nil {
-			red = *req.Redundancy
-		}
-		st, err := r.brutalMgr.StartSkylineInstall(req.Preset, red)
-		res.OK = err == nil
-		if err != nil {
-			res.Error = err.Error()
-		}
-		b, _ := json.Marshal(st)
-		res.Output = b
-	case "skyline_configure":
-		var req struct {
-			Action        string `json:"action"` // enable | drain | ""
-			Preset        string `json:"preset"`
-			Redundancy    *bool  `json:"redundancy"`
-			MaxPacingMbps int    `json:"max_pacing_mbps"`
-		}
-		_ = json.Unmarshal(cmd.Payload, &req)
-		out, err := r.brutalMgr.ConfigureSkyline(ctx, req.Action, req.Preset, req.Redundancy, req.MaxPacingMbps)
-		res.OK = err == nil
-		if err != nil {
-			res.Error = err.Error()
-		}
-		b, _ := json.Marshal(map[string]any{"output": out, "status": r.brutalMgr.Detect()})
-		res.Output = b
-	case "skyline_uninstall":
-		st, err := r.brutalMgr.StartSkylineUninstall()
-		res.OK = err == nil
-		if err != nil {
-			res.Error = err.Error()
-		}
-		b, _ := json.Marshal(st)
 		res.Output = b
 	case "check_sni":
 		var req struct {

@@ -3,10 +3,14 @@ package brutal
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -16,50 +20,226 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"w-ui/pkg/protocol"
+	"w-ui/scripts"
 )
 
 const (
-	brutalRepoURL    = "https://github.com/HyNetworks/tcp-brutal.git"
-	brutalTarballURL = "https://github.com/HyNetworks/tcp-brutal/archive/refs/heads/master.tar.gz"
-	skylineBootstrap = "https://raw.githubusercontent.com/CYBERVERSE-Research/skyline-speeder/main/scripts/bootstrap.sh"
-	profileMetaPath  = "/etc/w-ui/brutal_profile.json"
-	modulesLoadPath  = "/etc/modules-load.d/brutal.conf"
-	maxTaskLogLines  = 250
+	brutalRepoURL           = "https://github.com/HyNetworks/tcp-brutal.git"
+	brutalTarballURL        = "https://github.com/HyNetworks/tcp-brutal/archive/refs/heads/master.tar.gz"
+	profileMetaPath         = "/etc/w-ui/brutal_profile.json"
+	modulesLoadPath         = "/etc/modules-load.d/brutal.conf"
+	brutalctlPath           = "/usr/local/bin/brutalctl"
+	rollbackBackupDir       = "/var/backups/w-ui"
+	maxTaskLogLines         = 250
+	maxFirstPktDriftRetries = 3
 )
 
-type profileMeta struct {
-	Profile     string `json:"profile"` // standard | extreme
-	MinAckPct   int    `json:"min_ack_pct"`
-	InstalledAt string `json:"installed_at"`
+type brutalHostPaths struct {
+	usrSrcDir         string
+	libModulesDir     string
+	brutalctlPath     string
+	modulesLoadPath   string
+	etcModulesPath    string
+	profileMetaPath   string
+	rollbackBackupDir string
+	memInfoPath       string
 }
 
-// Manager coordinates the TCP Brutal v2 / Skyline Speeder kernel lifecycle, custom external
-// transparent port wrappers, and the shared Controller used by Xray & AnyTLS inbounds.
-type Manager struct {
-	dataDir         string
-	controller      *Controller
-	customPorts     *CustomPortManager
-	suggestedRateFn func() (int, string)
+func defaultBrutalHostPaths() brutalHostPaths {
+	return brutalHostPaths{
+		usrSrcDir:         "/usr/src",
+		libModulesDir:     "/lib/modules",
+		brutalctlPath:     brutalctlPath,
+		modulesLoadPath:   modulesLoadPath,
+		etcModulesPath:    "/etc/modules",
+		profileMetaPath:   profileMetaPath,
+		rollbackBackupDir: rollbackBackupDir,
+		memInfoPath:       "/proc/meminfo",
+	}
+}
 
-	taskMu sync.Mutex
-	task   InstallTaskState
+type profileMeta struct {
+	Profile           string            `json:"profile"` // standard | extreme
+	MinAckPct         int               `json:"min_ack_pct"`
+	InstalledAt       string            `json:"installed_at"`
+	ManagedBy         string            `json:"managed_by,omitempty"`
+	PreExisting       *bool             `json:"pre_existing,omitempty"`
+	InstalledVer      string            `json:"installed_ver,omitempty"`
+	InstallMethod     string            `json:"install_method,omitempty"`   // "dkms" | "direct"
+	OwnedSourceDir    string            `json:"owned_source_dir,omitempty"` // exact "<usrSrcDir>/tcp-brutal-<ver>"
+	OwnedKernels      []string          `json:"owned_kernels,omitempty"`    // exact kernels registered/installed by W-UI
+	OwnedModules      map[string]string `json:"owned_modules,omitempty"`    // 模块绝对路径 -> 对应内核的 SHA-256
+	OwnedModulesEntry bool              `json:"owned_modules_entry"`
+	BrutalctlSHA256   string            `json:"brutalctl_sha256,omitempty"`
+	OwnedBrutalctl    bool              `json:"owned_brutalctl"`    // true iff W-UI installed /usr/local/bin/brutalctl
+	OwnedModulesLoad  bool              `json:"owned_modules_load"` // true iff W-UI owns /etc/modules-load.d/brutal.conf
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// Manager coordinates the TCP Brutal v2 kernel lifecycle, built-in TC eBPF first-packet dual-send,
+// custom external transparent port wrappers, and the shared Controller used by Xray & AnyTLS inbounds.
+type Manager struct {
+	dataDir                 string
+	controller              *Controller
+	customPorts             *CustomPortManager
+	firstPkt                *firstPacketAccelerator
+	suggestedRateFn         func() (int, string)
+	detectExternalSkylineFn func() bool
+
+	firstPktSyncMu   sync.Mutex
+	firstPktRetryCnt int
+	firstPktRetryTmr *time.Timer
+
+	taskCtx      context.Context
+	taskCancel   context.CancelFunc
+	taskWG       sync.WaitGroup
+	taskSeq      atomic.Uint64
+	stopped      atomic.Bool
+	stopTimedOut atomic.Bool
+
+	taskMu   sync.Mutex
+	stopping bool
+	task     InstallTaskState
 }
 
 // NewManager creates a unified Agent TCP acceleration manager.
 func NewManager(dataDir string) *Manager {
 	ctrl := NewController()
-	return &Manager{
+	taskCtx, taskCancel := context.WithCancel(context.Background())
+	m := &Manager{
 		dataDir:     dataDir,
 		controller:  ctrl,
 		customPorts: NewCustomPortManager(ctrl),
+		firstPkt:    newFirstPacketAccelerator(dataDir),
+		taskCtx:     taskCtx,
+		taskCancel:  taskCancel,
 		task:        InstallTaskState{Status: "idle"},
+	}
+	ctrl.SetPortsChangedHook(m.syncFirstPacket)
+	ctrl.SetGuardChangeHook(m.syncFirstPacketBudget)
+	return m
+}
+
+func (m *Manager) hasExternalSkylineCC() bool {
+	if m.detectExternalSkylineFn != nil {
+		return m.detectExternalSkylineFn()
+	}
+	avail := strings.Fields(readTextFile("/proc/sys/net/ipv4/tcp_available_congestion_control"))
+	return hasExternalSkylineToken(avail)
+}
+
+func hasExternalSkylineToken(avail []string) bool {
+	for _, tok := range avail {
+		low := strings.ToLower(strings.TrimSpace(tok))
+		if low == "skyline_cc" || low == "skyline" {
+			return true
+		}
+	}
+	return false
+}
+
+// --- 完整同步失败后由同一把锁串行重试，避免依赖下一次带宽变化 ---
+func (m *Manager) syncFirstPacket() {
+	m.firstPktSyncMu.Lock()
+	defer m.firstPktSyncMu.Unlock()
+	if m.stopped.Load() {
+		return
+	}
+	m.cancelFirstPacketRetryLocked()
+	m.firstPktRetryCnt = 0
+	m.applyFirstPacketLocked()
+}
+
+// --- 预算通知只表达“发生变化”，排到完整同步之后时必须重读当前策略 ---
+func (m *Manager) syncFirstPacketBudget() error {
+	m.firstPktSyncMu.Lock()
+	defer m.firstPktSyncMu.Unlock()
+	c := m.controller
+	c.mu.Lock()
+	if m.stopped.Load() || c.portsSyncSuspend > 0 || !c.cfg.FirstPacketRedundancyEnabled() {
+		c.mu.Unlock()
+		return nil
+	}
+	pool, protecting := c.firstPacketBudgetStateLocked()
+	c.mu.Unlock()
+	err := m.firstPkt.UpdateRuntimeBudget(pool, protecting)
+	if err != nil && m.firstPktRetryTmr == nil && m.firstPkt.NeedsFullResync() {
+		m.scheduleFirstPacketRetryLocked()
+	}
+	return err
+}
+
+func (m *Manager) cancelFirstPacketRetryLocked() {
+	if m.firstPktRetryTmr != nil {
+		m.firstPktRetryTmr.Stop()
+		m.firstPktRetryTmr = nil
 	}
 }
 
-// Controller exposes the shared multi-user TCP Brutal/Skyline runtime controller.
+func (m *Manager) applyFirstPacketLocked() {
+	m.syncFirstPacketLocked()
+	if m.firstPkt.NeedsFullResync() {
+		m.scheduleFirstPacketRetryLocked()
+	}
+}
+
+func (m *Manager) scheduleFirstPacketRetryLocked() {
+	if m.firstPktRetryCnt >= maxFirstPktDriftRetries {
+		return
+	}
+	m.firstPktRetryCnt++
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Duration(m.firstPktRetryCnt)*2*time.Second, func() {
+		m.firstPktSyncMu.Lock()
+		defer m.firstPktSyncMu.Unlock()
+		if m.stopped.Load() || m.firstPktRetryTmr != timer {
+			return
+		}
+		m.firstPktRetryTmr = nil
+		m.applyFirstPacketLocked()
+	})
+	m.firstPktRetryTmr = timer
+}
+
+func (m *Manager) syncFirstPacketLocked() {
+	c := m.controller
+	c.mu.Lock()
+	if c.portsSyncSuspend > 0 {
+		c.portsSyncDirty = true
+		c.mu.Unlock()
+		return
+	}
+	if !c.cfg.FirstPacketRedundancyEnabled() {
+		c.mu.Unlock()
+		m.firstPkt.Sync(false, nil, 0, false, "")
+		return
+	}
+	// --- 在探测内核前一次读完开关、端口和预算，避免混用暂存中的新策略 ---
+	ports, budgetPoolMbps, blockedReason := c.computeFirstPacketPlanLocked()
+	protecting := c.guard.guardState == "protecting"
+	c.mu.Unlock()
+
+	// --- 可用算法列表只能证明模块存在，不能判断外部冗余是否已启用 ---
+	if m.hasExternalSkylineCC() {
+		m.firstPkt.Sync(true, nil, 0, false, "检测到主机仍提供 skyline_cc，已暂停内置双发。请先完成外部组件迁移，再重新开启双发")
+		return
+	}
+	if len(ports) > 0 && !c.probeAvailableCC() {
+		m.firstPkt.Sync(true, nil, 0, false, firstPacketBrutalUnavailable)
+		return
+	}
+	if m.stopped.Load() {
+		return
+	}
+	m.firstPkt.Sync(true, ports, budgetPoolMbps, protecting, blockedReason)
+}
+
+// Controller exposes the shared multi-user TCP Brutal v2 runtime controller.
 func (m *Manager) Controller() *Controller {
 	return m.controller
 }
@@ -69,12 +249,10 @@ func (m *Manager) SetSuggestedRateProvider(fn func() (int, string)) {
 	m.suggestedRateFn = fn
 }
 
-// ApplyConfig hot-updates the controller policy and reconciles external custom transparent ports.
-func (m *Manager) ApplyConfig(ctx context.Context, cfg *protocol.NodeBrutalConfig) error {
-	m.controller.UpdateConfig(cfg)
-	// --- 端口规则与控制器使用同一份规范化结果 ---
-	normalized := m.controller.Config()
-	return m.customPorts.Sync(ctx, &normalized)
+// SyncCustomPorts 将已规范化的控制器策略应用到外部端口。
+func (m *Manager) SyncCustomPorts(ctx context.Context) error {
+	cfg := m.controller.Config()
+	return m.customPorts.Sync(ctx, &cfg)
 }
 
 // ActiveCustomPorts 返回已启动的自定义监听，与控制器中待重试的目标配置分开。
@@ -95,10 +273,46 @@ func (m *Manager) WithInboundPorts(ctx context.Context, inbounds []protocol.Inbo
 	})
 }
 
-// Stop shuts down custom port wrappers and the controller ticker.
+// Stop atomically fences new background tasks under taskMu, clears hooks to prevent re-attach,
+// cancels running install/uninstall tasks & cleanups (B09), closes custom port wrappers, detaches
+// TC eBPF, stops the controller, and waits boundedly for background goroutines.
 func (m *Manager) Stop() {
+	m.taskMu.Lock()
+	m.stopping = true
+	m.stopped.Store(true)
+	m.taskMu.Unlock()
+
+	m.firstPktSyncMu.Lock()
+	m.cancelFirstPacketRetryLocked()
+	m.firstPktSyncMu.Unlock()
+
+	m.controller.SetPortsChangedHook(nil)
+	m.controller.SetGuardChangeHook(nil)
+	if m.taskCancel != nil {
+		m.taskCancel()
+	}
 	m.customPorts.Stop()
+	if m.firstPkt != nil {
+		m.firstPkt.Close()
+	}
 	m.controller.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		m.taskWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		m.stopTimedOut.Store(true)
+		log.Printf("[brutal] warning: Manager.Stop timed out waiting for background task goroutines")
+	}
+}
+
+// StopTimedOut reports whether Manager.Stop hit the 5-second grace timeout while waiting for tasks (F14).
+func (m *Manager) StopTimedOut() bool {
+	return m.stopTimedOut.Load()
 }
 
 // TaskStatus returns a snapshot of the active or most recent kernel install/uninstall task.
@@ -110,8 +324,8 @@ func (m *Manager) TaskStatus() InstallTaskState {
 	return cp
 }
 
-// Detect inspects the host kernel, virtualization, qdisc, TCP Brutal v2 module, Skyline Speeder,
-// TCPFit suggested bandwidth, and live runtime telemetry.
+// Detect inspects the host kernel, virtualization, qdisc, TCP Brutal v2 module,
+// built-in first-packet dual-send telemetry, TCPFit suggested bandwidth, and live runtime metrics.
 func (m *Manager) Detect() HostStatus {
 	cfg := m.controller.Config()
 	st := HostStatus{
@@ -119,15 +333,14 @@ func (m *Manager) Detect() HostStatus {
 		Arch:     runtime.GOARCH,
 		IsRoot:   os.Geteuid() == 0,
 		Config:   &cfg,
-		Runtime:  m.controller.Snapshot(),
 		VirtType: detectVirtType(),
-		HasBTF:   fileExists("/sys/kernel/btf/vmlinux"),
 	}
 	st.KernelVersion, st.KernelMajor, st.KernelMinor = detectKernelVersion()
 	st.IsContainer = isContainerVirt(st.VirtType)
 	st.HasHeaders = st.KernelVersion != "" && dirExists(filepath.Join("/lib/modules", st.KernelVersion, "build"))
 	st.DefaultCC = strings.TrimSpace(readTextFile("/proc/sys/net/ipv4/tcp_congestion_control"))
 	st.AvailableCC = strings.Fields(readTextFile("/proc/sys/net/ipv4/tcp_available_congestion_control"))
+	st.ExternalSkylineDetected = hasExternalSkylineToken(st.AvailableCC)
 	st.ActiveQdisc = detectDefaultQdisc()
 	st.QdiscIsFQ = strings.Contains(st.ActiveQdisc, "fq") && !strings.Contains(st.ActiveQdisc, "fq_codel")
 
@@ -142,6 +355,8 @@ func (m *Manager) Detect() HostStatus {
 		st.BrutalSupported = true
 	}
 
+	st.Runtime = m.controller.Snapshot()
+
 	// Probe live Brutal module via loopback getsockopt(TCP_BRUTAL_VERSION).
 	verStr, loaded, isV2 := ProbeBrutalModuleVersion()
 	st.BrutalLoaded = loaded || sliceContains(st.AvailableCC, "brutal")
@@ -155,35 +370,33 @@ func (m *Manager) Detect() HostStatus {
 		st.BrutalMinAckPct = 80
 	}
 
-	// Evaluate Skyline Speeder eBPF support (Linux >= 6.12 + BTF + KVM/bare-metal).
-	if runtime.GOOS != "linux" {
-		st.SkylineUnsupportedReason = "仅 Linux 服务器支持 Skyline Speeder eBPF"
-	} else if st.IsContainer {
-		st.SkylineUnsupportedReason = fmt.Sprintf("容器环境 (%s) 不支持加载 eBPF struct_ops 拥塞控制", st.VirtType)
-	} else if st.KernelMajor < 6 || (st.KernelMajor == 6 && st.KernelMinor < 12) {
-		st.SkylineUnsupportedReason = fmt.Sprintf("当前内核 %s 低于 6.12 最低要求；升级至 Linux ≥ 6.12（如 Debian 13 / XanMod 6.12+）即可自动解锁", st.KernelVersion)
-	} else if !st.HasBTF {
-		st.SkylineUnsupportedReason = "内核未开启 BTF (/sys/kernel/btf/vmlinux 不存在)，无法挂载 Skyline eBPF"
-	} else {
-		st.SkylineSupported = true
+	// Report built-in TC eBPF first-packet dual-send status (Linux >= 5.10 + non-container + root).
+	st.FirstPacketSupported = st.BrutalSupported && st.IsRoot
+	if m.firstPkt != nil {
+		fp := m.firstPkt.Stats()
+		st.FirstPacketActive = fp.Active
+		st.FirstPacketDegraded = fp.Degraded
+		st.FirstPacketIfaces = fp.Ifaces
+		st.FirstPacketActivePorts = fp.ActivePortCount
+		st.FirstPacketClonedPkts = fp.Counters.ClonedPkts
+		st.FirstPacketClonedBytes = fp.Counters.ClonedBytes
+		st.FirstPacketCloneErrors = fp.Counters.CloneErrors
+		st.FirstPacketBudgetSkipped = fp.Counters.BudgetSkipped
+		st.FirstPacketLenSkipped = fp.Counters.LenSkipped
+		st.FirstPacketParseSkipped = fp.Counters.ParseSkipped
+		st.FirstPacketAttachedAt = fp.AttachedAt
+		st.FirstPacketError = fp.LastError
+		st.Runtime.FirstPacketActive = fp.Active
+		st.Runtime.FirstPacketDegraded = fp.Degraded
+		st.Runtime.FirstPacketActivePorts = fp.ActivePortCount
+		st.Runtime.FirstPacketClonedPkts = fp.Counters.ClonedPkts
+		st.Runtime.FirstPacketClonedBytes = fp.Counters.ClonedBytes
+		st.Runtime.FirstPacketCloneErrors = fp.Counters.CloneErrors
+		st.Runtime.FirstPacketBudgetSkipped = fp.Counters.BudgetSkipped
+		st.Runtime.FirstPacketLenSkipped = fp.Counters.LenSkipped
+		st.Runtime.FirstPacketParseSkipped = fp.Counters.ParseSkipped
+		st.Runtime.FirstPacketAttachedAt = fp.AttachedAt
 	}
-
-	// Detect Skyline installed / active status.
-	_, ssctlErr := exec.LookPath("ssctl")
-	st.SkylineInstalled = ssctlErr == nil || fileExists("/usr/local/bin/ssctl") || fileExists("/usr/bin/ssctl")
-	st.SkylineActive = sliceContains(st.AvailableCC, "skyline_cc")
-	if st.SkylineInstalled {
-		out := runQuickCmd("ssctl", "status")
-		if strings.Contains(out, "ACCELERATING") {
-			st.SkylineActive = true
-		}
-		if strings.Contains(strings.ToLower(out), "redundancy") && strings.Contains(strings.ToLower(out), "off") {
-			st.SkylineRedundancy = false
-		} else {
-			st.SkylineRedundancy = true
-		}
-	}
-	st.SkylinePreset = cfg.SkylinePreset
 
 	// Surface TCPFit suggested bandwidth when available.
 	if m.suggestedRateFn != nil {
@@ -211,7 +424,10 @@ func (m *Manager) StartBrutalInstall(profile string) (InstallTaskState, error) {
 	if err := m.beginTask("brutal", "install", profile, "正在预检内核与编译环境..."); err != nil {
 		return m.TaskStatus(), err
 	}
-	go m.runBrutalInstall(profile)
+	go func() {
+		defer m.taskWG.Done()
+		m.runBrutalInstall(profile)
+	}()
 	return m.TaskStatus(), nil
 }
 
@@ -220,103 +436,27 @@ func (m *Manager) StartBrutalUninstall() (InstallTaskState, error) {
 	if err := m.beginTask("brutal", "uninstall", "", "正在卸载 TCP Brutal 内核模块..."); err != nil {
 		return m.TaskStatus(), err
 	}
-	go m.runBrutalUninstall()
+	go func() {
+		defer m.taskWG.Done()
+		m.runBrutalUninstall()
+	}()
 	return m.TaskStatus(), nil
-}
-
-// StartSkylineInstall launches an asynchronous install task for CYBERVERSE-Research/skyline-speeder.
-func (m *Manager) StartSkylineInstall(preset string, redundancy bool) (InstallTaskState, error) {
-	preset = normalizeSkylinePreset(preset)
-	if err := m.beginTask("skyline", "install", preset, "正在预检 Linux ≥ 6.12 + BTF 环境..."); err != nil {
-		return m.TaskStatus(), err
-	}
-	go m.runSkylineInstall(preset, redundancy)
-	return m.TaskStatus(), nil
-}
-
-// StartSkylineUninstall launches an asynchronous uninstall task for skyline-speeder.
-func (m *Manager) StartSkylineUninstall() (InstallTaskState, error) {
-	if err := m.beginTask("skyline", "uninstall", "", "正在卸载 Skyline Speeder 并恢复原拥塞控制..."); err != nil {
-		return m.TaskStatus(), err
-	}
-	go m.runSkylineUninstall()
-	return m.TaskStatus(), nil
-}
-
-// ConfigureSkyline applies live ssctl runtime settings (preset, redundancy, enable/drain).
-func (m *Manager) ConfigureSkyline(ctx context.Context, action, preset string, redundancy *bool, maxPacingMbps int) (string, error) {
-	if os.Geteuid() != 0 {
-		return "", errors.New("需要 root 权限操作 Skyline Speeder")
-	}
-	ssctlPath, err := exec.LookPath("ssctl")
-	if err != nil {
-		return "", errors.New("未检测到 ssctl，请先安装 Skyline Speeder")
-	}
-	var logs []string
-	run := func(args ...string) error {
-		c := exec.CommandContext(ctx, ssctlPath, args...)
-		out, err := c.CombinedOutput()
-		line := strings.TrimSpace(string(out))
-		if line != "" {
-			logs = append(logs, line)
-		}
-		return err
-	}
-
-	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "drain":
-		if err := run("drain"); err != nil {
-			return strings.Join(logs, "\n"), fmt.Errorf("ssctl drain 失败: %w (%s)", err, strings.Join(logs, " "))
-		}
-	case "enable":
-		if err := run("enable"); err != nil {
-			return strings.Join(logs, "\n"), fmt.Errorf("ssctl enable 失败: %w (%s)", err, strings.Join(logs, " "))
-		}
-	}
-
-	if redundancy != nil {
-		flag := "--enable"
-		if !*redundancy {
-			flag = "--disable"
-		}
-		if err := run("set-redundancy", flag); err != nil {
-			logs = append(logs, "set-redundancy 提示: "+err.Error())
-		}
-	}
-
-	if preset != "" || maxPacingMbps > 0 {
-		args := []string{"set-module-config"}
-		switch normalizeSkylinePreset(preset) {
-		case "aggressive":
-			args = append(args, "--startup-gain", "4.0", "--guardrail-gain", "1.0", "--max-queue-delay-ms", "200")
-		case "high_loss":
-			args = append(args, "--startup-gain", "3.5", "--guardrail-gain", "0.9", "--max-queue-delay-ms", "150")
-		default:
-			args = append(args, "--startup-gain", "3.0", "--guardrail-gain", "0.8", "--max-queue-delay-ms", "70")
-		}
-		if maxPacingMbps > 0 {
-			args = append(args, "--max-pacing-mbps", strconv.Itoa(maxPacingMbps))
-		}
-		if err := run(args...); err != nil {
-			logs = append(logs, "set-module-config 提示: "+err.Error())
-		}
-	}
-
-	m.controller.InvalidateCCCache()
-	if len(logs) == 0 {
-		return "Skyline Speeder 参数已应用", nil
-	}
-	return strings.Join(logs, "\n"), nil
 }
 
 func (m *Manager) beginTask(engine, op, profile, stage string) error {
 	m.taskMu.Lock()
 	defer m.taskMu.Unlock()
+	if m.stopping || m.stopped.Load() || (m.taskCtx != nil && m.taskCtx.Err() != nil) {
+		return errors.New("代理加速管理器正在停止，无法启动新任务")
+	}
 	if m.task.Status == "running" {
 		return fmt.Errorf("已有正在执行的任务 (%s %s)，请稍候完成", m.task.Engine, m.task.Op)
 	}
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	seq := m.taskSeq.Add(1)
 	m.task = InstallTaskState{
-		TaskID:      fmt.Sprintf("%s-%s-%d", engine, op, time.Now().Unix()),
+		TaskID:      fmt.Sprintf("%s-%s-%d-%d-%s", engine, op, time.Now().UnixMilli(), seq, hex.EncodeToString(rnd[:])),
 		Engine:      engine,
 		Op:          op,
 		Profile:     profile,
@@ -326,6 +466,9 @@ func (m *Manager) beginTask(engine, op, profile, stage string) error {
 		Logs:        []string{fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), stage)},
 		StartedAt:   time.Now().UTC().Format(time.RFC3339),
 	}
+	// B09: Register with taskWG under the SAME lock that Stop() sets stopping=true,
+	// eliminating any race between beginTask check and taskWG.Wait().
+	m.taskWG.Add(1)
 	return nil
 }
 
@@ -367,17 +510,15 @@ func (m *Manager) finishTask(err error, doneStage string) {
 }
 
 // buildShellEnv normalizes child shell env for systemd/OpenRC agent processes.
-// When running as root, systemd services often leave HOME unset; installers like
-// Skyline Speeder's Rust toolchain explicitly require HOME=/root owned by root.
 func buildShellEnv(base []string, isRoot bool) []string {
-	out := make([]string, 0, len(base)+7)
+	out := make([]string, 0, len(base)+6)
 	for _, kv := range base {
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
 		switch k {
-		case "DEBIAN_FRONTEND", "NEEDRESTART_SUSPEND", "NEEDRESTART_MODE", "SKYLINE_FEEDBACK":
+		case "DEBIAN_FRONTEND", "NEEDRESTART_SUSPEND", "NEEDRESTART_MODE":
 			continue
 		case "HOME", "USER", "LOGNAME":
 			if isRoot {
@@ -397,7 +538,6 @@ func buildShellEnv(base []string, isRoot bool) []string {
 		"DEBIAN_FRONTEND=noninteractive",
 		"NEEDRESTART_SUSPEND=1",
 		"NEEDRESTART_MODE=l",
-		"SKYLINE_FEEDBACK=no",
 	)
 	return out
 }
@@ -409,6 +549,7 @@ func (m *Manager) runLoggedShell(ctx context.Context, cmdStr string) error {
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
 	cmd.Env = buildShellEnv(os.Environ(), isRoot)
+	cmd.WaitDelay = 3 * time.Second
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return err
@@ -421,6 +562,16 @@ func (m *Manager) runLoggedShell(ctx context.Context, cmdStr string) error {
 		return err
 	}
 	_ = pw.Close()
+
+	// B09: Unblock scanner promptly if ctx is cancelled while a grandchild still holds stdout open.
+	scanDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = pr.Close()
+		case <-scanDone:
+		}
+	}()
 
 	var lastLines []string
 	sc := bufio.NewScanner(pr)
@@ -440,6 +591,7 @@ func (m *Manager) runLoggedShell(ctx context.Context, cmdStr string) error {
 			lastLines = lastLines[len(lastLines)-6:]
 		}
 	}
+	close(scanDone)
 	_ = pr.Close()
 	if err := cmd.Wait(); err != nil {
 		tail := strings.Join(lastLines, " | ")
@@ -452,7 +604,7 @@ func (m *Manager) runLoggedShell(ctx context.Context, cmdStr string) error {
 }
 
 func (m *Manager) runBrutalInstall(profile string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+	ctx, cancel := context.WithTimeout(m.taskCtx, 45*time.Minute)
 	defer cancel()
 
 	st := m.Detect()
@@ -464,28 +616,31 @@ func (m *Manager) runBrutalInstall(profile string) {
 		m.finishTask(errors.New(st.BrutalUnsupportedReason), "")
 		return
 	}
+	// F02/R01: Record exact module & helper ownership truthfully before mutating anything.
+	paths := defaultBrutalHostPaths()
+	preExisting := st.BrutalLoaded || hasExistingBrutalArtifacts(st.KernelVersion)
+	preBrutalctl := fileExists(paths.brutalctlPath)
+	preModulesLoad := fileExists(paths.modulesLoadPath)
+	modules := readTextFile(paths.etcModulesPath)
+	ownedEntry := fileExists(paths.etcModulesPath) && !sliceContains(splitNonEmptyLines(modules), "brutal")
+	if existingMeta := readProfileMeta(); existingMeta != nil && existingMeta.ManagedBy == "w-ui" && existingMeta.PreExisting != nil {
+		preExisting = *existingMeta.PreExisting
+		if existingMeta.OwnedBrutalctl {
+			preBrutalctl = false
+		}
+		ownedEntry = ownedEntry || existingMeta.OwnedModulesEntry
+		if existingMeta.OwnedModulesLoad {
+			preModulesLoad = false
+		}
+	}
 
 	minAckPct := 80
 	if profile == "extreme" {
 		minAckPct = 55
 	}
 
-	// Step 1: Ensure fq qdisc (required by Brutal EDT pacing; never overrides system default CC).
-	m.updateTask(12, "确保 FQ 队列调度生效（Brutal EDT 必需）...", "正在检查默认网卡 qdisc 与 default_qdisc=fq")
-	_ = m.runLoggedShell(ctx, `
-sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
-IFACE=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-if [ -n "$IFACE" ]; then
-  CUR_QDISC=$(tc qdisc show dev "$IFACE" 2>/dev/null | head -n1)
-  if ! echo "$CUR_QDISC" | grep -qE 'qdisc (fq|htb) '; then
-    tc qdisc replace dev "$IFACE" root fq >/dev/null 2>&1 || true
-  fi
-  echo "default_iface=$IFACE qdisc=$(tc qdisc show dev "$IFACE" 2>/dev/null | head -n1)"
-fi
-`)
-
-	// Step 2: Install kernel headers + compiler toolchain if missing.
-	m.updateTask(26, "检查并安装内核头文件与编译工具链...", fmt.Sprintf("目标内核: %s (headers=%v)", st.KernelVersion, st.HasHeaders))
+	// Step 1: Install kernel headers + compiler toolchain if missing (B11: do NOT alter qdisc until compile succeeds).
+	m.updateTask(22, "检查并安装内核头文件与编译工具链...", fmt.Sprintf("目标内核: %s (headers=%v)", st.KernelVersion, st.HasHeaders))
 	procVer := readTextFile("/proc/version")
 	needClang := strings.Contains(strings.ToLower(procVer), "clang")
 	gccMajor := detectKernelGCCMajor(procVer)
@@ -558,8 +713,128 @@ fi
 			extraMakeFlags = "CC=gcc-" + gccMajor
 		}
 	}
-	buildCmd := fmt.Sprintf(`
+	buildCmd := buildBrutalInstallScript(srcDir, workDir, extraMakeFlags, paths)
+
+	if err := m.runLoggedShell(ctx, buildCmd); err != nil {
+		m.finishTask(fmt.Errorf("编译/加载 brutal.ko 失败: %w", err), "")
+		return
+	}
+
+	// Step 6: Live-verify via loopback getsockopt(TCP_BRUTAL_VERSION) BEFORE mutating host qdisc,
+	// boot-load files, or writing profile metadata (D04/R07).
+	m.updateTask(92, "校验 TCP Brutal v2 内核 ABI 与分组支持...", "正在执行回环 socket 实测校验")
+	m.controller.InvalidateCCCache()
+
+	moduleBusy := fileExists(filepath.Join(workDir, "old_module_busy"))
+	directFallback := fileExists(filepath.Join(workDir, "direct_fallback"))
+	installedVer := strings.TrimSpace(readTextFile(filepath.Join(workDir, "detected_ver")))
+	installMethod := strings.TrimSpace(readTextFile(filepath.Join(workDir, "install_method")))
+	ownedSourceDir := strings.TrimSpace(readTextFile(filepath.Join(workDir, "owned_source_dir")))
+	ownedKernels := splitNonEmptyLines(readTextFile(filepath.Join(workDir, "owned_kernels")))
+	ownedModules := make(map[string]string)
+	for _, path := range splitNonEmptyLines(readTextFile(filepath.Join(workDir, "owned_module_paths"))) {
+		digest, err := fileSHA256(path)
+		if err != nil {
+			m.finishTask(fmt.Errorf("读取模块文件摘要失败: %w", err), "")
+			return
+		}
+		ownedModules[path] = digest
+	}
+	installedBrutalctl := fileExists(filepath.Join(workDir, "installed_brutalctl"))
+
+	verStr, loaded, isV2 := ProbeBrutalModuleVersion()
+	if !loaded {
+		m.finishTask(errors.New("模块编译完成但探测 TCP_CONGESTION=brutal 失败，系统队列与开机配置保持不变，请检查 dmesg 日志"), "")
+		return
+	}
+	if moduleBusy {
+		m.syncFirstPacket()
+		m.finishTask(errors.New("新版 brutal.ko 已编译写入磁盘，但旧版模块正被活跃 TCP 连接占用未能热替换；系统队列与开机配置未改动，请先短暂关闭加速连接或重启服务器以激活新版本/新档位"), "")
+		return
+	}
+	if !isV2 {
+		m.finishTask(errors.New("模块已加载但内核仍报告旧版 v1 ABI（不支持 group_id 共享池），系统队列与开机配置未改动，请检查是否残留旧模块或重启后重试"), "")
+		return
+	}
+
+	// R07: Persist verified ownership manifest FIRST and fail loudly if writing fails!
+	meta := profileMeta{
+		Profile:           profile,
+		MinAckPct:         minAckPct,
+		InstalledAt:       time.Now().UTC().Format(time.RFC3339),
+		ManagedBy:         "w-ui",
+		PreExisting:       boolPtr(preExisting),
+		InstalledVer:      installedVer,
+		InstallMethod:     installMethod,
+		OwnedSourceDir:    ownedSourceDir,
+		OwnedKernels:      ownedKernels,
+		OwnedModules:      ownedModules,
+		OwnedBrutalctl:    !preBrutalctl && installedBrutalctl,
+		OwnedModulesLoad:  !preModulesLoad,
+		OwnedModulesEntry: ownedEntry,
+	}
+	if meta.OwnedBrutalctl {
+		digest, err := fileSHA256(paths.brutalctlPath)
+		if err != nil {
+			m.finishTask(fmt.Errorf("读取 brutalctl 摘要失败: %w", err), "")
+			return
+		}
+		meta.BrutalctlSHA256 = digest
+	}
+	if err := writeProfileMeta(meta); err != nil {
+		m.finishTask(fmt.Errorf("Brutal v2 模块已验证加载，但写入归属清单 %s 失败（系统队列与开机配置未改动）: %w", profileMetaPath, err), "")
+		return
+	}
+
+	// R07: Only AFTER v2 ABI verification AND manifest persistence succeed, configure boot load & fq qdisc!
+	m.updateTask(96, "配置开机加载与 fq 队列调度...", "已通过 v2 ABI 校验，正在写入模块开机加载并启用 fq 队列")
+	if err := m.runLoggedShell(ctx, buildBrutalPostVerifyScript(paths.modulesLoadPath, paths.etcModulesPath)); err != nil {
+		m.updateTask(0, "", fmt.Sprintf("警告：开机加载或 fq 队列设置未完全生效（不影响当前已加载的 Brutal v2）: %v", err))
+	}
+	m.syncFirstPacket()
+
+	vTag := verStr
+	if vTag == "" {
+		vTag = "loaded"
+	}
+	profileLabel := "标准原版 (80% / 1.25x)"
+	if profile == "extreme" {
+		profileLabel = "极限抢占版 (55% / 1.82x)"
+	}
+	extraNote := ""
+	if directFallback {
+		extraNote = "（注：当前以直接拷贝 brutal.ko 兜底安装，未注册 DKMS，后续升级内核需重新安装）"
+	}
+	m.finishTask(nil, fmt.Sprintf("TCP Brutal v%s 已就绪 · %s · group_id=%v%s", vTag, profileLabel, isV2, extraNote))
+}
+
+func splitNonEmptyLines(raw string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, line := range strings.Split(raw, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func buildBrutalInstallScript(srcDir, workDir, extraMakeFlags string, paths brutalHostPaths) string {
+	return fmt.Sprintf(`
 set -e
+USR_SRC_DIR=%q
+LIB_MODULES_DIR=%q
+BRUTALCTL_PATH=%q
+ROLLBACK_BACKUP_DIR=%q
+WORK_DIR=%q
+SRC_DIR=%q
+MEMINFO=%q
 TEMP_SWAP=""
 cleanup_build_swap() {
   if [ -n "$TEMP_SWAP" ] && [ -f "$TEMP_SWAP" ]; then
@@ -570,17 +845,17 @@ cleanup_build_swap() {
 trap cleanup_build_swap EXIT
 
 # Guard low-RAM hosts (<900MB RAM+Swap) with a temporary 512MB swapfile during compilation to avoid OOM-kill.
-MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 1048576)
-SWAP_KB=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+MEM_KB=$(awk '/^MemTotal:/{print $2}' "$MEMINFO" 2>/dev/null || echo 1048576)
+SWAP_KB=$(awk '/^SwapTotal:/{print $2}' "$MEMINFO" 2>/dev/null || echo 0)
 TOTAL_MB=$(( (MEM_KB + SWAP_KB) / 1024 ))
 MAKE_JOBS="-j$(nproc 2>/dev/null || echo 1)"
 if [ $(( MEM_KB / 1024 )) -lt 1536 ]; then
   MAKE_JOBS="-j1"
 fi
 if [ "$TOTAL_MB" -lt 900 ]; then
-  AVAIL_MB=$(df -m -P /tmp 2>/dev/null | tail -n1 | awk '{print $4}')
+  AVAIL_MB=$(df -m -P "$WORK_DIR" 2>/dev/null | tail -n1 | awk '{print $4}')
   if [ -n "$AVAIL_MB" ] && [ "$AVAIL_MB" -ge 1024 ]; then
-    TEMP_SWAP="/tmp/.wui-brutal-build-swap-$$"
+    TEMP_SWAP="$WORK_DIR/build-swap"
     echo "Low-RAM host detected (${TOTAL_MB}MB RAM+Swap); enabling temporary 512MB build swap..."
     if dd if=/dev/zero of="$TEMP_SWAP" bs=1M count=512 status=none 2>/dev/null && chmod 600 "$TEMP_SWAP" && mkswap "$TEMP_SWAP" >/dev/null 2>&1 && swapon "$TEMP_SWAP" >/dev/null 2>&1; then
       echo "Temporary build swap active"
@@ -591,28 +866,95 @@ if [ "$TOTAL_MB" -lt 900 ]; then
   fi
 fi
 
-cd %q
-# Unload existing brutal module if not held by active sockets (ignore busy; new install still lands on disk).
-modprobe -r brutal >/dev/null 2>&1 || rmmod brutal >/dev/null 2>&1 || true
-
-# Clean previous W-UI / official DKMS registrations if dkms is present.
-if command -v dkms >/dev/null 2>&1; then
-  for entry in $(dkms status 2>/dev/null | grep -i 'tcp-brutal' | awk -F'[:,/ ]+' '{print $1"/"$2}' | sort -u); do
-    dkms remove "$entry" --all >/dev/null 2>&1 || true
-  done
-  rm -rf /usr/src/tcp-brutal-* >/dev/null 2>&1 || true
-fi
-
+cd "$SRC_DIR"
 VER=$(grep -E '^#define[[:space:]]+BRUTAL_VERSION_(MAJOR|MINOR|PATCH)[[:space:]]' brutal.h 2>/dev/null | awk '{print $3}' | paste -sd. -)
-[ -z "$VER" ] && VER="2.0.1"
+case "$VER" in ""|*[!0-9.]*|*..*) echo "无法读取 Brutal 版本号" >&2; exit 1 ;; esac
+printf '%%s' "$VER" > "$WORK_DIR/detected_ver"
 echo "Detected tcp-brutal version: $VER"
 
-if command -v dkms >/dev/null 2>&1; then
-  DEST="/usr/src/tcp-brutal-${VER}"
-  mkdir -p "$DEST"
-  cp -a . "$DEST"/
+# F10: Pre-build brutal.ko in isolated staging directory FIRST before modifying DKMS or host files.
+echo "Running isolated pre-build check in staging directory..."
+make ${MAKE_JOBS} %s
+if [ ! -f brutal.ko ]; then
+  echo "ERROR: isolated pre-build did not produce brutal.ko" >&2
+  exit 1
+fi
+cp -f brutal.ko "$WORK_DIR/brutal.prebuilt.ko"
+make %s clean >/dev/null 2>&1 || true
+
+CUR_KVER=$(uname -r)
+: > "$WORK_DIR/owned_kernels"
+: > "$WORK_DIR/owned_module_paths"
+
+collect_kernel_module_paths() {
+  kv="$1"
+  found=0
+  for cand in \
+    "${LIB_MODULES_DIR}/${kv}/extra/brutal.ko" \
+    "${LIB_MODULES_DIR}/${kv}/extra/brutal.ko.xz" \
+    "${LIB_MODULES_DIR}/${kv}/extra/brutal.ko.zst" \
+    "${LIB_MODULES_DIR}/${kv}/extra/brutal.ko.gz" \
+    "${LIB_MODULES_DIR}/${kv}/updates/dkms/brutal.ko" \
+    "${LIB_MODULES_DIR}/${kv}/updates/dkms/brutal.ko.xz" \
+    "${LIB_MODULES_DIR}/${kv}/updates/dkms/brutal.ko.zst" \
+    "${LIB_MODULES_DIR}/${kv}/updates/dkms/brutal.ko.gz"; do
+    if [ -f "$cand" ]; then
+      printf '%%s\n' "$cand" >> "$WORK_DIR/owned_module_paths"
+      found=$((found+1))
+    fi
+  done
+  if [ "$found" != 1 ]; then
+    echo "无法确认内核 $kv 的唯一模块文件，实际找到 $found 个" >&2
+    return 1
+  fi
+}
+
+rollback_prev_dkms() {
+  echo "ERROR: DKMS build/install failed; rolling back tcp-brutal/${VER}..." >&2
+  dkms remove "tcp-brutal/${VER}" --all >/dev/null 2>&1 || true
+  rm -rf "$DEST" >/dev/null 2>&1 || true
+  if [ "$HAD_PREV_DEST" != "1" ] || [ ! -d "$BACKUP_SRC" ]; then
+    return 1
+  fi
+  ROLLBACK_FAILED=0
+  FAILED_RESTORE_KERNELS=""
+  if ! cp -a "$BACKUP_SRC" "$DEST"; then
+    echo "ERROR: rollback failed to restore $DEST from backup" >&2
+    ROLLBACK_FAILED=1
+  elif ! dkms add -m tcp-brutal -v "$VER"; then
+    echo "ERROR: rollback failed on dkms add tcp-brutal/${VER}" >&2
+    ROLLBACK_FAILED=1
+  else
+    RESTORE_LIST="$PREV_DKMS_KERNELS"
+    [ -z "$RESTORE_LIST" ] && RESTORE_LIST="$CUR_KVER"
+    for kv in $RESTORE_LIST; do
+      if ! dkms build -m tcp-brutal -v "$VER" -k "$kv" || ! dkms install -m tcp-brutal -v "$VER" -k "$kv" --force; then
+        echo "ERROR: rollback failed for kernel $kv" >&2
+        ROLLBACK_FAILED=1
+        FAILED_RESTORE_KERNELS="${FAILED_RESTORE_KERNELS} ${kv}"
+      fi
+    done
+  fi
+  if [ "$ROLLBACK_FAILED" != "0" ]; then
+    PRESERVED_DIR="${ROLLBACK_BACKUP_DIR}/tcp-brutal-${VER}-rollback-backup"
+    mkdir -p "$ROLLBACK_BACKUP_DIR"
+    if [ -e "$PRESERVED_DIR" ]; then
+      PRESERVED_DIR=$(mktemp -d "$PRESERVED_DIR.XXXXXX")
+    fi
+    cp -a "$BACKUP_SRC/." "$PRESERVED_DIR"
+    echo "ERROR: rollback incomplete (failed kernels:${FAILED_RESTORE_KERNELS:- unknown}); preserved previous source backup at $PRESERVED_DIR" >&2
+    exit 1
+  fi
+  echo "Restored previous DKMS source and kernel registrations for tcp-brutal/${VER}: ${RESTORE_LIST}" >&2
+  exit 1
+}
+
+install_dkms_version() {
+  rm -rf "$DEST" || return 1
+  mkdir -p "$DEST" || return 1
+  cp -a . "$DEST"/ || return 1
   if [ ! -f "$DEST/dkms.conf" ]; then
-    cat > "$DEST/dkms.conf" <<DKMSEOF
+    cat > "$DEST/dkms.conf" <<DKMSEOF || return 1
 PACKAGE_NAME="tcp-brutal"
 PACKAGE_VERSION="${VER}"
 BUILT_MODULE_NAME[0]="brutal"
@@ -624,296 +966,175 @@ DKMSEOF
   else
     sed -i "s/@PKGVER@/${VER}/g" "$DEST/dkms.conf" 2>/dev/null || true
   fi
-  if dkms add -m tcp-brutal -v "$VER" && dkms build -m tcp-brutal -v "$VER" && dkms install -m tcp-brutal -v "$VER" --force; then
-    echo "DKMS build & install succeeded"
-  else
-    echo "DKMS failed, falling back to direct kbuild make"
-    make %s clean >/dev/null 2>&1 || true
-    make ${MAKE_JOBS} %s
-    mkdir -p "/lib/modules/$(uname -r)/extra"
-    cp -f brutal.ko "/lib/modules/$(uname -r)/extra/brutal.ko"
-    depmod -a
+  dkms add -m tcp-brutal -v "$VER" || return 1
+  for kv in $TARGET_KERNELS; do
+    dkms build -m tcp-brutal -v "$VER" -k "$kv" || return 1
+    dkms install -m tcp-brutal -v "$VER" -k "$kv" --force || return 1
+    collect_kernel_module_paths "$kv" || return 1
+    printf '%%s\n' "$kv" >> "$WORK_DIR/owned_kernels"
+  done
+  return 0
+}
+
+BUILT_VIA_DKMS=0
+if command -v dkms >/dev/null 2>&1; then
+  DEST="${USR_SRC_DIR}/tcp-brutal-${VER}"
+  BACKUP_SRC="${WORK_DIR}/prev-dkms-src"
+  HAD_PREV_DEST=0
+  PREV_DKMS_KERNELS=""
+  [ ! -L "$DEST" ] || exit 1
+  if [ -d "$DEST" ]; then
+    HAD_PREV_DEST=1
+    # F10/R07: Abort immediately if previous DKMS source cannot be backed up cleanly!
+    if ! cp -a "$DEST" "$BACKUP_SRC"; then
+      echo "ERROR: failed to back up existing $DEST before same-version replacement; aborting" >&2
+      exit 1
+    fi
   fi
-else
-  make ${MAKE_JOBS} %s
-  mkdir -p "/lib/modules/$(uname -r)/extra"
-  cp -f brutal.ko "/lib/modules/$(uname -r)/extra/brutal.ko"
+  # --- 精确匹配模块与版本，第二种旧格式同样保留原内核列表 ---
+  DKMS_STATUS=$(dkms status)
+  DKMS_ROWS=$(printf '%%s\n' "$DKMS_STATUS" | awk -F'[,/ :]+' -v v="$VER" '$1=="tcp-brutal" && ("v" $2)==("v" v)')
+  PREV_DKMS_KERNELS=$(printf '%%s\n' "$DKMS_ROWS" | awk -F'[,/ :]+' '$3 ~ /^[0-9]/ {print $3}' | sort -u)
+  # R07: Build & install for BOTH current running kernel AND every previously registered kernel for this version.
+  TARGET_KERNELS=$(printf '%%s\n%%s\n' "$CUR_KVER" "$PREV_DKMS_KERNELS" | awk 'NF && !seen[$0]++')
+  if [ -n "$DKMS_ROWS" ]; then
+    # 旧注册移除失败时尚未动源码，无须执行回滚。
+    dkms remove "tcp-brutal/${VER}" --all
+  fi
+  if install_dkms_version; then
+    echo "DKMS build & install succeeded for kernels: $(printf '%%s' "$TARGET_KERNELS" | tr '\n' ' ')"
+    BUILT_VIA_DKMS=1
+    printf 'dkms' > "$WORK_DIR/install_method"
+    printf '%%s' "$DEST" > "$WORK_DIR/owned_source_dir"
+  else
+    if [ "$HAD_PREV_DEST" = "1" ]; then
+      rollback_prev_dkms
+    fi
+    dkms remove "tcp-brutal/${VER}" --all >/dev/null 2>&1 || true
+    rm -rf "$DEST" >/dev/null 2>&1 || true
+  fi
+fi
+if [ "$BUILT_VIA_DKMS" = 0 ]; then
+  echo "未使用 DKMS，直接安装当前内核的模块"
+  mkdir -p "${LIB_MODULES_DIR}/${CUR_KVER}/extra"
+  target="${LIB_MODULES_DIR}/${CUR_KVER}/extra/brutal.ko"
+  cp -f "$WORK_DIR/brutal.prebuilt.ko" "$target"
   depmod -a
+  printf 'direct' > "$WORK_DIR/install_method"
+  printf '%%s\n' "$CUR_KVER" > "$WORK_DIR/owned_kernels"
+  printf '%%s\n' "$target" > "$WORK_DIR/owned_module_paths"
+  touch "$WORK_DIR/direct_fallback"
 fi
 
 # Build & install brutalctl helper if tools/Makefile exists.
 if [ -d tools ] && [ -f tools/Makefile ]; then
   if make -C tools; then
-    install -m 0755 tools/brutalctl /usr/local/bin/brutalctl 2>/dev/null || cp -f tools/brutalctl /usr/local/bin/brutalctl && chmod 0755 /usr/local/bin/brutalctl
-    echo "Installed /usr/local/bin/brutalctl"
+    mkdir -p "$(dirname "$BRUTALCTL_PATH")"
+    if install -m 0755 tools/brutalctl "$BRUTALCTL_PATH" 2>/dev/null || (cp -f tools/brutalctl "$BRUTALCTL_PATH" && chmod 0755 "$BRUTALCTL_PATH"); then
+      touch "$WORK_DIR/installed_brutalctl"
+      echo "Installed $BRUTALCTL_PATH"
+    fi
   fi
 fi
 
-mkdir -p /etc/modules-load.d
-echo "brutal" > %q
-if [ -f /etc/modules ] && ! grep -qx "brutal" /etc/modules 2>/dev/null; then
-  echo "brutal" >> /etc/modules
+# D04/R07: Attempt clean module reload ONLY. Do NOT mutate /etc/modules-load.d or host qdisc here;
+# Go Step 6 runs buildBrutalPostVerifyScript ONLY AFTER loopback v2 ABI verification & manifest write succeed!
+if lsmod 2>/dev/null | grep -qw '^brutal'; then
+  modprobe -r brutal >/dev/null 2>&1 || rmmod brutal >/dev/null 2>&1 || true
 fi
-modprobe brutal
-`, srcDir, extraMakeFlags, extraMakeFlags, extraMakeFlags, extraMakeFlags, modulesLoadPath)
+if lsmod 2>/dev/null | grep -qw '^brutal'; then
+  echo "WARN: existing brutal kernel module is busy (held by active sockets); new build is on disk pending reload"
+  touch "$WORK_DIR/old_module_busy"
+else
+  modprobe brutal
+fi
+`, paths.usrSrcDir, paths.libModulesDir, paths.brutalctlPath, paths.rollbackBackupDir, workDir, srcDir, paths.memInfoPath, extraMakeFlags, extraMakeFlags, extraMakeFlags)
+}
 
-	if err := m.runLoggedShell(ctx, buildCmd); err != nil {
-		m.cleanupBrutalOnFailure()
-		m.finishTask(fmt.Errorf("编译/加载 brutal.ko 失败（已自动清理失败残留）: %w", err), "")
-		return
-	}
+func buildBrutalPostVerifyScript(modLoadPath, etcModulesPath string) string {
+	return fmt.Sprintf(`
+set -e
+MOD_LOAD_PATH=%q
+ETC_MODULES_PATH=%q
+mkdir -p "$(dirname "$MOD_LOAD_PATH")"
+if [ ! -e "$MOD_LOAD_PATH" ]; then echo "brutal" > "$MOD_LOAD_PATH"; fi
+if [ -f "$ETC_MODULES_PATH" ] && ! grep -qx "brutal" "$ETC_MODULES_PATH" 2>/dev/null; then
+  echo "brutal" >> "$ETC_MODULES_PATH"
+fi
+sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+IFACE=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+if [ -n "$IFACE" ]; then
+  CUR_QDISC=$(tc qdisc show dev "$IFACE" 2>/dev/null | head -n1)
+  if ! echo "$CUR_QDISC" | grep -qE 'qdisc (fq|htb) '; then
+    tc qdisc replace dev "$IFACE" root fq >/dev/null 2>&1 || true
+  fi
+  echo "default_iface=$IFACE qdisc=$(tc qdisc show dev "$IFACE" 2>/dev/null | head -n1)"
+fi
+`, modLoadPath, etcModulesPath)
+}
 
-	// Step 6: Persist profile metadata & live-verify via loopback getsockopt(TCP_BRUTAL_VERSION).
-	m.updateTask(92, "校验 TCP Brutal v2 内核 ABI 与分组支持...", "正在执行回环 socket 实测校验")
-	_ = writeProfileMeta(profileMeta{
-		Profile:     profile,
-		MinAckPct:   minAckPct,
-		InstalledAt: time.Now().UTC().Format(time.RFC3339),
-	})
-	m.controller.InvalidateCCCache()
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
 
-	verStr, loaded, isV2 := ProbeBrutalModuleVersion()
-	if !loaded {
-		m.finishTask(errors.New("模块编译完成但探测 TCP_CONGESTION=brutal 失败，请检查 dmesg 日志"), "")
-		return
-	}
-	vTag := verStr
-	if vTag == "" {
-		vTag = "loaded"
-	}
-	profileLabel := "标准原版 (80% / 1.25x)"
-	if profile == "extreme" {
-		profileLabel = "极限抢占版 (55% / 1.82x)"
-	}
-	if !isV2 {
-		m.updateTask(96, "", "警告：当前探测为 v1 模块（不支持 group_id），请检查是否残留旧模块")
-	}
-	m.finishTask(nil, fmt.Sprintf("TCP Brutal v%s 已就绪 · %s · group_id=%v", vTag, profileLabel, isV2))
+// --- 清理规则来自独立卸载脚本，两个入口读取同一份磁盘清单 ---
+func buildBrutalUninstallScript(paths brutalHostPaths) string {
+	return fmt.Sprintf(`set -eu
+USR_SRC_DIR=%s
+LIB_MODULES_DIR=%s
+BRUTALCTL_PATH=%s
+MOD_LOAD_PATH=%s
+ETC_MODULES_PATH=%s
+META_PATH=%s
+PROC_MODULES_PATH=/proc/modules
+host_cmd_available() { command -v "$1" >/dev/null 2>&1; }
+run_host_cmd() { "$@"; }
+%s
+read_brutal_manifest || { echo "缺少完整自管清单，已保留模块" >&2; exit 1; }
+remove_owned_brutal
+`, shellSingleQuote(paths.usrSrcDir), shellSingleQuote(paths.libModulesDir),
+		shellSingleQuote(paths.brutalctlPath), shellSingleQuote(paths.modulesLoadPath),
+		shellSingleQuote(paths.etcModulesPath), shellSingleQuote(paths.profileMetaPath),
+		scripts.BrutalCleanupShell())
 }
 
 func (m *Manager) runBrutalUninstall() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(m.taskCtx, 5*time.Minute)
 	defer cancel()
 
 	if os.Geteuid() != 0 {
 		m.finishTask(errors.New("卸载内核模块需要 root 权限"), "")
 		return
 	}
-	m.updateTask(35, "移除 brutal 模块与开机加载配置...", "执行 modprobe -r / dkms remove")
-	cmd := fmt.Sprintf(`
-modprobe -r brutal >/dev/null 2>&1 || rmmod brutal >/dev/null 2>&1 || true
-if command -v dkms >/dev/null 2>&1; then
-  for entry in $(dkms status 2>/dev/null | grep -i 'tcp-brutal' | awk -F'[:,/ ]+' '{print $1"/"$2}' | sort -u); do
-    dkms remove "$entry" --all >/dev/null 2>&1 || true
-  done
-fi
-rm -f %q %q "/lib/modules/$(uname -r)/extra/brutal.ko" /usr/local/bin/brutalctl
-if [ -f /etc/modules ]; then
-  sed -i '/^brutal$/d' /etc/modules 2>/dev/null || true
-fi
-depmod -a >/dev/null 2>&1 || true
-echo "tcp-brutal removed"
-`, modulesLoadPath, profileMetaPath)
+	meta := readProfileMeta()
+	if meta == nil || meta.ManagedBy != "w-ui" || meta.PreExisting == nil || *meta.PreExisting || len(meta.OwnedModules) == 0 {
+		m.finishTask(errors.New("没有完整的 W-UI 自管模块清单，已保留主机模块"), "")
+		return
+	}
+	cmd := buildBrutalUninstallScript(defaultBrutalHostPaths())
+	m.updateTask(35, "按归属清单精准移除 W-UI 自管 Brutal 模块...", fmt.Sprintf("仅移除已登记版本 %s (%s)", meta.InstalledVer, meta.InstallMethod))
 	if err := m.runLoggedShell(ctx, cmd); err != nil {
-		m.finishTask(fmt.Errorf("卸载失败: %w", err), "")
+		m.finishTask(fmt.Errorf("卸载未完成（已保留清单便于核查/重试）: %w", err), "")
 		return
 	}
 	m.controller.InvalidateCCCache()
-	m.finishTask(nil, "TCP Brutal 内核模块已卸载，系统默认拥塞控制保持不变")
-}
-
-func (m *Manager) cleanupBrutalOnFailure() {
-	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cleanCancel()
-	m.updateTask(0, "", "编译失败，正在清理未完成的 tcp-brutal DKMS 源码残留...")
-	cleanCmd := `
-if ! lsmod 2>/dev/null | grep -qw '^brutal'; then
-  if command -v dkms >/dev/null 2>&1; then
-    for entry in $(dkms status 2>/dev/null | grep -i 'tcp-brutal' | awk -F'[:,/ ]+' '{print $1"/"$2}' | sort -u); do
-      dkms remove "$entry" --all >/dev/null 2>&1 || true
-    done
-  fi
-  rm -rf /usr/src/tcp-brutal-* >/dev/null 2>&1 || true
-fi
-echo "tcp-brutal failed build cleanup done"
-`
-	_ = m.runLoggedShell(cleanCtx, cleanCmd)
-}
-
-func buildSkylineInstallScript(bootstrapURL string) string {
-	return fmt.Sprintf(`
-set -e
-export HOME=/root
-export USER=root
-export LOGNAME=root
-export SKYLINE_FEEDBACK=no
-
-TEMP_SWAP=""
-cleanup_skyline_swap() {
-  if [ -n "$TEMP_SWAP" ] && [ -f "$TEMP_SWAP" ]; then
-    swapoff "$TEMP_SWAP" >/dev/null 2>&1 || true
-    rm -f "$TEMP_SWAP" >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup_skyline_swap EXIT
-
-# Low-RAM / ARM64 source-build guard: Rust compilation can OOM small VPSes without swap / -j1 throttling.
-ARCH_NOW=$(uname -m 2>/dev/null || echo x86_64)
-MEM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 1048576)
-SWAP_KB=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
-TOTAL_MB=$(( (MEM_KB + SWAP_KB) / 1024 ))
-if [ $(( MEM_KB / 1024 )) -lt 2048 ]; then
-  export CARGO_BUILD_JOBS=1
-fi
-if [ "$ARCH_NOW" != "x86_64" ] && [ "$TOTAL_MB" -lt 2048 ]; then
-  AVAIL_MB=$(df -m -P /var/tmp 2>/dev/null | tail -n1 | awk '{print $4}')
-  if [ -n "$AVAIL_MB" ] && [ "$AVAIL_MB" -ge 1536 ]; then
-    TEMP_SWAP="/var/tmp/.wui-skyline-build-swap-$$"
-    echo "Low-RAM ARM host detected (${TOTAL_MB}MB RAM+Swap); enabling temporary 1024MB build swap..."
-    if dd if=/dev/zero of="$TEMP_SWAP" bs=1M count=1024 status=none 2>/dev/null && chmod 600 "$TEMP_SWAP" && mkswap "$TEMP_SWAP" >/dev/null 2>&1 && swapon "$TEMP_SWAP" >/dev/null 2>&1; then
-      echo "Temporary build swap active"
-    else
-      rm -f "$TEMP_SWAP" >/dev/null 2>&1 || true
-      TEMP_SWAP=""
-    fi
-  fi
-fi
-
-# Ensure bpffs is mounted at /sys/fs/bpf (required by skyline-speederd on minimal cloud images & Alpine).
-if ! grep -qE '[[:space:]]/sys/fs/bpf[[:space:]]+bpf[[:space:]]' /proc/mounts 2>/dev/null; then
-  mkdir -p /sys/fs/bpf
-  if mount -t bpf bpf /sys/fs/bpf 2>/dev/null; then
-    echo "Mounted bpffs at /sys/fs/bpf"
-    if [ -f /etc/fstab ] && ! grep -qE '[[:space:]]/sys/fs/bpf[[:space:]]' /etc/fstab 2>/dev/null; then
-      echo "bpf /sys/fs/bpf bpf defaults 0 0" >> /etc/fstab
-    fi
-  fi
-fi
-if ! command -v curl >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1; then
-  if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates bash;
-  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q curl ca-certificates bash;
-  elif command -v yum >/dev/null 2>&1; then yum install -y -q curl ca-certificates bash;
-  elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl ca-certificates bash; fi
-fi
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL %q | HOME=/root SKYLINE_FEEDBACK=no bash
-else
-  wget -qO- %q | HOME=/root SKYLINE_FEEDBACK=no bash
-fi
-`, bootstrapURL, bootstrapURL)
-}
-
-func buildSkylineFailureCleanupScript() string {
-	return `
-export HOME=/root
-export USER=root
-export LOGNAME=root
-export SKYLINE_FEEDBACK=no
-
-INST=""
-if [ -f /usr/local/src/skyline-speeder/install.sh ]; then
-  INST="/usr/local/src/skyline-speeder/install.sh"
-elif [ -f /usr/local/src/skyline-speeder/scripts/install.sh ]; then
-  INST="/usr/local/src/skyline-speeder/scripts/install.sh"
-fi
-if [ -n "$INST" ]; then
-  echo "Running Skyline official --uninstall to remove build packages & partial state..."
-  bash "$INST" --uninstall || true
-fi
-for sw in /var/tmp/.wui-skyline-build-swap-*; do
-  if [ -f "$sw" ]; then
-    swapoff "$sw" >/dev/null 2>&1 || true
-    rm -f "$sw" >/dev/null 2>&1 || true
-  fi
-done
-rm -rf /usr/local/src/skyline-speeder /tmp/skyline-* >/dev/null 2>&1 || true
-echo "Skyline failed-install cleanup finished"
-`
-}
-
-func (m *Manager) cleanupSkylineOnFailure() {
-	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 4*time.Minute)
-	defer cleanCancel()
-	m.updateTask(0, "安装失败，正在自动清理 Skyline 残留源码与编译包...", "开始回滚清理残留编译工具链与临时目录")
-	if err := m.runLoggedShell(cleanCtx, buildSkylineFailureCleanupScript()); err != nil {
-		m.updateTask(0, "", "自动清理遇到非致命提示: "+err.Error())
+	m.syncFirstPacket()
+	_, stillLoaded, _ := ProbeBrutalModuleVersion()
+	if stillLoaded {
+		m.finishTask(errors.New("已移除清单内自管文件，但内核中 brutal 模块仍被活跃连接占用，断开活跃连接或重启后将彻底卸载"), "")
 		return
 	}
-	m.updateTask(0, "", "已自动清理 Skyline 残留源码与编译包")
+	m.finishTask(nil, fmt.Sprintf("W-UI 自管 TCP Brutal v%s 已按清单精准卸载，其他版本与系统默认拥塞控制保持不变", meta.InstalledVer))
 }
 
-func (m *Manager) runSkylineInstall(preset string, redundancy bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Minute)
-	defer cancel()
-
-	st := m.Detect()
-	if !st.IsRoot {
-		m.finishTask(errors.New("安装 Skyline Speeder 需要 root 权限"), "")
-		return
+func hasExistingBrutalArtifacts(kernelVer string) bool {
+	if matches, err := filepath.Glob("/usr/src/tcp-brutal-*"); err == nil && len(matches) > 0 {
+		return true
 	}
-	if !st.SkylineSupported {
-		m.finishTask(errors.New(st.SkylineUnsupportedReason), "")
-		return
+	if kernelVer != "" && fileExists(filepath.Join("/lib/modules", kernelVer, "extra", "brutal.ko")) {
+		return true
 	}
-
-	if runtime.GOARCH != "amd64" {
-		m.updateTask(18, "检测到 ARM 架构，将执行源码编译安装 Skyline...", fmt.Sprintf("当前架构 %s 暂无官方预编译包，本次将自动本地编译 Rust/eBPF（通常需要 3~8 分钟，失败会自动清理残留）", runtime.GOARCH))
-	}
-	m.updateTask(25, "拉取并安装 Skyline Speeder...", "预检 bpffs 挂载并设定 HOME=/root，执行官方无人值守安装")
-	installCmd := buildSkylineInstallScript(skylineBootstrap)
-	if err := m.runLoggedShell(ctx, installCmd); err != nil {
-		m.cleanupSkylineOnFailure()
-		m.finishTask(fmt.Errorf("安装 Skyline Speeder 失败（已自动清理残留源码与构建包）: %w", err), "")
-		return
-	}
-
-	m.updateTask(80, "应用 Skyline 预设与首包双发配置...", fmt.Sprintf("preset=%s redundancy=%v", preset, redundancy))
-	_, _ = m.ConfigureSkyline(ctx, "enable", preset, &redundancy, 0)
-	m.controller.InvalidateCCCache()
-
-	after := m.Detect()
-	if !after.SkylineActive {
-		m.cleanupSkylineOnFailure()
-		m.finishTask(errors.New("Skyline Speeder 安装完成但未成功激活，已自动清理残留，请查看 /var/log/skyline-speeder-install.log"), "")
-		return
-	}
-	m.finishTask(nil, fmt.Sprintf("Skyline Speeder 已就绪 · 预设 %s · 首包双发=%v", preset, redundancy))
-}
-
-func (m *Manager) runSkylineUninstall() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	if os.Geteuid() != 0 {
-		m.finishTask(errors.New("卸载 Skyline Speeder 需要 root 权限"), "")
-		return
-	}
-	m.updateTask(40, "卸载 Skyline Speeder 并还原原网络配置...", "执行 --uninstall 并清理源码目录")
-	uninstallCmd := fmt.Sprintf(`
-export HOME=/root
-export USER=root
-export LOGNAME=root
-export SKYLINE_FEEDBACK=no
-if ! command -v bash >/dev/null 2>&1 && command -v apk >/dev/null 2>&1; then
-  apk add --no-cache bash >/dev/null 2>&1 || true
-fi
-if [ -f /usr/local/src/skyline-speeder/install.sh ]; then
-  bash /usr/local/src/skyline-speeder/install.sh --uninstall
-elif [ -f /usr/local/src/skyline-speeder/scripts/install.sh ]; then
-  bash /usr/local/src/skyline-speeder/scripts/install.sh --uninstall
-elif command -v curl >/dev/null 2>&1; then
-  curl -fsSL %q | HOME=/root SKYLINE_FEEDBACK=no bash -s -- --uninstall
-else
-  wget -qO- %q | HOME=/root SKYLINE_FEEDBACK=no bash -s -- --uninstall
-fi
-rm -rf /usr/local/src/skyline-speeder /tmp/skyline-* >/dev/null 2>&1 || true
-`, skylineBootstrap, skylineBootstrap)
-	if err := m.runLoggedShell(ctx, uninstallCmd); err != nil {
-		m.finishTask(fmt.Errorf("卸载 Skyline Speeder 失败: %w", err), "")
-		return
-	}
-	m.controller.InvalidateCCCache()
-	m.finishTask(nil, "Skyline Speeder 已卸载并恢复原网络配置")
+	return fileExists(modulesLoadPath)
 }
 
 func detectKernelGCCMajor(procVersion string) string {
@@ -1043,15 +1264,6 @@ fi
 `, kernelVer, clangApt, clangApt, clangApt, gccExtraApt, gccExtraApt, gccExtraApt, clangDnf, clangDnf, clangDnf, clangDnf, clangDnf, clangDnf, clangDnf)
 }
 
-func normalizeSkylinePreset(p string) string {
-	switch strings.ToLower(strings.TrimSpace(p)) {
-	case "default", "high_loss", "aggressive":
-		return strings.ToLower(strings.TrimSpace(p))
-	default:
-		return "aggressive"
-	}
-}
-
 func detectKernelVersion() (raw string, major int, minor int) {
 	raw = strings.TrimSpace(readTextFile("/proc/sys/kernel/osrelease"))
 	if raw == "" {
@@ -1141,6 +1353,14 @@ func detectDefaultQdisc() string {
 	return def
 }
 
+func fileSHA256(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
 func readProfileMeta() *profileMeta {
 	b, err := os.ReadFile(profileMetaPath)
 	if err != nil {
@@ -1189,13 +1409,18 @@ func sliceContains(list []string, target string) bool {
 }
 
 func runQuickCmd(name string, args ...string) string {
+	out, _ := runQuickCmdStatus(name, args...)
+	return out
+}
+
+func runQuickCmdStatus(name string, args ...string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	c := exec.CommandContext(ctx, name, args...)
 	c.Stderr = io.Discard
 	out, err := c.Output()
 	if err != nil {
-		return ""
+		return "", false
 	}
-	return string(out)
+	return string(out), true
 }

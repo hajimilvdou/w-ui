@@ -15,19 +15,32 @@ import {
 } from 'lucide-react'
 import { apiFetch } from '@shared/format'
 import { RegionFlag } from '@shared/Flags'
-import { BrutalHostStatus, BrutalInboundItem, BrutalInstallTask, NodeSummary, ToastFn } from '../../types'
 import {
+  BrutalHostStatus,
+  BrutalInboundItem,
+  BrutalInstallTask,
+  NodeBrutalConfig,
+  NodeSummary,
+  ToastFn,
+} from '../../types'
+import {
+  brutalRuntimeNotes,
+  invalidPortRateMessage,
   buildBrutalOverrides,
   claimBrutalAutoApply,
   createLatestRequestGuard,
+  filterBrutalEligibleNodes,
   isTCPProtocol,
+  MIN_BRUTAL_RATE_MBPS,
+  parseMasterBrutalConfig,
   parseRateMbpsInput,
   pollBrutalTask,
   resolveServerRateState,
+  type BrutalAtomicStateResponse,
   type BrutalAutoApplyIntent,
 } from './brutalTask'
 
-const QUICK_RATE_PRESETS = [100, 200, 500, 1000, 2500]
+const QUICK_RATE_PRESETS = [50, 100, 200, 500, 1000]
 
 function parseOut(raw: any): any {
   if (typeof raw !== 'string') return raw
@@ -63,24 +76,26 @@ export const DroolBrutalSimple: React.FC<{
   embedded = false,
   fixedNode,
 }) => {
-  const proxyNodes = useMemo(() => {
-    const list = nodes.filter((n) => !n.monitor_only)
-    return list.length > 0 ? list : nodes
-  }, [nodes])
+  // M04/C06: 纯监控节点不具备代理转发能力，绝不回退纳入加速列表（含 fixedNode 入口）
+  const proxyNodes = useMemo(() => filterBrutalEligibleNodes(nodes), [nodes])
+  const eligibleFixedNode = fixedNode && !fixedNode.monitor_only ? fixedNode : null
 
   const selectedNode =
-    fixedNode ||
-    proxyNodes.find((n) => n.id === selectedNodeId) ||
-    proxyNodes.find((n) => n.online) ||
-    proxyNodes[0] ||
-    null
+    eligibleFixedNode ||
+    (fixedNode ? null : proxyNodes.find((n) => n.id === selectedNodeId) || proxyNodes.find((n) => n.online) || proxyNodes[0] || null)
 
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState('')
   const [brutalStatus, setBrutalStatus] = useState<BrutalHostStatus | null>(null)
+  const [detectErr, setDetectErr] = useState('')
+  const [masterCfg, setMasterCfg] = useState<NodeBrutalConfig | null>(() =>
+    parseMasterBrutalConfig(selectedNode?.brutal_config_json),
+  )
+  const [masterVersion, setMasterVersion] = useState<number>(selectedNode?.config_version || 0)
+  const [appliedVersion, setAppliedVersion] = useState<number>(selectedNode?.applied_config_version || 0)
   const [brutalTask, setBrutalTask] = useState<BrutalInstallTask | null>(null)
-  const [selectedEngine, setSelectedEngine] = useState<'brutal' | 'skyline'>('brutal')
   const [brutalExtreme, setBrutalExtreme] = useState(false)
+  const [firstPacketBoost, setFirstPacketBoost] = useState(false)
   const [rateInput, setRateInput] = useState('')
   const [editingRate, setEditingRate] = useState(false)
   const [nodeInbounds, setNodeInbounds] = useState<BrutalInboundItem[]>([])
@@ -92,8 +107,12 @@ export const DroolBrutalSimple: React.FC<{
   const activeNodeIdRef = useRef<number | null>(selectedNode?.id ?? null)
   const mountedRef = useRef(true)
   const statusRef = useRef<BrutalHostStatus | null>(null)
+  const masterCfgRef = useRef<NodeBrutalConfig | null>(masterCfg)
+  const masterVersionRef = useRef<number>(masterVersion)
   activeNodeIdRef.current = selectedNode?.id ?? null
   statusRef.current = brutalStatus
+  masterCfgRef.current = masterCfg
+  masterVersionRef.current = masterVersion
 
   useEffect(() => {
     mountedRef.current = true
@@ -104,14 +123,22 @@ export const DroolBrutalSimple: React.FC<{
   }, [])
 
   const tcpInbounds = useMemo(() => nodeInbounds.filter((inb) => isTCPProtocol(inb.Protocol)), [nodeInbounds])
+  const enabledTcpInbounds = useMemo(() => tcpInbounds.filter((inb) => inb.Enabled), [tcpInbounds])
   const hy2Count = useMemo(() => nodeInbounds.length - tcpInbounds.length, [nodeInbounds, tcpInbounds])
-  const rateState = useMemo(() => resolveServerRateState(brutalStatus), [brutalStatus])
+  const rateState = useMemo(() => resolveServerRateState(brutalStatus, masterCfg), [brutalStatus, masterCfg])
   const parsedRate = useMemo(() => parseRateMbpsInput(rateInput), [rateInput])
 
+  // C06: 仅将已启用 (Enabled) 且勾选加速的 TCP 入站计为有效“加速中”
   const activeBrutalIds = useMemo(
-    () => tcpInbounds.filter((inb) => Boolean(inb.tcpBrutal?.enabled)).map((inb) => inb.ID),
+    () => enabledTcpInbounds.filter((inb) => Boolean(inb.tcpBrutal?.enabled)).map((inb) => inb.ID),
+    [enabledTcpInbounds],
+  )
+  const markedBrutalCount = useMemo(
+    () => tcpInbounds.filter((inb) => Boolean(inb.tcpBrutal?.enabled)).length,
     [tcpInbounds],
   )
+  const effectiveDesiredCfg = masterCfg || brutalStatus?.config || null
+  const isLegacyAgent = Boolean(brutalStatus && typeof brutalStatus.first_packet_supported !== 'boolean')
 
   const sendCmd = async (nodeId: number, action: string, payload: any = {}, signal?: AbortSignal) => {
     const res = await apiFetch(`./api/nodes/${nodeId}/cmd`, {
@@ -127,41 +154,58 @@ export const DroolBrutalSimple: React.FC<{
     const { id: reqId, signal } = refreshGuardRef.current.begin()
     setLoading(true)
     setInboundsErr('')
+    setDetectErr('')
     try {
-      const [bstRes, inbRes] = await Promise.allSettled([
+      // B08: 单读事务拉取配置、版本与入站快照，杜绝跨请求拼装旧入站 + 新版本
+      const [bstRes, stateRes] = await Promise.allSettled([
         sendCmd(nid, 'brutal_detect', {}, signal) as Promise<BrutalHostStatus | null>,
-        apiFetch<BrutalInboundItem[]>(`./api/inbounds?view=brutal&node_id=${nid}`, { signal }),
+        apiFetch<BrutalAtomicStateResponse>(`./api/nodes/${nid}/brutal/state`, { signal }),
       ])
       if (!mountedRef.current || !refreshGuardRef.current.isCurrent(reqId) || activeNodeIdRef.current !== nid) return
 
+      const atomicState = stateRes.status === 'fulfilled' ? stateRes.value : null
+      const nextMasterCfg = atomicState
+        ? parseMasterBrutalConfig(atomicState.brutal_config_json) || atomicState.config || null
+        : parseMasterBrutalConfig(selectedNode?.brutal_config_json)
+      const nextMasterVer = atomicState ? Number(atomicState.config_version || 0) : Number(selectedNode?.config_version || 0)
+      const nextAppliedVer = atomicState
+        ? Number(atomicState.applied_config_version || 0)
+        : Number(selectedNode?.applied_config_version || 0)
+      setMasterCfg(nextMasterCfg)
+      setMasterVersion(nextMasterVer)
+      setAppliedVersion(nextAppliedVer)
+
       const bst = bstRes.status === 'fulfilled' ? bstRes.value : null
       setBrutalStatus(bst)
+      if (bstRes.status === 'rejected') {
+        setDetectErr((bstRes.reason as any)?.message || '读取主机加速引擎状态失败，请点击重试')
+      } else {
+        setDetectErr('')
+      }
       if (bst?.active_task && bst.active_task.status !== 'idle') {
         setBrutalTask(bst.active_task)
       } else {
         setBrutalTask(null)
       }
-      setBrutalExtreme(bst?.brutal_profile === 'extreme')
-      if (bst?.config?.default_engine === 'skyline' && (bst.skyline_supported || bst.skyline_active)) {
-        setSelectedEngine('skyline')
-      } else {
-        setSelectedEngine('brutal')
-      }
-      const nextRate = resolveServerRateState(bst)
+      const desiredCfg = nextMasterCfg || bst?.config || null
+      setBrutalExtreme(bst ? bst.brutal_profile === 'extreme' : desiredCfg?.kernel_profile === 'extreme')
+      setFirstPacketBoost(Boolean(desiredCfg?.first_packet_redundancy))
+      const nextRate = resolveServerRateState(bst, nextMasterCfg)
       setRateInput(nextRate.initialInput)
       setEditingRate(false)
 
-      if (inbRes.status === 'fulfilled') {
-        const mine = Array.isArray(inbRes.value) ? inbRes.value : []
+      if (stateRes.status === 'fulfilled') {
+        const mine = Array.isArray(atomicState?.inbounds) ? atomicState!.inbounds : []
         setNodeInbounds(mine)
         setInboundsLoaded(true)
         setInboundsErr('')
         const tcpMine = mine.filter((inb) => isTCPProtocol(inb.Protocol))
+        const enabledMine = tcpMine.filter((inb) => inb.Enabled)
         const currentlyOn = tcpMine.filter((inb) => Boolean(inb.tcpBrutal?.enabled)).map((inb) => inb.ID)
-        setSelectedIds(currentlyOn.length > 0 ? currentlyOn : tcpMine.map((inb) => inb.ID))
+        setSelectedIds(currentlyOn.length > 0 ? currentlyOn : enabledMine.map((inb) => inb.ID))
       } else {
         setInboundsLoaded(false)
-        setInboundsErr((inbRes.reason as any)?.message || '读取节点入站列表失败，请点击重试')
+        setInboundsErr((stateRes.reason as any)?.message || '读取节点加速状态与入站列表失败，请点击重试')
       }
     } finally {
       if (mountedRef.current && refreshGuardRef.current.isCurrent(reqId) && activeNodeIdRef.current === nid) {
@@ -173,8 +217,12 @@ export const DroolBrutalSimple: React.FC<{
   useEffect(() => {
     localIntentRef.current = null
     setInboundsErr('')
+    setDetectErr('')
     setInboundsLoaded(false)
     setEditingRate(false)
+    setMasterCfg(parseMasterBrutalConfig(selectedNode?.brutal_config_json))
+    setMasterVersion(selectedNode?.config_version || 0)
+    setAppliedVersion(selectedNode?.applied_config_version || 0)
     if (selectedNode && selectedNode.online) {
       setNodeInbounds([])
       setSelectedIds([])
@@ -196,14 +244,21 @@ export const DroolBrutalSimple: React.FC<{
   const applySelectionToBackend = async (
     nid: number,
     targetIds: number[],
-    engine: 'brutal' | 'skyline',
     extreme: boolean,
+    firstPktRedundancy: boolean,
     confirmedRateMbps: number | undefined,
     inboundsSnapshot: BrutalInboundItem[],
+    expectedVersion?: number,
   ) => {
     const latestStatus = statusRef.current
-    const latestRate = resolveServerRateState(latestStatus)
-    const hasValidRate = typeof confirmedRateMbps === 'number' && confirmedRateMbps >= 10
+    const latestMaster = masterCfgRef.current
+    // C01: 主机状态与主控配置都缺失时严禁整份覆盖，避免清空已有 custom_ports 或单人限速
+    if (!latestStatus && !latestMaster) {
+      throw new Error('主机配置尚未加载完成，请点击重试后再保存，避免覆盖已有设置')
+    }
+    const baseCfg = latestMaster || latestStatus?.config || ({} as Partial<NodeBrutalConfig>)
+    const latestRate = resolveServerRateState(latestStatus, latestMaster)
+    const hasValidRate = typeof confirmedRateMbps === 'number' && confirmedRateMbps >= MIN_BRUTAL_RATE_MBPS
     const nextRateConfigured = hasValidRate || latestRate.configured
     const nextRateMbps = hasValidRate
       ? confirmedRateMbps
@@ -211,26 +266,41 @@ export const DroolBrutalSimple: React.FC<{
         ? latestRate.configuredMbps
         : 0
 
+    // C01: 保留原有自定义增益，仅在切换稳妥/激进档位或尚未配置增益时采用档位推荐值
+    const prevExtreme = (latestStatus?.brutal_profile || baseCfg.kernel_profile) === 'extreme'
+    const nextCwndGain =
+      extreme !== prevExtreme || !baseCfg.cwnd_gain
+        ? (extreme ? 25 : 20)
+        : baseCfg.cwnd_gain
+
     const tcpSnapshot = inboundsSnapshot.filter((inb) => isTCPProtocol(inb.Protocol))
     const inboundOverrides = buildBrutalOverrides(inboundsSnapshot, targetIds)
-    await apiFetch(`./api/nodes/${nid}/brutal/config`, {
+    const frozenVersion = expectedVersion ?? (masterVersionRef.current || undefined)
+    const resp = await apiFetch(`./api/nodes/${nid}/brutal/config`, {
       method: 'POST',
       body: JSON.stringify({
+        expected_config_version: frozenVersion,
         config: {
-          ...(latestStatus?.config || {}),
-          enabled: targetIds.length > 0 || (latestStatus?.config?.custom_ports?.length || 0) > 0,
-          default_engine: engine,
-          strategy: latestStatus?.config?.strategy === 'global_pool' ? 'global_pool' : 'smart_auto',
-          auto_protect: latestStatus?.config?.auto_protect ?? true,
+          ...baseCfg,
+          enabled: targetIds.length > 0 || (baseCfg.custom_ports?.length || 0) > 0,
+          default_engine: 'brutal',
+          strategy: baseCfg.strategy === 'global_pool' ? 'global_pool' : 'smart_auto',
+          auto_protect: baseCfg.auto_protect ?? true,
           rate_configured: nextRateConfigured,
           total_rate_mbps: nextRateConfigured ? nextRateMbps : 0,
-          cwnd_gain: extreme ? 25 : 20,
-          overbook_pct: latestStatus?.config?.overbook_pct || 112,
+          cwnd_gain: nextCwndGain,
+          overbook_pct: baseCfg.overbook_pct || 112,
           kernel_profile: extreme ? 'extreme' : 'standard',
+          first_packet_redundancy: firstPktRedundancy,
+          custom_ports: Array.isArray(baseCfg.custom_ports) ? baseCfg.custom_ports : [],
         },
         ...(tcpSnapshot.length > 0 ? { inbound_overrides: inboundOverrides } : {}),
       }),
     })
+    if (mountedRef.current && activeNodeIdRef.current === nid) {
+      if (resp?.config) setMasterCfg(resp.config)
+      if (typeof resp?.config_version === 'number') setMasterVersion(resp.config_version)
+    }
   }
 
   useEffect(() => {
@@ -247,37 +317,45 @@ export const DroolBrutalSimple: React.FC<{
         if (replaced) {
           localIntentRef.current = null
           if (next.status !== 'running') {
-            await refresh(targetNodeId)
-            if (active && mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
+            if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+              await refresh(targetNodeId)
+              if (mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
+            }
           }
           return
         }
         if (!finished) return
+        // C05: setBrutalTask(done/error) 会立刻触发本 effect 清理并把 active 置为 false，
+        // 后续异步收尾必须以 mountedRef + activeNodeIdRef 为准，避免跳过自动保存与刷新。
         if (next.status === 'done') {
           const intent = claimBrutalAutoApply(localIntentRef.current, targetNodeId, next.task_id)
           if (intent) {
             localIntentRef.current = null
+            setBusy('apply')
             try {
-              const eng = intent.engine || 'brutal'
               await applySelectionToBackend(
                 intent.nodeId,
                 intent.targetIds,
-                eng,
                 intent.extreme,
+                Boolean(intent.firstPacketRedundancy),
                 intent.totalRateMbps,
                 intent.inbounds,
+                intent.expectedConfigVersion,
               )
               if (mountedRef.current) {
-                const engLabel = eng === 'skyline' ? 'Skyline Speeder' : 'TCP Brutal'
                 notify(
                   intent.targetIds.length > 0
-                    ? `${engLabel} 已装好，已为 ${intent.targetIds.length} 个 TCP 节点开启加速`
-                    : `${engLabel} 已装好，本机配置已保存（建好 TCP 节点即可一键开启）`,
+                    ? `S13 加速引擎已装好，已为 ${intent.targetIds.length} 个 TCP 节点提交加速配置（正在同步）`
+                    : 'S13 加速引擎已装好，本机配置已保存（建好 TCP 节点即可一键开启）',
                 )
               }
             } catch (err: any) {
               if (mountedRef.current) {
                 notify('加速引擎已装好，但保存配置失败：' + (err?.message || '请重试'), 'err')
+              }
+            } finally {
+              if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+                setBusy('')
               }
             }
           } else {
@@ -285,11 +363,11 @@ export const DroolBrutalSimple: React.FC<{
           }
         } else if (next.status === 'error') {
           localIntentRef.current = null
-          notify('安装失败（系统已自动清理残留）：' + (next.error || '请查看下方日志'), 'err')
+          notify('安装失败：' + (next.error || '请查看下方日志'), 'err')
         }
-        if (!active || !mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
+        if (!mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
         await refresh(targetNodeId)
-        if (active && mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
+        if (mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
       },
       1500,
     )
@@ -303,19 +381,15 @@ export const DroolBrutalSimple: React.FC<{
     setSelectedIds((prev) => (prev.includes(inbId) ? prev.filter((id) => id !== inbId) : [...prev, inbId]))
   }
 
-  const skylineAvailable = Boolean(brutalStatus?.skyline_supported || brutalStatus?.skyline_active)
-  const isArmHost = Boolean(brutalStatus?.arch && brutalStatus.arch !== 'amd64')
-  const engineLoaded =
-    selectedEngine === 'skyline' ? Boolean(brutalStatus?.skyline_active) : Boolean(brutalStatus?.brutal_loaded)
-  const anyEngineLoaded = Boolean(brutalStatus?.brutal_loaded || brutalStatus?.skyline_active)
+  const engineLoaded = Boolean(brutalStatus?.brutal_loaded && brutalStatus?.brutal_v2 !== false)
   const isInstalling = brutalTask?.status === 'running'
-  const unsupported = brutalStatus?.brutal_supported === false && !skylineAvailable
+  const unsupported = brutalStatus?.brutal_supported === false
   const needProfileSwitch =
-    selectedEngine === 'brutal' &&
-    Boolean(brutalStatus?.brutal_loaded) &&
+    engineLoaded &&
     ((brutalExtreme && brutalStatus?.brutal_profile !== 'extreme') ||
       (!brutalExtreme && brutalStatus?.brutal_profile === 'extreme'))
-  const needInstall = selectedEngine === 'skyline' ? !brutalStatus?.skyline_active : !brutalStatus?.brutal_loaded || needProfileSwitch
+  const needInstall = !engineLoaded || needProfileSwitch
+  const firstPktChanged = firstPacketBoost !== Boolean(effectiveDesiredCfg?.first_packet_redundancy)
 
   const handleApply = async () => {
     if (!selectedNode) return
@@ -323,58 +397,83 @@ export const DroolBrutalSimple: React.FC<{
       notify(inboundsErr || '节点列表还没加载完成，请先刷新重试', 'err')
       return
     }
+    if (!brutalStatus) {
+      notify(detectErr || '主机状态尚未检测成功，请先点击重试，避免覆盖已有配置', 'err')
+      return
+    }
     const targetNodeId = selectedNode.id
     const targetIds = [...selectedIds]
-    const engine = selectedEngine
     const extreme = brutalExtreme
+    const firstPkt = !isLegacyAgent && brutalStatus.first_packet_supported !== false ? firstPacketBoost : Boolean(effectiveDesiredCfg?.first_packet_redundancy)
     const inboundsSnapshot = [...nodeInbounds]
 
-    // TCP Brutal 首次开启/保存必须确认服务器带宽上限（设置过一次后无需二次设置）
+    // 首次开启/保存必须确认服务器带宽上限（设置过一次后无需二次设置）
     let confirmedRate: number | undefined
-    if (engine === 'brutal') {
-      const turningOffOnly = tcpInbounds.length > 0 && targetIds.length === 0 && !needInstall && !editingRate
-      if (!turningOffOnly) {
-        if (!rateState.configured || editingRate) {
-          if (parsedRate === null) {
-            notify('请先填写这台服务器的带宽上限（10~20000 Mbps），或先在「服务器调优」测速后一键采用', 'err')
-            return
-          }
-          confirmedRate = parsedRate
-        } else {
-          confirmedRate = rateState.configuredMbps
-        }
+    const turningOffOnly = tcpInbounds.length > 0 && targetIds.length === 0 && !needInstall && !editingRate && !firstPktChanged
+    if (!turningOffOnly) {
+      const invalid = invalidPortRateMessage(effectiveDesiredCfg, buildBrutalOverrides(inboundsSnapshot, targetIds))
+      if (invalid) {
+        notify(invalid + '，请在专业面板修改。', 'err')
+        return
       }
-    } else if (parsedRate !== null && (rateState.configured || editingRate)) {
-      confirmedRate = parsedRate
+      if (!rateState.configured || editingRate) {
+        if (parsedRate === null) {
+          notify(`请先填写这台服务器的共享 Brutal 目标带宽（${MIN_BRUTAL_RATE_MBPS}~20000 Mbps），或先在「服务器调优」测速后一键采用`, 'err')
+          return
+        }
+        confirmedRate = parsedRate
+      } else {
+        confirmedRate = rateState.configuredMbps
+      }
     }
 
+    const frozenVersion = masterVersionRef.current || undefined
     setBusy('apply')
     try {
+      // B08: 手动取消全部勾选后点击主按钮，仅发轻量补丁 toggle_all_tcp=false，绝不覆盖默认引擎或自定义端口
+      if (turningOffOnly) {
+        const resp = await apiFetch(`./api/nodes/${targetNodeId}/brutal/config`, {
+          method: 'POST',
+          body: JSON.stringify({
+            expected_config_version: frozenVersion,
+            toggle_all_tcp: false,
+          }),
+        })
+        if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+          if (resp?.config) setMasterCfg(resp.config)
+          if (typeof resp?.config_version === 'number') setMasterVersion(resp.config_version)
+        }
+        notify(`已保存关闭「${selectedNode.name}」所有订阅 TCP 节点的加速，正在同步`)
+        if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+          await refresh(targetNodeId)
+          if (mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
+        }
+        return
+      }
+
       if (needInstall) {
-        const action = engine === 'skyline' ? 'skyline_install' : 'brutal_install'
-        const payload =
-          engine === 'skyline'
-            ? {
-                preset: brutalStatus?.config?.skyline_preset || 'aggressive',
-                redundancy: brutalStatus?.config?.skyline_redundancy ?? true,
-              }
-            : { profile: extreme ? 'extreme' : 'standard' }
-        const st: BrutalInstallTask = await sendCmd(targetNodeId, action, payload)
+        const st: BrutalInstallTask = await sendCmd(targetNodeId, 'brutal_install', {
+          profile: extreme ? 'extreme' : 'standard',
+        })
         if (!mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
         if (st.status === 'done') {
-          await applySelectionToBackend(targetNodeId, targetIds, engine, extreme, confirmedRate, inboundsSnapshot)
+          await applySelectionToBackend(targetNodeId, targetIds, extreme, firstPkt, confirmedRate, inboundsSnapshot, frozenVersion)
           notify('加速配置已保存，正在同步到服务器')
-          await refresh(targetNodeId)
-          onUpdated()
+          if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+            await refresh(targetNodeId)
+            if (mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
+          }
           return
         }
         if (st.status === 'running' && st.task_id) {
           localIntentRef.current = {
             nodeId: targetNodeId,
             taskId: st.task_id,
+            expectedConfigVersion: frozenVersion,
             targetIds,
-            engine,
+            engine: 'brutal',
             extreme,
+            firstPacketRedundancy: firstPkt,
             totalRateMbps: confirmedRate,
             inbounds: inboundsSnapshot,
             consumed: false,
@@ -383,77 +482,73 @@ export const DroolBrutalSimple: React.FC<{
           localIntentRef.current = null
         }
         setBrutalTask(st)
-        notify(
-          engine === 'skyline'
-            ? isArmHost
-              ? '正在后台编译安装 Skyline Speeder（ARM 机器约需 3~8 分钟），完成后会自动保存配置...'
-              : '正在后台安装 Skyline Speeder，完成后会自动保存配置...'
-            : '正在后台安装 TCP Brutal 引擎（约 15~45 秒），完成后会自动保存配置...',
-        )
+        notify('正在后台安装 S13 自适应 TCP Brutal v2 引擎（约 15~45 秒），完成后会自动保存配置...')
         return
       }
 
-      await applySelectionToBackend(targetNodeId, targetIds, engine, extreme, confirmedRate, inboundsSnapshot)
+      await applySelectionToBackend(targetNodeId, targetIds, extreme, firstPkt, confirmedRate, inboundsSnapshot, frozenVersion)
       if (tcpInbounds.length === 0) {
         notify(`已保存「${selectedNode.name}」的本机加速设置，后续新建 TCP 节点即可直接开启`)
       } else if (targetIds.length > 0) {
-        notify(`已为「${selectedNode.name}」的 ${targetIds.length} 个 TCP 节点开启加速`)
+        notify(
+          `已保存「${selectedNode.name}」的 ${targetIds.length} 个 TCP 节点加速配置，正在同步到节点${firstPkt ? '（已勾选首包双发）' : ''}`,
+        )
       } else {
-        notify(`已关闭「${selectedNode.name}」所有 TCP 节点的加速`)
+        notify(`已保存关闭「${selectedNode.name}」所有 TCP 节点的加速，正在同步`)
       }
-      await refresh(targetNodeId)
-      onUpdated()
+      if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+        await refresh(targetNodeId)
+        if (mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
+      }
     } catch (err: any) {
       localIntentRef.current = null
       notify('保存加速配置失败：' + err.message, 'err')
     } finally {
-      setBusy('')
+      if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+        setBusy('')
+      }
     }
   }
 
+  // C01: 全部关闭仅提交轻量补丁（toggle_all_tcp=false + first_packet_redundancy=false），
+  // 绝不发送整份 config，确保即使主机检测失败也不会误删 custom_ports 或已有速率/引擎设置！
   const handleDisableAll = async () => {
     if (!selectedNode) return
+    const targetNodeId = selectedNode.id
     setBusy('off')
     try {
-      await apiFetch(`./api/nodes/${selectedNode.id}/brutal/config`, {
+      const resp = await apiFetch(`./api/nodes/${targetNodeId}/brutal/config`, {
         method: 'POST',
         body: JSON.stringify({
-          config: {
-            ...(brutalStatus?.config || {}),
-            enabled: false,
-            rate_configured: rateState.configured,
-            total_rate_mbps: rateState.configured ? rateState.configuredMbps : 0,
-            cwnd_gain: brutalStatus?.config?.cwnd_gain || 20,
-          },
+          expected_config_version: masterVersionRef.current || undefined,
           toggle_all_tcp: false,
+          first_packet_redundancy: false,
         }),
       })
-      notify(`已关闭「${selectedNode.name}」所有节点的加速`)
-      await refresh(selectedNode.id)
-      onUpdated()
+      if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+        if (resp?.config) setMasterCfg(resp.config)
+        if (typeof resp?.config_version === 'number') setMasterVersion(resp.config_version)
+      }
+      notify(`已保存关闭「${selectedNode.name}」所有订阅节点的加速与内置首包双发，正在同步`)
+      if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+        await refresh(targetNodeId)
+        if (mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
+      }
     } catch (err: any) {
       notify('关闭失败：' + err.message, 'err')
     } finally {
-      setBusy('')
+      if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
+        setBusy('')
+      }
     }
   }
 
   const primaryActionLabel = useMemo(() => {
     if (isInstalling) return `安装引擎中 (${brutalTask?.progress_pct || 0}%)...`
-    if (selectedEngine === 'skyline') {
-      if (!brutalStatus?.skyline_active) {
-        return selectedIds.length > 0
-          ? `一键安装 Skyline 并加速 ${selectedIds.length} 个节点`
-          : '一键安装 Skyline 引擎'
-      }
-      if (tcpInbounds.length === 0) return '保存本机默认使用 Skyline'
-      if (selectedIds.length > 0) return `一键开启 Skyline 加速 (${selectedIds.length}/${tcpInbounds.length})`
-      return activeBrutalIds.length > 0 ? '关闭本机全部节点加速' : '请先勾选要加速的节点'
-    }
-    if (!brutalStatus?.brutal_loaded) {
+    if (!engineLoaded) {
       return selectedIds.length > 0
         ? `一键安装并加速 ${selectedIds.length} 个节点`
-        : '一键预装 TCP Brutal 引擎'
+        : '一键预装 S13 加速引擎'
     }
     if (needProfileSwitch) {
       return tcpInbounds.length === 0
@@ -461,16 +556,14 @@ export const DroolBrutalSimple: React.FC<{
         : `切换为${brutalExtreme ? '激进版' : '稳妥版'}并应用`
     }
     if (tcpInbounds.length === 0) {
-      return !rateState.configured || editingRate ? '保存本机带宽与加速设置' : '保存本机默认加速配置'
+      return !rateState.configured || editingRate || firstPktChanged ? '保存本机带宽与加速设置' : '保存本机默认加速配置'
     }
-    if (selectedIds.length > 0) return `一键开启节点加速 (${selectedIds.length}/${tcpInbounds.length})`
+    if (selectedIds.length > 0) return `一键应用节点加速 (${selectedIds.length}/${tcpInbounds.length})`
     return activeBrutalIds.length > 0 ? '关闭本机全部节点加速' : '请先勾选要加速的节点'
   }, [
     isInstalling,
     brutalTask?.progress_pct,
-    selectedEngine,
-    brutalStatus?.skyline_active,
-    brutalStatus?.brutal_loaded,
+    engineLoaded,
     needProfileSwitch,
     brutalExtreme,
     tcpInbounds.length,
@@ -478,6 +571,7 @@ export const DroolBrutalSimple: React.FC<{
     activeBrutalIds.length,
     rateState.configured,
     editingRate,
+    firstPktChanged,
   ])
 
   const noActionNeeded =
@@ -487,7 +581,8 @@ export const DroolBrutalSimple: React.FC<{
     selectedIds.length === 0 &&
     activeBrutalIds.length === 0 &&
     rateState.configured &&
-    !editingRate
+    !editingRate &&
+    !firstPktChanged
 
   const coreContent = selectedNode && selectedNode.online && (
     <div className="space-y-4">
@@ -548,7 +643,7 @@ export const DroolBrutalSimple: React.FC<{
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {tcpInbounds.map((inb) => {
               const checked = !unsupported && selectedIds.includes(inb.ID)
-              const liveOn = Boolean(inb.tcpBrutal?.enabled) && anyEngineLoaded
+              const liveOn = Boolean(inb.Enabled && inb.tcpBrutal?.enabled) && engineLoaded
               return (
                 <button
                   key={inb.ID}
@@ -571,7 +666,9 @@ export const DroolBrutalSimple: React.FC<{
                       </span>
                       <span className="text-xs font-bold truncate">{inb.Name}</span>
                     </div>
-                    {unsupported ? (
+                    {!inb.Enabled ? (
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-subtle m-muted shrink-0">节点已停用</span>
+                    ) : unsupported ? (
                       <span className="px-1.5 py-0.5 rounded-full text-[10px] m-subtle m-muted shrink-0">不可用</span>
                     ) : liveOn ? (
                       <span className="px-1.5 py-0.5 rounded-full text-[10px] m-rose-pill font-semibold shrink-0">加速中</span>
@@ -598,7 +695,7 @@ export const DroolBrutalSimple: React.FC<{
         )}
       </div>
 
-      {/* Unsupported Notice OR Engine + Rate + Apply */}
+      {/* Unsupported Notice OR Unified S13 Brutal + Rate + First-Packet Boost */}
       {unsupported ? (
         <div className={embedded ? 'space-y-3' : 'm-card p-5 space-y-3'}>
           <div className="p-4 rounded-2xl m-rose-pill text-xs flex items-start gap-2.5">
@@ -627,275 +724,267 @@ export const DroolBrutalSimple: React.FC<{
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
-                <span className="text-sm font-bold">第三步：选加速方式与本机带宽</span>
+                <span className="text-sm font-bold">第三步：确认本机带宽与加速力度（S13 自适应引擎）</span>
               </div>
               <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${engineLoaded ? 'm-teal-pill' : 'm-rose-pill'}`}>
-                {selectedEngine === 'skyline'
-                  ? brutalStatus?.skyline_active
-                    ? 'Skyline 已就绪'
-                    : '首次使用将自动安装 Skyline'
-                  : brutalStatus?.brutal_loaded
-                    ? `TCP Brutal 已就绪（${brutalStatus.brutal_profile === 'extreme' ? '激进版' : '稳妥版'}）`
-                    : '首次使用将自动安装 TCP Brutal'}
+                {engineLoaded
+                  ? `S13 Brutal 已就绪（${brutalStatus?.brutal_profile === 'extreme' ? '激进版' : '稳妥版'}）`
+                  : '首次启用将自动安装 S13 Brutal 引擎'}
               </span>
             </div>
           )}
 
-          {/* Engine Choice when Skyline is unlocked */}
-          {skylineAvailable && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {detectErr && (
+            <div className="p-3.5 rounded-xl m-rose-pill text-xs flex items-center justify-between gap-2">
+              <span>{detectErr}</span>
               <button
                 type="button"
-                disabled={isInstalling || !!busy}
-                onClick={() => setSelectedEngine('brutal')}
-                className={`p-3.5 rounded-2xl text-left transition border cursor-pointer space-y-1.5 ${
-                  selectedEngine === 'brutal' ? 'm-subtle border-[var(--m-rose)]' : 'tcpfit-metric-tile hover:opacity-90'
-                }`}
+                onClick={() => refresh(selectedNode.id)}
+                className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold cursor-pointer shrink-0"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold flex items-center gap-1.5">
-                    <Flame className="w-3.5 h-3.5" style={{ color: 'var(--m-rose)' }} />
-                    TCP Brutal（主力推荐 · 拉满网速）
-                  </span>
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${brutalStatus?.brutal_loaded ? 'm-teal-pill' : 'm-subtle m-muted'}`}>
-                    {brutalStatus?.brutal_loaded ? '已装好' : '待安装'}
-                  </span>
-                </div>
-                <p className="text-[11px] m-muted leading-relaxed m-0">
-                  按你填的带宽上限稳稳发包，晚高峰丢包也不减速，看 4K / 大下载吞吐最狠，多人共用会自动分带宽。
-                </p>
-              </button>
-
-              <button
-                type="button"
-                disabled={isInstalling || !!busy}
-                onClick={() => setSelectedEngine('skyline')}
-                className={`p-3.5 rounded-2xl text-left transition border cursor-pointer space-y-1.5 ${
-                  selectedEngine === 'skyline' ? 'm-subtle border-[var(--m-rose)]' : 'tcpfit-metric-tile hover:opacity-90'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--m-teal)' }} />
-                    Skyline Speeder（免填速率 · 秒开网页）
-                  </span>
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${brutalStatus?.skyline_active ? 'm-teal-pill' : 'm-subtle m-muted'}`}>
-                    {brutalStatus?.skyline_active ? '已装好' : '高内核可用'}
-                  </span>
-                </div>
-                <p className="text-[11px] m-muted leading-relaxed m-0">
-                  不用填带宽自己探测线路，打开网页/视频开头会双发抢跑更跟手。
-                  {isArmHost ? '（当前 ARM 机器首次需现场编译 3~8 分钟，失败会自动清理残留）' : ''}
-                </p>
+                重试
               </button>
             </div>
           )}
 
-          {/* Brutal Rate Setup (First-time setup OR compact configured summary) */}
-          {selectedEngine === 'brutal' && (
-            <div
-              className={`p-4 rounded-2xl border space-y-2.5 ${
-                !rateState.configured ? 'm-subtle border-[var(--m-rose)]' : 'tcpfit-metric-tile m-border'
-              }`}
-            >
-              {rateState.configured && !editingRate ? (
-                <div className="flex items-center justify-between gap-3 flex-wrap">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Gauge className="w-4 h-4 shrink-0" style={{ color: 'var(--m-teal)' }} />
-                    <div className="text-xs">
-                      <span className="font-bold">本机带宽上限已设：{rateState.configuredMbps} Mbps</span>
-                      <span className="m-muted ml-2">本机所有节点自动共用，无需二次设置</span>
-                    </div>
+          {masterVersion > 0 && masterVersion > appliedVersion && (
+            <div className="text-[11px] m-muted flex items-center gap-1.5">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              <span>
+                {appliedVersion > 0
+                  ? `最新配置 v${masterVersion} 正在同步至节点（节点当前已应用 v${appliedVersion}）`
+                  : `最新配置 v${masterVersion} 正在同步至节点（等待节点首次回执）`}
+              </span>
+            </div>
+          )}
+
+          {/* Server Rate Setup (First-time setup OR compact configured summary) */}
+          <div
+            className={`p-4 rounded-2xl border space-y-2.5 ${
+              !rateState.configured ? 'm-subtle border-[var(--m-rose)]' : 'tcpfit-metric-tile m-border'
+            }`}
+          >
+            {rateState.configured && !editingRate ? (
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Gauge className="w-4 h-4 shrink-0" style={{ color: 'var(--m-teal)' }} />
+                  <div className="text-xs">
+                    <span className="font-bold">共享 Brutal 目标带宽已设：{rateState.configuredMbps} Mbps</span>
+                    <span className="m-muted ml-2">本机共享 Brutal 节点自动共用，无需二次设置</span>
                   </div>
-                  <div className="flex items-center gap-2">
-                    {rateState.suggestedMbps >= 10 && rateState.suggestedMbps !== rateState.configuredMbps && (
-                      <button
-                        type="button"
-                        disabled={isInstalling || !!busy}
-                        onClick={() => {
-                          setRateInput(String(rateState.suggestedMbps))
-                          setEditingRate(true)
-                        }}
-                        className="px-2.5 py-1 rounded-lg m-teal-pill text-[11px] font-semibold cursor-pointer"
-                      >
-                        改用测速值 ({rateState.suggestedMbps} Mbps)
-                      </button>
-                    )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {rateState.suggestedMbps >= MIN_BRUTAL_RATE_MBPS && rateState.suggestedMbps !== rateState.configuredMbps && (
                     <button
                       type="button"
                       disabled={isInstalling || !!busy}
                       onClick={() => {
-                        setRateInput(String(rateState.configuredMbps))
+                        setRateInput(String(rateState.suggestedMbps))
                         setEditingRate(true)
                       }}
-                      className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-medium cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg m-teal-pill text-[11px] font-semibold cursor-pointer"
                     >
-                      修改
+                      改用测速值 ({rateState.suggestedMbps} Mbps)
                     </button>
-                  </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isInstalling || !!busy}
+                    onClick={() => {
+                      setRateInput(String(rateState.configuredMbps))
+                      setEditingRate(true)
+                    }}
+                    className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-medium cursor-pointer"
+                  >
+                    修改
+                  </button>
                 </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2">
-                      <Gauge className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />
-                      <span className="text-xs font-bold">
-                        {rateState.configured
-                          ? `修改「${selectedNode.name}」的带宽上限（Mbps）`
-                          : rateState.suggestedMbps >= 10
-                            ? `首次确认「${selectedNode.name}」带宽上限（已自动带出测速值）`
-                            : `首次使用请填写「${selectedNode.name}」的带宽上限（Mbps）`}
-                      </span>
-                    </div>
-                    {rateState.configured && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRateInput(String(rateState.configuredMbps))
-                          setEditingRate(false)
-                        }}
-                        className="text-[11px] m-muted hover:underline cursor-pointer"
-                      >
-                        取消修改
-                      </button>
-                    )}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Gauge className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />
+                    <span className="text-xs font-bold">
+                      {rateState.configured
+                        ? `修改「${selectedNode.name}」的共享 Brutal 目标带宽（Mbps）`
+                        : rateState.suggestedMbps >= MIN_BRUTAL_RATE_MBPS
+                          ? `首次确认「${selectedNode.name}」共享 Brutal 目标带宽（已自动带出测速值）`
+                          : `首次使用请填写「${selectedNode.name}」的共享 Brutal 目标带宽（Mbps）`}
+                    </span>
+                  </div>
+                  {rateState.configured && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRateInput(String(rateState.configuredMbps))
+                        setEditingRate(false)
+                      }}
+                      className="text-[11px] m-muted hover:underline cursor-pointer"
+                    >
+                      取消修改
+                    </button>
+                  )}
+                </div>
+
+                <p className="text-[11px] m-muted leading-relaxed m-0">
+                  每台服务器的真实带宽都不一样（支持 {MIN_BRUTAL_RATE_MBPS}~20000 Mbps）。填好一次后本机共享 Brutal 节点以后都自动共用，不用反复设置。
+                  {rateState.suggestedMbps >= MIN_BRUTAL_RATE_MBPS
+                    ? ` 这台机器测过速，实测为 ${rateState.suggestedMbps} Mbps，可直接采用或按需微调。`
+                    : ' 不确定这台机器有多大带宽？可先点「服务器调优」测一次速，测完这里会自动带出实测速度。'}
+                </p>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="relative flex-1 min-w-[160px] max-w-[240px]">
+                    <input
+                      type="number"
+                      min={MIN_BRUTAL_RATE_MBPS}
+                      max={20000}
+                      step={5}
+                      value={rateInput}
+                      disabled={isInstalling || !!busy}
+                      onChange={(e) => setRateInput(e.target.value)}
+                      placeholder="请输入带宽，如 500"
+                      className="w-full px-3 py-2 pr-14 rounded-xl text-xs font-mono m-input"
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] m-muted">Mbps</span>
                   </div>
 
-                  <p className="text-[11px] m-muted leading-relaxed m-0">
-                    每台服务器的真实带宽都不一样。TCP Brutal 需要知道这台机器最多能跑多少（填好一次后本机节点以后自动共用，不用反复设置）。
-                    {rateState.suggestedMbps >= 10
-                      ? ` 这台机器测过速，实测为 ${rateState.suggestedMbps} Mbps，可直接采用或按需微调。`
-                      : ' 不确定这台机器有多大带宽？可先点「服务器调优」测一次速，测完这里会自动带出实测速度。'}
+                  {rateState.suggestedMbps >= MIN_BRUTAL_RATE_MBPS && (
+                    <button
+                      type="button"
+                      disabled={isInstalling || !!busy}
+                      onClick={() => setRateInput(String(rateState.suggestedMbps))}
+                      className="px-3 py-2 rounded-xl m-teal-pill text-[11px] font-bold cursor-pointer"
+                    >
+                      采用测速值 {rateState.suggestedMbps} Mbps
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                  <span className="m-muted">常见带宽：</span>
+                  {QUICK_RATE_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={isInstalling || !!busy}
+                      onClick={() => setRateInput(String(preset))}
+                      className={`px-2 py-0.5 rounded-lg border text-[11px] font-mono cursor-pointer transition ${
+                        parsedRate === preset ? 'm-cocoa border-transparent font-bold' : 'tcpfit-tab-btn m-border'
+                      }`}
+                    >
+                      {preset >= 1000 ? `${preset / 1000}G` : `${preset}M`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Two Strength Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <button
+              type="button"
+              data-drool-brutal-mode="standard"
+              disabled={isInstalling || !!busy}
+              onClick={() => setBrutalExtreme(false)}
+              className={`p-4 rounded-2xl text-left transition border cursor-pointer flex flex-col justify-between gap-3 ${
+                !brutalExtreme ? 'm-subtle border-[var(--m-rose)]' : 'tcpfit-metric-tile hover:opacity-90'
+              }`}
+            >
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="w-9 h-9 rounded-2xl m-teal-pill flex items-center justify-center">
+                    <Zap className="w-4 h-4" />
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] m-teal-pill font-semibold">日常首选</span>
+                </div>
+                <div>
+                  <div className="text-sm font-bold flex items-center gap-1.5">
+                    <span>稳妥版（推荐）</span>
+                    {!brutalExtreme && <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
+                  </div>
+                  <p className="text-xs m-muted leading-relaxed mt-1 mb-0">
+                    晚高峰丢包也能稳住网速，看高清视频、下大文件都好用；多人共用自动分带宽，线路真堵死会自动收力防断网。
                   </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5 text-[10px]">
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">多人公平分流</span>
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">堵死自动保护</span>
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">订阅零改动</span>
+              </div>
+            </button>
 
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <div className="relative flex-1 min-w-[160px] max-w-[240px]">
-                      <input
-                        type="number"
-                        min={10}
-                        max={20000}
-                        step={10}
-                        value={rateInput}
-                        disabled={isInstalling || !!busy}
-                        onChange={(e) => setRateInput(e.target.value)}
-                        placeholder="请输入带宽，如 500"
-                        className="w-full px-3 py-2 pr-14 rounded-xl text-xs font-mono m-input"
-                      />
-                      <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] m-muted">Mbps</span>
-                    </div>
-
-                    {rateState.suggestedMbps >= 10 && (
-                      <button
-                        type="button"
-                        disabled={isInstalling || !!busy}
-                        onClick={() => setRateInput(String(rateState.suggestedMbps))}
-                        className="px-3 py-2 rounded-xl m-teal-pill text-[11px] font-bold cursor-pointer"
-                      >
-                        采用测速值 {rateState.suggestedMbps} Mbps
-                      </button>
-                    )}
+            <button
+              type="button"
+              data-drool-brutal-mode="extreme"
+              disabled={isInstalling || !!busy}
+              onClick={() => setBrutalExtreme(true)}
+              className={`p-4 rounded-2xl text-left transition border cursor-pointer flex flex-col justify-between gap-3 ${
+                brutalExtreme ? 'm-subtle border-[var(--m-rose)]' : 'tcpfit-metric-tile hover:opacity-90'
+              }`}
+            >
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="w-9 h-9 rounded-2xl m-rose-pill flex items-center justify-center">
+                    <Flame className="w-4 h-4" />
                   </div>
-
-                  <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                    <span className="m-muted">常见带宽：</span>
-                    {QUICK_RATE_PRESETS.map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        disabled={isInstalling || !!busy}
-                        onClick={() => setRateInput(String(preset))}
-                        className={`px-2 py-0.5 rounded-lg border text-[11px] font-mono cursor-pointer transition ${
-                          parsedRate === preset ? 'm-cocoa border-transparent font-bold' : 'tcpfit-tab-btn m-border'
-                        }`}
-                      >
-                        {preset >= 1000 ? `${preset / 1000}G` : `${preset}M`}
-                      </button>
-                    ))}
+                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] m-rose-pill font-semibold">专治烂线</span>
+                </div>
+                <div>
+                  <div className="text-sm font-bold flex items-center gap-1.5">
+                    <span>激进版（高丢包专用）</span>
+                    {brutalExtreme && <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
                   </div>
+                  <p className="text-xs m-muted leading-relaxed mt-1 mb-0">
+                    发包更猛、更强硬地抢占通道，适合晚高峰丢包很严重的超售线路；普通线路选左侧「稳妥版」就够了。
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5 text-[10px]">
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">高丢包强硬补发</span>
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">仍带防断网保护</span>
+              </div>
+            </button>
+          </div>
+
+          {/* Built-in First-Packet Dual-Send Boost (TC eBPF, Linux >= 5.10, zero compile) */}
+          <label className="p-3.5 rounded-2xl tcpfit-metric-tile border m-border flex items-start gap-3 cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-1 shrink-0"
+              disabled={isInstalling || !!busy || isLegacyAgent || brutalStatus?.first_packet_supported === false || (brutalStatus?.external_skyline_detected && !firstPacketBoost)}
+              checked={firstPacketBoost}
+              onChange={(e) => setFirstPacketBoost(e.target.checked)}
+            />
+            <div className="space-y-1 min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-bold">叠加「首包双发秒开」（可选 · 内置预算受控 TC eBPF）</span>
+                {isLegacyAgent ? (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill font-semibold">需升级节点 Agent 支持</span>
+                ) : brutalStatus?.first_packet_active ? (
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${brutalStatus.first_packet_degraded ? 'm-amber-pill' : 'm-teal-pill'}`}>
+                    {brutalStatus.first_packet_degraded ? '规则同步异常' : '已挂载'} · 本次已双发 {brutalStatus.first_packet_cloned_pkts || 0} 包
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] m-subtle m-muted">{firstPacketBoost ? '已勾选，尚未挂载' : '默认关闭'}</span>
+                )}
+              </div>
+              <p className="text-[11px] m-muted leading-relaxed m-0">
+                仅对已接管端口的握手与前 16 KiB 数据尝试双发，目标间隔 10 ms。节点按共享池与独立端口合计带宽的 5% 统一分配副本预算。拥堵保护时暂停数据副本，低丢包线路建议保持关闭。从 Skyline 升级时，请先确认外部双发已停用。
+              </p>
+              {brutalRuntimeNotes(brutalStatus).map(note => (
+                <div key={note} className="text-[11px]" style={{ color: 'var(--m-amber)' }}>{note}</div>
+              ))}
+              {brutalStatus?.first_packet_error && (
+                <div className="text-[11px]" style={{ color: 'var(--m-rose)' }}>
+                  首包双发提示（不影响 Brutal 正常运行）：{brutalStatus.first_packet_error}
                 </div>
               )}
             </div>
-          )}
-
-          {/* Brutal Strength Cards OR Skyline Plain Note */}
-          {selectedEngine === 'brutal' ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-              <button
-                type="button"
-                data-drool-brutal-mode="standard"
-                disabled={isInstalling || !!busy}
-                onClick={() => setBrutalExtreme(false)}
-                className={`p-4 rounded-2xl text-left transition border cursor-pointer flex flex-col justify-between gap-3 ${
-                  !brutalExtreme ? 'm-subtle border-[var(--m-rose)]' : 'tcpfit-metric-tile hover:opacity-90'
-                }`}
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="w-9 h-9 rounded-2xl m-teal-pill flex items-center justify-center">
-                      <Zap className="w-4 h-4" />
-                    </div>
-                    <span className="px-2.5 py-0.5 rounded-full text-[10.5px] m-teal-pill font-semibold">日常首选</span>
-                  </div>
-                  <div>
-                    <div className="text-sm font-bold flex items-center gap-1.5">
-                      <span>稳妥版（推荐）</span>
-                      {!brutalExtreme && <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
-                    </div>
-                    <p className="text-xs m-muted leading-relaxed mt-1 mb-0">
-                      晚高峰丢包也能稳住网速，看高清视频、下大文件都好用；多人共用自动分带宽，线路真堵死会自动收力防断网。
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-1.5 text-[10px]">
-                  <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">多人公平分流</span>
-                  <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">堵死自动保护</span>
-                  <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">订阅零改动</span>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                data-drool-brutal-mode="extreme"
-                disabled={isInstalling || !!busy}
-                onClick={() => setBrutalExtreme(true)}
-                className={`p-4 rounded-2xl text-left transition border cursor-pointer flex flex-col justify-between gap-3 ${
-                  brutalExtreme ? 'm-subtle border-[var(--m-rose)]' : 'tcpfit-metric-tile hover:opacity-90'
-                }`}
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="w-9 h-9 rounded-2xl m-rose-pill flex items-center justify-center">
-                      <Flame className="w-4 h-4" />
-                    </div>
-                    <span className="px-2.5 py-0.5 rounded-full text-[10.5px] m-rose-pill font-semibold">专治烂线</span>
-                  </div>
-                  <div>
-                    <div className="text-sm font-bold flex items-center gap-1.5">
-                      <span>激进版（高丢包专用）</span>
-                      {brutalExtreme && <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
-                    </div>
-                    <p className="text-xs m-muted leading-relaxed mt-1 mb-0">
-                      发包更猛、更强硬地抢占通道，适合晚高峰丢包很严重的超售线路；普通线路选左侧「稳妥版」就够了。
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-1.5 text-[10px]">
-                  <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">高丢包强硬补发</span>
-                  <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">仍带防断网保护</span>
-                </div>
-              </button>
-            </div>
-          ) : (
-            <div className="p-4 rounded-2xl tcpfit-metric-tile border m-border text-xs leading-relaxed space-y-1.5">
-              <div className="font-bold">Skyline Speeder 怎么工作的？（大白话）</div>
-              <p className="m-muted m-0">
-                它不用你手填服务器带宽，会自动探测当前线路能跑多快；而且每次点开网页或刷视频开头时，会自动连发两份首包抢跑，打开速度更跟手。
-                {isArmHost
-                  ? ' 注意：这台服务器是 ARM 芯片，官方暂无现成安装包，首次安装会在本机编译源码（约 3~8 分钟）；如果中途失败会自动清理残留。'
-                  : ''}
-              </p>
-            </div>
-          )}
+          </label>
 
           {/* Live Install Task Progress */}
           {brutalTask && brutalTask.status === 'running' && (
@@ -934,7 +1023,7 @@ export const DroolBrutalSimple: React.FC<{
 
           {/* Action Buttons */}
           <div className="flex items-center justify-end gap-2.5 flex-wrap pt-1">
-            {activeBrutalIds.length > 0 && (
+            {markedBrutalCount > 0 && (
               <button
                 type="button"
                 disabled={!!busy || isInstalling}
@@ -947,7 +1036,7 @@ export const DroolBrutalSimple: React.FC<{
             <button
               type="button"
               data-drool-brutal-apply="true"
-              disabled={!!busy || isInstalling || !inboundsLoaded || noActionNeeded}
+              disabled={!!busy || isInstalling || !inboundsLoaded || !brutalStatus || noActionNeeded}
               onClick={handleApply}
               className="px-5 py-2 rounded-xl m-cocoa text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
@@ -984,7 +1073,9 @@ export const DroolBrutalSimple: React.FC<{
   if (embedded) {
     return (
       <div data-drool-brutal-simple="true">
-        {!selectedNode || !selectedNode.online ? (
+        {fixedNode?.monitor_only ? (
+          <div className="p-4 rounded-xl m-subtle text-xs m-muted">当前服务器为纯监控探针节点，不支持代理节点加速。</div>
+        ) : !selectedNode || !selectedNode.online ? (
           <div className="p-4 rounded-xl m-subtle text-xs m-muted">这台服务器目前离线，暂时无法设置节点加速。</div>
         ) : (
           coreContent
@@ -1005,7 +1096,7 @@ export const DroolBrutalSimple: React.FC<{
           {selectedNode && brutalStatus && (
             <span
               className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
-                anyEngineLoaded && activeBrutalIds.length > 0
+                engineLoaded && activeBrutalIds.length > 0
                   ? 'm-teal-pill'
                   : unsupported
                     ? 'm-subtle m-muted'
@@ -1014,11 +1105,11 @@ export const DroolBrutalSimple: React.FC<{
             >
               {unsupported
                 ? '环境暂不支持'
-                : anyEngineLoaded
+                : engineLoaded
                   ? activeBrutalIds.length > 0
-                    ? `加速中 · ${activeBrutalIds.length}/${tcpInbounds.length} 个节点`
-                    : `引擎已就绪 · 0/${tcpInbounds.length} 个节点开启`
-                  : `尚未安装引擎 · 共 ${tcpInbounds.length} 个 TCP 节点`}
+                    ? `加速中 · ${activeBrutalIds.length}/${enabledTcpInbounds.length} 个已启用节点`
+                    : `引擎已就绪 · 0/${enabledTcpInbounds.length} 个已启用节点`
+                  : `尚未安装引擎 · 共 ${enabledTcpInbounds.length} 个可用 TCP 节点`}
             </span>
           )}
         </div>
@@ -1047,7 +1138,7 @@ export const DroolBrutalSimple: React.FC<{
                   key={n.id}
                   type="button"
                   data-drool-brutal-server={n.id}
-                  disabled={!n.online || isInstalling}
+                  disabled={!n.online || isInstalling || !!busy}
                   onClick={() => onSelectNode(n.id)}
                   className={`p-3.5 rounded-2xl text-left transition border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                     active ? 'm-subtle border-[var(--m-rose)]' : 'tcpfit-metric-tile hover:opacity-90'

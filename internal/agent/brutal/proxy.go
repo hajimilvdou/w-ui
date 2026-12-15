@@ -16,7 +16,7 @@ import (
 	"w-ui/pkg/protocol"
 )
 
-// ProxySpec configures one transparent zero-copy TCP Brutal / Skyline port wrapper.
+// ProxySpec configures one transparent zero-copy S13 TCP Brutal v2 port wrapper.
 type ProxySpec struct {
 	Key           string
 	Kind          string // inbound | custom
@@ -33,7 +33,7 @@ type ProxySpec struct {
 }
 
 // TransparentProxy accepts public TCP connections on ListenAddr:ListenPort, applies TCP Brutal v2
-// or Skyline Speeder sockopts via Controller, dials TargetAddr, optionally emits a binary PROXY
+// Brutal sockopts via Controller, dials TargetAddr, optionally emits a binary PROXY
 // protocol v2 header, and splices both *net.TCPConn legs using Linux zero-copy splice(2).
 type TransparentProxy struct {
 	spec       atomic.Pointer[ProxySpec]
@@ -94,7 +94,7 @@ func startTransparentProxy(parentCtx context.Context, ctrl *Controller, spec Pro
 	return p, nil
 }
 
-// UpdatePolicy hot-updates mutable Brutal/Skyline parameters (name, engine, strategy, rate, gain)
+// UpdatePolicy hot-updates mutable Brutal parameters (name, strategy, rate, gain)
 // for subsequent accepted connections without rebinding the listening socket.
 func (p *TransparentProxy) UpdatePolicy(name, engine, strategy string, rateMbps, cwndGain int) {
 	if p == nil {
@@ -277,7 +277,7 @@ func (p *TransparentProxy) handleConn(clientConn net.Conn) {
 	relay.Run(p.ctx, clientConn, backendConn, io.Copy)
 }
 
-// CustomPortManager manages standalone transparent Brutal/Skyline wrappers for external TCP ports.
+// CustomPortManager manages standalone transparent Brutal wrappers for external TCP ports.
 type CustomPortManager struct {
 	mu         sync.Mutex
 	routes     forwardRoutes
@@ -343,11 +343,15 @@ func (m *CustomPortManager) upsertLocked(ctx context.Context, desired map[string
 		if existing, ok := m.proxies[key]; ok && existing != nil {
 			prev := m.specs[key]
 			m.specs[key] = cp
-			existing.UpdatePolicy(name, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
-			if m.controller != nil {
-				m.controller.RegisterPort("custom:"+key, "custom", name, cp.ListenPort, cp.TargetAddr, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
-				if prev.Engine != cp.Engine || prev.Strategy != cp.Strategy || prev.RateMbps != cp.RateMbps || prev.CwndGain != cp.CwndGain {
-					m.controller.UpdatePortPolicy("custom:"+key, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
+			policyChanged := prev.Engine != cp.Engine || prev.Strategy != cp.Strategy || prev.RateMbps != cp.RateMbps || prev.CwndGain != cp.CwndGain
+			metaChanged := prev.Name != cp.Name || policyChanged
+			if metaChanged {
+				existing.UpdatePolicy(name, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
+				if m.controller != nil {
+					m.controller.RegisterPort("custom:"+key, "custom", name, cp.ListenPort, cp.TargetAddr, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
+					if policyChanged {
+						m.controller.UpdatePortPolicy("custom:"+key, cp.Engine, cp.Strategy, cp.RateMbps, cp.CwndGain)
+					}
 				}
 			}
 			return nil

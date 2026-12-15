@@ -91,6 +91,8 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
 }) => {
   const confirm = useConfirm()
   const [modalMode, setModalMode] = useState<'server' | 'brutal'>('server')
+  const isMonitorOnly = Boolean(selectedNode?.monitor_only)
+  const effectiveModalMode = isMonitorOnly ? 'server' : modalMode
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState('')
   const [status, setStatus] = useState<SimpleStatus | null>(null)
@@ -466,35 +468,37 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
               </div>
               <div className="text-xs m-muted">
                 {modalMode === 'brutal'
-                  ? '给选中的 TCP 节点单独提速抗丢包（支持 TCP Brutal 和 Skyline，手机/电脑订阅不用改）。'
+                  ? '给选中的 TCP 节点开启 S13 自适应加速（可选融合首包双发秒开，手机/电脑订阅不用改）。'
                   : '给整台服务器做基础网络提速和测速（测出来的带宽可直接给节点加速使用，随时可一键还原）。'}
               </div>
 
               {/* Clean Segmented Option Switcher separating Server Tuning vs Node Brutal Optimization */}
-              <div className="inline-flex items-center p-1 mt-0.5 rounded-xl m-subtle border m-border gap-1">
-                <button
-                  type="button"
-                  data-modal-opt-mode="server"
-                  onClick={() => setModalMode('server')}
-                  className={`px-3 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
-                    modalMode === 'server' ? 'm-cocoa shadow-xs' : 'm-muted hover:opacity-90'
-                  }`}
-                >
-                  <Gauge className="w-3.5 h-3.5" />
-                  服务器调优与测速
-                </button>
-                <button
-                  type="button"
-                  data-modal-opt-mode="brutal"
-                  onClick={() => setModalMode('brutal')}
-                  className={`px-3 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
-                    modalMode === 'brutal' ? 'm-cocoa shadow-xs' : 'm-muted hover:opacity-90'
-                  }`}
-                >
-                  <Flame className="w-3.5 h-3.5" />
-                  节点加速 (Brutal / Skyline)
-                </button>
-              </div>
+              {!isMonitorOnly && (
+                <div className="inline-flex items-center p-1 mt-0.5 rounded-xl m-subtle border m-border gap-1">
+                  <button
+                    type="button"
+                    data-modal-opt-mode="server"
+                    onClick={() => setModalMode('server')}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                      effectiveModalMode === 'server' ? 'm-cocoa shadow-xs' : 'm-muted hover:opacity-90'
+                    }`}
+                  >
+                    <Gauge className="w-3.5 h-3.5" />
+                    服务器调优与测速
+                  </button>
+                  <button
+                    type="button"
+                    data-modal-opt-mode="brutal"
+                    onClick={() => setModalMode('brutal')}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                      effectiveModalMode === 'brutal' ? 'm-cocoa shadow-xs' : 'm-muted hover:opacity-90'
+                    }`}
+                  >
+                    <Flame className="w-3.5 h-3.5" />
+                    节点加速 (S13 Brutal)
+                  </button>
+                </div>
+              )}
             </div>
 
             {onClose && (
@@ -510,9 +514,9 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto pt-4 pr-0.5">
-            {modalMode === 'server' ? (
+            {effectiveModalMode === 'server' ? (
               serverTuningCard
-            ) : selectedNode ? (
+            ) : selectedNode && !selectedNode.monitor_only ? (
               <DroolBrutalSimple
                 embedded
                 fixedNode={selectedNode}

@@ -138,9 +138,9 @@ func newSPAHandler(root fs.FS, isProbe bool) http.Handler {
 			return
 		}
 
-		if clean == "" || clean == "." {
+		if clean == "" || clean == "." || clean == "index.html" {
 			if entry, ok := loadAsset("index.html"); ok {
-				writeAsset(w, r, "index.html", "no-cache", entry)
+				writeAsset(w, r, "index.html", "no-store, no-cache, must-revalidate", entry)
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
@@ -185,7 +185,7 @@ func newSPAHandler(root fs.FS, isProbe bool) http.Handler {
 			return
 		}
 		if entry, ok := loadAsset("index.html"); ok {
-			writeAsset(w, r, "index.html", "no-cache", entry)
+			writeAsset(w, r, "index.html", "no-store, no-cache, must-revalidate", entry)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)

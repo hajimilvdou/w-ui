@@ -56,11 +56,12 @@ func GetTCPCongestion(fd int) (string, error) {
 // Uses the 20-byte packed v2 struct (<QIQ) and automatically falls back to 12-byte v1 (<QI) if
 // running against an older v1 tcp-brutal module.
 func SetBrutalParams(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID uint64) error {
-	_, err := setBrutalParamsAware(fd, rateBytesPerSec, cwndGain, groupID)
+	_, _, err := setBrutalParamsDetailed(fd, rateBytesPerSec, cwndGain, groupID)
 	return err
 }
 
-func setBrutalParamsAware(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID uint64) (usedV2 bool, err error) {
+// --- 单独记录 EPERM，避免把未确认的写入当作内核回执 ---
+func setBrutalParamsDetailed(fd int, rateBytesPerSec uint64, cwndGain uint32, groupID uint64) (usedV2 bool, unverified bool, err error) {
 	if rateBytesPerSec < MinBrutalRateBytesPerSec {
 		rateBytesPerSec = MinBrutalRateBytesPerSec
 	}
@@ -85,8 +86,11 @@ func setBrutalParamsAware(fd int, rateBytesPerSec uint64, cwndGain uint32, group
 		uintptr(len(buf20)),
 		0,
 	)
-	if errno == 0 || errno == syscall.EPERM {
-		return true, nil
+	if errno == 0 {
+		return true, false, nil
+	}
+	if errno == syscall.EPERM {
+		return true, true, nil
 	}
 	if errno == syscall.EINVAL {
 		// Fallback for legacy tcp-brutal v1 (12-byte struct without group_id).
@@ -99,12 +103,15 @@ func setBrutalParamsAware(fd int, rateBytesPerSec uint64, cwndGain uint32, group
 			uintptr(12),
 			0,
 		)
-		if errno12 == 0 || errno12 == syscall.EPERM {
-			return false, nil
+		if errno12 == 0 {
+			return false, false, nil
 		}
-		return false, errno12
+		if errno12 == syscall.EPERM {
+			return false, true, nil
+		}
+		return false, false, errno12
 	}
-	return false, errno
+	return false, false, errno
 }
 
 // GetBrutalVersion queries TCP_BRUTAL_VERSION (23302) on an established socket running brutal.

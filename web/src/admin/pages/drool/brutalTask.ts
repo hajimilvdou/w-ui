@@ -1,5 +1,30 @@
-import type { BrutalHostStatus, BrutalInboundItem, BrutalInstallTask, InboundBrutalSpec } from '../../types'
-import { normalizeBrutalStrategy } from '../nodes/inboundEdit.ts'
+import type { BrutalHostStatus, BrutalInboundItem, BrutalInstallTask, InboundBrutalSpec, NodeBrutalConfig, NodeSummary } from '../../types'
+import { MAX_BRUTAL_RATE_MBPS, MIN_BRUTAL_RATE_MBPS, normalizeBrutalStrategy, PORT_RATE_HINT, validPortRate } from '../nodes/inboundEdit.ts'
+
+export { MIN_BRUTAL_RATE_MBPS, MAX_BRUTAL_RATE_MBPS, PORT_RATE_HINT, validPortRate }
+
+export function invalidPortRateMessage(
+  cfg: Pick<NodeBrutalConfig, 'custom_ports'> | null,
+  drafts: Record<number, InboundBrutalSpec>,
+): string {
+  const cp = cfg?.custom_ports?.find(p => !validPortRate(p.rate_mbps))
+  if (cp) return `自定义端口 ${cp.listen_port} 的限速无效。${PORT_RATE_HINT}`
+  const entry = Object.entries(drafts).find(([, spec]) => !validPortRate(spec.rate_mbps))
+  return entry ? `入站 #${entry[0]} 的限速无效。${PORT_RATE_HINT}` : ''
+}
+
+export function brutalRuntimeNotes(status?: BrutalHostStatus | null): string[] {
+  const notes: string[] = []
+  if (status?.external_skyline_detected) {
+    notes.push('此节点仍提供 Skyline。新版使用 S13 Brutal，内置双发已暂停，外部组件需单独管理。')
+  }
+  const rt = status?.runtime
+  if (rt?.group_floor_overbooked) {
+    notes.push(`共享组目标合计 ${rt.group_floor_sum_mbps} Mbps，超过当前共享池 ${rt.effective_pool_mbps} Mbps。实际吞吐以节点测量为准。`)
+  }
+  if (rt?.unverified_param_writes) notes.push(`有 ${rt.unverified_param_writes} 次参数写入未获内核确认。`)
+  return notes
+}
 
 export interface BrutalPollTimers {
   setTimeout: (fn: () => void, ms: number) => any
@@ -24,12 +49,64 @@ export interface BrutalPollUpdate {
 export interface BrutalAutoApplyIntent {
   nodeId: number
   taskId: string
+  expectedConfigVersion?: number
   targetIds: number[]
-  engine?: 'brutal' | 'skyline'
+  engine?: 'brutal'
   extreme: boolean
+  firstPacketRedundancy?: boolean
   totalRateMbps?: number
   inbounds: BrutalInboundItem[]
   consumed: boolean
+}
+
+export interface BrutalAtomicStateResponse {
+  node_id: number
+  name: string
+  online: boolean
+  monitor_only: boolean
+  config_version: number
+  applied_config_version: number
+  last_config_error: string
+  brutal_config_json: string
+  config: NodeBrutalConfig
+  inbounds: BrutalInboundItem[]
+}
+
+/** M04: 所有 Brutal 入口共用同一节点资格判断，绝不把纯监控节点回退纳入列表。 */
+export function filterBrutalEligibleNodes<T extends Pick<NodeSummary, 'monitor_only'>>(nodes: T[]): T[] {
+  return nodes.filter((n) => !n.monitor_only)
+}
+
+/**
+ * B03/F04: 合并批量开关、单入站覆盖与自定义端口后，判断是否仍有任一已启用监听依赖共享 Brutal 池。
+ * 与后端 nodeHasActiveSharedBrutal 保持一致：已停用入站 (Enabled=false) 不阻断保存。
+ */
+export function hasSharedBrutalTarget(
+  cfg: Pick<NodeBrutalConfig, 'custom_ports'>,
+  inbounds: BrutalInboundItem[],
+  drafts: Record<number, InboundBrutalSpec>,
+  toggleAll?: boolean,
+): boolean {
+  for (const cp of cfg.custom_ports || []) {
+    if (!cp?.enabled) continue
+    if (Number(cp.rate_mbps || 0) >= MIN_BRUTAL_RATE_MBPS) continue
+    return true
+  }
+
+  if (toggleAll === false) {
+    return false
+  }
+
+  for (const inb of inbounds) {
+    if (!inb.Enabled || !isTCPProtocol(inb.Protocol)) continue
+    const spec = drafts[inb.ID] || inb.tcpBrutal || { enabled: false }
+    const willEnable = toggleAll === true ? true : Boolean(spec.enabled)
+    if (!willEnable) continue
+    if (Number(spec.rate_mbps || 0) >= MIN_BRUTAL_RATE_MBPS) continue
+    return true
+  }
+
+  return false
 }
 
 export interface ServerRateState {
@@ -45,17 +122,52 @@ export interface ServerRateState {
   initialInput: string
 }
 
-/** 统一判定某台服务器是否已配置过带宽上限，以及输入框默认初值。 */
-export function resolveServerRateState(status?: Pick<BrutalHostStatus, 'config' | 'suggested_rate_mbps' | 'suggested_rate_source'> | null): ServerRateState {
-  const cfg = status?.config
+/**
+ * 解析主控保存的 brutal_config_json，作为表单期望配置的权威来源（C02/C03）。
+ * 严格与后端 ParseNodeBrutalConfig 口径一致：仅在省略 rate_configured 且显式保存了 >=5 Mbps 时推断已配置。
+ */
+export function parseMasterBrutalConfig(raw?: string | null): NodeBrutalConfig | null {
+  const s = String(raw || '').trim()
+  if (!s || s === '{}' || s === 'null') return null
+  try {
+    const obj = JSON.parse(s)
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+    const hasRateField = Object.prototype.hasOwnProperty.call(obj, 'total_rate_mbps')
+    const rateNum = obj.total_rate_mbps
+    const rateValid = hasRateField && Number.isInteger(rateNum) && rateNum >= MIN_BRUTAL_RATE_MBPS && rateNum <= MAX_BRUTAL_RATE_MBPS
+    const hasExplicitFlag = Object.prototype.hasOwnProperty.call(obj, 'rate_configured')
+    // F04: 显式 rate_configured=true 必须同时具备有效 total_rate_mbps，缺失时绝不当成已确认 200M
+    const inferredConfigured = hasExplicitFlag
+      ? obj.rate_configured === true && rateValid
+      : rateValid
+    delete obj.skyline_preset
+    delete obj.skyline_redundancy
+    return {
+      ...obj,
+      default_engine: 'brutal',
+      rate_configured: inferredConfigured,
+      total_rate_mbps: rateValid ? rateNum : 200,
+      custom_ports: Array.isArray(obj.custom_ports) ? obj.custom_ports : [],
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 统一判定某台服务器是否已配置过带宽上限，以及输入框默认初值（优先以主控期望配置为准，兼容旧版 Agent）。 */
+export function resolveServerRateState(
+  status?: Pick<BrutalHostStatus, 'config' | 'suggested_rate_mbps' | 'suggested_rate_source'> | null,
+  masterConfig?: NodeBrutalConfig | null,
+): ServerRateState {
+  const cfg = masterConfig || status?.config
   const savedRate = Math.round(Number(cfg?.total_rate_mbps || 0))
-  const configured = Boolean(cfg?.rate_configured) && savedRate >= 10
+  const configured = Boolean(cfg?.rate_configured) && savedRate >= MIN_BRUTAL_RATE_MBPS
   const rawSuggested = Math.round(Number(status?.suggested_rate_mbps || 0))
-  const suggestedMbps = rawSuggested >= 10 ? Math.min(20000, rawSuggested) : 0
+  const suggestedMbps = rawSuggested >= MIN_BRUTAL_RATE_MBPS ? Math.min(MAX_BRUTAL_RATE_MBPS, rawSuggested) : 0
   const suggestedSource = String(status?.suggested_rate_source || '').trim()
   const initialInput = configured
     ? String(savedRate)
-    : (suggestedMbps >= 10 ? String(suggestedMbps) : '')
+    : (suggestedMbps >= MIN_BRUTAL_RATE_MBPS ? String(suggestedMbps) : '')
   return {
     configured,
     configuredMbps: configured ? savedRate : 0,
@@ -65,15 +177,12 @@ export function resolveServerRateState(status?: Pick<BrutalHostStatus, 'config' 
   }
 }
 
-/** 解析用户输入的服务器带宽（Mbps），合法区间 10~20000，非法或留空返回 null。 */
+/** 解析用户输入的服务器带宽（Mbps），合法区间 5~20000，非法或留空返回 null。 */
 export function parseRateMbpsInput(raw: string | number): number | null {
   const s = String(raw ?? '').trim()
   if (!s) return null
   const n = Number(s)
-  if (!Number.isFinite(n)) return null
-  const rounded = Math.round(n)
-  if (rounded < 10 || rounded > 20000) return null
-  return rounded
+  return n > 0 && validPortRate(n) ? n : null
 }
 
 const VALID_BRUTAL_STATUSES = new Set(['idle', 'running', 'done', 'error'])
@@ -93,10 +202,11 @@ export function pollBrutalTask(
   const { signal } = controller
   let timer: any = null
   let settled = false
+  let errorStreak = 0
 
-  const schedule = () => {
+  const schedule = (waitMs = delay) => {
     if (signal.aborted || settled) return
-    timer = timers.setTimeout(poll, delay)
+    timer = timers.setTimeout(poll, waitMs)
   }
 
   const poll = async () => {
@@ -108,8 +218,11 @@ export function pollBrutalTask(
       if (!next || !VALID_BRUTAL_STATUSES.has(next.status) || (next.status !== 'idle' && !next.task_id)) {
         throw new Error('任务状态不完整')
       }
+      errorStreak = 0
     } catch {
-      schedule()
+      errorStreak += 1
+      const backoffMs = Math.min(10000, delay * Math.pow(2, Math.min(errorStreak - 1, 3)))
+      schedule(backoffMs)
       return
     }
     if (signal.aborted || settled) return

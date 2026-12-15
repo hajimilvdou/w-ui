@@ -285,9 +285,13 @@ func (h *Hub) registerAgentCredentials(ctx context.Context, req protocol.Registe
 	var syncIDs []uint
 	var secret string
 	now := time.Now().UTC()
+	var errStandaloneRegisterForbidden = errors.New("standalone local node cannot be registered externally")
 	err := h.store.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Select("id, public_ipv4, public_ipv6, region_code").First(&node, "install_token_hash = ?", tokenHash).Error; err != nil {
+		if err := tx.Select("id, public_ipv4, public_ipv6, region_code, is_standalone").First(&node, "install_token_hash = ?", tokenHash).Error; err != nil {
 			return err
+		}
+		if node.IsStandalone {
+			return errStandaloneRegisterForbidden
 		}
 		var err error
 		secret, err = protocol.GenerateSecureToken(24)
@@ -326,6 +330,9 @@ func (h *Hub) registerAgentCredentials(ctx context.Context, req protocol.Registe
 		syncIDs, err = store.BumpNodeVersions(tx, affected)
 		return err
 	})
+	if errors.Is(err, errStandaloneRegisterForbidden) {
+		return reply, http.StatusForbidden, "standalone local node cannot be registered externally"
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return reply, http.StatusNotFound, ""
 	}

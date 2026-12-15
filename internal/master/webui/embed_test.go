@@ -3,6 +3,7 @@ package webui
 import (
 	"compress/gzip"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -26,6 +27,16 @@ func TestAdminHandlerGzipAndImmutableCache(t *testing.T) {
 	}
 	if rec.Header().Get("Vary") != "Accept-Encoding" {
 		t.Fatalf("expected Vary: Accept-Encoding, got %q", rec.Header().Get("Vary"))
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("expected no-store Cache-Control for /, got %q", cc)
+	}
+
+	// L05: Explicit /index.html must also return no-store so upgrades never serve stale HTML entry.
+	recIdx := httptest.NewRecorder()
+	h.ServeHTTP(recIdx, httptest.NewRequest(http.MethodGet, "/index.html", nil))
+	if recIdx.Code != http.StatusOK || !strings.Contains(recIdx.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected 200 + no-store for /index.html, got code=%d cc=%q", recIdx.Code, recIdx.Header().Get("Cache-Control"))
 	}
 
 	var htmlBody string
@@ -140,3 +151,81 @@ func TestFaviconsAndCamouflageIsolation(t *testing.T) {
 	}
 }
 
+// TestAdminBundleNoCircularChunkImports prevents Rollup/Vite manualChunks from introducing
+// circular static ESM imports (e.g. icons <-> shared), which trigger TDZ crashes and a blank white screen in browsers.
+func TestAdminBundleNoCircularChunkImports(t *testing.T) {
+	sub, err := fs.Sub(adminFS, "dist/admin")
+	if err != nil {
+		t.Fatalf("sub adminFS: %v", err)
+	}
+	indexRaw, err := fs.ReadFile(sub, "index.html")
+	if err != nil {
+		t.Fatalf("read admin index.html: %v", err)
+	}
+	entryRe := regexp.MustCompile(`assets/([A-Za-z0-9._-]+\.js)`)
+	entries := entryRe.FindAllStringSubmatch(string(indexRaw), -1)
+	if len(entries) == 0 {
+		t.Fatalf("no entry JS assets found in admin index.html")
+	}
+
+	// Match static top-level ES module imports: `import{...}from"./foo.js"` or `import"./foo.js"`.
+	staticImportRe := regexp.MustCompile(`(?:^|[;}\n])import(?:\s*[^"'()\n;]*?\s*from\s*)?["']\./([A-Za-z0-9._-]+\.js)["']`)
+	graph := map[string][]string{}
+	loaded := map[string]bool{}
+	var loadChunk func(name string)
+	loadChunk = func(name string) {
+		if loaded[name] {
+			return
+		}
+		loaded[name] = true
+		raw, rerr := fs.ReadFile(sub, "assets/"+name)
+		if rerr != nil {
+			t.Fatalf("missing referenced admin chunk assets/%s: %v", name, rerr)
+		}
+		matches := staticImportRe.FindAllStringSubmatch(string(raw), -1)
+		seen := map[string]bool{}
+		for _, m := range matches {
+			dep := m[1]
+			if !seen[dep] {
+				seen[dep] = true
+				graph[name] = append(graph[name], dep)
+				loadChunk(dep)
+			}
+		}
+	}
+	for _, e := range entries {
+		loadChunk(e[1])
+	}
+	// Also scan all lazy-loaded page chunks under assets/*.js so no lazy chunk can harbor a cycle.
+	if dirEntries, derr := fs.ReadDir(sub, "assets"); derr == nil {
+		for _, de := range dirEntries {
+			if !de.IsDir() && strings.HasSuffix(de.Name(), ".js") {
+				loadChunk(de.Name())
+			}
+		}
+	}
+
+	// 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=done).
+	color := map[string]int{}
+	var stack []string
+	var dfs func(u string)
+	dfs = func(u string) {
+		color[u] = 1
+		stack = append(stack, u)
+		for _, v := range graph[u] {
+			if color[v] == 1 {
+				t.Fatalf("circular static ESM chunk import detected: %s -> %s", strings.Join(stack, " -> "), v)
+			}
+			if color[v] == 0 {
+				dfs(v)
+			}
+		}
+		stack = stack[:len(stack)-1]
+		color[u] = 2
+	}
+	for node := range loaded {
+		if color[node] == 0 {
+			dfs(node)
+		}
+	}
+}

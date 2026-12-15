@@ -425,14 +425,40 @@ collect_used_tcp_ports() {
   elif command -v netstat >/dev/null 2>&1; then
     raw_list="$( netstat -lnt 2>/dev/null || true )"
   fi
-  [ -n "$raw_list" ] || return 0
-  printf '%s\n' "$raw_list" | awk '
-    {
-      addr = $4
-      sub(/.*:/, "", addr)
-      if (addr ~ /^[0-9]+$/) printf " %s ", addr
-    }
-  '
+  if [ -n "$raw_list" ]; then
+    printf '%s\n' "$raw_list" | awk '
+      {
+        addr = $4
+        sub(/.*:/, "", addr)
+        if (addr ~ /^[0-9]+$/) printf " %s ", addr
+      }
+    '
+    return 0
+  fi
+  # M06/F15 fallback: inspect /proc/net/tcp{,6} LISTEN sockets (state 0A) using portable POSIX awk (no GNU-only strtonum!).
+  for proc_net in /proc/net/tcp /proc/net/tcp6; do
+    [ -r "$proc_net" ] || continue
+    awk '
+      function hex2dec(h,    i, c, v, n) {
+        h = toupper(h)
+        v = 0
+        for (i = 1; i <= length(h); i++) {
+          c = substr(h, i, 1)
+          n = index("0123456789ABCDEF", c) - 1
+          if (n < 0) return -1
+          v = v * 16 + n
+        }
+        return v
+      }
+      NR > 1 && $4 == "0A" {
+        split($2, parts, ":")
+        if (length(parts[2]) > 0) {
+          port = hex2dec(parts[2])
+          if (port > 0 && port <= 65535) printf " %d ", port
+        }
+      }
+    ' "$proc_net" 2>/dev/null || true
+  done
 }
 
 pick_random_port() {
@@ -456,7 +482,16 @@ pick_random_port() {
     printf ':%s\n' "$cand"
     return 0
   done
-  printf ':12889\n'
+  # M06: Never blindly return an occupied :12889; scan deterministic fallback ports before failing.
+  for cand in 12889 12890 12891 12892 18889 22889 28889; do
+    case " ${used_ports} " in
+      *" ${cand} "*) continue ;;
+    esac
+    printf ':%s\n' "$cand"
+    return 0
+  done
+  err "无法自动找到空闲面板端口，请使用 --listen :<端口> 手动指定"
+  return 1
 }
 
 detect_existing_listen() {
@@ -497,7 +532,11 @@ resolve_default_listen() {
     return 0
   fi
   if [ -f "${DATA_DIR}/w-ui.db" ]; then
-    LISTEN_ADDR=":12889"
+    case " $(collect_used_tcp_ports) " in
+      *" 12889 "*) LISTEN_ADDR="$(pick_random_port)" ;;
+      *) LISTEN_ADDR=":12889" ;;
+    esac
+    echo "未读到原监听地址，已为现有数据库选择 $LISTEN_ADDR" >&2
     return 0
   fi
   LISTEN_ADDR="$(pick_random_port)"
@@ -562,6 +601,17 @@ append_fw_target_port() {
     *", $1, "*) ;;
     *) FW_TARGET_PORTS="${FW_TARGET_PORTS:+${FW_TARGET_PORTS}, }$1" ;;
   esac
+}
+
+record_fw_manifest() {
+  line="$1"
+  mf="${FW_MANIFEST_PATH:-/etc/w-ui/firewall-manifest}"
+  mf_dir="$(dirname "$mf")"
+  [ -d "$mf_dir" ] && [ -w "$mf_dir" ] || return 0
+  if [ -f "$mf" ] && grep -Fqx "$line" "$mf" 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$line" >>"$mf" 2>/dev/null || true
 }
 
 # --- HTTPS 和 HTTP-01 可能未启用或端口被占用，不能仅凭服务状态放行 ---
@@ -1029,9 +1079,30 @@ open_firewall_port() {
   append_fw_target_port "${port}/tcp"
 
   if [ "$firewall" = firewalld ]; then
-    # --- 分别写入运行及持久规则，避免全局 reload 清掉其他临时规则 ---
-    if firewall-cmd --add-port="${port}/tcp" >/dev/null 2>&1 &&
-       firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1; then
+    fw_rt_existed=no
+    fw_perm_existed=no
+    if firewall-cmd --list-ports 2>/dev/null | grep -Eq "(^|[[:space:]])${port}/tcp([[:space:]]|$)"; then
+      fw_rt_existed=yes
+    fi
+    if firewall-cmd --permanent --list-ports 2>/dev/null | grep -Eq "(^|[[:space:]])${port}/tcp([[:space:]]|$)"; then
+      fw_perm_existed=yes
+    fi
+    # --- 分别写入并分别记账运行时与永久规则，避免全局 reload 清掉其他临时规则或卸载误撤既有规则 (B10) ---
+    rt_ok=no
+    perm_ok=no
+    if [ "$fw_rt_existed" = yes ] || firewall-cmd --add-port="${port}/tcp" >/dev/null 2>&1; then
+      rt_ok=yes
+      if [ "$fw_rt_existed" = no ]; then
+        record_fw_manifest "firewalld|tcp|${port}|runtime_added"
+      fi
+    fi
+    if [ "$fw_perm_existed" = yes ] || firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1; then
+      perm_ok=yes
+      if [ "$fw_perm_existed" = no ]; then
+        record_fw_manifest "firewalld|tcp|${port}|permanent_added"
+      fi
+    fi
+    if [ "$rt_ok" = yes ] && [ "$perm_ok" = yes ]; then
       echo "Firewalld: allowed ${port}/tcp"
       append_fw_note "Firewalld 已放行 ${port}/tcp（运行时 + 永久规则）"
       return 0
@@ -1042,7 +1113,14 @@ open_firewall_port() {
   fi
 
   if [ "$firewall" = ufw ]; then
+    ufw_existed=no
+    if ufw status 2>/dev/null | grep -Eq "^${port}/tcp[[:space:]]+ALLOW"; then
+      ufw_existed=yes
+    fi
     if ufw allow "${port}/tcp" >/dev/null 2>&1; then
+      if [ "$ufw_existed" = no ]; then
+        record_fw_manifest "ufw|tcp|${port}|added"
+      fi
       echo "UFW: allowed ${port}/tcp"
       append_fw_note "UFW 已放行 ${port}/tcp（运行时 + 永久规则）"
       return 0
@@ -1064,9 +1142,11 @@ open_firewall_port() {
       echo "nftables: already allowed ${port}/tcp"
       append_fw_note "nftables 已存在 ${port}/tcp 放行规则（保持原状）"
     elif [ "$nft_persisted" = yes ] && [ -n "$nft_conf_used" ]; then
+      record_fw_manifest "nft|tcp|${port}|added|${nft_conf_used}"
       echo "nftables: allowed ${port}/tcp (persisted to ${nft_conf_used})"
       append_fw_note "nftables 已放行 ${port}/tcp（运行时 + 已写入 ${nft_conf_used}）"
     else
+      record_fw_manifest "nft|tcp|${port}|added"
       echo "nftables: allowed ${port}/tcp (runtime only; please persist manually)" >&2
       append_fw_note "nftables 已临时放行 ${port}/tcp（重启后需按本机配置持久化）"
     fi
@@ -1285,11 +1365,7 @@ print_startup_summary() {
       echo "    tail -n 30 /var/log/w-ui-master.log"
     fi
   fi
-  if [ "$STANDALONE" = "true" ]; then
-    echo "  本机节点状态 : 已开启（单机一体模式 --standalone，登录面板即可直接搭节点）"
-  else
-    echo "  本机节点状态 : 未开启（登录后可在「服务管理 / 流口水模式」一键启用本机节点）"
-  fi
+  echo "  本机节点启动参数 --standalone=$STANDALONE（面板已保存的设置优先，最终选择见主控日志）"
   if [ -n "${FW_NOTES:-}" ]; then
     first_fw=1
     while IFS= read -r fw_line; do

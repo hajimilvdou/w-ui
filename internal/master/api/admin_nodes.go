@@ -395,41 +395,43 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		var delNode store.Node
 		var syncIDs []uint
 		deleteDB := func() error {
-			return st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// L01: Commit standalone_enabled=false inside the EXACT SAME transaction as deleting the standalone node
+			// so a crash or request cancellation after delete can never resurrect the deleted node on reboot.
+			return st.UpdateWithDynamicSettings(ctx, func(tx *gorm.DB) (map[string]string, error) {
 				if err := tx.Select("id", "name", "is_standalone").First(&delNode, id).Error; err != nil {
-					return err
+					return nil, err
 				}
 				const chainFilter = "transit_node_id = ? OR landing_node_id = ?"
 				var relatedChains []store.ChainRoute
 				if err := tx.Select("transit_node_id", "landing_node_id").
 					Where(chainFilter, id, id).Find(&relatedChains).Error; err != nil {
-					return err
+					return nil, err
 				}
 				deleted := tx.Where(chainFilter, id, id).Delete(&store.ChainRoute{})
 				if deleted.Error != nil {
-					return deleted.Error
+					return nil, deleted.Error
 				}
 				if deleted.RowsAffected != int64(len(relatedChains)) {
-					return errors.New("关联路由删除不完整")
+					return nil, errors.New("关联路由删除不完整")
 				}
 				for _, model := range []any{
 					&store.Inbound{}, &store.AgentReportState{}, &store.AgentReportBootState{},
 					&store.NodeMetricsHistory{}, &store.NodeLatencyLog{},
 				} {
 					if err := tx.Where("node_id = ?", id).Delete(model).Error; err != nil {
-						return err
+						return nil, err
 					}
 					// --- 删除后只检查是否残留一条，避免先统计整张历史表 ---
 					var left []uint
 					if err := tx.Model(model).Where("node_id = ?", id).Limit(1).Pluck("node_id", &left).Error; err != nil {
-						return err
+						return nil, err
 					}
 					if len(left) > 0 {
-						return fmt.Errorf("服务器关联记录删除不完整: %T", model)
+						return nil, fmt.Errorf("服务器关联记录删除不完整: %T", model)
 					}
 				}
 				if err := requireSingleWrite(tx.Delete(&store.Node{}, id)); err != nil {
-					return err
+					return nil, err
 				}
 				affected := make(map[uint]struct{}, len(relatedChains)*2)
 				for _, ch := range relatedChains {
@@ -439,7 +441,13 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 				delete(affected, id)
 				var bumpErr error
 				syncIDs, bumpErr = store.BumpNodeVersions(tx, affected)
-				return bumpErr
+				if bumpErr != nil {
+					return nil, bumpErr
+				}
+				if delNode.IsStandalone {
+					return map[string]string{store.SettingStandaloneEnabled: "false"}, nil
+				}
+				return nil, nil
 			})
 		}
 		var err error
@@ -457,17 +465,12 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "删除服务器失败")
 			return
 		}
-		if delNode.IsStandalone {
-			if setErr := st.SetSetting(ctx, store.SettingStandaloneEnabled, "false"); setErr != nil {
-				log.Printf("[nodes] 保存本机节点停用状态失败: %v", setErr)
+		if delNode.IsStandalone && deps.LocalAgent != nil {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if stopErr := deps.LocalAgent.StopIfNodeID(stopCtx, delNode.ID); stopErr != nil {
+				log.Printf("[nodes] 停止本机内置节点 %d 失败: %v", delNode.ID, stopErr)
 			}
-			if deps.LocalAgent != nil {
-				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if stopErr := deps.LocalAgent.Stop(stopCtx); stopErr != nil {
-					log.Printf("[nodes] 停止本机内置节点失败: %v", stopErr)
-				}
-				cancel()
-			}
+			cancel()
 		}
 		h.PushNodeConfigsAsync(syncIDs)
 		targetName := delNode.Name
@@ -490,10 +493,13 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "生成安装令牌失败")
 			return
 		}
-		// --- 只有新令牌已成功写入，才返回可用的安装命令 ---
+		// --- 只有新令牌已成功写入，才返回可用的安装命令；本机内置节点不允许签发外置令牌 (L04) ---
 		err = st.DB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Select("id, monitor_only").First(&node, id).Error; err != nil {
+			if err := tx.Select("id, monitor_only, is_standalone").First(&node, id).Error; err != nil {
 				return err
+			}
+			if node.IsStandalone {
+				return nodeEditError{errors.New("本机内置节点由主控直接管理，不支持签发外置安装令牌")}
 			}
 			return requireSingleWrite(tx.Model(&node).Update("install_token_hash", protocol.HashToken(tok)))
 		})
@@ -528,7 +534,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		switch req.Action {
 		case "tune_network", "rollback_network", "shape_network", "harden_swap", "install_iperf3", "tcpfit_archives",
-			"brutal_install", "brutal_uninstall", "skyline_install", "skyline_configure", "skyline_uninstall":
+			"brutal_install", "brutal_uninstall":
 			if res.OK {
 				var node store.Node
 				_ = st.DB().WithContext(r.Context()).Select("id, name").First(&node, id).Error
@@ -540,6 +546,61 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			}
 		}
 		writeJSON(w, http.StatusOK, res)
+	})
+
+	// B08: Single-transaction snapshot of node Brutal config, config_version, applied_config_version,
+	// and all node inbounds (same brutalInboundSummary shape as ?view=brutal) so UI edits never
+	// combine stale inbounds with a newer config_version!
+	pr.Get("/api/nodes/{id}/brutal/state", func(w http.ResponseWriter, r *http.Request) {
+		id := parseID(chi.URLParam(r, "id"))
+		var node store.Node
+		var list []store.Inbound
+		err := st.ReadDB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Select("id", "name", "monitor_only", "config_version", "brutal_config_json").First(&node, id).Error; err != nil {
+				return err
+			}
+			return tx.Select("id, node_id, tag, name, protocol, listen_port, enabled, settings_json").
+				Where("node_id = ?", id).Order("id asc").Find(&list).Error
+		})
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErr(w, http.StatusNotFound, "node not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, "读取节点加速状态失败")
+			return
+		}
+		rows := make([]brutalInboundSummary, len(list))
+		for i, inb := range list {
+			rows[i] = brutalInboundSummary{
+				ID: inb.ID, NodeID: inb.NodeID, Tag: inb.Tag, Name: inb.Name,
+				Protocol: inb.Protocol, ListenPort: inb.ListenPort, Enabled: inb.Enabled,
+				TCPBrutal: protocol.ParseInboundBrutalSpec(json.RawMessage(inb.SettingsJSON)),
+			}
+		}
+		var online bool
+		var appliedCfgVer int64
+		var lastCfgErr string
+		if h != nil {
+			if lv := h.LiveNodeSnapshot(false)[id]; lv != nil {
+				online = lv.Online
+				appliedCfgVer = lv.AppliedConfigVersion
+				lastCfgErr = lv.LastConfigError
+			}
+		}
+		cfg := protocol.ParseNodeBrutalConfig(node.BrutalConfigJSON)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"node_id":                node.ID,
+			"name":                   node.Name,
+			"online":                 online,
+			"monitor_only":           node.MonitorOnly,
+			"config_version":         node.ConfigVersion,
+			"applied_config_version": appliedCfgVer,
+			"last_config_error":      lastCfgErr,
+			"brutal_config_json":     node.BrutalConfigJSON,
+			"config":                 cfg,
+			"inbounds":               rows,
+		})
 	})
 
 	// --- 服务器与入站一起提交，仅在数据变更后通知节点 ---
@@ -564,6 +625,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":               true,
 			"config":           cfg,
+			"config_version":   result.configVersion,
 			"updated_inbounds": result.updated,
 		})
 	})

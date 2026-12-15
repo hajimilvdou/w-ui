@@ -13,6 +13,7 @@ import (
 
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
 )
 
 var errNodeBillingNumber = errors.New("节点计费数值无效，请填写 0 或可表示的正数")
@@ -155,6 +156,7 @@ func parseNodePatch(fields map[string]json.RawMessage) (map[string]any, error) {
 }
 
 type nodeEditError struct{ error }
+type nodeConflictError struct{ error }
 type nodeChange struct {
 	syncIDs []uint
 	targets bool
@@ -162,7 +164,10 @@ type nodeChange struct {
 
 func writeNodeEditError(w http.ResponseWriter, err error) {
 	var invalid nodeEditError
+	var conflict nodeConflictError
 	switch {
+	case errors.As(err, &conflict):
+		writeErr(w, http.StatusConflict, conflict.Error())
 	case errors.As(err, &invalid):
 		writeErr(w, http.StatusBadRequest, invalid.Error())
 	case errors.Is(err, gorm.ErrRecordNotFound):
@@ -195,9 +200,22 @@ func saveNodePatch(db *gorm.DB, id uint, patch map[string]any) (nodeChange, erro
 			patch["custom_targets_json"], patch["custom_target_next_id"] = encoded, next
 		}
 		if raw, ok := patch["brutal_config_json"].(string); ok {
-			_, encoded, err := prepareNodeBrutalConfig(tx, id, nil, raw)
+			submitted, hasSubmitted, err := decodeSubmittedBrutalConfig(json.RawMessage(raw))
 			if err != nil {
 				return err
+			}
+			cfg, encoded, err := prepareNodeBrutalConfig(tx, id, submitted, raw)
+			if err != nil {
+				return err
+			}
+			if hasSubmitted && !cfg.RateConfigured && encoded != node.BrutalConfigJSON {
+				needsRate, err := nodeHasActiveSharedBrutal(tx, id, cfg)
+				if err != nil {
+					return err
+				}
+				if needsRate {
+					return nodeEditError{fmt.Errorf("存在使用共享池 TCP Brutal 的节点或自定义端口，请先确认填写服务器目标带宽（%d ~ %d Mbps），或为端口设置独立限速", protocol.MinBrutalRateMbps, protocol.MaxBrutalRateMbps)}
+				}
 			}
 			patch["brutal_config_json"] = encoded
 		}
