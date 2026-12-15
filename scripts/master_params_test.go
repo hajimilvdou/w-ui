@@ -233,6 +233,121 @@ fake_ss() { echo 'LISTEN 0 4096 *:22 *:*'; }
 	})
 }
 
+// --- 验证首次安装默认开启本机一体模式 (--standalone)，升级保留原设置，并支持显式覆盖 ---
+func TestOfflineMasterStandaloneDefault(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("需要 POSIX sh")
+	}
+	body := loadMasterParamsBody(t)
+	runCase := func(t *testing.T, dir, setup string) string {
+		t.Helper()
+		script := `
+DATA_DIR=./state
+PWD=/opt/panel
+LISTEN_ADDR=:24831
+LISTEN_EXPLICIT=true
+STANDALONE=""
+STANDALONE_EXPLICIT=false
+ENABLE_TLS=false
+HTTPS_ADDR=:443
+HTTP_ADDR=:80
+SYSTEMD_UNIT_PATH=./missing.service
+OPENRC_UNIT_PATH=./missing.openrc
+fake_ss() { echo 'LISTEN 0 4096 *:22 *:*'; }
+` + setup + "\n" + body + "\nprintf 'SA=%s\\n' \"$STANDALONE\"\n"
+		cmd := exec.CommandContext(t.Context(), sh, "-eu", "-s")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "BASH_ENV=", "ENV=")
+		cmd.Stdin = strings.NewReader(script)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("standalone 解析失败: %v\n%s", err, out)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if sa, ok := strings.CutPrefix(strings.TrimSpace(line), "SA="); ok {
+				return sa
+			}
+		}
+		t.Fatalf("未输出 SA= 行:\n%s", out)
+		return ""
+	}
+
+	t.Run("fresh-defaults-standalone-true", func(t *testing.T) {
+		if got := runCase(t, testutil.TempDir(t), ""); got != "true" {
+			t.Fatalf("首次安装应默认开启 standalone，实际: %q", got)
+		}
+	})
+
+	t.Run("upgrade-preserves-systemd-standalone-true", func(t *testing.T) {
+		dir := testutil.TempDir(t)
+		unit := "[Service]\nExecStart=/usr/local/bin/w-ui-master --data-dir /var/lib/w-ui --listen :24831 --standalone\n"
+		if err := os.WriteFile(filepath.Join(dir, "w-ui-master.service"), []byte(unit), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCase(t, dir, "SYSTEMD_UNIT_PATH=./w-ui-master.service"); got != "true" {
+			t.Fatalf("升级未保留已有 --standalone: got=%q", got)
+		}
+	})
+
+	t.Run("upgrade-preserves-systemd-standalone-false", func(t *testing.T) {
+		dir := testutil.TempDir(t)
+		unit := "[Service]\nExecStart=/usr/local/bin/w-ui-master --data-dir /var/lib/w-ui --listen :24831\n"
+		if err := os.WriteFile(filepath.Join(dir, "w-ui-master.service"), []byte(unit), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCase(t, dir, "SYSTEMD_UNIT_PATH=./w-ui-master.service"); got != "false" {
+			t.Fatalf("升级未保留已有纯主控模式: got=%q", got)
+		}
+	})
+
+	t.Run("upgrade-preserves-openrc-standalone-true", func(t *testing.T) {
+		dir := testutil.TempDir(t)
+		unit := "#!/sbin/openrc-run\ncommand=\"/usr/local/bin/w-ui-master\"\ncommand_args=\"--data-dir /var/lib/w-ui --listen :29876 --standalone\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "w-ui-master.openrc"), []byte(unit), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCase(t, dir, "OPENRC_UNIT_PATH=./w-ui-master.openrc"); got != "true" {
+			t.Fatalf("升级未保留 OpenRC --standalone: got=%q", got)
+		}
+	})
+
+	t.Run("explicit-no-standalone-overrides-existing-unit", func(t *testing.T) {
+		dir := testutil.TempDir(t)
+		unit := "[Service]\nExecStart=/usr/local/bin/w-ui-master --data-dir /var/lib/w-ui --listen :24831 --standalone\n"
+		if err := os.WriteFile(filepath.Join(dir, "w-ui-master.service"), []byte(unit), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCase(t, dir, "SYSTEMD_UNIT_PATH=./w-ui-master.service\nSTANDALONE=false\nSTANDALONE_EXPLICIT=true"); got != "false" {
+			t.Fatalf("显式 --no-standalone 未覆盖已有设置: got=%q", got)
+		}
+	})
+
+	t.Run("explicit-standalone-overrides-master-only-unit", func(t *testing.T) {
+		dir := testutil.TempDir(t)
+		unit := "[Service]\nExecStart=/usr/local/bin/w-ui-master --data-dir /var/lib/w-ui --listen :24831\n"
+		if err := os.WriteFile(filepath.Join(dir, "w-ui-master.service"), []byte(unit), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCase(t, dir, "SYSTEMD_UNIT_PATH=./w-ui-master.service\nSTANDALONE=true\nSTANDALONE_EXPLICIT=true"); got != "true" {
+			t.Fatalf("显式 --standalone 未覆盖已有设置: got=%q", got)
+		}
+	})
+
+	t.Run("existing-db-without-unit-stays-conservative-false", func(t *testing.T) {
+		dir := testutil.TempDir(t)
+		if err := os.MkdirAll(filepath.Join(dir, "state"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "state", "w-ui.db"), []byte("db"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCase(t, dir, ""); got != "false" {
+			t.Fatalf("已有旧库但无服务单元时应保守保持 false: got=%q", got)
+		}
+	})
+}
+
 // --- 验证原生 nftables / iptables / ip6tables 的识别、精准开口、不干扰已有规则与持久化 ---
 func TestOfflineMasterNativeFirewall(t *testing.T) {
 	sh, err := exec.LookPath("sh")

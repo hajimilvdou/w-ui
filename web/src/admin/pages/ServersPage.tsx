@@ -11,19 +11,21 @@ import {
   Gauge,
   LayoutGrid,
   List,
+  Loader2,
   Plus,
   RefreshCw,
   Terminal,
   Trash2,
   Wifi,
   X,
+  Zap,
 } from 'lucide-react'
 import { apiFetch, copyToClipboard, formatBytes, formatShortDate, formatSpeed } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { RegionFlag } from '@shared/Flags'
 import { CardGridSkeleton } from '@shared/PageSkeleton'
 import { SkinSelect } from '@shared/SkinSelect'
-import { cachedServers, loadServers, saveServerChange, serversURL } from './servers/serverList'
+import { cachedServers, enableLocalServer, loadServers, saveServerChange, serversURL } from './servers/serverList'
 import { NodeSummary, ToastFn } from '../types'
 import { useListOrder } from '../useListOrder'
 import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
@@ -34,11 +36,13 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const mountedRef = useRef(true)
   const abortRef = useRef<AbortController | null>(null)
   const copyTimerRef = useRef<number | null>(null)
+  const localTimerRef = useRef<number | null>(null)
   const [nodes, setNodes] = useState<NodeSummary[]>(() => cachedServers() ?? [])
   const [loaded, setLoaded] = useState(() => !!cachedServers())
   const [loadError, setLoadError] = useState(false)
   const pending = useRef(new Set<number>())
   const [busy, setBusy] = useState<ReadonlySet<number>>(() => new Set())
+  const [enablingLocal, setEnablingLocal] = useState(false)
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid')
   const [hideIP, setHideIP] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
@@ -98,8 +102,39 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         window.clearTimeout(copyTimerRef.current)
         copyTimerRef.current = null
       }
+      if (localTimerRef.current !== null) {
+        window.clearTimeout(localTimerRef.current)
+        localTimerRef.current = null
+      }
     }
   }, [])
+
+  const standaloneNode = nodes.find((n) => n.is_standalone) || null
+  const canEnableLocal = !standaloneNode || !standaloneNode.online
+
+  const handleEnableLocal = async () => {
+    if (enablingLocal) return
+    setEnablingLocal(true)
+    try {
+      const res = await enableLocalServer()
+      if (!mountedRef.current) return
+      if (res.online) {
+        notify(`已启用本机节点「${res.node.name}」并成功上线！`)
+      } else {
+        notify(`已启动本机节点「${res.node.name}」，正在建立本地连接...`)
+        if (localTimerRef.current !== null) window.clearTimeout(localTimerRef.current)
+        localTimerRef.current = window.setTimeout(() => {
+          localTimerRef.current = null
+          if (mountedRef.current) void load(false)
+        }, 1600)
+      }
+      await load(false)
+    } catch (err: any) {
+      if (mountedRef.current) notify(err.message || '启用本机节点失败', 'err')
+    } finally {
+      if (mountedRef.current) setEnablingLocal(false)
+    }
+  }
 
   const copyText = async (txt: string) => {
     const ok = await copyToClipboard(txt)
@@ -242,7 +277,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           {loaded && <span className="text-xs m-muted">共 {nodes.length} 台纳管服务器（支持调整公共探针展示顺序）</span>}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => setHideIP((v) => !v)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full m-card text-xs m-muted cursor-pointer"
@@ -250,6 +285,18 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             {hideIP ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
             {hideIP ? '显示 IP' : '隐藏 IP'}
           </button>
+          {loaded && canEnableLocal && (
+            <button
+              type="button"
+              disabled={enablingLocal}
+              onClick={handleEnableLocal}
+              data-enable-local-server-btn="true"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full m-teal-pill text-xs font-semibold shadow-sm hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {enablingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+              {enablingLocal ? '正在启用本机...' : standaloneNode ? '启动本机节点' : '一键启用本机节点'}
+            </button>
+          )}
           <button
             onClick={() => setAddOpen(true)}
             data-add-server-btn="true"
@@ -272,9 +319,33 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       {!loaded ? (
         !loadError && <CardGridSkeleton count={3} cols={3} />
       ) : nodes.length === 0 ? (
-        <div className="m-card p-12 text-center space-y-2">
-          <div className="text-sm font-semibold">尚未纳管任何 VPS 服务器</div>
-          <div className="text-xs m-muted">点击「添加服务器」获取一键 Agent 安装命令，或使用 --standalone 启动本机一体化模式</div>
+        <div className="m-card p-10 text-center space-y-4">
+          <div className="space-y-1.5">
+            <div className="text-sm font-semibold">尚未纳管任何 VPS 服务器</div>
+            <div className="text-xs m-muted max-w-lg mx-auto leading-relaxed">
+              可直接一键启用当前主控所在机器为本机内置节点（同进程运行、免 SSH 执行命令），或添加远程 VPS 获取已自动适配 root / sudo 的一键安装命令。
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              disabled={enablingLocal}
+              onClick={handleEnableLocal}
+              data-empty-enable-local-btn="true"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-cocoa text-xs font-semibold shadow-sm hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {enablingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+              {enablingLocal ? '正在启用本机节点...' : '一键启用本机节点（免命令直连）'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setAddOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-subtle text-xs font-medium hover:opacity-85 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              添加远程 VPS
+            </button>
+          </div>
         </div>
       ) : viewMode === 'grid' ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -411,7 +482,19 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   <RefreshCw className="w-3 h-3" />
                   同步
                 </button>
-                {!n.is_standalone && (
+                {n.is_standalone ? (
+                  !n.online && (
+                    <button
+                      type="button"
+                      disabled={enablingLocal}
+                      onClick={handleEnableLocal}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg m-teal-pill text-[11px] font-medium hover:opacity-85 disabled:opacity-50 cursor-pointer"
+                    >
+                      {enablingLocal ? <Loader2 className="w-3 h-3 animate-spin" /> : <Zap className="w-3 h-3" />}
+                      启动本机
+                    </button>
+                  )
+                ) : (
                   <button
                     onClick={() => rotateToken(n)}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg m-subtle text-[11px] hover:opacity-80 cursor-pointer"
@@ -513,6 +596,22 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     <button onClick={() => syncNode(n)} className="px-2 py-1 rounded m-subtle cursor-pointer">
                       同步
                     </button>
+                    {n.is_standalone ? (
+                      !n.online && (
+                        <button
+                          type="button"
+                          disabled={enablingLocal}
+                          onClick={handleEnableLocal}
+                          className="px-2 py-1 rounded m-teal-pill font-medium cursor-pointer"
+                        >
+                          启动本机
+                        </button>
+                      )
+                    ) : (
+                      <button onClick={() => rotateToken(n)} className="px-2 py-1 rounded m-subtle cursor-pointer">
+                        安装命令
+                      </button>
+                    )}
                     <button disabled={busy.has(n.id)} onClick={() => changeNode(n, 'delete')} className="px-2 py-1 rounded text-red-500 cursor-pointer">
                       删除
                     </button>
@@ -594,12 +693,12 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               </button>
             </div>
 
-            <div className="text-xs m-muted">
+            <div className="text-xs m-muted leading-relaxed">
               {installTab === 'docker'
-                ? '将对应架构的 w-ui-agent 二进制放置于宿主机 /usr/local/bin/w-ui-agent 并赋予可执行权限后，运行下方 Docker 命令即可瞬时拉起（支持 NAS / 群晖 / 飞牛 / 轻量宿主机）：'
+                ? '将对应架构的 w-ui-agent 二进制放置于宿主机 /usr/local/bin/w-ui-agent 并赋予可执行权限后，直接粘贴下方命令即可拉起（已自动适配 root 与非 root 的 sudo 权限，支持 NAS / 群晖 / 飞牛 / 轻量宿主机）：'
                 : installModal.monitorOnly
-                  ? '纯监控轻量模式不启动代理核心，仅采集 CPU/内存/磁盘/带宽/多线路延迟并反向 WSS 上报（适合 NAS、建站机、展示机）。'
-                  : '在目标 VPS 终端执行下方命令，Agent 将通过反向 WSS 自动注册并热同步配置（无需开放入站管理端口）：'}
+                  ? '纯监控轻量模式不启动代理核心，仅采集 CPU/内存/磁盘/带宽/多线路延迟并反向 WSS 上报（适合 NAS、建站机、展示机）。安装系统服务需管理员权限，下方命令已自动适配 root 与非 root 的 sudo 提权，直接粘贴执行即可：'
+                  : '在目标 VPS 终端直接粘贴执行即可（写入 /usr/local/bin 与注册 systemd/OpenRC 系统服务需管理员权限；下方命令已自动适配 root 与非 root 用户的 sudo 提权，无需手动在前面加 sudo）：'}
             </div>
 
             <pre className="p-4 rounded-xl bg-[#1b1714] text-[#f5eee6] text-xs font-mono whitespace-pre-wrap break-all skin-dark-scroll">

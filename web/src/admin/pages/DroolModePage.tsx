@@ -27,6 +27,7 @@ import {
   Shield,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Users,
   Wand2,
   Zap,
@@ -55,6 +56,7 @@ import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenc
 import { BrutalWorkbenchModal } from '../components/BrutalWorkbenchModal'
 import { DroolTcpFitSimple } from './drool/DroolTcpFitSimple'
 import { DroolBrutalSimple } from './drool/DroolBrutalSimple'
+import { enableLocalServer } from './servers/serverList'
 
 import {
   BatchUserResult,
@@ -138,9 +140,12 @@ export const DroolModePage: React.FC<{
   const [newVpsName, setNewVpsName] = useState('')
   const [newVpsRegion, setNewVpsRegion] = useState('US')
   const [creatingVps, setCreatingVps] = useState(false)
+  const [enablingLocal, setEnablingLocal] = useState(false)
+  const [fetchingOfflineCmd, setFetchingOfflineCmd] = useState(false)
   const [pendingVps, setPendingVps] = useState<{ id: number; name: string; installCmd: string } | null>(null)
   const [vpsOnlineCheck, setVpsOnlineCheck] = useState<CheckGateResult | null>(null)
   const [checkingGate, setCheckingGate] = useState<string>('')
+  const localTimerRef = useRef<number | null>(null)
 
   // External check gates (Firewall + CF DNS)
   const [enableFirewallGate, setEnableFirewallGate] = useState(false)
@@ -218,6 +223,10 @@ export const DroolModePage: React.FC<{
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      if (localTimerRef.current !== null) {
+        window.clearTimeout(localTimerRef.current)
+        localTimerRef.current = null
+      }
     }
   }, [])
 
@@ -315,6 +324,8 @@ export const DroolModePage: React.FC<{
   }, [stage, selectedNodeId, runPreflight])
 
   const selectedNode = useMemo(() => nodes.find((n) => n.id === selectedNodeId) || null, [nodes, selectedNodeId])
+  const standaloneNode = useMemo(() => nodes.find((n) => n.is_standalone) || null, [nodes])
+  const canEnableLocal = !standaloneNode || !standaloneNode.online
   const otherNodes = useMemo(
     () => nodes.filter((n) => n.id !== selectedNodeId && !n.monitor_only),
     [nodes, selectedNodeId],
@@ -572,6 +583,67 @@ export const DroolModePage: React.FC<{
       if (current()) notify('调优请求失败: ' + err.message, 'err')
     } finally {
       if (current()) setTuningBBR(false)
+    }
+  }
+
+  // Enable or start Master's in-process local standalone Agent in one click
+  const enableLocalNode = async () => {
+    if (enablingLocal) return
+    setEnablingLocal(true)
+    try {
+      const res = await enableLocalServer()
+      if (!mountedRef.current) return
+      setPendingVps(null)
+      setVpsOnlineCheck(null)
+      setShowNewVpsBox(false)
+      await loadInventory()
+      if (!mountedRef.current) return
+      lastPreflightNodeRef.current = 0
+      setSelectedNodeId(res.node.id)
+      if (res.online) {
+        notify(`已一键启用本机节点「${res.node.name}」并成功上线！`)
+        if (stage >= 1 && stage < 4 && nodeRef.current === res.node.id) {
+          void runPreflight(res.node.id, true)
+        }
+      } else {
+        notify(`已启动本机节点「${res.node.name}」，正在建立本地连接...`)
+        if (localTimerRef.current !== null) window.clearTimeout(localTimerRef.current)
+        localTimerRef.current = window.setTimeout(async () => {
+          localTimerRef.current = null
+          if (!mountedRef.current) return
+          await loadInventory()
+          if (mountedRef.current && stage >= 1 && stage < 4 && nodeRef.current === res.node.id) {
+            void runPreflight(res.node.id, true)
+          }
+        }, 1600)
+      }
+    } catch (err: any) {
+      if (mountedRef.current) notify(err.message || '启用本机节点失败', 'err')
+    } finally {
+      if (mountedRef.current) setEnablingLocal(false)
+    }
+  }
+
+  const fetchOfflineVpsInstallCmd = async (node: NodeSummary) => {
+    if (fetchingOfflineCmd) return
+    setFetchingOfflineCmd(true)
+    try {
+      const res = await apiFetch(`./api/nodes/${node.id}/token`, { method: 'POST' })
+      if (!mountedRef.current) return
+      const cmd = typeof res?.install_command === 'string' ? res.install_command.trim() : ''
+      if (!cmd) throw new Error('未返回有效的安装命令，请稍后重试')
+      setShowNewVpsBox(true)
+      setPendingVps({
+        id: node.id,
+        name: node.name,
+        installCmd: cmd,
+      })
+      setVpsOnlineCheck(null)
+      notify(`已生成「${node.name}」的新一键安装命令（已自动适配 root / sudo）`)
+    } catch (err: any) {
+      if (mountedRef.current) notify(err.message || '获取安装命令失败', 'err')
+    } finally {
+      if (mountedRef.current) setFetchingOfflineCmd(false)
     }
   }
 
@@ -1214,6 +1286,13 @@ export const DroolModePage: React.FC<{
     }
 
     if (stage === 1) {
+      if (enablingLocal) {
+        return {
+          mood: 'working',
+          title: '正在一键启用本机内置节点...',
+          message: '主控正在本机同进程拉起内置 Agent 并建立本地连接，无需 SSH 执行命令，马上就绪！',
+        }
+      }
       if (preflighting || tuningBBR || checkingGate) {
         return {
           mood: 'working',
@@ -1230,10 +1309,20 @@ export const DroolModePage: React.FC<{
         }
       }
       if ((nodes.length === 0 && !pendingVps) || (selectedNode && !selectedNode.online)) {
+        if (selectedNode?.is_standalone && !selectedNode.online) {
+          return {
+            mood: 'alert',
+            title: `本机节点「${selectedNode.name}」尚未启动哦～`,
+            message: '点击下方「启动本机节点」，主控会在本机同进程直接拉起内置 Agent，无需 SSH 输命令！',
+            subtext: '启动后几秒内即可绿灯上线并自动完成环境体检。',
+          }
+        }
         return {
           mood: 'error',
           title: selectedNode ? `服务器「${selectedNode.name}」当前离线啦！` : '还没有在线可用的服务器哦～',
-          message: '请先选择一台在线的服务器，或点下方「接入新 VPS」完成一键安装上线后再继续搭建。',
+          message: selectedNode
+            ? '如果想直接在当前机器搭建，点右上角「一键启用本机节点」立刻上线；若要接入这台远程 VPS，可重新获取安装命令并在其终端粘贴运行。'
+            : '如果要在当前安装面板的机器上直接搭节点，点一下「一键启用本机节点」免输命令立刻上线！也可以点「现场接入一台新 VPS」添加远程机器。',
           subtext: '离线节点无法实时同步内核配置和拉起监听端口。',
         }
       }
@@ -1409,6 +1498,7 @@ export const DroolModePage: React.FC<{
     stage,
     droolToolView,
     hoveredPreset,
+    enablingLocal,
     preflighting,
     tuningBBR,
     checkingGate,
@@ -1605,6 +1695,8 @@ export const DroolModePage: React.FC<{
           nodes={nodes}
           selectedNodeId={selectedNodeId}
           onSelectNode={setSelectedNodeId}
+          onEnableLocal={canEnableLocal ? enableLocalNode : undefined}
+          enablingLocal={enablingLocal}
           onOpenAdvanced={(n) => {
             setTcpFitModalTab('overview')
             setTcpFitModalNode(n)
@@ -1620,6 +1712,8 @@ export const DroolModePage: React.FC<{
           nodes={nodes}
           selectedNodeId={selectedNodeId}
           onSelectNode={setSelectedNodeId}
+          onEnableLocal={canEnableLocal ? enableLocalNode : undefined}
+          enablingLocal={enablingLocal}
           onOpenAdvanced={(n) => {
             setBrutalModalNodeId(n.id)
           }}
@@ -1790,55 +1884,123 @@ export const DroolModePage: React.FC<{
                 <Server className="w-4 h-4" style={{ color: 'var(--m-cocoa)' }} />
                 <span className="text-sm font-bold">第一步：选在哪台 VPS 上搭建</span>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowNewVpsBox((v) => !v)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl m-subtle text-xs font-medium hover:opacity-80"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                {showNewVpsBox ? '收起接入新机器' : '现场接入一台新 VPS'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {canEnableLocal && (
+                  <button
+                    type="button"
+                    disabled={enablingLocal}
+                    onClick={enableLocalNode}
+                    data-drool-enable-local="true"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-teal-pill text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    {enablingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                    {enablingLocal ? '正在启用本机...' : standaloneNode ? '启动本机节点' : '一键启用本机节点'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowNewVpsBox((v) => !v)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl m-subtle text-xs font-medium hover:opacity-80 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {showNewVpsBox ? '收起接入新机器' : '现场接入一台新 VPS'}
+                </button>
+              </div>
             </div>
 
             {loadingInit ? (
               <div className="text-xs m-muted py-4">正在读取可用服务器列表...</div>
             ) : nodes.length === 0 ? (
-              <div className="p-4 rounded-xl m-subtle text-xs m-muted">
-                当前面板还没有在线服务器，请点击右上角「现场接入一台新 VPS」。
+              <div className="p-5 rounded-xl m-subtle text-xs space-y-3">
+                <div className="m-muted leading-relaxed">
+                  当前面板还没有可用服务器。如果要在当前运行面板的这台机器上直接搭节点，点击下方按钮一键免命令启动本机节点即可；也可以接入远程 VPS。
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={enablingLocal}
+                    onClick={enableLocalNode}
+                    data-drool-empty-enable-local="true"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-cocoa font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    {enablingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                    {enablingLocal ? '正在启用本机节点...' : '一键启用本机节点（推荐 · 免输命令）'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewVpsBox(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl m-card border m-border font-medium hover:opacity-85 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    现场接入一台远程 VPS
+                  </button>
+                </div>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {nodes.map((n) => {
-                  const chosen = n.id === selectedNodeId
-                  return (
-                    <button
-                      key={n.id}
-                      type="button"
-                      onClick={() => setSelectedNodeId(n.id)}
-                      className={`p-3.5 rounded-2xl border text-left transition ${
-                        chosen ? 'border-[var(--m-rose)] m-subtle' : 'm-border hover:opacity-90'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 font-semibold text-xs truncate">
-                          <span
-                            className={`w-2 h-2 rounded-full shrink-0 ${n.online ? 'bg-emerald-500' : 'bg-stone-400'}`}
-                          />
-                          <span className="truncate">{n.name}</span>
-                          {n.is_standalone && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded-md m-teal-pill">本机</span>
-                          )}
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {nodes.map((n) => {
+                    const chosen = n.id === selectedNodeId
+                    return (
+                      <button
+                        key={n.id}
+                        type="button"
+                        onClick={() => setSelectedNodeId(n.id)}
+                        className={`p-3.5 rounded-2xl border text-left transition ${
+                          chosen ? 'border-[var(--m-rose)] m-subtle' : 'm-border hover:opacity-90'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 font-semibold text-xs truncate">
+                            <span
+                              className={`w-2 h-2 rounded-full shrink-0 ${n.online ? 'bg-emerald-500' : 'bg-stone-400'}`}
+                            />
+                            <span className="truncate">{n.name}</span>
+                            {n.is_standalone && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-md m-teal-pill">本机</span>
+                            )}
+                          </div>
+                          {chosen && <Check className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />}
                         </div>
-                        {chosen && <Check className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />}
-                      </div>
-                      <div className="mt-2 flex flex-wrap gap-1.5 text-[10px] m-muted font-mono">
-                        <span>{n.public_ipv4 || n.public_host || '待上报 IP'}</span>
-                        {n.has_ipv4 && <span className="px-1.5 py-0.2 rounded m-card border m-border">IPv4</span>}
-                        {n.has_ipv6 && <span className="px-1.5 py-0.2 rounded m-teal-pill">IPv6 双栈</span>}
-                      </div>
-                    </button>
-                  )
-                })}
+                        <div className="mt-2 flex flex-wrap gap-1.5 text-[10px] m-muted font-mono">
+                          <span>{n.public_ipv4 || n.public_host || '待上报 IP'}</span>
+                          {n.has_ipv4 && <span className="px-1.5 py-0.2 rounded m-card border m-border">IPv4</span>}
+                          {n.has_ipv6 && <span className="px-1.5 py-0.2 rounded m-teal-pill">IPv6 双栈</span>}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+                {selectedNode && !selectedNode.online && (
+                  <div className="p-3 rounded-xl m-subtle border m-border flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="m-muted">
+                      {selectedNode.is_standalone
+                        ? `本机节点「${selectedNode.name}」当前离线，点击右侧立即在本机同进程拉起。`
+                        : `远程服务器「${selectedNode.name}」当前离线，可重新获取已自动适配 root / sudo 的安装命令。`}
+                    </span>
+                    {selectedNode.is_standalone ? (
+                      <button
+                        type="button"
+                        disabled={enablingLocal}
+                        onClick={enableLocalNode}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg m-cocoa font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                      >
+                        {enablingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                        启动本机节点
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={fetchingOfflineCmd}
+                        onClick={() => fetchOfflineVpsInstallCmd(selectedNode)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg m-cocoa font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                      >
+                        {fetchingOfflineCmd ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Terminal className="w-3.5 h-3.5" />}
+                        获取「{selectedNode.name}」安装命令
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1882,8 +2044,8 @@ export const DroolModePage: React.FC<{
 
                 {pendingVps && (
                   <div className="p-3 rounded-xl m-card border m-border space-y-2.5">
-                    <div className="text-[11px] m-muted">
-                      1. 登录你的新 VPS 终端，粘贴运行这行安装命令（支持 Ubuntu / Debian / CentOS）：
+                    <div className="text-[11px] m-muted leading-relaxed">
+                      1. 登录你的新 VPS 终端，直接粘贴运行这行安装命令（写入系统服务需管理员权限，命令已自动适配 root 与非 root 用户的 sudo 提权，无需手动加 sudo）：
                     </div>
                     <div className="flex items-center gap-2">
                       <code className="flex-1 text-[11px] font-mono p-2 rounded-lg m-subtle break-all">

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, ArrowRight, CheckCircle2, ChevronDown, ChevronUp, Eye, EyeOff, Globe, KeyRound, Lock, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react'
 import { apiFetch } from '@shared/format'
 import { RegionFlag } from '@shared/Flags'
@@ -6,6 +6,7 @@ import { SkinSelect } from '@shared/SkinSelect'
 import { NodeSummary, ToastFn } from '../../types'
 import { CertMetaSummary, DEFAULT_ANYTLS_PADDING, IP_MODE_OPTIONS, ManagedCertItem, TlsCertSource } from './nodeTypes'
 import { TlsCertConfigPanel } from './TlsCertConfigPanel'
+import { enableLocalServer } from '../servers/serverList'
 import {
   buildSniCheckDomains,
   findFastestSafeSni,
@@ -53,7 +54,8 @@ export const AddNodeWizardModal: React.FC<{
   notify: ToastFn
   onClose: () => void
   onCreated: () => void
-}> = ({ nodes, notify, onClose, onCreated }) => {
+  onNodesChanged?: () => void
+}> = ({ nodes, notify, onClose, onCreated, onNodesChanged }) => {
   const defaultProxyNode = nodes.find((n) => !n.monitor_only) || nodes[0]
   const [step, setStep] = useState<1 | 2>(1)
   const [nodeId, setNodeId] = useState<number>(defaultProxyNode?.id || 0)
@@ -92,6 +94,34 @@ export const AddNodeWizardModal: React.FC<{
   const [checkingSni, setCheckingSni] = useState(false)
   const [allowCdnSni, setAllowCdnSni] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [enablingLocal, setEnablingLocal] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const handleEnableLocal = async () => {
+    if (enablingLocal) return
+    setEnablingLocal(true)
+    try {
+      const res = await enableLocalServer()
+      if (!mountedRef.current) return
+      setNodeId(res.node.id)
+      if (!nameManuallyEdited) {
+        setName(`${res.node.name}-${protoDisplaySuffix(proto)}`)
+      }
+      notify(`已一键启用本机节点「${res.node.name}」${res.online ? '并上线就绪！' : '，正在连接中...'}`)
+      onNodesChanged?.()
+    } catch (err: any) {
+      if (mountedRef.current) notify(err.message || '启用本机节点失败', 'err')
+    } finally {
+      if (mountedRef.current) setEnablingLocal(false)
+    }
+  }
 
   const selectedServer = nodes.find((n) => n.id === nodeId)
   const isSS2022 = ssMethod.startsWith('2022-')
@@ -541,8 +571,20 @@ export const AddNodeWizardModal: React.FC<{
             <div className="space-y-4 overflow-y-auto no-scrollbar flex-1 text-[13px]">
               <div className="text-[13px] m-muted">第一步：选择要部署此入站节点的 VPS 服务器（支持双栈检测状态预览）</div>
               {nodes.length === 0 ? (
-                <div className="py-12 text-center text-[13px] m-muted rounded-xl m-subtle">
-                  请先在「服务管理」页面添加一台服务器或启用单机模式
+                <div className="py-10 px-4 text-center space-y-3 rounded-xl m-subtle">
+                  <div className="text-[13px] m-muted">
+                    当前还没有可用服务器，可直接一键启用本机内置节点，或先在「服务管理」添加远程 VPS
+                  </div>
+                  <button
+                    type="button"
+                    disabled={enablingLocal}
+                    onClick={handleEnableLocal}
+                    data-wizard-enable-local-btn="true"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-cocoa text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {enablingLocal ? '正在启用本机节点...' : '一键启用本机节点（免命令直连）'}
+                  </button>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">

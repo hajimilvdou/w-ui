@@ -22,7 +22,8 @@ import (
 
 // Well-known SystemSetting keys.
 const (
-	SettingProbeEnabled         = "probe_enabled" // "false" by default (Pure Proxy Panel mode)
+	SettingProbeEnabled         = "probe_enabled"      // "false" by default (Pure Proxy Panel mode)
+	SettingStandaloneEnabled    = "standalone_enabled" // "true" | "false" | "" (inherit --standalone CLI flag)
 	SettingProbeDomain          = "probe_domain"
 	SettingPanelDomain          = "panel_domain"
 	SettingAdminPath            = "admin_path"

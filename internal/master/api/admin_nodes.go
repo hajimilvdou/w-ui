@@ -154,6 +154,34 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, out)
 	})
 
+	pr.Post("/api/nodes/local", func(w http.ResponseWriter, r *http.Request) {
+		if deps.LocalAgent == nil {
+			writeErr(w, http.StatusServiceUnavailable, "当前主控实例未启用内置本机节点控制器，请使用 --standalone 参数重启主控")
+			return
+		}
+		node, alreadyRunning, online, err := deps.LocalAgent.Enable(r.Context())
+		if err != nil {
+			log.Printf("[nodes] 启用本机内置节点失败: %v", err)
+			writeErr(w, http.StatusInternalServerError, "启用本机内置节点失败: "+err.Error())
+			return
+		}
+		auditAdmin(r, st, "node.enable_local", node.Name, fmt.Sprintf("一键启用本机内置节点 id=%d online=%v already_running=%v", node.ID, online, alreadyRunning))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"already_running": alreadyRunning,
+			"online":          online,
+			"node": map[string]any{
+				"id":            node.ID,
+				"name":          node.Name,
+				"region_code":   node.RegionCode,
+				"public_ipv4":   node.PublicIPv4,
+				"public_ipv6":   node.PublicIPv6,
+				"is_standalone": node.IsStandalone,
+				"online":        online,
+			},
+		})
+	})
+
 	pr.Post("/api/nodes/reorder", func(w http.ResponseWriter, r *http.Request) {
 		changed := saveListOrder(w, r, &store.Node{}, func(change func(*gorm.DB) error) error {
 			return st.DB().WithContext(r.Context()).Transaction(change)
@@ -368,7 +396,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		var syncIDs []uint
 		deleteDB := func() error {
 			return st.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-				if err := tx.Select("id", "name").First(&delNode, id).Error; err != nil {
+				if err := tx.Select("id", "name", "is_standalone").First(&delNode, id).Error; err != nil {
 					return err
 				}
 				const chainFilter = "transit_node_id = ? OR landing_node_id = ?"
@@ -428,6 +456,18 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			log.Printf("[nodes] 删除节点 %d: %v", id, err)
 			writeErr(w, http.StatusInternalServerError, "删除服务器失败")
 			return
+		}
+		if delNode.IsStandalone {
+			if setErr := st.SetSetting(ctx, store.SettingStandaloneEnabled, "false"); setErr != nil {
+				log.Printf("[nodes] 保存本机节点停用状态失败: %v", setErr)
+			}
+			if deps.LocalAgent != nil {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if stopErr := deps.LocalAgent.Stop(stopCtx); stopErr != nil {
+					log.Printf("[nodes] 停止本机内置节点失败: %v", stopErr)
+				}
+				cancel()
+			}
 		}
 		h.PushNodeConfigsAsync(syncIDs)
 		targetName := delNode.Name

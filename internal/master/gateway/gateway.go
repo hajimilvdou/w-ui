@@ -135,6 +135,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isProbeHost := bootstrapOpen || (cfg.ProbeDomain != "" && host == cfg.ProbeDomain)
 	isPanelHost := bootstrapOpen || (!isSingleMode && cfg.PanelDomain != "" && host == cfg.PanelDomain) || (isSingleMode && isProbeHost)
 
+	// Embedded standalone local agent connects directly over loopback even after PanelDomain is configured.
+	if !isPanelHost && path == "/ws/agent" && isDirectLoopbackRequest(r, host) {
+		setSecurityHeaders(w, r, host)
+		serveOr404(g.handlers.AgentWS, w, r)
+		return
+	}
+
 	// 1. Block direct IP access or unknown scanner domains immediately with empty 404.
 	if !isProbeHost && !isPanelHost {
 		Silent404(w)
@@ -369,8 +376,25 @@ func stripPort(host string) string {
 	return host
 }
 
+func isDirectLoopbackRequest(r *http.Request, host string) bool {
+	if !isLoopbackRemote(r.RemoteAddr) {
+		return false
+	}
+	cleanHost := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	if cleanHost != "localhost" {
+		addr, err := netip.ParseAddr(cleanHost)
+		if err != nil || !addr.Unmap().IsLoopback() {
+			return false
+		}
+	}
+	return r.Header.Get("X-Forwarded-For") == "" &&
+		r.Header.Get("Forwarded") == "" &&
+		r.Header.Get("X-Real-IP") == ""
+}
+
 func isLoopbackRemote(remoteAddr string) bool {
 	h := stripPort(strings.TrimSpace(remoteAddr))
 	h = strings.Trim(h, "[]")
-	return h == "127.0.0.1" || h == "::1"
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Unmap().IsLoopback()
 }

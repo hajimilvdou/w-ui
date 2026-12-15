@@ -59,6 +59,8 @@ interface SimpleProps {
   nodes: NodeSummary[]
   selectedNodeId: number
   onSelectNode: (id: number) => void
+  onEnableLocal?: () => void
+  enablingLocal?: boolean
   onOpenAdvanced: (node: NodeSummary) => void
   onOpenBrutalAdvanced?: (node: NodeSummary) => void
   onUpdated: () => void
@@ -78,6 +80,8 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
   nodes,
   selectedNode,
   onSelectNode,
+  onEnableLocal,
+  enablingLocal = false,
   onOpenAdvanced,
   onOpenBrutalAdvanced,
   onUpdated,
@@ -548,7 +552,20 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
         </div>
 
         {nodes.length === 0 ? (
-          <div className="p-4 rounded-xl m-subtle text-xs m-muted">当前还没有在线服务器，请先接入一台 VPS。</div>
+          <div className="p-4 rounded-xl m-subtle text-xs flex flex-wrap items-center justify-between gap-3">
+            <span className="m-muted">当前还没有在线服务器，可一键启用本机节点或先接入一台 VPS。</span>
+            {onEnableLocal && (
+              <button
+                type="button"
+                disabled={enablingLocal}
+                onClick={onEnableLocal}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl m-cocoa font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {enablingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                {enablingLocal ? '正在启用本机...' : '一键启用本机节点'}
+              </button>
+            )}
+          </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {nodes.map((n) => {

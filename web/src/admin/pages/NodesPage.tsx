@@ -855,6 +855,9 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           nodes={nodes}
           notify={notify}
           onClose={() => setWizardOpen(false)}
+          onNodesChanged={() => {
+            loadAll(true)
+          }}
           onCreated={() => {
             setWizardOpen(false)
             loadAll()

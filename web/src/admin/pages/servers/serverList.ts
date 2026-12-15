@@ -11,6 +11,32 @@ export interface CreatedServer {
   install_token: string
 }
 
+export interface EnableLocalResult {
+  ok: boolean
+  already_running?: boolean
+  online?: boolean
+  node: {
+    id: number
+    name: string
+    region_code?: string
+    public_ipv4?: string
+    public_ipv6?: string
+    is_standalone?: boolean
+    online?: boolean
+  }
+}
+
+/** 一键启用或拉起主控同进程内置的本机节点。 */
+export async function enableLocalServer(): Promise<EnableLocalResult> {
+  const res = await apiFetch<EnableLocalResult>(`${serversURL}/local`, { method: 'POST' })
+  clearSwrCache([serversURL])
+  if (res?.ok !== true || !Number.isSafeInteger(res?.node?.id) || res.node.id <= 0 ||
+      typeof res.node.name !== 'string' || !res.node.name.trim()) {
+    throw new Error('启用本机节点回包不完整，请刷新核对服务器列表')
+  }
+  return res
+}
+
 /** 创建回包与列表字段不同，安装信息仅传给弹窗。 */
 export async function createServer(payload: Record<string, unknown>): Promise<CreatedServer> {
   const created = await apiFetch<CreatedServer>(serversURL, { method: 'POST', body: JSON.stringify(payload) })

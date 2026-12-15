@@ -22,7 +22,8 @@ LISTEN_ADDR=""
 LISTEN_EXPLICIT="false"
 HTTPS_ADDR=":443"
 HTTP_ADDR=":80"
-STANDALONE="false"
+STANDALONE=""
+STANDALONE_EXPLICIT="false"
 ENABLE_TLS="false"
 PROBE_MODE=""          # "" = keep existing / default OFF on fresh install; "on" | "off" | "purge"
 NON_INTERACTIVE="false"
@@ -39,7 +40,8 @@ while [ $# -gt 0 ]; do
     --listen)          LISTEN_ADDR="$2"; LISTEN_EXPLICIT="true"; shift 2 ;;
     --https-addr)      HTTPS_ADDR="$2"; shift 2 ;;
     --http-addr)       HTTP_ADDR="$2"; shift 2 ;;
-    --standalone)      STANDALONE="true"; shift 1 ;;
+    --standalone)      STANDALONE="true"; STANDALONE_EXPLICIT="true"; shift 1 ;;
+    --no-standalone|--master-only) STANDALONE="false"; STANDALONE_EXPLICIT="true"; shift 1 ;;
     --enable-tls)      ENABLE_TLS="true"; shift 1 ;;
     --with-probe|--enable-probe)    PROBE_MODE="on"; shift 1 ;;
     --no-probe|--disable-probe)     PROBE_MODE="off"; shift 1 ;;
@@ -60,7 +62,8 @@ Options:
   --sha256 <hex>         Expected SHA-256 checksum for downloaded binary
   --data-dir <dir>       Persistent SQLite & certificate directory (default: /var/lib/w-ui)
   --listen <addr|random> HTTP listen address (default: random unused port on fresh install, keeps existing port on upgrade)
-  --standalone           Run Master + embedded local Agent all-in-one
+  --standalone           Run Master + embedded local Agent all-in-one (default ON on fresh install)
+  --no-standalone        Run pure Master control plane without embedded local Agent (alias: --master-only)
   --enable-tls           Enable built-in ACME HTTPS listener (:443/:80)
   --with-probe           Enable optional public Probe & carrier latency module (OFF by default)
   --no-probe             Disable optional public Probe module (Pure Proxy Panel mode)
@@ -76,7 +79,9 @@ HELP
 done
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "Please run as root (sudo sh install-master.sh ...)" >&2
+  echo "Please run as root (需要管理员权限以写入 /usr/local/bin 并配置 systemd/OpenRC 服务与防火墙)." >&2
+  echo "  管道一键安装请将 sudo 放在管道右侧: curl -fsSL <URL> | sudo sh" >&2
+  echo "  本地文件安装请执行: sudo sh install-master.sh ..." >&2
   exit 1
 fi
 
@@ -496,6 +501,51 @@ resolve_default_listen() {
     return 0
   fi
   LISTEN_ADDR="$(pick_random_port)"
+}
+
+detect_existing_standalone() {
+  for unit_file in "${SYSTEMD_UNIT_PATH:-/etc/systemd/system/w-ui-master.service}" "${OPENRC_UNIT_PATH:-/etc/init.d/w-ui-master}"; do
+    [ -f "$unit_file" ] || continue
+    found="$(awk '
+      /^[[:space:]]*(ExecStart=|command_args=)/ {
+        seen = 1
+        line = $0
+        gsub(/["\047]/, " ", line)
+        n = split(line, toks, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          if (toks[i] == "--standalone" || toks[i] == "--standalone=true" || toks[i] == "--standalone=1") {
+            has_sa = 1
+          } else if (toks[i] == "--standalone=false" || toks[i] == "--standalone=0") {
+            has_sa = 0
+          }
+        }
+      }
+      END {
+        if (has_sa) print "true"
+        else if (seen) print "false"
+      }
+    ' "$unit_file" 2>/dev/null || true)"
+    if [ "$found" = "true" ] || [ "$found" = "false" ]; then
+      printf '%s\n' "$found"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_default_standalone() {
+  if [ "${STANDALONE_EXPLICIT:-false}" = true ] || [ -n "${STANDALONE:-}" ]; then
+    return 0
+  fi
+  if existing_sa="$(detect_existing_standalone)"; then
+    STANDALONE="$existing_sa"
+    return 0
+  fi
+  if [ -f "${DATA_DIR}/w-ui.db" ]; then
+    STANDALONE="false"
+    return 0
+  fi
+  STANDALONE="true"
 }
 
 # --- 防火墙识别、最小开口放行与持久化（不启停未启用防火墙，不破坏已有黑名单/策略） ---
@@ -1080,6 +1130,7 @@ configure_firewall() {
 }
 
 resolve_default_listen
+resolve_default_standalone
 
 # Zero-arg interactive TTY wizard
 if [ "${ARG_COUNT:-1}" -eq 0 ] && [ "${NON_INTERACTIVE:-false}" != "true" ] && [ -t 0 ]; then
@@ -1098,11 +1149,24 @@ if [ "${ARG_COUNT:-1}" -eq 0 ] && [ "${NON_INTERACTIVE:-false}" != "true" ] && [
   read -r in_data || true
   [ -n "${in_data:-}" ] && DATA_DIR="$in_data"
 
-  printf "是否开启单机一体模式 (--standalone，本机同时充当节点)? [Y/n]: "
-  read -r in_sa || true
-  in_sa_l="$(lower_str "${in_sa:-}")"
-  if [ -z "$in_sa_l" ] || [ "$in_sa_l" = "y" ] || [ "$in_sa_l" = "yes" ]; then
-    STANDALONE="true"
+  if [ "$STANDALONE" = "true" ]; then
+    printf "是否开启单机一体模式 (--standalone，本机同时充当节点)? [Y/n]: "
+    read -r in_sa || true
+    in_sa_l="$(lower_str "${in_sa:-}")"
+    if [ "$in_sa_l" = "n" ] || [ "$in_sa_l" = "no" ]; then
+      STANDALONE="false"
+    else
+      STANDALONE="true"
+    fi
+  else
+    printf "是否开启单机一体模式 (--standalone，本机同时充当节点)? [y/N]: "
+    read -r in_sa || true
+    in_sa_l="$(lower_str "${in_sa:-}")"
+    if [ "$in_sa_l" = "y" ] || [ "$in_sa_l" = "yes" ]; then
+      STANDALONE="true"
+    else
+      STANDALONE="false"
+    fi
   fi
 
   printf "是否开启公开探针与多线路拨测模块? (默认关闭=纯代理面板，日后可在面板随时开启) [y/N]: "
@@ -1220,6 +1284,11 @@ print_startup_summary() {
     else
       echo "    tail -n 30 /var/log/w-ui-master.log"
     fi
+  fi
+  if [ "$STANDALONE" = "true" ]; then
+    echo "  本机节点状态 : 已开启（单机一体模式 --standalone，登录面板即可直接搭节点）"
+  else
+    echo "  本机节点状态 : 未开启（登录后可在「服务管理 / 流口水模式」一键启用本机节点）"
   fi
   if [ -n "${FW_NOTES:-}" ]; then
     first_fw=1

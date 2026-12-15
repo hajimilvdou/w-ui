@@ -82,6 +82,13 @@ func validatePortalPath(raw string) (string, error) {
 	return p, nil
 }
 
+// LocalAgentController manages the in-process embedded standalone Agent lifecycle.
+type LocalAgentController interface {
+	Enable(ctx context.Context) (node *store.Node, alreadyRunning bool, online bool, err error)
+	Stop(ctx context.Context) error
+	Running() bool
+}
+
 // AdminDeps aggregates Master dependencies injected into the Admin REST API router.
 type AdminDeps struct {
 	Store             *store.Store
@@ -93,6 +100,7 @@ type AdminDeps struct {
 	SubIPCert         *SubIPCertManager
 	Skins             *skin.Manager
 	AlertEngine       *alert.Engine
+	LocalAgent        LocalAgentController
 	DataDir           string
 	RequestHotRestart func(execPath string)
 	certIssuer        certIssuer
@@ -252,28 +260,31 @@ func agentInstallArgs(r *http.Request, monitorOnly bool) (string, string) {
 	return quoteInstallArg(httpScheme + "://" + r.Host + "/scripts/install-agent.sh"), args
 }
 
+// --- 安装脚本和 Docker 数据目录需要管理员权限，自动兼容 root（无 sudo）与非 root（自动提权） ---
+const installPrivilegePrefix = `$([ "$(id -u)" -eq 0 ] || echo sudo)`
+
 func buildAgentInstallCommand(r *http.Request, installToken string, monitorOnly bool) string {
 	script, args := agentInstallArgs(r, monitorOnly)
-	return fmt.Sprintf("curl -fsSL %s | WUI_INSTALL_TOKEN=%s sh -s -- %s", script, quoteInstallArg(installToken), args)
+	return fmt.Sprintf("curl -fsSL %s | %s env WUI_INSTALL_TOKEN=%s sh -s -- %s",
+		script, installPrivilegePrefix, quoteInstallArg(installToken), args)
 }
 
 func buildAgentDockerCommand(r *http.Request, installToken string, monitorOnly bool) string {
 	_, args := agentInstallArgs(r, monitorOnly)
-	// --- 宿主机先写私有文件，容器的参数、环境和重启配置均不保存令牌 ---
-	return fmt.Sprintf(`(set -u
-  umask 077
+	// --- 宿主机先写私有文件，容器的参数、环境和重启配置均不保存令牌；自动兼容 root 与非 root sudo ---
+	return fmt.Sprintf(`%s env WUI_INSTALL_TOKEN=%s sh -eu -c 'umask 077
   dir=/var/lib/w-ui-agent
-  mkdir -p "$dir" || exit 1
+  mkdir -p "$dir"
   file="$dir/w-ui-install.token"
-  test ! -d "$file" || exit 1
-  tmp=$(mktemp "$file.XXXXXXXX") || exit 1
-  trap 'rm -f "$tmp"' EXIT
-  printf '%%s\n' %s > "$tmp" || exit 1
-  mv -f "$tmp" "$file"
-) && docker run -d --name w-ui-agent --restart=always --network=host --pid=host \
+  test ! -d "$file"
+  tmp=$(mktemp "$file.XXXXXXXX")
+  trap '\''rm -f "$tmp"'\'' EXIT
+  printf '\''%%s\n'\'' "$WUI_INSTALL_TOKEN" > "$tmp"
+  mv -f "$tmp" "$file"' && %s docker run -d --name w-ui-agent --restart=always --network=host --pid=host \
   -v /var/lib/w-ui-agent:/data \
   -v /usr/local/bin/w-ui-agent:/usr/local/bin/w-ui-agent:ro \
-  debian:bookworm-slim /usr/local/bin/w-ui-agent --data-dir /data %s --bootstrap-token`, quoteInstallArg(installToken), args)
+  debian:bookworm-slim /usr/local/bin/w-ui-agent --data-dir /data %s --bootstrap-token`,
+		installPrivilegePrefix, quoteInstallArg(installToken), installPrivilegePrefix, args)
 }
 
 func fetchRemoteSubscription(ctx context.Context, subURL, ua string) (string, error) {

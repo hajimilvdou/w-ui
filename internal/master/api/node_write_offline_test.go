@@ -1,12 +1,21 @@
 package api
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
@@ -294,12 +303,198 @@ func TestOfflineNodeWriteInstallCommands(t *testing.T) {
 			if strings.Contains(cmd, "--token ") || strings.Count(cmd, value) != 1 || strings.Contains(cmd, "--monitor-only") != monitor {
 				t.Fatal("安装参数或监控模式不正确")
 			}
+			if !strings.Contains(cmd, installPrivilegePrefix) || !strings.Contains(cmd, "env WUI_INSTALL_TOKEN="+quoteInstallArg(value)) {
+				t.Fatalf("安装命令未准备自动提权和环境变量透传: %s", cmd)
+			}
 		}
 		_, run, ok := strings.Cut(docker, "docker run")
 		if !ok || strings.Contains(run, value) || !strings.Contains(run, "--bootstrap-token") || !strings.Contains(docker, "umask 077") ||
 			!strings.Contains(install, "WUI_INSTALL_TOKEN="+quoteInstallArg(value)) {
 			t.Fatal("安装凭据没有与常驻命令分离")
 		}
+	}
+
+	// 在纯离线 mock POSIX sh 环境中实测 root / 非 root / 习惯性前置 sudo 三种场景。
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("需要 POSIX sh")
+	}
+	installCmd := buildAgentInstallCommand(r, value, false)
+	for _, tc := range []struct {
+		name     string
+		uid      string
+		cmdLine  string
+		wantSudo bool
+	}{
+		{"root-without-sudo", "0", installCmd, false},
+		{"non-root-auto-sudo", "1000", installCmd, true},
+		{"non-root-prefixed-sudo-curl", "1000", "sudo " + installCmd, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := `
+set -eu
+id() { printf '%s\n' "$FAKE_UID"; }
+curl() { printf '%s\n' 'printf "TOK=%s ARGS=%s\n" "${WUI_INSTALL_TOKEN:-}" "$*"'; }
+sudo() {
+  if [ "$1" = "curl" ]; then
+    "$@"
+    return
+  fi
+  printf 'SUDO_INVOKED=1\n'
+  "$@"
+}
+` + tc.cmdLine
+			cmd := exec.CommandContext(t.Context(), sh, "-c", harness)
+			cmd.Env = append(os.Environ(), "BASH_ENV=", "ENV=", "FAKE_UID="+tc.uid)
+			out, err := cmd.CombinedOutput()
+			got := string(out)
+			if err != nil {
+				t.Fatalf("模拟执行安装命令失败: %v\n%s", err, got)
+			}
+			if strings.Contains(got, "SUDO_INVOKED=1") != tc.wantSudo {
+				t.Fatalf("sudo 触发状态不符 want=%v:\n%s", tc.wantSudo, got)
+			}
+			if !strings.Contains(got, "TOK="+value+" ARGS=--master ws://panel.invalid/ws/agent") {
+				t.Fatalf("脚本未收到正确的令牌或参数:\n%s", got)
+			}
+		})
+	}
+
+	// 校验 Docker 命令语法并在临时目录模拟 root 与非 root 执行。
+	dockerCmd := buildAgentDockerCommand(r, value, true)
+	for _, uid := range []string{"0", "1000"} {
+		t.Run("docker-uid-"+uid, func(t *testing.T) {
+			dir := t.TempDir()
+			patched := strings.Replace(dockerCmd, "dir=/var/lib/w-ui-agent", "dir="+filepath.ToSlash(dir), 1)
+			harness := `
+set -eu
+id() { printf '%s\n' "$FAKE_UID"; }
+sudo() { printf 'SUDO_CALL=%s\n' "$1"; "$@"; }
+docker() { printf 'DOCKER_ARGS=%s\n' "$*"; }
+` + patched
+			cmd := exec.CommandContext(t.Context(), sh, "-c", harness)
+			cmd.Env = append(os.Environ(), "BASH_ENV=", "ENV=", "FAKE_UID="+uid)
+			out, err := cmd.CombinedOutput()
+			got := string(out)
+			if err != nil {
+				t.Fatalf("模拟执行 Docker 安装命令失败: %v\n%s", err, got)
+			}
+			tokBytes, err := os.ReadFile(filepath.Join(dir, "w-ui-install.token"))
+			if err != nil || string(tokBytes) != value+"\n" {
+				t.Fatalf("Docker 引导令牌写入异常: %q %v", string(tokBytes), err)
+			}
+			if !strings.Contains(got, "--monitor-only --bootstrap-token") || strings.Contains(got, "DOCKER_ARGS="+value) {
+				t.Fatalf("Docker 运行参数异常:\n%s", got)
+			}
+			if (uid == "1000") != strings.Contains(got, "SUDO_CALL=docker") {
+				t.Fatalf("Docker sudo 提权不符 uid=%s:\n%s", uid, got)
+			}
+		})
+	}
+}
+
+type fakeLocalController struct {
+	st          *store.Store
+	enableCalls int
+	stopCalls   int
+	running     bool
+}
+
+func (f *fakeLocalController) Enable(ctx context.Context) (*store.Node, bool, bool, error) {
+	f.enableCalls++
+	var node store.Node
+	if err := f.st.DB().WithContext(ctx).First(&node, "is_standalone = ?", true).Error; err != nil {
+		node = store.Node{
+			Name:          "local-test",
+			RegionCode:    "US",
+			PublicIPv4:    "203.0.113.99",
+			HasIPv4:       true,
+			IsStandalone:  true,
+			PublicVisible: true,
+		}
+		if createErr := f.st.DB().WithContext(ctx).Create(&node).Error; createErr != nil {
+			return nil, false, false, createErr
+		}
+	}
+	_ = f.st.SetSetting(ctx, store.SettingStandaloneEnabled, "true")
+	already := f.running
+	f.running = true
+	return &node, already, true, nil
+}
+
+func (f *fakeLocalController) Stop(context.Context) error {
+	f.stopCalls++
+	f.running = false
+	return nil
+}
+
+func (f *fakeLocalController) Running() bool { return f.running }
+
+func TestOfflineNodeLocalEnableAndDelete(t *testing.T) {
+	// 1. Nil LocalAgent returns 503 cleanly.
+	_, sendNil := offlineNodeRouter(t, "nodes")
+	if code := sendNil(http.MethodPost, "local", ""); code != http.StatusServiceUnavailable {
+		t.Fatalf("未注入本机节点控制器时应返回 503，实际 %d", code)
+	}
+
+	// 2. With controller: POST /api/nodes/local enables and returns sanitized node payload.
+	st, err := store.Open(filepath.Join(t.TempDir(), "local-nodes.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctrl := &fakeLocalController{st: st}
+	r := chi.NewRouter()
+	registerAdminNodeRoutes(r, AdminDeps{Store: st, LocalAgent: ctrl})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/nodes/local", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/nodes/local 返回 %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK             bool `json:"ok"`
+		AlreadyRunning bool `json:"already_running"`
+		Online         bool `json:"online"`
+		Node           struct {
+			ID           uint   `json:"id"`
+			Name         string `json:"name"`
+			IsStandalone bool   `json:"is_standalone"`
+		} `json:"node"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析回包失败: %v", err)
+	}
+	if !resp.OK || resp.AlreadyRunning || !resp.Online || resp.Node.ID == 0 || !resp.Node.IsStandalone {
+		t.Fatalf("异常回包: %+v", resp)
+	}
+
+	// 3. Deleting a non-standalone node must NOT stop LocalAgent or flip standalone_enabled.
+	remote := store.Node{Name: "remote-vps", RegionCode: "JP"}
+	if err := st.DB().Create(&remote).Error; err != nil {
+		t.Fatal(err)
+	}
+	delRemote := httptest.NewRecorder()
+	r.ServeHTTP(delRemote, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/nodes/%d", remote.ID), nil))
+	if delRemote.Code != http.StatusOK || ctrl.stopCalls != 0 || st.GetSetting(t.Context(), store.SettingStandaloneEnabled, "") != "true" {
+		t.Fatalf("删除远程节点不应影响本机节点状态: code=%d stops=%d setting=%q", delRemote.Code, ctrl.stopCalls, st.GetSetting(t.Context(), store.SettingStandaloneEnabled, ""))
+	}
+
+	// 4. Deleting the standalone node stops LocalAgent and persists standalone_enabled=false.
+	delLocal := httptest.NewRecorder()
+	r.ServeHTTP(delLocal, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/nodes/%d", resp.Node.ID), nil))
+	if delLocal.Code != http.StatusOK || ctrl.stopCalls != 1 || st.GetSetting(t.Context(), store.SettingStandaloneEnabled, "") != "false" {
+		t.Fatalf("删除本机节点未停机或未持久化关闭: code=%d stops=%d setting=%q", delLocal.Code, ctrl.stopCalls, st.GetSetting(t.Context(), store.SettingStandaloneEnabled, ""))
+	}
+
+	// 5. PUT /api/settings strips standalone_enabled so settings bulk writes cannot overwrite it.
+	rSettings := chi.NewRouter()
+	registerAdminSettingsRoutes(rSettings, AdminDeps{Store: st})
+	putRec := httptest.NewRecorder()
+	rSettings.ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"standalone_enabled":"true"}`)))
+	if putRec.Code != http.StatusOK || st.GetSetting(t.Context(), store.SettingStandaloneEnabled, "") != "false" {
+		t.Fatalf("PUT /api/settings 不应修改 standalone_enabled: code=%d val=%q", putRec.Code, st.GetSetting(t.Context(), store.SettingStandaloneEnabled, ""))
 	}
 }
 

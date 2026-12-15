@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
 import { clearSwrCache, readSwrCache, writeSwrCache, fetchSwr } from '../src/shared/swrCache.ts'
-import { cachedServers, createServer, loadServers, saveServerChange, serversURL } from '../src/admin/pages/servers/serverList.ts'
+import { cachedServers, createServer, enableLocalServer, loadServers, saveServerChange, serversURL } from '../src/admin/pages/servers/serverList.ts'
 import { applyListMove } from '../src/admin/listOrder.ts'
 
 const a = { id: 1, name: 'A', public_visible: true }
@@ -93,4 +93,21 @@ test('排序回包只调整尚未交换的两行，保留并发编辑和增删',
   assert.deepEqual(move([b, edited]), [b, edited])
   assert.deepEqual(move([b, c]), [b, c])
   assert.deepEqual(move([edited]), [edited])
+})
+
+test('一键启用本机节点会校验回包并清理服务器列表缓存', async t => {
+  writeSwrCache(serversURL, initial)
+  let reply = { ok: false, node: { id: 9, name: 'no-1' } }
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, serversURL + '/local')
+    assert.equal(init.method, 'POST')
+    return Response.json(reply)
+  })
+  await assert.rejects(enableLocalServer(), /回包不完整/)
+  assert.equal(readSwrCache(serversURL), undefined)
+
+  writeSwrCache(serversURL, initial)
+  reply = { ok: true, already_running: false, online: true, node: { id: 9, name: 'no-1', is_standalone: true, online: true } }
+  assert.deepEqual(await enableLocalServer(), reply)
+  assert.equal(readSwrCache(serversURL), undefined)
 })

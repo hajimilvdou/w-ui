@@ -91,6 +91,35 @@ func TestGatewaySingleAndDualDomainIsolation(t *testing.T) {
 	if code, _ := req("panel.example.com", "/w-secret/api/nodes"); code != 404 {
 		t.Fatalf("expected old admin path 404 after rotation, got %d", code)
 	}
+
+	// Direct unproxied loopback /ws/agent MUST succeed for embedded standalone agent even when PanelDomain is set.
+	loopReq := func(remoteAddr, host, path, xff string) (int, string) {
+		r := httptest.NewRequest(http.MethodGet, "http://"+host+path, nil)
+		r.Host = host
+		r.RemoteAddr = remoteAddr
+		if xff != "" {
+			r.Header.Set("X-Forwarded-For", xff)
+		}
+		rr := httptest.NewRecorder()
+		gw.ServeHTTP(rr, r)
+		return rr.Code, rr.Body.String()
+	}
+	if code, body := loopReq("127.0.0.1:45123", "127.0.0.1:12889", "/ws/agent", ""); code != 200 || body != "AGENT:/ws/agent" {
+		t.Fatalf("expected direct IPv4 loopback /ws/agent to pass, got %d %q", code, body)
+	}
+	if code, body := loopReq("[::1]:45124", "[::1]:12889", "/ws/agent", ""); code != 200 || body != "AGENT:/ws/agent" {
+		t.Fatalf("expected direct IPv6 loopback /ws/agent to pass, got %d %q", code, body)
+	}
+	// Proxied loopback, non-agent paths, and remote peers spoofing 127.0.0.1 Host MUST still be rejected.
+	if code, _ := loopReq("127.0.0.1:45125", "127.0.0.1:12889", "/ws/agent", "203.0.113.5"); code != 404 {
+		t.Fatalf("expected forwarded loopback /ws/agent to return 404, got %d", code)
+	}
+	if code, _ := loopReq("127.0.0.1:45126", "127.0.0.1:12889", "/w-rotated/api/nodes", ""); code != 404 {
+		t.Fatalf("expected loopback non-agent admin path to return 404, got %d", code)
+	}
+	if code, _ := loopReq("203.0.113.5:45127", "127.0.0.1:12889", "/ws/agent", ""); code != 404 {
+		t.Fatalf("expected non-loopback peer spoofing loopback Host to return 404, got %d", code)
+	}
 }
 
 func TestGatewayHSTSAndFeaturelessSilent404(t *testing.T) {

@@ -64,7 +64,10 @@ HELP
 done
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "Please run as root (sudo sh install-agent.sh ...)" >&2
+  echo "Please run as root (需要管理员权限以写入 /usr/local/bin/w-ui-agent 并注册 systemd/OpenRC 系统服务)." >&2
+  echo "  注意：管道安装时 sudo 必须写在 | 后面，写在 curl 前面不会给 sh 提权！" >&2
+  echo "  正确写法: curl -fsSL <URL> | sudo env WUI_INSTALL_TOKEN='...' sh -s -- --master '...'" >&2
+  echo "  或下载后执行: sudo sh install-agent.sh ..." >&2
   exit 1
 fi
 

@@ -23,12 +23,12 @@ import (
 	"w-ui/internal/master/api"
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/hub"
+	"w-ui/internal/master/localagent"
 	"w-ui/internal/master/scheduler"
 	"w-ui/internal/master/skin"
 	"w-ui/internal/master/store"
 	"w-ui/internal/master/webui"
 	"w-ui/pkg/memlimit"
-	"w-ui/pkg/protocol"
 	"w-ui/pkg/sysenv"
 	"w-ui/pkg/version"
 	"w-ui/scripts"
@@ -180,6 +180,34 @@ func main() {
 	subIPMgr := api.NewSubIPCertManager(st, tlsMgr, httpsRT, subIPDemux)
 	subHandler.SetSubIPCert(httpsRT, subIPMgr)
 
+	localTCP := rawLn.Addr().(*net.TCPAddr)
+	localHost := "127.0.0.1"
+	if localTCP.IP != nil && !localTCP.IP.IsUnspecified() {
+		localHost = localTCP.IP.String()
+	}
+	localWS := fmt.Sprintf("ws://%s/ws/agent", net.JoinHostPort(localHost, fmt.Sprintf("%d", localTCP.Port)))
+	localAgentMgr := localagent.NewManager(localagent.Config{
+		ParentCtx:    ctx,
+		Store:        st,
+		Hub:          h,
+		DataDir:      *dataDir,
+		LocalWSURL:   localWS,
+		TelemetrySec: *telemetrySec,
+		BillingSec:   *billingSec,
+		NewRunner: func(spec localagent.RunnerSpec) (localagent.Runner, error) {
+			return agentclient.NewRunner(agentclient.RunnerConfig{
+				DataDir:      spec.DataDir,
+				MasterWSURL:  spec.MasterWSURL,
+				NodeID:       spec.NodeID,
+				NodeSecret:   spec.NodeSecret,
+				AgentVersion: spec.AgentVersion,
+				TelemetrySec: spec.TelemetrySec,
+				BillingSec:   spec.BillingSec,
+				Embedded:     spec.Embedded,
+			})
+		},
+	})
+
 	adminAPI := api.NewAdminRouter(api.AdminDeps{
 		Store:        st,
 		Hub:          h,
@@ -190,6 +218,7 @@ func main() {
 		SubIPCert:    subIPMgr,
 		Skins:        skinMgr,
 		AlertEngine:  alertEng,
+		LocalAgent:   localAgentMgr,
 		DataDir:      *dataDir,
 		RequestHotRestart: func(execPath string) {
 			select {
@@ -262,7 +291,8 @@ func main() {
 	autoHTTPS := *enableTLS || st.GetSetting(ctx, store.SettingHTTPSAutoStart, "false") == "true"
 	ingressMode := strings.TrimSpace(st.GetSetting(ctx, store.SettingIngressMode, ""))
 	if ingressMode == "" {
-		if *standalone {
+		rawSA := strings.ToLower(strings.TrimSpace(st.GetSetting(ctx, store.SettingStandaloneEnabled, "")))
+		if rawSA == "true" || (rawSA == "" && *standalone) {
 			ingressMode = "mode_c"
 		} else {
 			ingressMode = "mode_a"
@@ -288,40 +318,10 @@ func main() {
 	subIPMgr.Bootstrap(ctx)
 	subIPMgr.StartBackground(ctx)
 
-	// Mode C / --standalone: auto-provision local standalone Node + launch in-process Agent Runner.
-	var agentDone chan struct{}
-	if *standalone {
-		localNode, err := ensureStandaloneNode(ctx, st)
-		if err != nil {
-			log.Fatalf("failed to provision standalone local node: %v", err)
-		}
-		localTCP := rawLn.Addr().(*net.TCPAddr)
-		localHost := "127.0.0.1"
-		if localTCP.IP != nil && !localTCP.IP.IsUnspecified() {
-			localHost = localTCP.IP.String()
-		}
-		localWS := fmt.Sprintf("ws://%s/ws/agent", net.JoinHostPort(localHost, fmt.Sprintf("%d", localTCP.Port)))
-		runner, err := agentclient.NewRunner(agentclient.RunnerConfig{
-			DataDir:      filepath.Join(*dataDir, "local-agent"),
-			MasterWSURL:  localWS,
-			NodeID:       localNode.ID,
-			NodeSecret:   localNode.Secret,
-			AgentVersion: version.Version + "-standalone",
-			TelemetrySec: *telemetrySec,
-			BillingSec:   *billingSec,
-			Embedded:     true,
-		})
-		if err != nil {
-			log.Fatalf("failed to init standalone local agent: %v", err)
-		}
-		agentDone = make(chan struct{})
-		go func() {
-			defer close(agentDone)
-			if err := runner.Run(ctx); err != nil && err != ctx.Err() {
-				log.Printf("[standalone-agent] stopped: %v", err)
-			}
-		}()
-		log.Printf("[master] Standalone local Agent enabled (node_id=%d, ws=%s)", localNode.ID, localWS)
+	// Mode C / --standalone (or persisted one-click local node): auto-provision local standalone Node + launch in-process Agent Runner.
+	_, localEnabled, err := localAgentMgr.StartOnBoot(ctx, *standalone)
+	if err != nil {
+		log.Fatalf("failed to start standalone local agent: %v", err)
 	}
 
 	pubIPs := checker.DetectPublicIPs(ctx)
@@ -338,7 +338,7 @@ func main() {
 		}
 	}
 	log.Printf("================================================================")
-	log.Printf("W-UI Master %s is running! (standalone=%v, tls=%v, probe=%v)", version.Version, *standalone, *enableTLS, probeEnabled)
+	log.Printf("W-UI Master %s is running! (standalone=%v, tls=%v, probe=%v)", version.Version, localEnabled, *enableTLS, probeEnabled)
 	if probeEnabled {
 		log.Printf("  Public Probe : http://%s/", actualAddr)
 	} else {
@@ -369,13 +369,11 @@ func main() {
 	case <-shCtx.Done():
 		log.Print("[alert] 等待告警任务退出超时")
 	}
-	if agentDone != nil {
-		select {
-		case <-agentDone:
-		case <-time.After(5 * time.Second):
-			log.Printf("[standalone-agent] graceful shutdown timed out after 5s")
-		}
+	agentShCtx, agentCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := localAgentMgr.Stop(agentShCtx); err != nil {
+		log.Printf("[standalone-agent] graceful shutdown timed out after 5s")
 	}
+	agentCancel()
 	closeDBOnce()
 
 	if hotRestartExec != "" {
@@ -402,73 +400,6 @@ func restoreActiveSkin(ctx context.Context, st *store.Store, mgr *skin.Manager) 
 	}
 	mgr.Activate(act)
 	log.Printf("[master] restored active custom probe skin: %s (%s)", rec.Name, rec.Kind)
-}
-
-func ensureStandaloneNode(ctx context.Context, st *store.Store) (*store.Node, error) {
-	pubIPs := checker.DetectPublicIPs(ctx)
-	var node store.Node
-	err := st.DB().WithContext(ctx).First(&node, "is_standalone = ?", true).Error
-	if err == nil {
-		patch := map[string]any{}
-		if node.Secret == "" {
-			sec, _ := protocol.GenerateSecureToken(24)
-			node.Secret = sec
-			node.SecretHash = protocol.HashToken(sec)
-			patch["secret"] = node.Secret
-			patch["secret_hash"] = node.SecretHash
-		}
-		if pubIPs.IPv4 != "" && (node.PublicIPv4 == "" || node.PublicIPv4 == "127.0.0.1") {
-			node.PublicIPv4 = pubIPs.IPv4
-			patch["public_ipv4"] = pubIPs.IPv4
-			patch["has_ipv4"] = true
-		}
-		if pubIPs.IPv6 != "" && (node.PublicIPv6 == "" || node.PublicIPv6 == "::1") {
-			node.PublicIPv6 = pubIPs.IPv6
-			patch["public_ipv6"] = pubIPs.IPv6
-			patch["has_ipv6"] = true
-		}
-		if len(patch) > 0 {
-			_ = st.DB().WithContext(ctx).Model(&node).Updates(patch).Error
-		}
-		return &node, nil
-	}
-	host, _ := os.Hostname()
-	if host == "" {
-		host = "Local-VPS"
-	}
-	sec, err := protocol.GenerateSecureToken(24)
-	if err != nil {
-		return nil, err
-	}
-	ipv4 := pubIPs.IPv4
-	if ipv4 == "" && pubIPs.IPv6 == "" {
-		ipv4 = "127.0.0.1"
-	}
-	region := checker.DetectCountryCode(ctx)
-	if region == "" {
-		region = "AUTO"
-	}
-	node = store.Node{
-		Name:              host,
-		GroupName:         "Default",
-		RegionCode:        region,
-		Secret:            sec,
-		SecretHash:        protocol.HashToken(sec),
-		PublicIPv4:        ipv4,
-		PublicIPv6:        pubIPs.IPv6,
-		HasIPv4:           ipv4 != "",
-		HasIPv6:           pubIPs.IPv6 != "",
-		TrafficMultiplier: 1.0,
-		QuotaResetDay:     1,
-		BillingCurrency:   "USD",
-		BillingCycle:      "monthly",
-		PublicVisible:     true,
-		IsStandalone:      true,
-	}
-	if err := st.DB().WithContext(ctx).Create(&node).Error; err != nil {
-		return nil, err
-	}
-	return &node, nil
 }
 
 var (

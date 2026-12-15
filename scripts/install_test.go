@@ -51,4 +51,7 @@ func TestOfflineInstallBootstrap(t *testing.T) {
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
 		t.Fatal("安装目录遗留临时文件")
 	}
+	if !strings.Contains(script, "sudo env WUI_INSTALL_TOKEN=") || !strings.Contains(script, "写在 | 后面") {
+		t.Fatal("非 root 提示未说明管道 sudo 的正确位置")
+	}
 }

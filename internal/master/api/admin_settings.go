@@ -404,6 +404,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		delete(req, store.SettingSubIPKeyPEM)
 		delete(req, store.SettingSubIPCertPEM)
 		delete(req, store.SettingActiveProbeSkin)
+		delete(req, store.SettingStandaloneEnabled)
 
 		if _, err := sub.ExternalNodeFilter(req[store.SettingExternalNodeFilter]); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())

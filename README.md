@@ -81,22 +81,28 @@
 
 支持 Debian 11/12/13、Ubuntu 20/22/24、Rocky/Alma/RHEL 9、Fedora、Arch、Alpine（自动识别 `amd64` / `arm64`、校验 `SHA256SUMS`、配置 systemd / OpenRC 与防火墙）。
 
-### 1. 交互式安装主控（默认纯代理无探针模式）
+### 1. 一键安装主控（默认开启本机一体节点 + 纯代理无探针模式）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/install-master.sh | sudo sh
 ```
 
-### 2. 非交互式安装示例
+> 全新安装默认开启 `--standalone`（本机同时充当内置节点，打开面板即可直接部署代理，无需再单独装本机 Agent），默认关闭公开探针，并自动选取未占用的随机高位端口。如需纯主控不启用本机节点，可附加 `--no-standalone`；登录后也可随时在管理台（专业控制台与流口水模式均支持）一键启用本机节点。
+
+### 2. 非交互式与自定义参数示例
 
 ```bash
-# 方式 A：纯代理单机一体模式（默认关闭探针，零暴露更隐蔽）
+# 方式 A：纯代理单机一体模式（默认开启本机节点、关闭探针）
 curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/install-master.sh \
   | sudo sh -s -- --standalone --non-interactive
 
 # 方式 B：单机一体模式 + 同时启用公开探针模块
 curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/install-master.sh \
   | sudo sh -s -- --standalone --with-probe --non-interactive
+
+# 方式 C：仅安装纯主控（不启用本机内置节点，适合只管理远端 VPS）
+curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/install-master.sh \
+  | sudo sh -s -- --no-standalone --non-interactive
 ```
 
 主控安装器接受端口号、`:端口`、`主机:端口`、`[IPv6]:端口` 或 `random`（端口范围 1–65535）。全新安装未指定 `--listen` 时会自动挑选一个未占用的随机高位端口（`10000–31999`，避开 Linux 默认临时端口段）；升级或重新运行安装器时默认保留原服务端口。主控和节点的 `--data-dir` 支持英文字母、数字、斜杠、点、下划线和短横线，相对路径按安装时的工作目录解析。
@@ -131,7 +137,7 @@ journalctl -u w-ui-master -n 30 --no-pager
 
 ### 4. 部署远程受控节点（Agent）
 
-在主控管理台「服务管理 → 新增服务器」生成一次性安装令牌。面板复制的命令包含令牌，可能保存在终端历史里。需要避免记录时，可先下载与节点版本配套的 `scripts/install-agent.sh`，再运行 `sudo sh install-agent.sh`，按提示输入令牌，输入时不会回显。
+在主控管理台「服务管理 → 新增服务器」（或流口水模式「现场接入一台新 VPS」）生成一次性安装令牌。安装 Agent 需要写入 `/usr/local/bin/w-ui-agent` 并注册 systemd / OpenRC 系统服务，因此需要管理员权限；**面板复制的命令已自动适配 root 与非 root 用户的 `sudo` 提权，直接粘贴执行即可**（无需在命令前手动加 `sudo`）。面板复制的命令包含令牌，可能保存在终端历史里；需要避免记录时，可先下载与节点版本配套的 `scripts/install-agent.sh`，再运行 `sudo sh install-agent.sh`，按提示输入令牌，输入时不会回显。
 
 新版安装器和面板生成的 Docker 命令需要配套的节点程序支持 `--bootstrap-token`。首次注册时，节点从数据目录读取仅所有者可读写的 `w-ui-install.token`，保存长期凭据后删除该文件。注册失败时文件会保留以便重试。已有有效凭据的节点继续使用原身份。升级程序本身不会重写旧服务配置。
 
@@ -139,7 +145,7 @@ journalctl -u w-ui-master -n 30 --no-pager
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/install-agent.sh \
-  | sudo sh -s -- --master "wss://YOUR_PANEL_HOST/ws/agent" --token "YOUR_ONE_TIME_TOKEN"
+  | $([ "$(id -u)" -eq 0 ] || echo sudo) env WUI_INSTALL_TOKEN='YOUR_ONE_TIME_TOKEN' sh -s -- --master 'wss://YOUR_PANEL_HOST/ws/agent'
 ```
 
 ---
