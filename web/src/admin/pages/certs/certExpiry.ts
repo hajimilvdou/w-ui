@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 export interface CertExpiryBadge {
   label: string
   className: string
@@ -14,7 +15,7 @@ export function formatCertExpiryBadge(cert: {
   const notAfter = String(cert.not_after || '').trim()
   if (!notAfter) {
     return {
-      label: '未记录到期',
+      label: tr('未记录到期', 'No expiry recorded'),
       className: 'm-subtle m-muted',
       expired: false,
       missing: true,
@@ -22,7 +23,7 @@ export function formatCertExpiryBadge(cert: {
   }
   if (cert.status === 'expired') {
     return {
-      label: '已过期',
+      label: tr('已过期', 'Expired'),
       className: 'bg-red-500/15 text-red-600',
       expired: true,
       missing: false,
@@ -31,14 +32,14 @@ export function formatCertExpiryBadge(cert: {
   const days = Number(cert.days_left || 0)
   if (days <= 0) {
     return {
-      label: '不足 1 天',
+      label: tr('不足 1 天', 'Less than 1 day'),
       className: 'bg-red-500/15 text-red-600',
       expired: false,
       missing: false,
     }
   }
   return {
-    label: `剩余 ${days} 天`,
+    label: tr('剩余 {0} 天', '{0} days left', days),
     className: days <= 7 ? 'bg-red-500/15 text-red-600' : days <= 25 ? 'm-amber-pill' : 'm-teal-pill',
     expired: false,
     missing: false,

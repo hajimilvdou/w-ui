@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 export interface TcpFitTask {
   task_id?: string
   status: 'idle' | 'running' | 'done' | 'error' | 'canceled'
@@ -20,7 +21,7 @@ export function pollTcpFitTask<T extends TcpFitTask>(
     try {
       next = await load(signal)
       if (!next || !['idle', 'running', 'done', 'error', 'canceled'].includes(next.status)
-        || (next.status !== 'idle' && !next.task_id)) throw new Error('任务状态不完整')
+        || (next.status !== 'idle' && !next.task_id)) throw new Error(tr('任务状态不完整', 'Incomplete task status'))
     } catch {
       if (!signal.aborted) timer = setTimeout(poll, delay)
       return

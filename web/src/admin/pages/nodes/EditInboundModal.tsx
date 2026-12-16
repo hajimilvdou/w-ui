@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import { useSniCheck } from './useSniCheck'
 import React, { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Eye, EyeOff, Flame, KeyRound, Lock, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react'
@@ -105,7 +106,7 @@ export const EditInboundModal: React.FC<{
       return
     }
     if (!built.hasChanges) {
-      notify('配置未发生变化')
+      notify(tr('配置未发生变化', 'No configuration changes'))
       onClose()
       return
     }
@@ -116,7 +117,7 @@ export const EditInboundModal: React.FC<{
         headers: built.headers,
         body: JSON.stringify(built.patch),
       })
-      notify('配置已保存，等待节点同步')
+      notify(tr('配置已保存，等待节点同步', 'Settings saved. Waiting for node sync.'))
       onSaved()
     } catch (err: any) {
       notify(err.message, 'err')
@@ -134,7 +135,7 @@ export const EditInboundModal: React.FC<{
       >
         <div className="px-6 py-4 border-b m-border flex items-center justify-between shrink-0">
           <div className="text-base font-bold">
-            编辑节点 · {inb.Name} <span className="ml-1.5 text-xs font-mono m-muted">({inb.Protocol.toUpperCase()})</span>
+            {tr('编辑节点 ·', 'Edit node ·')} {inb.Name} <span className="ml-1.5 text-xs font-mono m-muted">({inb.Protocol.toUpperCase()})</span>
           </div>
           <button type="button" onClick={onClose} className="p-1.5 rounded-lg m-muted hover:opacity-80 cursor-pointer">
             <X className="w-4 h-4" />
@@ -144,16 +145,16 @@ export const EditInboundModal: React.FC<{
         {!settingsValid && (
           <div className="mb-3.5 p-3 rounded-xl border border-amber-400/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>当前入站的高级设置 JSON 格式已损坏，已锁定证书与协议高级参数以防静默重建覆盖；仍可修改名称、标签等基础字段。</span>
+            <span>{tr('当前入站的高级设置 JSON 格式已损坏，已锁定证书与协议高级参数以防静默重建覆盖；仍可修改名称、标签等基础字段。', 'Invalid advanced inbound JSON. Certificate and advanced protocol settings are locked to avoid overwriting them. You can still edit basic fields such as name and tags.')}</span>
           </div>
         )}
         <div className="grid grid-cols-2 gap-3.5">
           <div>
-            <label className="block m-muted mb-1">节点显示名称</label>
+            <label className="block m-muted mb-1">{tr('节点显示名称', 'Node display name')}</label>
             <input className="m-input w-full" value={name} onChange={(e) => setName(e.target.value)} />
           </div>
           <div>
-            <label className="block m-muted mb-1">监听端口</label>
+            <label className="block m-muted mb-1">{tr('监听端口', 'Listening port')}</label>
             <input type="number" className="m-input w-full font-mono" value={port} onChange={(e) => setPort(Number(e.target.value))} />
           </div>
 
@@ -189,7 +190,7 @@ export const EditInboundModal: React.FC<{
               <div className="flex items-end gap-2">
                 <div className="flex-1">
                   <label className="block m-muted mb-1">
-                    REALITY 目标域名（SNI）
+                    {tr('REALITY 目标域名（SNI）', 'REALITY target domain (SNI)')}
                   </label>
                   <input
                     className="m-input w-full font-mono"
@@ -207,7 +208,7 @@ export const EditInboundModal: React.FC<{
                   className="px-3 py-2 rounded-xl m-card border m-border font-medium inline-flex items-center gap-1 whitespace-nowrap"
                 >
                   <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--m-teal)' }} />
-                  {checkingSni ? '检测中...' : '比较候选域名'}
+                  {checkingSni ? tr('检测中...', 'Checking…') : tr('比较候选域名', 'Compare domains')}
                 </button>
               </div>
 
@@ -228,7 +229,7 @@ export const EditInboundModal: React.FC<{
                         }}
                         className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-medium"
                       >
-                        一键换为安全目标 {fastestSafeSni.domain} ({fastestSafeSni.rtt_ms}ms)
+                        {tr('一键换为安全目标', 'Switch to a safe target')} {fastestSafeSni.domain} ({fastestSafeSni.rtt_ms}ms)
                       </button>
                     )}
                     <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
@@ -237,7 +238,7 @@ export const EditInboundModal: React.FC<{
                         checked={allowCdnSni}
                         onChange={(e) => setAllowCdnSni(e.target.checked)}
                       />
-                      仍要忽略风险强制保存（不推荐）
+                      {tr('仍要忽略风险强制保存（不推荐）', 'Save despite risks (not recommended)')}
                     </label>
                   </div>
                 </div>
@@ -247,15 +248,15 @@ export const EditInboundModal: React.FC<{
                 <div className="flex flex-wrap gap-1.5">
                   {sniCheckRes.map((r: any, i: number) => {
                     const tag = r.is_cloudflare
-                      ? 'CF高危禁偷'
+                      ? tr('CF高危禁偷', 'High-risk CF target')
                       : !r.reachable
-                        ? '不可达'
-                        : `${r.tls13 ? 'TLS1.3' : 'TLS1.2'}${r.h2 ? '+H2' : ''}${r.cert_chain_bytes > 5200 ? '·证书过大' : ''}`
+                        ? tr('不可达', 'Unreachable')
+                        : `${r.tls13 ? 'TLS1.3' : 'TLS1.2'}${r.h2 ? '+H2' : ''}${r.cert_chain_bytes > 5200 ? tr('·证书过大', '· Certificate too large') : ''}`
                     return (
                       <button
                         key={i}
                         type="button"
-                        title={r.warning || r.error || `IP ${r.resolved_ip || '-'} · 证书 ${r.cert_chain_bytes || 0}B`}
+                        title={r.warning || r.error || tr('IP {0} · 证书 {1}B', 'IP {0} · Certificate {1}B', r.resolved_ip || '-', r.cert_chain_bytes || 0)}
                         onClick={() => {
                           setSni(r.domain)
                           setAllowCdnSni(false)
@@ -290,28 +291,28 @@ export const EditInboundModal: React.FC<{
           )}
 
           <div className="col-span-2">
-            <label className="block m-muted mb-1">节点标签 (逗号分隔)</label>
+            <label className="block m-muted mb-1">{tr('节点标签 (逗号分隔)', 'Node tags (comma-separated)')}</label>
             <input className="m-input w-full" value={tagsStr} onChange={(e) => setTagsStr(e.target.value)} />
           </div>
 
           {protoLower === 'hysteria2' && (
             <>
               <div className="col-span-2">
-                <label className="block m-muted mb-1">UDP 端口跳跃范围</label>
+                <label className="block m-muted mb-1">{tr('UDP 端口跳跃范围', 'UDP port hopping range')}</label>
                 <input className="m-input w-full font-mono" value={portHop} onChange={(e) => setPortHop(e.target.value)} />
               </div>
               {settingsValid && (
                 <>
                   <div className="col-span-2">
-                    <label className="block m-muted mb-1">Salamander UDP 混淆密码（留空关闭）</label>
+                    <label className="block m-muted mb-1">{tr('Salamander UDP 混淆密码（留空关闭）', 'Salamander UDP obfuscation password (blank to disable)')}</label>
                     <input className="m-input w-full font-mono" value={hy2ObfsPwd} onChange={(e) => setHy2ObfsPwd(e.target.value)} />
                   </div>
                   <div>
-                    <label className="block m-muted mb-1">服务端上行上限 (Mbps)</label>
+                    <label className="block m-muted mb-1">{tr('服务端上行上限 (Mbps)', 'Server upload limit (Mbps)')}</label>
                     <input type="number" min={0} className="m-input w-full font-mono" value={hy2UpMbps} onChange={(e) => setHy2UpMbps(Number(e.target.value))} />
                   </div>
                   <div>
-                    <label className="block m-muted mb-1">服务端下行上限 (Mbps)</label>
+                    <label className="block m-muted mb-1">{tr('服务端下行上限 (Mbps)', 'Server download limit (Mbps)')}</label>
                     <input type="number" min={0} className="m-input w-full font-mono" value={hy2DownMbps} onChange={(e) => setHy2DownMbps(Number(e.target.value))} />
                   </div>
                 </>
@@ -320,7 +321,7 @@ export const EditInboundModal: React.FC<{
           )}
 
           <div>
-            <label className="block m-muted mb-1">入口双栈策略</label>
+            <label className="block m-muted mb-1">{tr('入口双栈策略', 'Dual-stack entry')}</label>
             <SkinSelect
               value={entryMode}
               onChange={setEntryMode}
@@ -330,7 +331,7 @@ export const EditInboundModal: React.FC<{
             />
           </div>
           <div>
-            <label className="block m-muted mb-1">出口双栈策略</label>
+            <label className="block m-muted mb-1">{tr('出口双栈策略', 'Dual-stack exit')}</label>
             <SkinSelect
               value={exitMode}
               onChange={setExitMode}
@@ -346,9 +347,9 @@ export const EditInboundModal: React.FC<{
                 <div className="flex items-center gap-2">
                   <Flame className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />
                   <div>
-                    <div className="text-sm font-bold">节点加速 · S13 TCP Brutal</div>
+                    <div className="text-sm font-bold">{tr('节点加速 · S13 TCP Brutal', 'Node acceleration · S13 TCP Brutal')}</div>
                     <div className="text-xs m-muted mt-1">
-                      先在「节点管理」右上角的「狂暴加速」里安装加速引擎、设置服务器带宽。开启后不用重新导入订阅。
+                      {tr('先在「节点管理」右上角的「狂暴加速」里安装加速引擎、设置服务器带宽。开启后不用重新导入订阅。', 'Open Acceleration at the top right of Nodes to install the engine and set bandwidth. You won’t need to reimport subscriptions.')}
                     </div>
                   </div>
                 </div>
@@ -360,33 +361,33 @@ export const EditInboundModal: React.FC<{
                     brutalEnabled ? 'm-rose-pill' : 'm-card m-muted border m-border'
                   }`}
                 >
-                  {brutalEnabled ? '⚡ 已开启加速' : '未开启'}
+                  {brutalEnabled ? tr('⚡ 已开启加速', '⚡ Acceleration on') : tr('未开启', 'Off')}
                 </button>
               </div>
 
               {brutalEnabled && (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1 text-xs">
                   <div>
-                    <label className="block text-[13px] mb-1.5">带宽分配方式</label>
+                    <label className="block text-[13px] mb-1.5">{tr('带宽分配方式', 'Bandwidth allocation')}</label>
                     <SkinSelect
-                      ariaLabel="节点带宽分配方式"
+                      ariaLabel={tr('节点带宽分配方式', 'Node bandwidth allocation')}
                       value={brutalStrategy}
                       onChange={setBrutalStrategy}
                       options={[
-                        { value: '', label: server ? `跟随服务器 · ${modeLabel}` : '跟随服务器', description: '服务器改设置时一起更新。' },
+                        { value: '', label: server ? tr('跟随服务器 · {0}', 'Use server setting · {0}', modeLabel) : tr('跟随服务器', 'Use server setting'), description: tr('服务器改设置时一起更新。', 'Updates when the server setting changes.') },
                         ...bandwidthModes,
                       ]}
                       className="w-full"
                     />
                   </div>
                   <div>
-                    <label className="block text-[13px] mb-1.5" htmlFor="node-rate">节点限速 (Mbps)</label>
+                    <label className="block text-[13px] mb-1.5" htmlFor="node-rate">{tr('节点限速 (Mbps)', 'Node speed limit (Mbps)')}</label>
                     <input
                       type="number"
                       min={0}
                       max={20000}
                       id="node-rate"
-                      placeholder="留空共用服务器带宽"
+                      placeholder={tr('留空共用服务器带宽', 'Blank to share server bandwidth')}
                       className="m-input w-full font-mono"
                       value={brutalRateMbps ? String(brutalRateMbps) : ''}
                       onChange={(e) => {
@@ -396,22 +397,22 @@ export const EditInboundModal: React.FC<{
                     />
                   </div>
                   <div>
-                    <label className="block text-[13px] mb-1.5">加速力度</label>
+                    <label className="block text-[13px] mb-1.5">{tr('加速力度', 'Acceleration level')}</label>
                     <SkinSelect
-                      ariaLabel="节点加速力度"
+                      ariaLabel={tr('节点加速力度', 'Node acceleration level')}
                       value={String(brutalCwndGain || 0)}
                       onChange={(v) => setBrutalCwndGain(Number(v))}
                       options={[
-                        { value: '0', label: server ? `跟随服务器 · ${inheritedGain}×` : '跟随服务器' },
+                        { value: '0', label: server ? tr('跟随服务器 · {0}×', 'Use server setting · {0}×', inheritedGain) : tr('跟随服务器', 'Use server setting') },
                         ...accelerationLevels,
                       ]}
                       className="w-full"
                     />
                   </div>
                   <p className="md:col-span-3 text-xs m-muted leading-relaxed">
-                    {server && <>「{server.name}」默认采用{modeLabel}。 </>}
-                    {brutalStrategy ? '已单独指定分配方式，服务器改设置时不跟着变。' : '在「狂暴加速」里修改服务器默认分配方式。'}
-                    节点限速留空就共用服务器带宽，单独限速可填 5–20000 的整数。
+                    {server && <>「{server.name}{tr('」默认采用', '” defaults to')}{modeLabel}。 </>}
+                    {brutalStrategy ? tr('已单独指定分配方式，服务器改设置时不跟着变。', 'This node has its own allocation policy. Server changes will not affect it.') : tr('在「狂暴加速」里修改服务器默认分配方式。', 'Change the server default under Acceleration.')}
+                    {tr('节点限速留空就共用服务器带宽，单独限速可填 5–20000 的整数。', 'Leave blank to share server bandwidth or enter a whole number from 5 to 20000 for a dedicated limit.')}
                   </p>
                 </div>
               )}
@@ -421,10 +422,10 @@ export const EditInboundModal: React.FC<{
         </div>
         <div className="px-6 py-4 border-t m-border flex justify-end gap-2.5 shrink-0">
           <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl m-subtle text-[13px] cursor-pointer">
-            取消
+            {tr('取消', 'Cancel')}
           </button>
           <button type="submit" disabled={saving} className="px-5 py-2 rounded-xl m-cocoa font-medium text-[13px] cursor-pointer">
-            {saving ? '保存中...' : '保存配置'}
+            {saving ? tr('保存中...', 'Saving…') : tr('保存配置', 'Save configuration')}
           </button>
         </div>
       </form>

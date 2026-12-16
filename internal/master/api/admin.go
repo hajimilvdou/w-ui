@@ -133,6 +133,7 @@ func NewAdminRouter(deps AdminDeps) http.Handler {
 
 	// ---- Public Bootstrap & Auth Endpoints (inside /{AdminPath}/api/) ----
 	registerAdminPublicAuthRoutes(r, deps)
+	registerOpenAPI(r, deps)
 
 	// ---- Authenticated Admin Routes ----
 	r.Group(func(pr chi.Router) {
@@ -156,6 +157,11 @@ func NewAdminRouter(deps AdminDeps) http.Handler {
 		// Auth management (U1) & Operation Audit Logs (U3)
 		registerAdminProtectedAuthAndAuditRoutes(pr, deps)
 		registerAdminAccounts(pr, deps)
+		registerAPIKeys(pr.With(requireOwner), deps)
+
+		// --- 业务路由统一检查已匹配的路由与方法。账号安全和主控管理各自独立。 ---
+		owner := pr.With(requireOwner)
+		pr = pr.With(requireBusinessAccess)
 
 		// Analytics (4-Tab 流量信息 + 3-Layer 流量明细)
 		pr.Get("/api/analytics/dashboard", analytics.HandleDashboard)
@@ -207,7 +213,6 @@ func NewAdminRouter(deps AdminDeps) http.Handler {
 		registerAdminUserRoutes(pr, deps)
 		registerDiagnostics(pr, deps)
 		// --- 系统配置、更新、证书私钥和备份只向主管理员开放 ---
-		owner := pr.With(requireOwner)
 		registerAdminSettingsRoutes(owner, deps)
 		registerUpdaterAndCertRoutes(owner, deps)
 		registerCertAndDNSRoutes(r, owner, deps)

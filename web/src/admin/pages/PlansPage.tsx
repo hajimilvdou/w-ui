@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import { lineSummary, type PlanImpact } from '@shared/SubscriptionAvailability'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -32,22 +33,22 @@ import type { CatalogNodeItem, NodeOverrideDraft, PlanCatalog } from './planNode
 type SectionID = 'basic' | 'template' | 'cycle' | 'limits' | 'forward' | 'nodes'
 
 const CALC_MODE_OPTIONS = [
-  { value: 'both', label: '双向 (上行 + 下行)', description: '标准双向统计：上传与下载流量合并计入用户额度' },
-  { value: 'double_2x', label: '双向双倍 (×2)', description: '双向模式下用户流量按 2 倍计费（适用于高成本双倍计费线路）' },
-  { value: 'down_only', label: '单向 (仅计下行)', description: '仅统计下载流量，上传不计入用户额度' },
-  { value: 'up_only', label: '单向 (仅计上行)', description: '仅统计上传流量，下载不计入用户额度' },
+  { value: 'both', label: tr('双向 (上行 + 下行)', 'Both (upload + download)'), description: tr('标准双向统计：上传与下载流量合并计入用户额度', 'Both uploads and downloads count toward the user\'s allowance') },
+  { value: 'double_2x', label: tr('双向双倍 (×2)', 'Both at double rate (×2)'), description: tr('双向模式下用户流量按 2 倍计费（适用于高成本双倍计费线路）', 'Count twice the uploaded and downloaded data for high-cost routes') },
+  { value: 'down_only', label: tr('单向 (仅计下行)', 'Downloads only'), description: tr('仅统计下载流量，上传不计入用户额度', 'Only downloads count toward the user\'s allowance') },
+  { value: 'up_only', label: tr('单向 (仅计上行)', 'Uploads only'), description: tr('仅统计上传流量，下载不计入用户额度', 'Only uploads count toward the user\'s allowance') },
 ]
 
 const EXPIRE_ACTION_OPTIONS = [
-  { value: 'disable', label: '到期后停用', description: '到达过期时间立即阻断连接并暂停订阅' },
-  { value: 'throttle', label: '到期后保留启用状态', description: '过期后暂停代理访问，保留账号启用状态，续期后恢复' },
-  { value: 'auto_renew', label: '到期后自动续期重置', description: '从巡检处理时起按套餐默认天数续期，并清零已用流量' },
+  { value: 'disable', label: tr('到期后停用', 'Disable on expiry'), description: tr('到达过期时间立即阻断连接并暂停订阅', 'Block connections and pause subscriptions immediately on expiry') },
+  { value: 'throttle', label: tr('到期后保留启用状态', 'Keep account enabled on expiry'), description: tr('过期后暂停代理访问，保留账号启用状态，续期后恢复', 'Pause proxy access on expiry while keeping the account enabled. Renewal restores access.') },
+  { value: 'auto_renew', label: tr('到期后自动续期重置', 'Auto-renew and reset on expiry'), description: tr('从巡检处理时起按套餐默认天数续期，并清零已用流量', 'Renew for the plan\'s default term from the next scheduled check and reset data usage') },
 ]
 
 const OVER_LIMIT_OPTIONS = [
-  { value: 'reject_new', label: '拒绝新连接', description: '超限时拒绝新入站会话，保留已有连接' },
-  { value: 'kick_oldest', label: '踢掉最早连接', description: '允许新设备接入并断开最早的旧会话' },
-  { value: 'warn_only', label: '允许超限', description: '连接数或在线 IP 超限时仍允许接入，当前版本不会生成超限告警' },
+  { value: 'reject_new', label: tr('拒绝新连接', 'Reject new connections'), description: tr('超限时拒绝新入站会话，保留已有连接', 'Reject new inbound sessions at the limit and keep existing connections') },
+  { value: 'kick_oldest', label: tr('踢掉最早连接', 'Disconnect oldest'), description: tr('允许新设备接入并断开最早的旧会话', 'Allow the new device and end the oldest session') },
+  { value: 'warn_only', label: tr('允许超限', 'Allow over limit'), description: tr('连接数或在线 IP 超限时仍允许接入，当前版本不会生成超限告警', 'Allow connections even if connection or IP limits are exceeded. This version doesn\'t send alerts for excess use.') },
 ]
 
 const CLIENT_TEMPLATE_ROWS = [
@@ -56,7 +57,7 @@ const CLIENT_TEMPLATE_ROWS = [
     title: 'Clash / mihomo',
     ext: '.yaml',
     badge: '',
-    desc: 'Clash Verge、mihomo、Stash 等使用 YAML 的客户端',
+    desc: tr('Clash Verge、mihomo、Stash 等使用 YAML 的客户端', 'YAML clients such as Clash Verge, mihomo and Stash'),
   },
   {
     key: 'singbox',
@@ -70,21 +71,21 @@ const CLIENT_TEMPLATE_ROWS = [
     title: 'Surge',
     ext: '.conf',
     badge: '',
-    desc: 'Surge iOS / Mac 原生托管配置',
+    desc: tr('Surge iOS / Mac 原生托管配置', 'Native managed profiles for Surge on iOS / Mac'),
   },
   {
     key: 'loon',
     title: 'Loon',
     ext: '',
-    badge: '兼容映射',
-    desc: '仅在自动识别出可用配置格式时套用，不生成 .lcf 文件',
+    badge: tr('兼容映射', 'Compatibility mapping'),
+    desc: tr('仅在自动识别出可用配置格式时套用，不生成 .lcf 文件', 'Applied only when a supported format is detected. No .lcf file is created.'),
   },
   {
     key: 'quantumultx',
     title: 'Quantumult X',
     ext: '',
-    badge: '兼容映射',
-    desc: '仅在自动识别出可用配置格式时套用，不生成 .qx 文件',
+    badge: tr('兼容映射', 'Compatibility mapping'),
+    desc: tr('仅在自动识别出可用配置格式时套用，不生成 .qx 文件', 'Applied only when a supported format is detected. No .qx file is created.'),
   },
 ] as const
 
@@ -115,7 +116,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         fetchSwr<PlanCatalog>('./api/plans/catalog', { signal }),
       ])
       if (signal.aborted) return
-      if (!Array.isArray(ps) || !Array.isArray(ts) || !validPlanCatalog(cat)) throw new Error('套餐数据不完整')
+      if (!Array.isArray(ps) || !Array.isArray(ts) || !validPlanCatalog(cat)) throw new Error(tr('套餐数据不完整', 'Incomplete plan data'))
       setPlans(ps)
       setTemplates(ts)
       setCatalog(cat)
@@ -133,12 +134,12 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   }, [])
 
   const deletePlan = async (p: PlanModel) => {
-    if (!(await confirm({ title: '删除套餐', message: `确认删除套餐「${p.Name}」？`, confirmLabel: '确认删除', danger: true }))) return
+    if (!(await confirm({ title: tr('删除套餐', 'Delete plan'), message: tr('确认删除套餐「{0}」？', 'Delete plan “{0}”?', p.Name), confirmLabel: tr('确认删除', 'Delete'), danger: true }))) return
     try {
       const reply = await apiFetch<{ ok: boolean }>(`./api/plans/${p.ID}`, { method: 'DELETE' })
-      if (reply?.ok !== true) throw new Error('未收到套餐删除确认，请刷新核对')
+      if (reply?.ok !== true) throw new Error(tr('未收到套餐删除确认，请刷新核对', 'Deletion not confirmed. Refresh to check.'))
       clearSwrCache(['./api/plans'])
-      notify('套餐已删除')
+      notify(tr('套餐已删除', 'Plan deleted'))
       load()
     } catch (err: any) {
       notify(err.message, 'err')
@@ -149,9 +150,9 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="text-sm font-semibold">套餐模板管理</div>
+          <div className="text-sm font-semibold">{tr('套餐模板管理', 'Plans')}</div>
           <div className="text-xs m-muted">
-            管理流量额度、周期与重置策略、限速、连接数、订阅模板和节点权限。新建套餐保存即生效，已有套餐可先预览再启用。
+            {tr('管理流量额度、周期与重置策略、限速、连接数、订阅模板和节点权限。新建套餐保存即生效，已有套餐可先预览再启用。', 'Manage data, resets, speed, connections, subscription templates and node access. New plans take effect when saved. Preview existing plans before activating.')}
           </div>
         </div>
         <button
@@ -162,14 +163,14 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-wait"
         >
           <Plus className="w-3.5 h-3.5" />
-          新建套餐模板
+          {tr('新建套餐模板', 'Create plan')}
         </button>
       </div>
 
       {phase === 'failed' && (
         <div role="alert" className="m-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <span>套餐或节点目录未能完整加载。请重新加载后再编辑。</span>
-          <button type="button" className="m-cocoa px-3 py-1.5 rounded-full" onClick={load}>重新加载</button>
+          <span>{tr('套餐或节点目录未能完整加载。请重新加载后再编辑。', 'Plans or the node catalog didn\'t fully load. Reload before editing.')}</span>
+          <button type="button" className="m-cocoa px-3 py-1.5 rounded-full" onClick={load}>{tr('重新加载', 'Reload')}</button>
         </div>
       )}
       {phase === 'loading' && plans.length === 0 ? (
@@ -178,7 +179,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {plans.length === 0 ? (
           phase === 'ready' && <div className="col-span-full m-card p-12 text-center text-xs m-muted">
-            尚未创建任何套餐，点击「新建套餐模板」开始配置
+            {tr('尚未创建任何套餐，点击「新建套餐模板」开始配置', 'No plans yet. Select Create plan to get started.')}
           </div>
         ) : (
           plans.map((p) => {
@@ -194,7 +195,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       <Package className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />
                       <div className="min-w-0">
                         <div className="text-sm font-semibold truncate">{p.Name}</div>
-                        <div className="text-[11px] m-muted truncate">{p.Description || '标准拼车套餐模板'}</div>
+                        <div className="text-[11px] m-muted truncate">{p.Description || tr('标准拼车套餐模板', 'Standard shared plan')}</div>
                       </div>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
@@ -204,7 +205,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         disabled={phase !== 'ready'}
                         onClick={() => setEditing(p)}
                         className="p-1.5 rounded-lg m-subtle hover:opacity-80 cursor-pointer disabled:opacity-50"
-                        title="编辑套餐模板"
+                        title={tr('编辑套餐模板', 'Edit plan')}
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
@@ -213,7 +214,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         onClick={() => deletePlan(p)}
                         disabled={phase !== 'ready'}
                         className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer"
-                        title="删除套餐"
+                        title={tr('删除套餐', 'Delete plan')}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -222,34 +223,34 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
                   <div className="rounded-xl m-subtle p-3 grid grid-cols-2 gap-2.5 text-[11px]">
                     <div>
-                      <div className="m-muted">流量额度 ({calcModeShort(p.TrafficCalcMode)})</div>
+                      <div className="m-muted">{tr('流量额度 (', 'Data allowance (')}{calcModeShort(p.TrafficCalcMode)})</div>
                       <div className="font-mono font-semibold mt-0.5">
-                        {p.TrafficLimitBytes > 0 ? formatBytes(p.TrafficLimitBytes) : '不限流量'}
+                        {p.TrafficLimitBytes > 0 ? formatBytes(p.TrafficLimitBytes) : tr('不限流量', 'Unlimited traffic')}
                       </div>
                     </div>
                     <div>
-                      <div className="m-muted">每节点限速</div>
+                      <div className="m-muted">{tr('每节点限速', 'Speed per node')}</div>
                       <div className="font-mono font-semibold mt-0.5">
                         {formatLimitSpeed(p.SpeedLimitKbps)}
-                        {rules && rules.length > 0 && <span className="ml-1 text-[10px] m-muted">{rules.length} 条自动降速 · {p.EnforceRules ? '已启用' : '待启用'}</span>}
+                        {rules && rules.length > 0 && <span className="ml-1 text-[10px] m-muted">{rules.length} {tr('条自动降速 ·', 'throttling rules ·')} {p.EnforceRules ? tr('已启用', 'Enabled') : tr('待启用', 'Pending activation')}</span>}
                       </div>
                     </div>
                     <div>
-                      <div className="m-muted">每节点连接 / 在线 IP</div>
+                      <div className="m-muted">{tr('每节点连接 / 在线 IP', 'Connections / IPs per node')}</div>
                       <div className="font-mono font-semibold mt-0.5">
-                        {p.MaxConnections || '∞'} 连 / {p.MaxOnlineIPs || '∞'} IP
-                        {p.OverLimitAction === 'warn_only' && '（允许超限）'}
+                        {p.MaxConnections || '∞'} {tr('连 /', 'connections /')} {p.MaxOnlineIPs || '∞'} IP
+                        {p.OverLimitAction === 'warn_only' && tr('（允许超限）', '(overages allowed)')}
                       </div>
                     </div>
                     <div>
-                      <div className="m-muted">周期与重置</div>
+                      <div className="m-muted">{tr('周期与重置', 'Cycle and reset')}</div>
                       <div className="font-medium mt-0.5 truncate">
-                        {p.DefaultExpireDays > 0 ? `${p.DefaultExpireDays}天` : '永久'} ·{' '}
+                        {p.DefaultExpireDays > 0 ? tr('{0}天', '{0} days', p.DefaultExpireDays) : tr('永久', 'Permanent')} ·{' '}
                         {p.MonthlyResetEnabled === false
-                          ? '不重置'
+                          ? tr('不重置', 'No reset')
                           : p.ResetMode === 'bind_date'
-                            ? '绑定日'
-                            : `每月${p.ResetDay}日`}
+                            ? tr('绑定日', 'Assignment date')
+                            : tr('每月{0}日', 'Day {0} of each month', p.ResetDay)}
                       </div>
                     </div>
                   </div>
@@ -259,28 +260,28 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   {issue ? (
                     <button type="button" disabled={phase !== 'ready'} onClick={() => setEditing(p)}
                       className="px-2.5 py-1 rounded-lg text-xs m-amber-pill font-medium disabled:opacity-50">
-                      {issue}异常 · 查看修复
+                      {issue}{tr('异常 · 查看修复', 'Issue · Review fix')}
                     </button>
                   ) : (
                     <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-medium">
-                      已选节点 {selectedCount} / {catalogNodes.length}
+                      {tr('已选节点', 'Selected nodes')} {selectedCount} / {catalogNodes.length}
                     </span>
                   )}
                   {!issue && blockedCount > 0 && (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill">{blockedCount} 个节点缺少前置</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill">{blockedCount} {tr('个节点缺少前置', 'nodes missing prerequisites')}</span>
                   )}
                   {(!fq || !rules) && (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill">限速或转发配置异常</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill">{tr('限速或转发配置异常', 'Invalid speed or forwarding settings')}</span>
                   )}
                   {fq?.enabled && (
                     <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill font-medium">
-                      {p.EnforceRules ? '转发授权' : '转发待启用'} · {fq.allowed_chain_ids.length} 条链
+                      {p.EnforceRules ? tr('转发授权', 'Forwarding access') : tr('转发待启用', 'Forwarding pending')} · {fq.allowed_chain_ids.length} {tr('条链', 'chains')}
                     </span>
                   )}
                   {!explicitNodes && tags.length > 0 &&
                     tags.map((t) => (
                       <span key={t} className="px-2 py-0.5 rounded-full text-[10px] m-violet-pill">
-                        标签: {t}
+                        {tr('标签:', 'Tags:')} {t}
                       </span>
                     ))}
                 </div>
@@ -343,16 +344,16 @@ function UnreadableExtra({ name, onReset }: { name: string; onReset: () => void 
   const confirm = useConfirm()
   const reset = async () => {
     if (await confirm({
-      title: `重置${name}？`,
-      message: '保存套餐后，原配置会被替换。取消编辑可保留原配置。',
-      confirmLabel: '重置并编辑',
+      title: tr('重置{0}？', 'Reset {0}?', name),
+      message: tr('保存套餐后，原配置会被替换。取消编辑可保留原配置。', 'Saving the plan replaces the original settings. Cancel editing to keep them.'),
+      confirmLabel: tr('重置并编辑', 'Reset and edit'),
       danger: true,
     })) onReset()
   }
   return (
     <div role="alert" className="m-amber-pill rounded-xl p-3 text-xs">
-      {name}无法完整读取，保存其他设置会保留原配置。
-      <button type="button" className="ml-2 underline cursor-pointer" onClick={reset}>重置并编辑</button>
+      {name}{tr('无法完整读取，保存其他设置会保留原配置。', 'Could not read all settings. Saving other changes will preserve the originals.')}
+      <button type="button" className="ml-2 underline cursor-pointer" onClick={reset}>{tr('重置并编辑', 'Reset and edit')}</button>
     </div>
   )
 }
@@ -471,12 +472,12 @@ const PlanEditorModal: React.FC<{
 
   const dirtyLabels = useMemo(() => {
     const names: Record<SectionID, string> = {
-      basic: '基本信息',
-      template: '订阅模板',
-      cycle: '周期与到期',
-      limits: '限速与连接',
-      forward: '转发额度',
-      nodes: '节点',
+      basic: tr('基本信息', 'Basics'),
+      template: tr('订阅模板', 'Subscription templates'),
+      cycle: tr('周期与到期', 'Cycle and expiry'),
+      limits: tr('限速与连接', 'Speed and connections'),
+      forward: tr('转发额度', 'Forwarding limits'),
+      nodes: tr('节点', 'Nodes'),
     }
     return (Object.keys(dirtySections) as SectionID[]).filter((k) => dirtySections[k]).map((k) => names[k])
   }, [dirtySections])
@@ -486,9 +487,9 @@ const PlanEditorModal: React.FC<{
     if (
       dirtyLabels.length > 0 &&
       !(await confirm({
-        title: '放弃未保存的改动？',
-        message: `当前有未保存的改动（${dirtyLabels.join('、')}），确认放弃并关闭？`,
-        confirmLabel: '放弃并关闭',
+        title: tr('放弃未保存的改动？', 'Discard unsaved changes?'),
+        message: tr('当前有未保存的改动（{0}），确认放弃并关闭？', 'You have unsaved changes ({0}). Discard them and close?', dirtyLabels.join('、')),
+        confirmLabel: tr('放弃并关闭', 'Discard and close'),
         danger: true,
       }))
     ) {
@@ -506,63 +507,63 @@ const PlanEditorModal: React.FC<{
   const allSelected = selectedCount === catalogNodes.length
   const { switching, warning } = useMemo(() => nodeSelectionChange(initialDraft, draft, catalogIndex, draft.repairing),
     [initialDraft, draft.explicitNodeSelection, draft.selectedKeys, draft.repairing, catalogIndex])
-  const expireLabel = EXPIRE_ACTION_OPTIONS.find(option => option.value === draft.expireAction)?.label ?? '未知到期策略'
+  const expireLabel = EXPIRE_ACTION_OPTIONS.find(option => option.value === draft.expireAction)?.label ?? tr('未知到期策略', 'Unknown expiry policy')
   const expireDays = planCount(draft.expireDays)
   const maxConns = planCount(draft.maxConns)
   const maxIPs = planCount(draft.maxIPs)
   const resetDay = planCount(draft.resetDay)
   const resetLabel = !draft.monthlyResetEnabled
-    ? '不按月重置'
+    ? tr('不按月重置', 'No monthly reset')
     : draft.resetMode === 'bind_date'
-      ? '按绑定日重置'
-      : resetDay && resetDay <= 31 ? `每月 ${resetDay} 日重置` : '重置日待填写'
+      ? tr('按绑定日重置', 'Reset on assignment date')
+      : resetDay && resetDay <= 31 ? tr('每月 {0} 日重置', 'Reset on day {0} each month', resetDay) : tr('重置日待填写', 'Reset day required')
 
   const sections: Array<{ id: SectionID; label: string; sub: string; badge?: string }> = [
     {
       id: 'basic',
-      label: '基本信息',
-      sub: `${draft.name || '未命名'} · ${!draft.quotaGB ? '额度待填写' : Number(draft.quotaGB) === 0 ? '不限' : `${draft.quotaGB} GB`} · ${calcModeShort(draft.calcMode)}`,
+      label: tr('基本信息', 'Basics'),
+      sub: `${draft.name || tr('未命名', 'Unnamed')} · ${!draft.quotaGB ? tr('额度待填写', 'Allowance required') : Number(draft.quotaGB) === 0 ? tr('不限', 'Unlimited') : `${draft.quotaGB} GB`} · ${calcModeShort(draft.calcMode)}`,
     },
     {
       id: 'template',
-      label: '订阅模板',
-      sub: assignedTplCount > 0 ? `已定制 ${assignedTplCount} 类客户端模板` : '全部跟随系统默认',
+      label: tr('订阅模板', 'Subscription templates'),
+      sub: assignedTplCount > 0 ? tr('已定制 {0} 类客户端模板', 'Custom templates for {0} client types', assignedTplCount) : tr('全部跟随系统默认', 'All use system defaults'),
     },
     {
       id: 'cycle',
-      label: '周期与到期',
-      sub: `${expireDays === null ? '有效期待填写' : expireDays === 0 ? '永久' : `${expireDays} 天`} · ${resetLabel} · ${expireLabel}`,
+      label: tr('周期与到期', 'Cycle and expiry'),
+      sub: `${expireDays === null ? tr('有效期待填写', 'Validity required') : expireDays === 0 ? tr('永久', 'Permanent') : tr('{0} 天', '{0} days', expireDays)} · ${resetLabel} · ${expireLabel}`,
     },
     {
       id: 'limits',
-      label: '限速与连接',
+      label: tr('限速与连接', 'Speed and connections'),
       sub: [
-        !draft.speedMbps ? '限速待填写' : Number(draft.speedMbps) === 0 ? '不限速' : `${draft.speedMbps}M`,
-        maxConns === null ? '连接数待填写' : maxConns === 0 ? '连接不限' : `${maxConns}连接`,
-        maxIPs === null ? 'IP 数待填写' : maxIPs === 0 ? 'IP 不限' : `${maxIPs} IP`,
+        !draft.speedMbps ? tr('限速待填写', 'Speed limit required') : Number(draft.speedMbps) === 0 ? tr('不限速', 'No speed limit') : `${draft.speedMbps}M`,
+        maxConns === null ? tr('连接数待填写', 'Connection limit required') : maxConns === 0 ? tr('连接不限', 'Unlimited connections') : tr('{0}连接', '{0} connections', maxConns),
+        maxIPs === null ? tr('IP 数待填写', 'IP limit required') : maxIPs === 0 ? tr('IP 不限', 'Unlimited IPs') : `${maxIPs} IP`,
       ].join(' · '),
     },
     {
       id: 'forward',
-      label: '转发额度',
-      badge: plan && !plan.EnforceRules ? '待启用' : quota?.enabled ? '已开启' : '已关闭',
-      sub: !quota ? '原配置无法读取' : quota.enabled
-        ? `${quota.max_rules || '待填写'} 条规则 · 已选 ${chainSelection.count} 条链`
-        : '未启用配额设置',
+      label: tr('转发额度', 'Forwarding limits'),
+      badge: plan && !plan.EnforceRules ? tr('待启用', 'Pending activation') : quota?.enabled ? tr('已开启', 'On') : tr('已关闭', 'Off'),
+      sub: !quota ? tr('原配置无法读取', 'Could not read original settings') : quota.enabled
+        ? tr('{0} 条规则 · 已选 {1} 条链', '{0} rules · {1} chains selected', quota.max_rules || tr('待填写', 'Required'), chainSelection.count)
+        : tr('未启用配额设置', 'Quotas disabled'),
     },
     {
       id: 'nodes',
-      label: '节点',
-      sub: issue && !draft.repairing ? '权限异常，待修复' : blocked.size
-        ? `已选 ${selectedCount}，缺前置 ${blocked.size}`
-        : `已选 ${selectedCount} / ${catalogNodes.length}`,
+      label: tr('节点', 'Nodes'),
+      sub: issue && !draft.repairing ? tr('权限异常，待修复', 'Access settings need repair') : blocked.size
+        ? tr('已选 {0}，缺前置 {1}', '{0} selected, {1} missing prerequisites', selectedCount, blocked.size)
+        : tr('已选 {0} / {1}', '{0} of {1} selected', selectedCount, catalogNodes.length),
     },
   ]
 
   // Node tab ordered catalog + filtering
   const nodeGroups = useMemo(() => {
     const s = new Set<string>()
-    catalogNodes.forEach((n) => s.add(n.group || '默认'))
+    catalogNodes.forEach((n) => s.add(n.group || tr('默认', 'Default')))
     return ['ALL', ...Array.from(s)]
   }, [catalogNodes])
 
@@ -581,7 +582,7 @@ const PlanEditorModal: React.FC<{
     if (exact && nodeGroupFilter === 'ALL') return [exact]
     const q = nodeSearch.trim().toLowerCase()
     return orderedCatalog.filter((n) => {
-      if (nodeGroupFilter !== 'ALL' && (n.group || '默认') !== nodeGroupFilter) return false
+      if (nodeGroupFilter !== 'ALL' && (n.group || tr('默认', 'Default')) !== nodeGroupFilter) return false
       if (q && n.key.toLowerCase() !== q && !n.name.toLowerCase().includes(q) && !n.protocol.toLowerCase().includes(q) && !n.server_name.toLowerCase().includes(q)) {
         return false
       }
@@ -653,7 +654,7 @@ const PlanEditorModal: React.FC<{
     if (writing.current) return
     if (!draft.name.trim()) {
       setSection('basic')
-      notify('套餐名称不能为空', 'err')
+      notify(tr('套餐名称不能为空', 'Enter a plan name'), 'err')
       return
     }
     writing.current = true
@@ -677,42 +678,42 @@ const PlanEditorModal: React.FC<{
         setSection('template')
         notify(
           draft.clientTemplatesCorrupt
-            ? '客户端模板配置格式损坏，请先点击“重置客户端模板映射”后再保存'
-            : '请先重新选择所有存在旧别名冲突的客户端模板后再保存',
+            ? tr('客户端模板配置格式损坏，请先点击“重置客户端模板映射”后再保存', 'Invalid client template settings. Select Reset client template mapping before saving.')
+            : tr('请先重新选择所有存在旧别名冲突的客户端模板后再保存', 'Reselect templates with conflicting legacy aliases before saving.'),
           'err',
         )
         return
       }
       const body = JSON.stringify(payload)
       if (body === '{}') {
-        notify('当前套餐没有待保存的修改')
+        notify(tr('当前套餐没有待保存的修改', 'No pending changes to this plan'))
         return
       }
       const headers = nodeEditHeaders(plan, payload)
       if (draft.repairing || (plan && switching) || warning) {
-        const impact = switching ? '保存后将固定当前名单，不再按标签或来源自动加入新节点。' : ''
-        const counts = `${readyCount} 个节点的前置条件已满足${blocked.size ? `，${blocked.size} 个缺少前置` : ''}${missingCount ? `，另有 ${missingCount} 个不在目录中` : ''}。`
+        const impact = switching ? tr('保存后将固定当前名单，不再按标签或来源自动加入新节点。', 'Saving locks the current list. New nodes won\'t be added automatically by tag or source.') : ''
+        const counts = tr('{0} 个节点的前置条件已满足{1}{2}。', '{0} nodes meet the prerequisites{1}{2}.', readyCount, blocked.size ? tr('，{0} 个缺少前置', ', {0} missing prerequisites', blocked.size) : '', missingCount ? tr('，另有 {0} 个不在目录中', ', {0} more missing from catalog', missingCount) : '')
         if (!(await confirm({
-          title: draft.repairing ? '确认修复套餐节点权限？' : '确认手动分配节点？',
-          message: impact + warning + counts + (plan ? '此改动将影响套餐内所有用户。' : ''),
-          confirmLabel: draft.repairing ? '确认修复' : '确认分配',
+          title: draft.repairing ? tr('确认修复套餐节点权限？', 'Repair node access for this plan?') : tr('确认手动分配节点？', 'Assign nodes manually?'),
+          message: impact + warning + counts + (plan ? tr('此改动将影响套餐内所有用户。', 'This affects everyone on this plan.') : ''),
+          confirmLabel: draft.repairing ? tr('确认修复', 'Repair') : tr('确认分配', 'Assign'),
           danger: true,
         }))) return
       }
       if (activate && plan) {
         const impact = await apiFetch<PlanImpact>(`./api/plans/${plan.ID}/preview-rules`, { method: 'POST', body })
         const changes = [
-          `影响 ${impact.members ?? 0} 个账号，启用后套餐共有 ${impact.total} 条线路。`,
-          impact.removed?.length && '移除线路　' + impact.removed.join('、'),
-          impact.added?.length && '新增线路　' + impact.added.join('、'),
-          impact.limited?.length && '单线限制　' + lineSummary(impact),
-          ...(rules ?? []).map(row => `持续 ${row.duration_sec} 秒达到 ${row.threshold_mbps} Mbps，降至 ${row.limit_mbps} Mbps，持续 ${row.penalty_min} 分钟。`),
+          tr('影响 {0} 个账号，启用后套餐共有 {1} 条线路。', 'Affects {0} accounts. The plan will have {1} routes after activation.', impact.members ?? 0, impact.total),
+          impact.removed?.length && tr('移除线路　', 'Removed routes　') + impact.removed.join('、'),
+          impact.added?.length && tr('新增线路　', 'Added routes　') + impact.added.join('、'),
+          impact.limited?.length && tr('单线限制　', 'Per-route limits　') + lineSummary(impact),
+          ...(rules ?? []).map(row => tr('持续 {0} 秒达到 {1} Mbps，降至 {2} Mbps，持续 {3} 分钟。', 'After {0} seconds at {1} Mbps, limit to {2} Mbps for {3} minutes.', row.duration_sec, row.threshold_mbps, row.limit_mbps, row.penalty_min)),
           quota?.enabled && Number(quota.max_rules) > 0
-            ? `转发授权 ${quota.allowed_chain_ids.length} 条，每台服务器合计 ${Number(quota.speed_limit_mbps) ? quota.speed_limit_mbps + ' Mbps' : '不限速'}，${Number(quota.max_conns) ? quota.max_conns + ' 个连接' : '不限连接数'}。`
-            : '此套餐将不再提供转发入口。',
-          '已用流量保留。确认后立即按新规则执行。',
+            ? tr('转发授权 {0} 条，每台服务器合计 {1}，{2}。', '{0} authorized chains. Totals per server: {1}, {2}.', quota.allowed_chain_ids.length, Number(quota.speed_limit_mbps) ? quota.speed_limit_mbps + ' Mbps' : tr('不限速', 'No speed limit'), Number(quota.max_conns) ? quota.max_conns + tr(' 个连接', ' connections') : tr('不限连接数', 'Unlimited connections'))
+            : tr('此套餐将不再提供转发入口。', 'This plan will no longer offer forwarding entries.'),
+          tr('已用流量保留。确认后立即按新规则执行。', 'Current usage will be kept. New rules take effect when confirmed.'),
         ]
-        if (!(await confirm({ title: '预览并启用套餐规则', message: changes.filter(Boolean).join('\n'), confirmLabel: '确认保存并启用', danger: true }))) return
+        if (!(await confirm({ title: tr('预览并启用套餐规则', 'Preview and activate plan rules'), message: changes.filter(Boolean).join('\n'), confirmLabel: tr('确认保存并启用', 'Save and activate'), danger: true }))) return
       }
       const reply = await apiFetch<{ ID?: number; ok?: boolean }>(plan ? `./api/plans/${plan.ID}` : './api/plans', {
         method: plan ? 'PUT' : 'POST',
@@ -721,9 +722,9 @@ const PlanEditorModal: React.FC<{
       })
       const confirmed = plan ? reply?.ok === true : Number.isSafeInteger(reply?.ID) && (reply.ID ?? 0) > 0
       if (!confirmed) {
-        throw new Error('未收到套餐保存确认，请刷新核对')
+        throw new Error(tr('未收到套餐保存确认，请刷新核对', 'Save not confirmed. Refresh to check.'))
       }
-      notify(draft.repairing ? '套餐节点权限已修复' : plan ? '套餐模板已保存' : '套餐模板创建成功')
+      notify(draft.repairing ? tr('套餐节点权限已修复', 'Node access repaired') : plan ? tr('套餐模板已保存', 'Plan saved') : tr('套餐模板创建成功', 'Plan created'))
       onReload()
     } catch (err: any) {
       if (err instanceof ApiHTTPError && err.status === 412) {
@@ -750,10 +751,10 @@ const PlanEditorModal: React.FC<{
         <div className="px-6 py-4 border-b m-border flex items-center justify-between shrink-0">
           <div>
             <div className="text-base font-bold tracking-tight">
-              {plan ? '编辑套餐模板' : '新建套餐模板'}
+              {plan ? tr('编辑套餐模板', 'Edit plan') : tr('新建套餐模板', 'Create plan')}
             </div>
             <div className="text-xs m-muted mt-0.5">
-              {plan ? `修改套餐模板配置 · ${plan.Name}` : '创建可复用的流量、模板、周期、流控、转发与节点权限套餐'}
+              {plan ? tr('修改套餐模板配置 · {0}', 'Edit plan · {0}', plan.Name) : tr('创建可复用的流量、模板、周期、流控、转发与节点权限套餐', 'Create a reusable plan with data, templates, billing cycles, limits, forwarding and node access')}
             </div>
           </div>
           <button
@@ -816,32 +817,32 @@ const PlanEditorModal: React.FC<{
             {/* ==================== 1. BASIC INFO ==================== */}
             {section === 'basic' && (
               <div className="space-y-4">
-                <div className="text-sm font-bold">基本信息</div>
+                <div className="text-sm font-bold">{tr('基本信息', 'Basics')}</div>
 
                 <div>
-                  <label className="block font-medium mb-1.5">套餐名称 *</label>
+                  <label className="block font-medium mb-1.5">{tr('套餐名称 *', 'Plan name *')}</label>
                   <input
                     data-plan-name-input="true"
                     className="m-input w-full"
                     value={draft.name}
                     onChange={(e) => patch({ name: e.target.value })}
-                    placeholder="如: vmiss / 好友拼车 300G"
+                    placeholder={tr('如: vmiss / 好友拼车 300G', 'e.g. vmiss / Shared 300 GB')}
                   />
                 </div>
 
                 <div>
-                  <label className="block font-medium mb-1.5">描述</label>
+                  <label className="block font-medium mb-1.5">{tr('描述', 'Description')}</label>
                   <textarea
                     rows={3}
                     className="m-input w-full"
                     value={draft.desc}
                     onChange={(e) => patch({ desc: e.target.value })}
-                    placeholder="套餐说明（可选）"
+                    placeholder={tr('套餐说明（可选）', 'Plan description (optional)')}
                   />
                 </div>
 
                 <div>
-                  <label className="block font-medium mb-1.5">流量额度 (GB) *</label>
+                  <label className="block font-medium mb-1.5">{tr('流量额度 (GB) *', 'Data allowance (GB) *')}</label>
                   <input
                     type="number"
                     min={0}
@@ -850,11 +851,11 @@ const PlanEditorModal: React.FC<{
                     value={draft.quotaGB}
                     onChange={(e) => patch({ quotaGB: e.target.value })}
                   />
-                  <div className="text-[11px] m-muted mt-1">填 0 表示不限制月流量额度</div>
+                  <div className="text-[11px] m-muted mt-1">{tr('填 0 表示不限制月流量额度', 'Enter 0 for unlimited monthly data')}</div>
                 </div>
 
                 <div>
-                  <label className="block font-medium mb-1.5">流量统计方式</label>
+                  <label className="block font-medium mb-1.5">{tr('流量统计方式', 'Data counting method')}</label>
                   <SkinSelect
                     testId="plan-calc-mode"
                     className="w-full"
@@ -873,21 +874,21 @@ const PlanEditorModal: React.FC<{
             {section === 'template' && (
               <div className="space-y-4">
                 <div>
-                  <div className="text-sm font-bold">订阅模板</div>
+                  <div className="text-sm font-bold">{tr('订阅模板', 'Subscription templates')}</div>
                   <div className="text-[11px] m-muted mt-0.5">
-                    订阅链接指定的格式优先，未指定时根据客户端自动识别。Base64 纯链接不使用分流模板。
+                    {tr('订阅链接指定的格式优先，未指定时根据客户端自动识别。Base64 纯链接不使用分流模板。', 'The format in the subscription URL takes priority. Otherwise, the client is detected automatically. Base64 links don\'t use routing templates.')}
                   </div>
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="text-xs font-medium">套餐默认模板</div>
+                  <div className="text-xs font-medium">{tr('套餐默认模板', 'Default plan template')}</div>
                   <SkinSelect
                     testId="plan-tpl-default"
                     className="w-full"
                     value={draft.defaultTplID}
                     onChange={(v) => patch({ defaultTplID: Number(v) || 0 })}
                     options={[
-                      { value: 0, label: '按客户端类型自动选择' },
+                      { value: 0, label: tr('按客户端类型自动选择', 'Select by client type') },
                       ...templates.map((t) => ({ value: t.ID, label: t.Name, badge: t.ClientFamily || 'clash' })),
                     ]}
                   />
@@ -897,24 +898,24 @@ const PlanEditorModal: React.FC<{
                   <div role="alert" className="m-amber-pill rounded-xl p-3 text-xs space-y-1.5">
                     {draft.clientTemplatesCorrupt ? (
                       <div>
-                        原客户端模板映射 JSON 损坏或包含非整数值，保存其他字段时会保留原值；如需修复请先重置后再重新选择。
+                        {tr('原客户端模板映射 JSON 损坏或包含非整数值，保存其他字段时会保留原值；如需修复请先重置后再重新选择。', 'Existing client mappings contain invalid JSON or non-integer values. Other changes preserve them. Reset and reselect to repair.')}
                         <button
                           type="button"
                           className="ml-2 underline cursor-pointer font-semibold"
                           onClick={() => patch({ clientTemplates: {}, clientTemplateConflicts: {}, unknownClientKeys: [], clientTemplatesCorrupt: false })}
                         >
-                          重置客户端模板映射
+                          {tr('重置客户端模板映射', 'Reset client template mapping')}
                         </button>
                       </div>
                     ) : (
                       <div>
-                        检测到未识别的历史客户端键（{draft.unknownClientKeys.map((u) => `${u.key}=#${u.id}`).join('、')}），清理后保存将仅保留下方标准客户端映射。
+                        {tr('检测到未识别的历史客户端键（', 'Unknown legacy client keys (')}{draft.unknownClientKeys.map((u) => `${u.key}=#${u.id}`).join('、')}{tr('），清理后保存将仅保留下方标准客户端映射。', '). Clear them and save to keep only the standard mappings below.')}
                         <button
                           type="button"
                           className="ml-2 underline cursor-pointer font-semibold"
                           onClick={() => patch({ unknownClientKeys: [] })}
                         >
-                          清除未识别键
+                          {tr('清除未识别键', 'Clear unknown keys')}
                         </button>
                       </div>
                     )}
@@ -926,7 +927,7 @@ const PlanEditorModal: React.FC<{
                     const currentVal = draft.clientTemplates[row.key] || 0
                     const matching = templates.filter((t) => canonicalClientTemplateKey(t.ClientFamily || 'clash') === row.key)
                     const opts = [
-                      { value: 0, label: '跟随套餐默认模板' },
+                      { value: 0, label: tr('跟随套餐默认模板', 'Use plan default') },
                       ...matching.map((t) => ({
                         value: t.ID,
                         label: t.Name,
@@ -936,7 +937,7 @@ const PlanEditorModal: React.FC<{
                         .filter((t) => !matching.some((m) => m.ID === t.ID))
                         .map((t) => ({
                           value: t.ID,
-                          label: `${t.Name} (通用转化)`,
+                          label: tr('{0} (通用转化)', '{0} (generic conversion)', t.Name),
                           badge: t.ClientFamily || 'clash',
                         })),
                     ]
@@ -977,9 +978,9 @@ const PlanEditorModal: React.FC<{
                           />
                           {draft.clientTemplateConflicts[row.key] && (
                             <div className="text-[11px] px-2.5 py-1 rounded-lg m-amber-pill">
-                              旧别名冲突（
+                              {tr('旧别名冲突（', 'Conflicting aliases (')}
                               {draft.clientTemplateConflicts[row.key].map((c) => `${c.key}=#${c.id}`).join('、')}
-                              ），请重新选择模板后保存以消除冲突
+                              {tr('），请重新选择模板后保存以消除冲突', '). Reselect the template and save to resolve.')}
                             </div>
                           )}
                         </div>
@@ -989,26 +990,26 @@ const PlanEditorModal: React.FC<{
                 </div>
 
                 <div className="p-3.5 rounded-2xl m-subtle border m-border space-y-1.5">
-                  <div className="text-[11px] font-semibold">选用顺序</div>
+                  <div className="text-[11px] font-semibold">{tr('选用顺序', 'Selection priority')}</div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] m-muted">
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      用户指定的同类型模板
+                      {tr('用户指定的同类型模板', 'User\'s template of the same type')}
                     </span>
                     <span>→</span>
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      套餐的客户端专用模板
+                      {tr('套餐的客户端专用模板', 'Plan\'s client-specific template')}
                     </span>
                     <span>→</span>
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      套餐默认模板
+                      {tr('套餐默认模板', 'Default plan template')}
                     </span>
                     <span>→</span>
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      同类型最早的模板
+                      {tr('同类型最早的模板', 'Oldest template of the same type')}
                     </span>
                     <span>→</span>
                     <span className="px-2 py-0.5 rounded-md border m-border" style={{ background: 'var(--m-card)' }}>
-                      模板库最早的模板
+                      {tr('模板库最早的模板', 'Oldest template in the library')}
                     </span>
                   </div>
                 </div>
@@ -1018,10 +1019,10 @@ const PlanEditorModal: React.FC<{
             {/* ==================== 3. CYCLE & EXPIRY ==================== */}
             {section === 'cycle' && (
               <div className="space-y-4">
-                <div className="text-sm font-bold">周期与到期</div>
+                <div className="text-sm font-bold">{tr('周期与到期', 'Cycle and expiry')}</div>
 
                 <div>
-                  <label className="block font-medium mb-1.5">默认有效期 (天) *</label>
+                  <label className="block font-medium mb-1.5">{tr('默认有效期 (天) *', 'Default validity (days) *')}</label>
                   <input
                     type="number"
                     min={0}
@@ -1029,21 +1030,21 @@ const PlanEditorModal: React.FC<{
                     value={draft.expireDays}
                     onChange={(e) => patch({ expireDays: e.target.value })}
                   />
-                  <div className="text-[11px] m-muted mt-1">新用户默认继承此天数，填 0 表示永久。已有用户的到期时间保持不变。</div>
+                  <div className="text-[11px] m-muted mt-1">{tr('新用户默认继承此天数，填 0 表示永久。已有用户的到期时间保持不变。', 'New users inherit this term. Enter 0 for no expiry. Existing expiry dates stay unchanged.')}</div>
                 </div>
 
                 <div className="p-4 rounded-2xl border m-border space-y-3.5">
                   <div className="flex items-start justify-between gap-3">
                     <div>
-                      <div className="font-semibold">按月重置套餐流量</div>
+                      <div className="font-semibold">{tr('按月重置套餐流量', 'Reset plan usage monthly')}</div>
                       <div className="text-[11px] m-muted mt-0.5">
-                        开启后，绑定此套餐的用户每月自动开始一个新的流量周期。
+                        {tr('开启后，绑定此套餐的用户每月自动开始一个新的流量周期。', 'Start a new data cycle every month for users on this plan.')}
                       </div>
                     </div>
                     <ToggleSwitch
                       checked={draft.monthlyResetEnabled}
                       onChange={(v) => patch({ monthlyResetEnabled: v })}
-                      ariaLabel="按月重置套餐流量"
+                      ariaLabel={tr('按月重置套餐流量', 'Reset plan usage monthly')}
                     />
                   </div>
 
@@ -1058,9 +1059,9 @@ const PlanEditorModal: React.FC<{
                           className="mt-0.5"
                         />
                         <div>
-                          <div className="font-medium">按绑定日期重置</div>
+                          <div className="font-medium">{tr('按绑定日期重置', 'Reset on account creation date')}</div>
                           <div className="text-[11px] m-muted">
-                            按账号开通时的 UTC 日期重置，更换套餐不会改变开通日。
+                            {tr('按账号开通时的 UTC 日期重置，更换套餐不会改变开通日。', 'Use the UTC day of account creation. Changing plans won\'t change this date.')}
                           </div>
                         </div>
                       </label>
@@ -1074,14 +1075,14 @@ const PlanEditorModal: React.FC<{
                           className="mt-0.5"
                         />
                         <div>
-                          <div className="font-medium">固定每月同一天重置</div>
-                          <div className="text-[11px] m-muted">新绑定的用户都在下面指定的日期重置。</div>
+                          <div className="font-medium">{tr('固定每月同一天重置', 'Reset on a fixed day each month')}</div>
+                          <div className="text-[11px] m-muted">{tr('新绑定的用户都在下面指定的日期重置。', 'New users assigned to this plan reset on the day below.')}</div>
                         </div>
                       </label>
 
                       {draft.resetMode !== 'bind_date' && (
                         <div className="pl-6 space-y-1">
-                          <label className="block font-medium">每月重置日期</label>
+                          <label className="block font-medium">{tr('每月重置日期', 'Monthly reset day')}</label>
                           <input
                             type="number"
                             min={1}
@@ -1091,7 +1092,7 @@ const PlanEditorModal: React.FC<{
                             onChange={(e) => patch({ resetDay: e.target.value })}
                           />
                           <div className="text-[10px] m-muted leading-relaxed">
-                            范围 1–31；当月没有该日期时，在当月最后一天重置。修改日期后，仍按此套餐重置的已绑定用户会一并按新日期执行。
+                            {tr('范围 1–31；当月没有该日期时，在当月最后一天重置。修改日期后，仍按此套餐重置的已绑定用户会一并按新日期执行。', 'Choose 1–31. Shorter months use the last day. Changes also apply to existing users who follow this plan\'s reset schedule.')}
                           </div>
                         </div>
                       )}
@@ -1100,7 +1101,7 @@ const PlanEditorModal: React.FC<{
                 </div>
 
                 <div className="p-4 rounded-2xl border m-border space-y-2">
-                  <label className="block font-semibold">到期处理</label>
+                  <label className="block font-semibold">{tr('到期处理', 'On expiry')}</label>
                   <SkinSelect
                     testId="plan-expire-action"
                     className="w-full"
@@ -1109,7 +1110,7 @@ const PlanEditorModal: React.FC<{
                     options={EXPIRE_ACTION_OPTIONS}
                   />
                   {draft.expireAction === 'auto_renew' && expireDays === 0 && (
-                    <p className="text-[11px] m-muted">永久用户没有到期日。单独设置了到期日的用户到期后自动续期 30 天并清零已用流量。</p>
+                    <p className="text-[11px] m-muted">{tr('永久用户没有到期日。单独设置了到期日的用户到期后自动续期 30 天并清零已用流量。', 'Permanent accounts never expire. Accounts with an individual expiry date renew for 30 days and reset usage on expiry.')}</p>
                   )}
                 </div>
               </div>
@@ -1118,11 +1119,11 @@ const PlanEditorModal: React.FC<{
             {/* ==================== 4. SPEED & CONNECTIONS ==================== */}
             {section === 'limits' && (
               <div className="space-y-4">
-                <div className="text-sm font-bold">限速与连接</div>
+                <div className="text-sm font-bold">{tr('限速与连接', 'Speed and connections')}</div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block font-medium mb-1">限速 (Mbps)</label>
+                    <label className="block font-medium mb-1">{tr('限速 (Mbps)', 'Speed limit (Mbps)')}</label>
                     <input
                       type="number"
                       min={0}
@@ -1130,16 +1131,16 @@ const PlanEditorModal: React.FC<{
                       step="0.001"
                       value={draft.speedMbps}
                       onChange={(e) => patch({ speedMbps: e.target.value })}
-                      placeholder="0 表示不限速"
+                      placeholder={tr('0 表示不限速', '0 means unlimited speed')}
                     />
                     <div className="text-[10px] m-muted mt-1">
-                      每用户最大速率。换算：8 Mbps ≈ 1 MB/s，100 Mbps ≈ 12.5 MB/s，0 表示不限速。
+                      {tr('每用户最大速率。换算：8 Mbps ≈ 1 MB/s，100 Mbps ≈ 12.5 MB/s，0 表示不限速。', 'Max speed per user. 8 Mbps ≈ 1 MB/s, 100 Mbps ≈ 12.5 MB/s. Enter 0 for unlimited.')}
                     </div>
                   </div>
 
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <label className="font-medium">连接数限制</label>
+                      <label className="font-medium">{tr('连接数限制', 'Connection limit')}</label>
                       <span className="px-1.5 py-0.2 rounded text-[9px] font-mono m-subtle m-muted border m-border">
                         Pro
                       </span>
@@ -1150,28 +1151,28 @@ const PlanEditorModal: React.FC<{
                       className="m-input w-full font-mono"
                       value={draft.maxConns}
                       onChange={(e) => patch({ maxConns: e.target.value })}
-                      placeholder="0 表示不限制"
+                      placeholder={tr('0 表示不限制', '0 means unlimited')}
                     />
                     <div className="text-[10px] m-muted mt-1">
-                      每用户最大并发连接数，0 表示不限制（并发连接数远大于设备数，建议 ≥ 100）。
+                      {tr('每用户最大并发连接数，0 表示不限制（并发连接数远大于设备数，建议 ≥ 100）。', 'Max simultaneous connections per user. Use 0 for unlimited. Devices use many connections, so 100 or more is recommended.')}
                     </div>
                   </div>
 
                   <div>
-                    <label className="block font-medium mb-1">同时在线 IP 数</label>
+                    <label className="block font-medium mb-1">{tr('同时在线 IP 数', 'Concurrent IPs')}</label>
                     <input
                       type="number"
                       min={0}
                       className="m-input w-full font-mono"
                       value={draft.maxIPs}
                       onChange={(e) => patch({ maxIPs: e.target.value })}
-                      placeholder="0 = 不限制"
+                      placeholder={tr('0 = 不限制', '0 = unlimited')}
                     />
-                    <div className="text-[10px] m-muted mt-1">0 = 不限。每台服务器按 60 秒滑动窗口各自统计。</div>
+                    <div className="text-[10px] m-muted mt-1">{tr('0 = 不限。每台服务器按 60 秒滑动窗口各自统计。', '0 = unlimited. Each server uses its own rolling 60-second window.')}</div>
                   </div>
 
                   <div>
-                    <label className="block font-medium mb-1">超限时</label>
+                    <label className="block font-medium mb-1">{tr('超限时', 'When over limit')}</label>
                     <SkinSelect
                       testId="plan-over-limit-action"
                       className="w-full"
@@ -1182,7 +1183,7 @@ const PlanEditorModal: React.FC<{
                     />
                     <div className="text-[10px] m-muted mt-1">
                       {maxConns === 0 && maxIPs === 0
-                        ? '连接数与在线 IP 上限均为 0 (不限) 时此选项不生效。'
+                        ? tr('连接数与在线 IP 上限均为 0 (不限) 时此选项不生效。', 'Ignored when both connection and concurrent IP limits are 0 (unlimited).')
                         : OVER_LIMIT_OPTIONS.find((o) => o.value === draft.overLimitAction)?.description}
                     </div>
                   </div>
@@ -1192,8 +1193,8 @@ const PlanEditorModal: React.FC<{
                 <div className="p-4 rounded-2xl border m-border space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="font-semibold">自动限速规则</div>
-                      <p className="text-[11px] m-muted mt-0.5">在同一台服务器上，用户上传和下载的总速度持续达到阈值后，临时降速。时间到了自动恢复。多条规则同时触发时取最低速度。</p>
+                      <div className="font-semibold">{tr('自动限速规则', 'Automatic throttling rules')}</div>
+                      <p className="text-[11px] m-muted mt-0.5">{tr('在同一台服务器上，用户上传和下载的总速度持续达到阈值后，临时降速。时间到了自动恢复。多条规则同时触发时取最低速度。', 'Temporarily slow a user when their combined upload and download speed on a server stays above the threshold. Speed resets automatically. The lowest matching limit wins.')}</p>
                     </div>
                     {rules && (
                       <button
@@ -1205,14 +1206,14 @@ const PlanEditorModal: React.FC<{
                         className="px-3 py-1.5 rounded-xl m-subtle border m-border inline-flex items-center gap-1 cursor-pointer shrink-0"
                       >
                         <Plus className="w-3.5 h-3.5" />
-                        添加规则
+                        {tr('添加规则', 'Add rule')}
                       </button>
                     )}
                   </div>
                   {!rules ? (
-                    <UnreadableExtra name="自动限速规则" onReset={() => patch({ autoThrottleRules: [] })} />
+                    <UnreadableExtra name={tr('自动限速规则', 'Automatic throttling rules')} onReset={() => patch({ autoThrottleRules: [] })} />
                   ) : rules.length === 0 ? (
-                    <div className="p-5 rounded-xl border border-dashed m-border text-center m-muted text-[11px]">暂无规则</div>
+                    <div className="p-5 rounded-xl border border-dashed m-border text-center m-muted text-[11px]">{tr('暂无规则', 'No rules')}</div>
                   ) : rules.map((rule, idx) => (
                     <div key={idx} className="p-3 rounded-xl m-subtle border m-border flex items-center gap-2 text-[11px]">
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 min-w-0">
@@ -1236,7 +1237,7 @@ const PlanEditorModal: React.FC<{
                       </div>
                       <button
                         type="button"
-                        aria-label={`移除第 ${idx + 1} 条限速规则`}
+                        aria-label={tr('移除第 {0} 条限速规则', 'Remove throttling rule {0}', idx + 1)}
                         onClick={() => patch({ autoThrottleRules: rules.filter((_, i) => i !== idx) })}
                         className="ml-auto p-1 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer"
                       >
@@ -1252,20 +1253,20 @@ const PlanEditorModal: React.FC<{
             {section === 'forward' && (
               <div className="space-y-4">
                 <div>
-                  <div className="text-sm font-bold">转发额度</div>
-                  <p className="text-[11px] m-muted mt-1">启用后，用户只能使用下方勾选且已分配入口的转发链。每台服务器上，同一用户的转发共用速度和连接数。关闭或链数填 0 会停用全部转发入口。</p>
+                  <div className="text-sm font-bold">{tr('转发额度', 'Forwarding limits')}</div>
+                  <p className="text-[11px] m-muted mt-1">{tr('启用后，用户只能使用下方勾选且已分配入口的转发链。每台服务器上，同一用户的转发共用速度和连接数。关闭或链数填 0 会停用全部转发入口。', 'Users can only use selected chains with assigned entries. Forwarding speed and connections are shared per user on each server. Turning this off or setting the chain limit to 0 disables all forwarding entries.')}</p>
                 </div>
                 {!quota ? (
-                  <UnreadableExtra name="转发额度" onReset={() => patch({ forwardQuota: readForwardQuota('{}') })} />
+                  <UnreadableExtra name={tr('转发额度', 'Forwarding limits')} onReset={() => patch({ forwardQuota: readForwardQuota('{}') })} />
                 ) : (
                   <>
                     <div className="p-4 rounded-2xl border m-border space-y-4">
                       <div className="flex items-center justify-between gap-3">
-                        <span className="font-semibold">启用转发配额设置</span>
+                        <span className="font-semibold">{tr('启用转发配额设置', 'Enable forwarding limit settings')}</span>
                         <ToggleSwitch
                           checked={quota.enabled}
                           onChange={enabled => patch({ forwardQuota: { ...quota, enabled } })}
-                          ariaLabel="启用转发配额"
+                          ariaLabel={tr('启用转发配额', 'Enable forwarding limits')}
                         />
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-2 border-t m-border">
@@ -1286,14 +1287,14 @@ const PlanEditorModal: React.FC<{
                     </div>
                     <div className="space-y-2.5">
                       <div className="flex items-center justify-between">
-                        <span className="font-semibold">已选转发链</span>
+                        <span className="font-semibold">{tr('已选转发链', 'Selected chains')}</span>
                         <span className="font-mono m-muted">
                           {chainSelection.count}/{chains.length}
                         </span>
                       </div>
                       {chainSelection.missing.length > 0 && (
                         <div className="m-amber-pill p-3 rounded-xl text-xs">
-                          另有 {chainSelection.missing.length} 条链已不在目录中，请移除后再启用转发。
+                          {tr('另有', 'Another')} {chainSelection.missing.length} {tr('条链已不在目录中，请移除后再启用转发。', 'chains are missing from the catalog. Remove them before enabling forwarding.')}
                           <button
                             type="button"
                             className="ml-2 underline cursor-pointer"
@@ -1302,13 +1303,13 @@ const PlanEditorModal: React.FC<{
                               patch({ forwardQuota: { ...quota, allowed_chain_ids: quota.allowed_chain_ids.filter(id => !missing.has(id)) } })
                             }}
                           >
-                            从草稿移除缺失的链
+                            {tr('从草稿移除缺失的链', 'Remove missing chains from draft')}
                           </button>
                         </div>
                       )}
                       {chains.length === 0 ? (
                         <div className="p-4 rounded-2xl m-subtle border m-border text-[11px] m-muted">
-                          当前没有可选转发链。
+                          {tr('当前没有可选转发链。', 'No forwarding chains available.')}
                         </div>
                       ) : (
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1337,10 +1338,10 @@ const PlanEditorModal: React.FC<{
                                 <div className="min-w-0">
                                   <div className="font-semibold truncate">{ch.Name}</div>
                                   <div className="text-xs m-muted">
-                                    {ch.DeliveryMode === 'client_dialer' ? '客户端接力' : '服务器转发'} · {entry?.name ?? '入口不可用'}
+                                    {ch.DeliveryMode === 'client_dialer' ? tr('客户端接力', 'Client relay') : tr('服务器转发', 'Server forwarding')} · {entry?.name ?? tr('入口不可用', 'Entry unavailable')}
                                   </div>
-                                  {unavailable ? <span className="text-xs m-amber-pill">已停用，不能分配</span>
-                                    : checked && !selection.has(entry.key) && <span className="text-xs m-amber-pill">请在节点权限中分配该入口</span>}
+                                  {unavailable ? <span className="text-xs m-amber-pill">{tr('已停用，不能分配', 'Disabled, can\'t assign')}</span>
+                                    : checked && !selection.has(entry.key) && <span className="text-xs m-amber-pill">{tr('请在节点权限中分配该入口', 'Assign this entry under Node access')}</span>}
                                 </div>
                                 <span
                                   className="w-4 h-4 rounded flex items-center justify-center shrink-0 border"
@@ -1368,12 +1369,12 @@ const PlanEditorModal: React.FC<{
               <>
                 {issue && (
                   <div className="m-amber-pill rounded-xl p-3 mb-3 space-y-1.5 text-xs" role="alert">
-                    <div className="font-semibold">{issue}异常，当前套餐无法使用节点。</div>
-                    <p>{replaceSelection ? '请重新选择允许使用的节点。未勾选时不授权任何节点。' : '修复将清空损坏的标签，保留原手选列表及节点设置。'}</p>
-                    {plan?.InvalidNodeOverrides && <p>损坏的选择规则及其中的别名、倍率等设置将被替换。</p>}
+                    <div className="font-semibold">{issue}{tr('异常，当前套餐无法使用节点。', 'error. Nodes are unavailable on this plan.')}</div>
+                    <p>{replaceSelection ? tr('请重新选择允许使用的节点。未勾选时不授权任何节点。', 'Select which nodes to allow. Leaving all unchecked grants access to none.') : tr('修复将清空损坏的标签，保留原手选列表及节点设置。', 'Repair clears damaged tags but keeps your manually selected nodes and settings.')}</p>
+                    {plan?.InvalidNodeOverrides && <p>{tr('损坏的选择规则及其中的别名、倍率等设置将被替换。', 'Invalid selection rules will be replaced, including aliases and multipliers.')}</p>}
                     {!draft.repairing && (
                       <button type="button" className="underline font-medium" onClick={() => patch({ repairing: true })}>
-                        开始修复
+                        {tr('开始修复', 'Start repair')}
                       </button>
                     )}
                   </div>
@@ -1382,31 +1383,31 @@ const PlanEditorModal: React.FC<{
                 <div className="text-xs space-y-1" role="status">
                   {switching ? (
                     <div className="m-amber-pill rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
-                      <span>已切换为手选，保存后新节点不会自动加入。</span>
+                      <span>{tr('已切换为手选，保存后新节点不会自动加入。', 'Manual selection on. New nodes won\'t be added automatically after saving.')}</span>
                       <button type="button" className="underline" onClick={() => patch({
                         explicitNodeSelection: false, selectedKeys: initialDraft.selectedKeys,
-                      })}>恢复自动分配</button>
+                      })}>{tr('恢复自动分配', 'Restore automatic assignment')}</button>
                     </div>
                   ) : (
                     <p className="m-muted">{draft.explicitNodeSelection
-                      ? '手动分配，按勾选名单及顺序下发。'
-                      : '自动分配，勾选或调整顺序将切换为手选。只改别名或倍率会保留自动分配。'}</p>
+                      ? tr('手动分配，按勾选名单及顺序下发。', 'Manual assignment follows the selected nodes and their order.')
+                      : tr('自动分配，勾选或调整顺序将切换为手选。只改别名或倍率会保留自动分配。', 'Auto assignment is on. Selecting or reordering nodes switches to manual. Changing only aliases or multipliers keeps it automatic.')}</p>
                   )}
                   {warning && <p className="m-amber-pill rounded-xl p-3">{warning}</p>}
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-sm font-bold">节点</div>
+                  <div className="text-sm font-bold">{tr('节点', 'Nodes')}</div>
                   <div className="flex flex-wrap items-center gap-3">
                     <label className="inline-flex items-center gap-2 cursor-pointer">
                       <ToggleSwitch
                         checked={draft.usePlanNodeNames}
                         onChange={(v) => patch({ usePlanNodeNames: v })}
-                        ariaLabel="启用套餐内节点名称覆写"
+                        ariaLabel={tr('启用套餐内节点名称覆写', 'Override node names in this plan')}
                       />
-                      <span className="font-medium">套餐内节点名称</span>
+                      <span className="font-medium">{tr('套餐内节点名称', 'Node name in plan')}</span>
                     </label>
                     <span className="font-mono m-muted">
-                      已选 {selectedCount}/{catalogNodes.length}
+                      {tr('已选', 'Selected')} {selectedCount}/{catalogNodes.length}
                     </span>
                     <button
                       type="button"
@@ -1419,22 +1420,22 @@ const PlanEditorModal: React.FC<{
                       }}
                       className="px-2.5 py-1 rounded-lg m-subtle border m-border font-medium cursor-pointer hover:opacity-85"
                     >
-                      {allSelected ? '全不选' : '全选'}
+                      {allSelected ? tr('全不选', 'Deselect all') : tr('全选', 'Select all')}
                     </button>
                   </div>
                 </div>
 
                 {blocked.size > 0 && (
                   <div role="status" className="m-amber-pill p-3 rounded-xl text-xs">
-                    已选节点中有 {blocked.size} 个缺少前置，订阅会跳过这些节点。点击节点下方的提示可定位缺少的前置，请按需手动勾选。
+                    {tr('已选节点中有', 'Of the selected nodes,')} {blocked.size} {tr('个缺少前置，订阅会跳过这些节点。点击节点下方的提示可定位缺少的前置，请按需手动勾选。', 'are missing prerequisites and will be skipped in subscriptions. Click the hint under each node to locate and select the missing ones.')}
                   </div>
                 )}
                 {missingCount > 0 && (
                   <div className="m-subtle p-3 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2">
-                    <span>另有 {missingCount} 个已选节点暂不在目录中，保存时会保留。全不选会一并移除。</span>
+                    <span>{tr('另有', 'Another')} {missingCount} {tr('个已选节点暂不在目录中，保存时会保留。全不选会一并移除。', 'selected nodes are missing from the catalog. Saving keeps them. Deselect all removes them too.')}</span>
                     <button type="button" className="underline" onClick={() => {
                       patch({ selectedKeys: draft.selectedKeys.filter(key => catalogIndex.has(key)) })
-                    }}>移除不可用节点</button>
+                    }}>{tr('移除不可用节点', 'Remove unavailable nodes')}</button>
                   </div>
                 )}
 
@@ -1446,11 +1447,11 @@ const PlanEditorModal: React.FC<{
                       className="m-input w-full pl-8"
                       value={nodeSearch}
                       onChange={(e) => setNodeSearch(e.target.value)}
-                      placeholder="搜索节点名称或协议..."
+                      placeholder={tr('搜索节点名称或协议...', 'Search node names or protocols…')}
                     />
                   </div>
                   {nodeSearch && (
-                    <button type="button" className="text-xs underline" onClick={() => setNodeSearch('')}>清除搜索</button>
+                    <button type="button" className="text-xs underline" onClick={() => setNodeSearch('')}>{tr('清除搜索', 'Clear search')}</button>
                   )}
                   <button
                     type="button"
@@ -1460,7 +1461,7 @@ const PlanEditorModal: React.FC<{
                     }`}
                   >
                     <ArrowUpDown className="w-3.5 h-3.5" />
-                    排序模式
+                    {tr('排序模式', 'Reorder')}
                   </button>
                 </div>
 
@@ -1477,22 +1478,22 @@ const PlanEditorModal: React.FC<{
                           active ? 'm-cocoa' : 'm-subtle m-muted hover:opacity-85'
                         }`}
                       >
-                        {g === 'ALL' ? '全部' : g}
+                        {g === 'ALL' ? tr('全部', 'All') : g}
                       </button>
                     )
                   })}
                 </div>
 
                 <div className="text-[11px] m-muted space-y-1">
-                  <p>倍率留空沿用服务器设置，填 0 表示免费。外部节点的倍率仅用于订阅展示。</p>
-                  <p>自管线路可以单独限速、限制连接数和每周期用量。总额度用完会停用全部自管线路，单线用完只停该线路。外部线路由提供方管理。</p>
+                  <p>{tr('倍率留空沿用服务器设置，填 0 表示免费。外部节点的倍率仅用于订阅展示。', 'Leave the multiplier blank to use the server setting, or enter 0 for free data. Multipliers for external nodes are for display only.')}</p>
+                  <p>{tr('自管线路可以单独限速、限制连接数和每周期用量。总额度用完会停用全部自管线路，单线用完只停该线路。外部线路由提供方管理。', 'Self-hosted routes can have individual limits on speed, connections and data per cycle. Reaching a route\'s cap disables only that route. Reaching the total cap disables all self-hosted routes. Providers manage external routes.')}</p>
                 </div>
                 <div className="rounded-2xl border m-border overflow-x-auto">
                   <table className="w-full text-[11px] min-w-[620px]">
                     <thead>
                       <tr className="border-b m-border m-muted text-left" style={{ background: 'var(--m-subtle)' }}>
                         <th className="py-2 px-3 font-medium">
-                          {draft.usePlanNodeNames ? '套餐内节点名称 (留空用原名)' : '原节点名称'}
+                          {draft.usePlanNodeNames ? tr('套餐内节点名称 (留空用原名)', 'Node name in plan (blank keeps original)') : tr('原节点名称', 'Original node name')}
                         </th>
                         {nodeNumberFields.map(([field, label]) => (
                           <th key={field} className="py-2 px-2 font-medium w-24">{label}</th>
@@ -1503,7 +1504,7 @@ const PlanEditorModal: React.FC<{
                       {filteredCatalog.length === 0 ? (
                         <tr>
                           <td colSpan={5} className="py-8 text-center m-muted">
-                            没有匹配的节点，请先在「节点管理」创建或导入节点
+                            {tr('没有匹配的节点，请先在「节点管理」创建或导入节点', 'No matching nodes. Create or import nodes under Nodes first.')}
                           </td>
                         </tr>
                       ) : (
@@ -1525,7 +1526,7 @@ const PlanEditorModal: React.FC<{
                                         type="button"
                                         onClick={() => moveSelectedKey(item.key, -1)}
                                         className="p-0.5 rounded m-subtle hover:opacity-80 cursor-pointer"
-                                        title="上移"
+                                        title={tr('上移', 'Move up')}
                                       >
                                         <ArrowUp className="w-2.5 h-2.5" />
                                       </button>
@@ -1533,7 +1534,7 @@ const PlanEditorModal: React.FC<{
                                         type="button"
                                         onClick={() => moveSelectedKey(item.key, 1)}
                                         className="p-0.5 rounded m-subtle hover:opacity-80 cursor-pointer"
-                                        title="下移"
+                                        title={tr('下移', 'Move down')}
                                       >
                                         <ArrowDown className="w-2.5 h-2.5" />
                                       </button>
@@ -1543,7 +1544,7 @@ const PlanEditorModal: React.FC<{
                                     type="button"
                                     onClick={() => toggleNodeKey(item.key)}
                                     aria-pressed={selected}
-                                    aria-label={`选择节点 ${item.name}`}
+                                    aria-label={tr('选择节点 {0}', 'Select node {0}', item.name)}
                                     className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 border cursor-pointer"
                                     style={{
                                       background: selected ? 'var(--m-rose)' : 'transparent',
@@ -1558,10 +1559,10 @@ const PlanEditorModal: React.FC<{
                                       item.source === 'self' ? 'm-rose-pill' : 'm-amber-pill'
                                     }`}
                                   >
-                                    {item.source === 'self' ? '自管' : '提供方管理'}
+                                    {item.source === 'self' ? tr('自管', 'Self-hosted') : tr('提供方管理', 'Provider-managed')}
                                   </span>
                                   {item.hidden_landing && (
-                                    <span className="m-amber-pill rounded px-1 shrink-0">自动时隐藏</span>
+                                    <span className="m-amber-pill rounded px-1 shrink-0">{tr('自动时隐藏', 'Hidden in auto mode')}</span>
                                   )}
                                   <span className="px-1.5 py-0.2 rounded text-[9px] font-mono m-violet-pill shrink-0">
                                     {item.protocol}
@@ -1582,12 +1583,12 @@ const PlanEditorModal: React.FC<{
                                 {parent && (
                                   <button type="button" className={`mt-1 ml-6 max-w-full text-left underline break-all ${required ? 'm-amber-pill px-1.5 rounded' : 'm-muted'}`}
                                     onClick={() => locateNode(parent.key)}>
-                                    {required ? '定位缺少的前置' : '查看前置'} · {parent.name}
+                                    {required ? tr('定位缺少的前置', 'Locate missing prerequisite') : tr('查看前置', 'View prerequisite')} · {parent.name}
                                   </button>
                                 )}
                               </td>
                               {nodeNumberFields.map(([field, label]) => item.source !== 'self' && field !== 'multiplier' ? (
-                                <td key={field} className="text-center m-muted" aria-label="由提供方管理">—</td>
+                                <td key={field} className="text-center m-muted" aria-label={tr('由提供方管理', 'Managed by provider')}>—</td>
                               ) : (
                                 <td key={field} className="py-2 px-2">
                                   <div className="flex items-center gap-1">
@@ -1596,7 +1597,7 @@ const PlanEditorModal: React.FC<{
                                       className="m-input w-full min-w-0 py-1 px-2 text-center font-mono text-[11px]"
                                       value={ov[field] ?? ''}
                                       placeholder={field === 'multiplier' ? String(item.multiplier) : '∞'}
-                                      aria-label={`${item.name} ${label}${field === 'multiplier' ? `，默认 ${item.multiplier}` : ''}`}
+                                      aria-label={`${item.name} ${label}${field === 'multiplier' ? tr('，默认 {0}', ', default {0}', item.multiplier) : ''}`}
                                       onChange={(e) => updateNodeItem(item.key, { [field]: e.currentTarget.value })}
                                     />
                                     {field === 'multiplier' && <span className="m-muted font-mono">×</span>}
@@ -1611,7 +1612,7 @@ const PlanEditorModal: React.FC<{
                   </table>
                 </div>
                 <div className="text-[11px] m-muted">
-                  自建节点与外部节点可以混排，排序模式决定订阅下发顺序。
+                  {tr('自建节点与外部节点可以混排，排序模式决定订阅下发顺序。', 'Mix self-hosted and external nodes. Reorder them to set their order in subscriptions.')}
                 </div>
               </fieldset>
               </>
@@ -1621,20 +1622,20 @@ const PlanEditorModal: React.FC<{
 
         {conflict && (
           <div role="alert" className="mx-6 mb-2 m-amber-pill rounded-xl p-3 text-xs flex flex-wrap gap-2 justify-between">
-            <span>套餐已被其他操作修改，本次未保存。草稿仍保留在这里。</span>
+            <span>{tr('套餐已被其他操作修改，本次未保存。草稿仍保留在这里。', 'The plan changed elsewhere. Your changes weren\'t saved, but your draft is still here.')}</span>
             <button type="button" className="underline" onClick={async () => {
-              if (await confirm({ title: '重新加载套餐列表？', message: '当前草稿将被丢弃。', confirmLabel: '丢弃并重新加载', danger: true })) onReload()
-            }}>重新加载</button>
+              if (await confirm({ title: tr('重新加载套餐列表？', 'Reload plans?'), message: tr('当前草稿将被丢弃。', 'Your current draft will be discarded.'), confirmLabel: tr('丢弃并重新加载', 'Discard and reload'), danger: true })) onReload()
+            }}>{tr('重新加载', 'Reload')}</button>
           </div>
         )}
 
         {pendingRules && <div className="mx-5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl m-amber-pill px-4 py-2 text-[13px]">
-          <span>自动降速、转发授权和单线限制尚未启用。普通保存会保留原执行方式。</span>
-          <button type="button" onClick={() => save(true)} className="underline font-semibold cursor-pointer">预览并启用规则</button>
+          <span>{tr('自动降速、转发授权和单线限制尚未启用。普通保存会保留原执行方式。', 'Automatic throttling, forwarding permissions and per-route limits aren\'t active yet. Saving normally keeps the current behavior.')}</span>
+          <button type="button" onClick={() => save(true)} className="underline font-semibold cursor-pointer">{tr('预览并启用规则', 'Preview and activate rules')}</button>
         </div>}
         <div className="px-6 py-3.5 border-t m-border flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <div className="m-muted text-[11px]">
-            {dirtyLabels.length === 0 ? '没有未保存的改动' : `未保存: ${dirtyLabels.join('、')}`}
+            {dirtyLabels.length === 0 ? tr('没有未保存的改动', 'No unsaved changes') : tr('未保存: {0}', 'Unsaved: {0}', dirtyLabels.join('、'))}
           </div>
           <div className="flex items-center gap-2">
             {dirtyLabels.length > 0 && (
@@ -1643,7 +1644,7 @@ const PlanEditorModal: React.FC<{
                 onClick={() => setDraft(initialDraft)}
                 className="px-3.5 py-1.5 rounded-xl m-muted hover:opacity-80 cursor-pointer"
               >
-                撤销
+                {tr('撤销', 'Undo')}
               </button>
             )}
             <button
@@ -1651,7 +1652,7 @@ const PlanEditorModal: React.FC<{
               onClick={handleClose}
               className="px-4 py-1.5 rounded-xl m-subtle border m-border font-medium cursor-pointer"
             >
-              取消
+              {tr('取消', 'Cancel')}
             </button>
             <button
               type="button"
@@ -1660,7 +1661,7 @@ const PlanEditorModal: React.FC<{
               onClick={() => save()}
               className="px-5 py-1.5 rounded-xl m-cocoa font-semibold cursor-pointer disabled:opacity-50"
             >
-              {saving ? '保存中...' : draft.repairing ? '保存并修复' : '保存'}
+              {saving ? tr('保存中...', 'Saving…') : draft.repairing ? tr('保存并修复', 'Save and repair') : tr('保存', 'Save')}
             </button>
           </div>
         </div>

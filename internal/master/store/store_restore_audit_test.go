@@ -33,10 +33,19 @@ func TestWALReadPoolAuditAndLiveRestore(t *testing.T) {
 		t.Fatalf("unexpected audit query: rows=%d total=%d err=%v", len(rows), total, err)
 	}
 
-	// Backup snapshot with orig-node
+	// --- 快照包含密钥，恢复后不能让已经撤销的访问权限复活。 ---
+	key := APIKey{Name: "snapshot", Scopes: []string{"plans.read"}}
+	if err := st.DB().Create(&key).Error; err != nil {
+		t.Fatal(err)
+	}
+
 	snapPath := filepath.Join(dir, "snapshot.db")
 	if err := st.BackupTo(ctx, snapPath); err != nil {
 		t.Fatalf("backup: %v", err)
+	}
+
+	if err := st.DB().Delete(&key).Error; err != nil {
+		t.Fatal(err)
 	}
 
 	// Mutate DB after backup (add a second node)
@@ -59,6 +68,11 @@ func TestWALReadPoolAuditAndLiveRestore(t *testing.T) {
 	}
 	if _, statErr := os.Stat(preBackup); statErr != nil {
 		t.Fatalf("expected pre-restore backup snapshot at %s: %v", preBackup, statErr)
+	}
+
+	var keys int64
+	if err := st.ReadDB().Model(&APIKey{}).Count(&keys).Error; err != nil || keys != 0 {
+		t.Fatalf("恢复后应重新签发密钥，实际 %d 条，错误 %v", keys, err)
 	}
 
 	var nodes []Node
@@ -189,4 +203,3 @@ func TestRestoreFailurePreservesActiveDBAndConcurrentRestores(t *testing.T) {
 		t.Fatalf("unexpected migrated watermark: %+v", boot)
 	}
 }
-

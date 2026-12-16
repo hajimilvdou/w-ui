@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, HelpCircle, X } from 'lucide-react'
 
@@ -27,10 +28,10 @@ export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setPending((prev) => {
         if (prev) prev.resolve(false)
         return {
-          title: opts.title || (opts.danger ? '确认危险操作' : '确认操作'),
+          title: opts.title || (opts.danger ? tr('确认危险操作', 'Confirm high-risk action') : tr('确认操作', 'Confirm action')),
           message: opts.message,
-          confirmLabel: opts.confirmLabel || (opts.danger ? '确认执行' : '确定'),
-          cancelLabel: opts.cancelLabel || '取消',
+          confirmLabel: opts.confirmLabel || (opts.danger ? tr('确认执行', 'Proceed') : tr('确定', 'OK')),
+          cancelLabel: opts.cancelLabel || tr('取消', 'Cancel'),
           danger: opts.danger ?? false,
           resolve,
         }
@@ -96,7 +97,7 @@ export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ child
               <button
                 type="button"
                 onClick={() => finish(false)}
-                aria-label="关闭确认框"
+                aria-label={tr('关闭确认框', 'Close confirmation')}
                 className="p-1 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer shrink-0"
               >
                 <X className="w-3.5 h-3.5" />

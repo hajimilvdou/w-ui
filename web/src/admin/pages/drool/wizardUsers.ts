@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import { apiFetch, ApiHTTPError } from '../../../shared/format.ts'
 import { subscriptionURLs } from '../../../shared/subscriptionLinks.ts'
 import { clearSwrCache } from '../../../shared/swrCache.ts'
@@ -18,7 +19,7 @@ interface BatchReply {
   users: BatchUserResult[]
 }
 
-const CHECK_USERS = '请到用户管理核对该套餐的账号，未收到初始密码时可重置密码'
+const CHECK_USERS = tr('请到用户管理核对该套餐的账号，未收到初始密码时可重置密码', 'Check this plan’s accounts under Users. Reset passwords if you did not receive the initial credentials.')
 
 function matchesUsername(name: string, request: BatchRequest) {
   if (typeof name !== 'string' || !name.startsWith(request.prefix)) return false
@@ -64,7 +65,7 @@ export function confirmedUsers(reply: BatchReply, request: BatchRequest) {
       new Set(users.map(user => user.id)).size !== count ||
       new Set(users.map(user => user.username)).size !== count ||
       new Set(users.map(user => user.sub_token)).size !== count) {
-    throw new Error('开户回执不完整或与本次提交不一致，' + CHECK_USERS)
+    throw new Error(tr('开户回执不完整或与本次提交不一致，', 'Account confirmation was incomplete or didn\'t match the request.') + CHECK_USERS)
   }
   return users
 }
@@ -79,7 +80,7 @@ export async function createWizardUsers(request: BatchRequest) {
     })
   } catch (err) {
     if (err instanceof ApiHTTPError) throw err
-    throw new Error('未收到完整的开户回执，' + CHECK_USERS)
+    throw new Error(tr('未收到完整的开户回执，', 'Account confirmation was incomplete.') + CHECK_USERS)
   } finally {
     clearSwrCache(['./api/users'])
   }

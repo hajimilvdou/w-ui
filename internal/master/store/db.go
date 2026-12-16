@@ -427,6 +427,10 @@ func prepareRestoreCandidate(ctx context.Context, path string, local map[string]
 		prepareErr = staged.SetSettings(ctx, local)
 	}
 	if prepareErr == nil {
+		// 旧备份不能使已撤销的密钥重新生效。恢复后统一重新签发。
+		prepareErr = staged.DB().WithContext(ctx).Exec("DELETE FROM api_keys").Error
+	}
+	if prepareErr == nil {
 		prepareErr = staged.ReadDB().WithContext(ctx).Find(&rows).Error
 	}
 	if prepareErr == nil {
@@ -807,6 +811,7 @@ func (s *Store) migrateAndSeedLocked() error {
 	newInstall := !s.db.Migrator().HasTable(&SystemSetting{})
 	models := []any{
 		&AdminUser{},
+		&APIKey{},
 		&SystemSetting{},
 		&ProbeSkin{},
 		&SubTemplate{},

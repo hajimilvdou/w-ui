@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import { useRef, useState, type FormEvent } from 'react'
 import type { ToastFn } from '../types'
 
@@ -16,7 +17,7 @@ export function useUserSubmit(onClose: () => void, notify: ToastFn, save: () => 
     try {
       await save()
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : '用户保存失败', 'err')
+      notify(err instanceof Error ? err.message : tr('用户保存失败', 'Couldn\'t save user'), 'err')
     } finally {
       pending.current = false
       setSaving(false)

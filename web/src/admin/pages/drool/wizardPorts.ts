@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import type { CheckGateResult, PreflightResp, ProtoKey } from './droolPresets'
 
 const defaults: Record<ProtoKey, number> = {
@@ -37,19 +38,19 @@ export function wizardPorts(
 
 /** 检查、预览和部署共用同一组端口。只比较实际占用相同传输协议的监听。 */
 export function wizardEndpoints(keys: ProtoKey[], ports: Ports, hop: string, snapshot: PreflightResp | null): Endpoint[] {
-  if (!keys.length) throw new Error('请至少选择一种协议')
+  if (!keys.length) throw new Error(tr('请至少选择一种协议', 'Select at least one protocol'))
   const endpoints: Endpoint[] = []
   const used = new Set<string>()
   for (const key of keys) {
     const port = ports[key]
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`${key} 端口请填写 1 到 65535 之间的整数`)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(tr('{0} 端口请填写 1 到 65535 之间的整数', 'Enter a whole number from 1 to 65535 for the {0} port', key))
     for (const protocol of transports(key)) {
       const label = `${port}/${protocol.toUpperCase()}`
       const assigned = snapshot?.db_listeners?.[protocol] ?? snapshot?.db_used_ports
-      if (assigned?.includes(port)) throw new Error(`${label} 已分配给其他配置，请更换端口`)
-      if (used.has(label)) throw new Error(`多个协议重复使用 ${label}，请分别设置端口`)
+      if (assigned?.includes(port)) throw new Error(tr('{0} 已分配给其他配置，请更换端口', '{0} is already assigned. Choose a different port.', label))
+      if (used.has(label)) throw new Error(tr('多个协议重复使用 {0}，请分别设置端口', 'Multiple protocols use {0}. Set a separate port for each.', label))
       const listening = protocol === 'tcp' ? snapshot?.env.listening_tcp : snapshot?.env.listening_udp
-      if (snapshot?.env_checked && listening?.includes(port)) throw new Error(`目标服务器上的 ${label} 已被占用`)
+      if (snapshot?.env_checked && listening?.includes(port)) throw new Error(tr('目标服务器上的 {0} 已被占用', '{0} is already in use on the target server', label))
       used.add(label)
       endpoints.push({ port, protocol })
     }
@@ -58,10 +59,10 @@ export function wizardEndpoints(keys: ProtoKey[], ports: Ports, hop: string, sna
     const match = /^(\d+)\s*-\s*(\d+)$/.exec(hop.trim())
     const start = Number(match?.[1])
     const end = Number(match?.[2])
-    if (!match || start < 1 || end > 65535 || start >= end) throw new Error('跳跃端口请填写 1 到 65535 之间的递增范围')
+    if (!match || start < 1 || end > 65535 || start >= end) throw new Error(tr('跳跃端口请填写 1 到 65535 之间的递增范围', 'Enter an ascending port hopping range between 1 and 65535'))
     for (const { port, protocol } of endpoints) {
       if (protocol === 'udp' && port !== ports.hysteria2 && port >= start && port <= end) {
-        throw new Error(`跳跃范围与其他协议的 UDP 端口 ${port} 冲突`)
+        throw new Error(tr('跳跃范围与其他协议的 UDP 端口 {0} 冲突', 'The hopping range conflicts with another protocol’s UDP port {0}', port))
       }
     }
   }
@@ -80,17 +81,17 @@ export function portAllowed(env: PreflightResp['env'], port: number, protocol: T
 /** 只核对节点回报的端口与规则，云安全组仍由管理员确认。 */
 export function checkWizardPorts(snapshot: PreflightResp, keys: ProtoKey[], ports: Ports, hop: string): CheckGateResult {
   const endpoints = wizardEndpoints(keys, ports, hop, snapshot)
-  if (!snapshot.env_checked) return { passed: false, status: 'warn', message: '未获取目标节点的环境信息，无法确认端口状态。' }
+  if (!snapshot.env_checked) return { passed: false, status: 'warn', message: tr('未获取目标节点的环境信息，无法确认端口状态。', 'Node environment unavailable. Cannot verify port status.') }
   const blocked = endpoints.filter(({ port, protocol }) => !portAllowed(snapshot.env, port, protocol))
   if (blocked.length) {
     return {
       passed: false, status: 'warn',
-      message: '未能确认以下端口已放行：' + blocked.map(e => `${e.port}/${e.protocol.toUpperCase()}`).join('、'),
+      message: tr('未能确认以下端口已放行：', 'Couldn\'t verify access to these ports:') + blocked.map(e => `${e.port}/${e.protocol.toUpperCase()}`).join('、'),
       detail: { needs_firewall_open: true },
     }
   }
-  const extra = keys.includes('hysteria2') && hop.trim() ? '及跳跃范围' : ''
-  return { passed: true, status: 'pass', message: `已核对 ${endpoints.length} 个监听端口，云安全组${extra}需另行确认。` }
+  const extra = keys.includes('hysteria2') && hop.trim() ? tr('及跳跃范围', 'and the hopping range') : ''
+  return { passed: true, status: 'pass', message: tr('已核对 {0} 个监听端口，云安全组{1}需另行确认。', 'Checked {0} listening ports. Verify cloud security groups{1} separately.', endpoints.length, extra) }
 }
 
 /** 切换目标或重发请求后，旧回执和旧请求的清理逻辑都失效。 */

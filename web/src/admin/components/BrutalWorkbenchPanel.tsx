@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
@@ -55,9 +56,9 @@ import { accelerationLevels, bandwidthModes, normalizeBrutalStrategy, serverBand
 
 // --- 未采样和实测为零需区分，旧节点只在有非零读数时展示 ---
 function transportStats(rtt?: number, retrans?: number, sampled?: boolean) {
-  const delay = rtt ? `${rtt.toFixed(0)} ms` : '暂无数据'
-  const ratio = retrans != null && (sampled || retrans > 0) ? `${retrans.toFixed(1)}%` : '暂无数据'
-  return `延迟 ${delay} · TCP 重传率 ${ratio}`
+  const delay = rtt ? `${rtt.toFixed(0)} ms` : tr('暂无数据', 'No data yet')
+  const ratio = retrans != null && (sampled || retrans > 0) ? `${retrans.toFixed(1)}%` : tr('暂无数据', 'No data yet')
+  return tr('延迟 {0} · TCP 重传率 {1}', 'Latency {0} · TCP retransmission rate {1}', delay, ratio)
 }
 
 const QUICK_RATE_PRESETS = [50, 100, 200, 500, 1000]
@@ -128,8 +129,8 @@ function BrutalTaskLog({ task }: { task: BrutalInstallTask }) {
   const output = useRef<HTMLPreElement>(null)
   const log = task.logs?.slice(-40).join('\n')
   const progress = task.progress_pct ?? 0
-  const action = task.op === 'uninstall' ? '卸载' : task.op === 'configure' ? '配置' : '安装'
-  const summary = action + (running ? '中' : failed ? '失败' : '完成')
+  const action = task.op === 'uninstall' ? tr('卸载', 'Uninstall') : task.op === 'configure' ? tr('配置', 'Configure') : tr('安装', 'Install')
+  const summary = action + (running ? tr('中', 'in progress') : failed ? tr('失败', 'failed') : tr('完成', 'complete'))
 
   useEffect(() => {
     const el = output.current
@@ -152,7 +153,7 @@ function BrutalTaskLog({ task }: { task: BrutalInstallTask }) {
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg tcpfit-tab-btn font-medium"
         >
           {open ? <X size={16} /> : <Terminal size={16} />}
-          {open ? '关闭日志' : '查看日志'}
+          {open ? tr('关闭日志', 'Close log') : tr('查看日志', 'View log')}
         </button>
       </div>
       {open && (
@@ -165,7 +166,7 @@ function BrutalTaskLog({ task }: { task: BrutalInstallTask }) {
           {task.stage && <p className="text-xs m-muted break-words">{task.stage}</p>}
           {failed && task.error && <p className="text-sm break-words" style={{ color: 'var(--m-danger)' }}>{task.error}</p>}
           {log && (
-            <pre ref={output} tabIndex={0} aria-label="任务日志" className="max-h-44 overflow-y-auto rounded-xl p-3 font-mono text-xs leading-relaxed bg-zinc-900 text-emerald-300 whitespace-pre-wrap break-all">
+            <pre ref={output} tabIndex={0} aria-label={tr('任务日志', 'Task log')} className="max-h-44 overflow-y-auto rounded-xl p-3 font-mono text-xs leading-relaxed bg-zinc-900 text-emerald-300 whitespace-pre-wrap break-all">
               {log}
             </pre>
           )}
@@ -240,7 +241,7 @@ export const BrutalWorkbenchPanel: React.FC<{
       signal,
       body: JSON.stringify({ action, payload }),
     })
-    if (res?.ok === false) throw new Error(res.error || 'Agent 执行失败')
+    if (res?.ok === false) throw new Error(res.error || tr('Agent 执行失败', 'Agent command failed'))
     return parseOutput(res?.output)
   }
 
@@ -259,7 +260,7 @@ export const BrutalWorkbenchPanel: React.FC<{
         return host
       }
     } catch {
-      if (liveStatusGuard.isCurrent(id)) notify('刷新加速状态失败，请稍后重试', 'err')
+      if (liveStatusGuard.isCurrent(id)) notify(tr('刷新加速状态失败，请稍后重试', 'Could not refresh acceleration status. Try again later.'), 'err')
     }
   }
 
@@ -316,11 +317,11 @@ export const BrutalWorkbenchPanel: React.FC<{
         setInbDrafts(drafts)
       } else {
         setStateLoaded(false)
-        setInboundsErr((stateRes.reason as any)?.message || '读取节点加速配置快照失败，请点击重试后再保存')
+        setInboundsErr((stateRes.reason as any)?.message || tr('读取节点加速配置快照失败，请点击重试后再保存', 'Could not load the node\'s acceleration settings. Retry before saving.'))
       }
     } catch (err: any) {
       if (refreshGuard.isCurrent(reqId)) {
-        setLoadErr(err.message || '无法读取服务器加速引擎状态')
+        setLoadErr(err.message || tr('无法读取服务器加速引擎状态', 'Could not read the server\'s acceleration status'))
       }
     } finally {
       if (refreshGuard.isCurrent(reqId)) {
@@ -347,8 +348,8 @@ export const BrutalWorkbenchPanel: React.FC<{
         setTask(next)
         if (next.status === 'running') return
         if (finished) {
-          if (next.status === 'done') notify('加速引擎操作已完成')
-          else notify('引擎操作失败，打开日志可查看原因', 'err')
+          if (next.status === 'done') notify(tr('加速引擎操作已完成', 'Acceleration task completed'))
+          else notify(tr('引擎操作失败，打开日志可查看原因', 'Acceleration task failed. Check the log for details.'), 'err')
         }
         // --- 安装和卸载只改变运行状态，保留尚未保存的带宽、分速和节点设置 ---
         void refreshLiveStatusOnly()
@@ -372,9 +373,9 @@ export const BrutalWorkbenchPanel: React.FC<{
   const handleInstallBrutal = async () => {
     if (brutalInstallProfile === 'extreme') {
       const ok = await confirm({
-        title: '安装激进版 TCP Brutal（高丢包专用）',
-        message: '激进版适合经常丢包的线路。日常使用建议选稳妥版。确定安装激进版？',
-        confirmLabel: '确认安装激进版',
+        title: tr('安装激进版 TCP Brutal（高丢包专用）', 'Install TCP Brutal Aggressive for high packet loss'),
+        message: tr('激进版适合经常丢包的线路。日常使用建议选稳妥版。确定安装激进版？', 'Use Aggressive for frequent packet loss. Standard is recommended for daily use. Install Aggressive?'),
+        confirmLabel: tr('确认安装激进版', 'Install Aggressive'),
       })
       if (!ok) return
     }
@@ -382,9 +383,9 @@ export const BrutalWorkbenchPanel: React.FC<{
     try {
       const st: BrutalInstallTask = await sendCmd('brutal_install', { profile: brutalInstallProfile })
       setTask(st)
-      notify(`已启动 TCP Brutal (${brutalInstallProfile === 'extreme' ? '激进版' : '稳妥版'}) 后台安装...`)
+      notify(tr('已启动 TCP Brutal ({0}) 后台安装...', 'Installing TCP Brutal ({0}) in the background…', brutalInstallProfile === 'extreme' ? tr('激进版', 'Aggressive') : tr('稳妥版', 'Standard')))
     } catch (err: any) {
-      notify('启动安装失败：' + err.message, 'err')
+      notify(tr('启动安装失败：', 'Could not start installation:') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -392,9 +393,9 @@ export const BrutalWorkbenchPanel: React.FC<{
 
   const handleUninstallBrutal = async () => {
     const ok = await confirm({
-      title: '卸载 TCP Brutal 加速引擎',
-      message: `确认从「${node.name}」卸载 TCP Brutal？只移除安装清单内由 W-UI 创建的模块。已有连接占用时，需等连接结束后再卸载。`,
-      confirmLabel: '确认卸载',
+      title: tr('卸载 TCP Brutal 加速引擎', 'Uninstall TCP Brutal'),
+      message: tr('确认从「{0}」卸载 TCP Brutal？只移除安装清单内由 W-UI 创建的模块。已有连接占用时，需等连接结束后再卸载。', 'Uninstall TCP Brutal from “{0}”? Only modules listed as installed by W-UI will be removed. If connections are using them, wait for them to finish.', node.name),
+      confirmLabel: tr('确认卸载', 'Uninstall'),
       danger: true,
     })
     if (!ok) return
@@ -402,9 +403,9 @@ export const BrutalWorkbenchPanel: React.FC<{
     try {
       const st: BrutalInstallTask = await sendCmd('brutal_uninstall', {})
       setTask(st)
-      notify('正在卸载 TCP Brutal 加速引擎...')
+      notify(tr('正在卸载 TCP Brutal 加速引擎...', 'Uninstalling TCP Brutal…'))
     } catch (err: any) {
-      notify('卸载失败：' + err.message, 'err')
+      notify(tr('卸载失败：', 'Uninstall failed:') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -430,13 +431,13 @@ export const BrutalWorkbenchPanel: React.FC<{
       if (typeof resp?.config_version === 'number') {
         setMasterVersion(resp.config_version)
       }
-      notify(nextVal ? '已保存开启内置首包双发，正在同步到节点' : '已保存关闭内置首包双发，正在同步到节点')
+      notify(nextVal ? tr('已保存开启内置首包双发，正在同步到节点', 'First-packet duplication enabled. Syncing to node…') : tr('已保存关闭内置首包双发，正在同步到节点', 'First-packet duplication disabled. Syncing to node…'))
       // F13: Refresh ONLY live status so unsaved form drafts (rateInput, cfg, inbDrafts) stay intact!
       void refreshLiveStatusOnly()
       onUpdated?.()
     } catch (err: any) {
       setCfg((prev) => ({ ...prev, first_packet_redundancy: prevVal }))
-      notify('更新首包双发开关失败：' + err.message, 'err')
+      notify(tr('更新首包双发开关失败：', 'Could not change first-packet duplication:') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -456,11 +457,11 @@ export const BrutalWorkbenchPanel: React.FC<{
       if (typeof resp?.config_version === 'number') {
         setMasterVersion(resp.config_version)
       }
-      notify('已保存关闭本机全部订阅 TCP 节点加速，正在同步到服务器')
+      notify(tr('已保存关闭本机全部订阅 TCP 节点加速，正在同步到服务器', 'Acceleration disabled for all TCP subscription nodes on this server. Syncing…'))
       await refreshAll(false)
       onUpdated?.()
     } catch (err: any) {
-      notify('关闭失败：' + err.message, 'err')
+      notify(tr('关闭失败：', 'Could not disable:') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -473,7 +474,7 @@ export const BrutalWorkbenchPanel: React.FC<{
   ) => {
     // F13: Refuse full-config overwrite when atomic /brutal/state snapshot failed to load!
     if (!stateLoaded) {
-      notify(inboundsErr || '节点配置快照尚未加载成功，请先点击「重试」后再保存，避免覆盖已有配置', 'err')
+      notify(inboundsErr || tr('节点配置快照尚未加载成功，请先点击「重试」后再保存，避免覆盖已有配置', 'Node settings haven\'t loaded. Click Retry before saving to avoid overwriting existing settings.'), 'err')
       return
     }
     const invalid = invalidPortRateMessage(nextCfg, toggleAll === undefined ? nextInbDrafts : {})
@@ -486,7 +487,7 @@ export const BrutalWorkbenchPanel: React.FC<{
     const needsBrutalRate = !isDisablingAll && hasSharedTarget
 
     if (needsBrutalRate && parsedRate === null) {
-      notify(`请先填写「${node.name}」的共享带宽（${MIN_BRUTAL_RATE_MBPS}~20000 Mbps），设置好一次后本机节点以后自动共用`, 'err')
+      notify(tr('请先填写「{0}」的共享带宽（{1}~20000 Mbps），设置好一次后本机节点以后自动共用', 'Set shared bandwidth for “{0}” ({1}–20000 Mbps). Nodes on this server will share it automatically.', node.name, MIN_BRUTAL_RATE_MBPS), 'err')
       return
     }
 
@@ -535,11 +536,11 @@ export const BrutalWorkbenchPanel: React.FC<{
       if (typeof resp?.config_version === 'number') {
         setMasterVersion(resp.config_version)
       }
-      notify('加速配置已保存，正在同步到服务器')
+      notify(tr('加速配置已保存，正在同步到服务器', 'Acceleration settings saved. Syncing to server…'))
       await refreshAll(false)
       onUpdated?.()
     } catch (err: any) {
-      notify('保存失败：' + err.message, 'err')
+      notify(tr('保存失败：', 'Save failed:') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -549,11 +550,11 @@ export const BrutalWorkbenchPanel: React.FC<{
     const lp = Number(newListenPort)
     const target = newTargetAddr.trim()
     if (!Number.isInteger(lp) || lp < 1 || lp > 65535) {
-      notify('请填写有效的监听端口 (1~65535)', 'err')
+      notify(tr('请填写有效的监听端口 (1~65535)', 'Enter a valid listening port (1–65535)'), 'err')
       return
     }
     if (!target.includes(':') || target.endsWith(':')) {
-      notify('请填写完整的目标地址，例如 127.0.0.1:443', 'err')
+      notify(tr('请填写完整的目标地址，例如 127.0.0.1:443', 'Enter a complete destination, e.g. 127.0.0.1:443'), 'err')
       return
     }
     const customPortRate = Number(newPortRate)
@@ -562,12 +563,12 @@ export const BrutalWorkbenchPanel: React.FC<{
       return
     }
     if (customPortRate === 0 && parsedRate === null) {
-      notify(`请先填写「${node.name}」的共享带宽（${MIN_BRUTAL_RATE_MBPS}~20000 Mbps）或为该端口填写独立限速`, 'err')
+      notify(tr('请先填写「{0}」的共享带宽（{1}~20000 Mbps）或为该端口填写独立限速', 'Set shared bandwidth for “{0}” ({1}–20000 Mbps) or give this port its own speed limit.', node.name, MIN_BRUTAL_RATE_MBPS), 'err')
       return
     }
     const nextRule: CustomBrutalPort = {
       id: `cp-${lp}-${Date.now().toString(36).slice(-4)}`,
-      name: newPortName.trim() || `自定义端口 :${lp}`,
+      name: newPortName.trim() || tr('自定义端口 :{0}', 'Custom port :{0}', lp),
       enabled: true,
       listen_port: lp,
       target_addr: target,
@@ -610,7 +611,7 @@ export const BrutalWorkbenchPanel: React.FC<{
     return (
       <div className="h-full min-h-[260px] flex flex-col items-center justify-center gap-2.5 m-muted">
         <Loader2 className="w-6 h-6 animate-spin" style={{ color: 'var(--m-rose)' }} />
-        <span>正在检测服务器加速引擎状态...</span>
+        <span>{tr('正在检测服务器加速引擎状态...', 'Checking acceleration status on the server…')}</span>
       </div>
     )
   }
@@ -624,7 +625,7 @@ export const BrutalWorkbenchPanel: React.FC<{
           onClick={() => refreshAll(true)}
           className="px-3 py-1.5 rounded-xl tcpfit-tab-btn text-xs font-semibold cursor-pointer"
         >
-          重试
+          {tr('重试', 'Retry')}
         </button>
       </div>
     )
@@ -633,13 +634,13 @@ export const BrutalWorkbenchPanel: React.FC<{
   const guardBadge = (() => {
     switch (rt?.guard_state) {
       case 'protecting':
-        return { text: '拥堵保护降速中', cls: 'm-rose-pill' }
+        return { text: tr('拥堵保护降速中', 'Slowed to prevent congestion'), cls: 'm-rose-pill' }
       case 'recovering':
-        return { text: '正在恢复提速', cls: 'm-amber-pill' }
+        return { text: tr('正在恢复提速', 'Restoring speed'), cls: 'm-amber-pill' }
       case 'aggressive':
-        return { text: '全速运行中', cls: 'm-teal-pill' }
+        return { text: tr('全速运行中', 'Full speed'), cls: 'm-teal-pill' }
       default:
-        return { text: '空闲待机', cls: 'm-subtle m-muted' }
+        return { text: tr('空闲待机', 'Idle'), cls: 'm-subtle m-muted' }
     }
   })()
 
@@ -652,25 +653,25 @@ export const BrutalWorkbenchPanel: React.FC<{
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
         <div className="tcpfit-metric-tile space-y-0.5">
           <div className="text-[10px] m-muted flex items-center gap-1">
-            <Flame className="w-3 h-3" style={{ color: 'var(--m-rose)' }} /> 加速引擎状态
+            <Flame className="w-3 h-3" style={{ color: 'var(--m-rose)' }} /> {tr('加速引擎状态', 'Acceleration engine')}
           </div>
           <div
             className="font-mono font-bold truncate"
             style={{ color: status?.brutal_loaded ? 'var(--m-teal)' : 'var(--m-amber)' }}
           >
             {status?.brutal_loaded
-              ? `TCP Brutal (${status.brutal_profile === 'extreme' ? '激进版' : '稳妥版'})`
-              : '尚未安装引擎'}
+              ? `TCP Brutal (${status.brutal_profile === 'extreme' ? tr('激进版', 'Aggressive') : tr('稳妥版', 'Standard')})`
+              : tr('尚未安装引擎', 'Engine not installed')}
           </div>
           <div className="text-[10px] m-muted truncate">
-            内核 {status?.kernel_version?.split('-')[0] || '—'}
+            {tr('内核', 'Kernel')} {status?.kernel_version?.split('-')[0] || '—'}
             {status?.arch ? ` · ${status.arch}` : ''}
           </div>
         </div>
 
         <div className="tcpfit-metric-tile space-y-0.5">
           <div className="text-[10px] m-muted flex items-center gap-1">
-            <Gauge className="w-3 h-3" /> 当前带宽 / 目标带宽
+            <Gauge className="w-3 h-3" /> {tr('当前带宽 / 目标带宽', 'Current / target bandwidth')}
           </div>
           <div className="font-mono font-bold flex items-center gap-1.5">
             {rateState.configured ? (
@@ -678,17 +679,17 @@ export const BrutalWorkbenchPanel: React.FC<{
                 {Math.round(rt?.effective_pool_mbps || rateState.configuredMbps)} / {rateState.configuredMbps} Mbps
               </span>
             ) : (
-              <span style={{ color: 'var(--m-amber)' }}>待设置带宽</span>
+              <span style={{ color: 'var(--m-amber)' }}>{tr('待设置带宽', 'Set bandwidth')}</span>
             )}
           </div>
           <div className="flex items-center gap-1.5 text-[10px] flex-wrap">
             <span className={`px-1.5 py-0.5 rounded-md font-semibold ${guardBadge.cls}`}>{guardBadge.text}</span>
             {rateState.configured && (
-              <span className="m-muted font-mono">增益 {((rt?.effective_cwnd_gain || cfg.cwnd_gain) / 10).toFixed(1)}×</span>
+              <span className="m-muted font-mono">{tr('增益', 'Gain')} {((rt?.effective_cwnd_gain || cfg.cwnd_gain) / 10).toFixed(1)}×</span>
             )}
             {masterVersion > 0 && masterVersion > appliedVersion && (
               <span className="px-1.5 py-0.5 rounded-md m-amber-pill font-mono">
-                {appliedVersion > 0 ? `主控已保存 v${masterVersion} · 节点已应用 v${appliedVersion}` : `等待首次同步 v${masterVersion}`}
+                {appliedVersion > 0 ? tr('主控已保存 v{0} · 节点已应用 v{1}', 'Panel saved v{0} · Node applied v{1}', masterVersion, appliedVersion) : tr('等待首次同步 v{0}', 'Waiting for first sync of v{0}', masterVersion)}
               </span>
             )}
           </div>
@@ -696,27 +697,27 @@ export const BrutalWorkbenchPanel: React.FC<{
 
         <div className="tcpfit-metric-tile space-y-0.5">
           <div className="text-[10px] m-muted flex items-center gap-1">
-            <Network className="w-3 h-3" /> 节点与连接
+            <Network className="w-3 h-3" /> {tr('节点与连接', 'Nodes and connections')}
           </div>
           <div className="font-mono font-bold">
-            {rt?.active_conns || 0} 连接 · {rt?.active_groups || 0} 个分组
+            {rt?.active_conns || 0} {tr('连接 ·', 'connections ·')} {rt?.active_groups || 0} {tr('个分组', 'groups')}
           </div>
           <div className="text-[10px] m-muted">
-            已开 {enabledTcpInboundCount} 个订阅节点 + {(cfg.custom_ports || []).filter((p) => p.enabled).length} 个外部端口
+            {tr('已开', 'Enabled')} {enabledTcpInboundCount} {tr('个订阅节点 +', 'subscription nodes +')} {(cfg.custom_ports || []).filter((p) => p.enabled).length} {tr('个外部端口', 'external ports')}
           </div>
         </div>
 
         <div className="tcpfit-metric-tile space-y-0.5">
           <div className="text-[10px] m-muted flex items-center gap-1">
-            <Activity className="w-3 h-3" /> 实时速率 / TCP 重传
+            <Activity className="w-3 h-3" /> {tr('实时速率 / TCP 重传', 'Live speed / TCP retransmissions')}
           </div>
           <div className="font-mono font-bold" style={{ color: 'var(--m-teal)' }}>
             {(rt?.aggregate_delivery_mbps || 0).toFixed(1)} Mbps
           </div>
           <div className="text-[10px] m-muted font-mono">
-            {transportStats(rt?.avg_rtt_ms, rt?.avg_retrans_pct, rt?.retrans_sampled)} · 降速 {rt?.anti_collapse_count || 0}次
+            {transportStats(rt?.avg_rtt_ms, rt?.avg_retrans_pct, rt?.retrans_sampled)} {tr('· 降速', '· Slowdowns')} {rt?.anti_collapse_count || 0}{tr('次', 'times')}
             {rt?.anti_collapse_hit_count && rt.anti_collapse_hit_count > (rt.anti_collapse_count || 0)
-              ? ` (命中${rt.anti_collapse_hit_count})`
+              ? tr(' (命中{0})', ' ({0} triggers)', rt.anti_collapse_hit_count)
               : ''}
           </div>
         </div>
@@ -727,7 +728,7 @@ export const BrutalWorkbenchPanel: React.FC<{
       {lastConfigErr && (
         <div className="p-2.5 rounded-xl m-rose-pill text-[11px] flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>最近一次配置同步报错：{lastConfigErr}</span>
+          <span>{tr('最近一次配置同步报错：', 'Last sync error:')}{lastConfigErr}</span>
         </div>
       )}
 
@@ -742,23 +743,23 @@ export const BrutalWorkbenchPanel: React.FC<{
                   <Flame className="w-4 h-4" />
                 </span>
                 <div>
-                  <div className="text-sm font-bold">S13 TCP Brutal 加速</div>
-                  <div className="text-xs m-muted">网络偶尔丢包时，尽量让下载和视频播放保持流畅。</div>
+                  <div className="text-sm font-bold">{tr('S13 TCP Brutal 加速', 'S13 TCP Brutal acceleration')}</div>
+                  <div className="text-xs m-muted">{tr('网络偶尔丢包时，尽量让下载和视频播放保持流畅。', 'Helps keep downloads and streaming smooth when packets occasionally drop.')}</div>
                 </div>
               </div>
               <span className={`px-2 py-0.5 rounded-full text-xs font-semibold ${status?.brutal_loaded ? 'm-teal-pill' : 'm-amber-pill'}`}>
-                {status?.brutal_loaded ? `已就绪 v${status.brutal_version || '2'}` : '未安装'}
+                {status?.brutal_loaded ? tr('已就绪 v{0}', 'Ready · v{0}', status.brutal_version || '2') : tr('未安装', 'Not installed')}
               </span>
             </div>
 
             {!status?.brutal_supported ? (
               <div className="p-2.5 rounded-xl m-rose-pill text-xs flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{status?.brutal_unsupported_reason || '当前服务器暂不支持安装 TCP Brutal'}</span>
+                <span>{status?.brutal_unsupported_reason || tr('当前服务器暂不支持安装 TCP Brutal', 'This server does not support TCP Brutal installation')}</span>
               </div>
             ) : (
               <div className="space-y-2">
-                <div className="text-xs m-muted">选择安装版本</div>
+                <div className="text-xs m-muted">{tr('选择安装版本', 'Choose a version')}</div>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
@@ -767,8 +768,8 @@ export const BrutalWorkbenchPanel: React.FC<{
                       brutalInstallProfile === 'standard' ? 'm-cocoa border-transparent' : 'm-card m-border'
                     }`}
                   >
-                    <div className="text-sm font-bold">稳妥版（推荐）</div>
-                    <div className="text-xs opacity-80">日常使用选这个</div>
+                    <div className="text-sm font-bold">{tr('稳妥版（推荐）', 'Standard (recommended)')}</div>
+                    <div className="text-xs opacity-80">{tr('日常使用选这个', 'For daily use')}</div>
                   </button>
                   <button
                     type="button"
@@ -777,8 +778,8 @@ export const BrutalWorkbenchPanel: React.FC<{
                       brutalInstallProfile === 'extreme' ? 'm-cocoa border-transparent' : 'm-card m-border'
                     }`}
                   >
-                    <div className="text-sm font-bold">激进版</div>
-                    <div className="text-xs opacity-80">频繁丢包时再试</div>
+                    <div className="text-sm font-bold">{tr('激进版', 'Aggressive')}</div>
+                    <div className="text-xs opacity-80">{tr('频繁丢包时再试', 'Try for frequent packet loss')}</div>
                   </button>
                 </div>
               </div>
@@ -796,9 +797,9 @@ export const BrutalWorkbenchPanel: React.FC<{
               {busy === 'brutal_install' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
               {status?.brutal_loaded
                 ? status.brutal_profile === brutalInstallProfile
-                  ? '重装 / 更新 TCP Brutal'
-                  : `切换并重装为${brutalInstallProfile === 'extreme' ? '激进版' : '稳妥版'}`
-                : `一键安装 TCP Brutal (${brutalInstallProfile === 'extreme' ? '激进版' : '稳妥版'})`}
+                  ? tr('重装 / 更新 TCP Brutal', 'Reinstall / update TCP Brutal')
+                  : tr('切换并重装为{0}', 'Switch to {0} and reinstall', brutalInstallProfile === 'extreme' ? tr('激进版', 'Aggressive') : tr('稳妥版', 'Standard'))
+                : tr('一键安装 TCP Brutal ({0})', 'Install TCP Brutal ({0})', brutalInstallProfile === 'extreme' ? tr('激进版', 'Aggressive') : tr('稳妥版', 'Standard'))}
             </button>
             {status?.brutal_loaded && (
               <button
@@ -807,7 +808,7 @@ export const BrutalWorkbenchPanel: React.FC<{
                 onClick={handleUninstallBrutal}
                 className="py-2 px-3 rounded-xl tcpfit-tab-btn text-xs font-semibold cursor-pointer disabled:opacity-50"
               >
-                卸载
+                {tr('卸载', 'Uninstall')}
               </button>
             )}
           </div>
@@ -822,8 +823,8 @@ export const BrutalWorkbenchPanel: React.FC<{
                   <Sparkles className="w-4 h-4" />
                 </span>
                 <div>
-                  <div className="text-sm font-bold">首包双发（可选）</div>
-                  <div className="text-xs m-muted">连接刚开始时，把最先发出的一小段数据多发一份。网络丢包时，有机会更快打开网页。</div>
+                  <div className="text-sm font-bold">{tr('首包双发（可选）', 'First-packet duplication (optional)')}</div>
+                  <div className="text-xs m-muted">{tr('连接刚开始时，把最先发出的一小段数据多发一份。网络丢包时，有机会更快打开网页。', 'Sends a second copy of the first few packets in a connection. Pages may open faster on networks with packet loss.')}</div>
                 </div>
               </div>
               <span
@@ -840,35 +841,35 @@ export const BrutalWorkbenchPanel: React.FC<{
                 }`}
               >
                 {isLegacyAgent
-                  ? '需升级节点 Agent'
+                  ? tr('需升级节点 Agent', 'Update the node Agent')
                   : status?.first_packet_active
                     ? status.first_packet_degraded
-                      ? '规则同步异常'
-                      : `已开启 · ${status.first_packet_active_ports || 0} 个端口`
+                      ? tr('规则同步异常', 'Rule sync error')
+                      : tr('已开启 · {0} 个端口', 'Enabled · {0} ports', status.first_packet_active_ports || 0)
                     : cfg.first_packet_redundancy
-                      ? '等待生效'
-                      : '未开启'}
+                      ? tr('等待生效', 'Pending')
+                      : tr('未开启', 'Off')}
               </span>
             </div>
 
             <div className="p-2.5 rounded-xl m-card border m-border text-xs m-muted leading-relaxed space-y-1">
               <div>
-                线路稳定时，双发可能只增加用量。所有端口共用每秒副本预算，通常按加速带宽的 5% 计算，最多 10 MB/s。拥堵保护期间只重复握手包。
+                {tr('线路稳定时，双发可能只增加用量。所有端口共用每秒副本预算，通常按加速带宽的 5% 计算，最多 10 MB/s。拥堵保护期间只重复握手包。', 'On stable routes, duplication may only increase usage. All ports share a per-second copy budget, usually 5% of accelerated bandwidth, up to 10 MB/s. During congestion protection only handshake packets are duplicated.')}
               </div>
               {status?.first_packet_active && rt?.sample && !rt.first_packet_stats_ready
-                ? <p>暂时读不到副本统计。</p>
+                ? <p>{tr('暂时读不到副本统计。', 'Copy statistics are unavailable.')}</p>
                 : status?.first_packet_active && (
                 <div className="font-mono text-xs space-y-0.5" style={{ color: 'var(--m-teal)' }}>
                   <div>
-                    这次开启后共多发 {status.first_packet_cloned_pkts || 0} 包（
+                    {tr('这次开启后共多发', 'Extra packets sent since enabling:')} {status.first_packet_cloned_pkts || 0} {tr('包（', 'packets (')}
                     {((status.first_packet_cloned_bytes || 0) / 1024).toFixed(1)} KB）
                     {status.first_packet_ifaces && status.first_packet_ifaces.length > 0
-                      ? ` · 网卡 ${status.first_packet_ifaces.join(', ')}`
+                      ? tr(' · 网卡 {0}', ' · Interface {0}', status.first_packet_ifaces.join(', '))
                       : ''}
                   </div>
                   <div className="m-muted text-xs">
-                    额度用完后跳过 {status.first_packet_budget_skipped || 0} · 长度不符跳过 {status.first_packet_len_skipped || 0} · 无法识别跳过{' '}
-                    {status.first_packet_parse_skipped || 0} · 复制失败 {status.first_packet_clone_errors || 0}
+                    {tr('额度用完后跳过', 'Skipped over budget')} {status.first_packet_budget_skipped || 0} {tr('· 长度不符跳过', '· Skipped due to size')} {status.first_packet_len_skipped || 0} {tr('· 无法识别跳过', '· Unrecognized')}{' '}
+                    {status.first_packet_parse_skipped || 0} {tr('· 复制失败', '· Copy failures')} {status.first_packet_clone_errors || 0}
                   </div>
                 </div>
               )}
@@ -877,7 +878,7 @@ export const BrutalWorkbenchPanel: React.FC<{
               ))}
               {status?.first_packet_error && (
                 <div className="text-xs" style={{ color: 'var(--m-rose)' }}>
-                  首包双发提示 · {status.first_packet_error}
+                  {tr('首包双发提示 ·', 'First-packet duplication ·')} {status.first_packet_error}
                 </div>
               )}
             </div>
@@ -895,13 +896,13 @@ export const BrutalWorkbenchPanel: React.FC<{
               />
               <span>
                 {isLegacyAgent
-                  ? '旧版 Agent 不支持（请先升级节点）'
+                  ? tr('旧版 Agent 不支持（请先升级节点）', 'Unsupported by this Agent. Update the node first.')
                   : cfg.first_packet_redundancy
-                    ? '首包双发已勾选'
-                    : '开启首包双发'}
+                    ? tr('首包双发已勾选', 'First-packet duplication selected')
+                    : tr('开启首包双发', 'Enable first-packet duplication')}
               </span>
             </label>
-            <span className="text-xs m-muted">单独保存，不会提交下方的修改</span>
+            <span className="text-xs m-muted">{tr('单独保存，不会提交下方的修改', 'Saved separately. Changes below won\'t be submitted.')}</span>
           </div>
         </div>
       </div>
@@ -914,19 +915,19 @@ export const BrutalWorkbenchPanel: React.FC<{
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="text-sm font-bold flex items-center gap-1.5">
             <Sliders className="w-3.5 h-3.5" style={{ color: 'var(--m-teal)' }} />
-            服务器带宽与分配方式
+            {tr('服务器带宽与分配方式', 'Server bandwidth and sharing')}
           </div>
           <button
             type="button"
             onClick={() => void refreshLiveStatusOnly()}
             className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-xs inline-flex items-center gap-1 cursor-pointer"
           >
-            <RefreshCw className="w-3 h-3" /> 刷新状态
+            <RefreshCw className="w-3 h-3" /> {tr('刷新状态', 'Refresh status')}
           </button>
         </div>
 
         <fieldset data-brutal-unified-engine="true" className="space-y-2.5">
-          <legend className="text-sm font-semibold">服务器默认分配方式</legend>
+          <legend className="text-sm font-semibold">{tr('服务器默认分配方式', 'Default sharing mode')}</legend>
           <div className="grid gap-2.5 sm:grid-cols-2">
             {bandwidthModes.map(({ value, label, description }) => (
               <label
@@ -950,7 +951,7 @@ export const BrutalWorkbenchPanel: React.FC<{
               </label>
             ))}
           </div>
-          <p className="m-muted text-[13px]">保存后，选择「跟随服务器」的节点会一起更新。单独设置过的节点保持原样。</p>
+          <p className="m-muted text-[13px]">{tr('保存后，选择「跟随服务器」的节点会一起更新。单独设置过的节点保持原样。', 'Saving updates all nodes set to “Use server settings”. Nodes with their own settings keep them.')}</p>
         </fieldset>
 
         {/* Unconfigured Server Rate Callout */}
@@ -960,13 +961,13 @@ export const BrutalWorkbenchPanel: React.FC<{
               <Gauge className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {rateState.suggestedMbps >= MIN_BRUTAL_RATE_MBPS
-                  ? `「${node.name}」还没设置共享带宽，已填入测速结果 ${rateState.suggestedMbps} Mbps`
-                  : `「${node.name}」还没设置共享带宽`}
+                  ? tr('「{0}」还没设置共享带宽，已填入测速结果 {1} Mbps', 'No shared bandwidth set for “{0}”. Filled in the measured speed of {1} Mbps.', node.name, rateState.suggestedMbps)
+                  : tr('「{0}」还没设置共享带宽', 'Shared bandwidth is not set for “{0}”', node.name)}
               </span>
             </div>
             <div className="m-muted leading-relaxed">
-              请按服务器的实际带宽填写 {MIN_BRUTAL_RATE_MBPS} 到 20000 之间的整数，单位为 Mbps。
-              {rateState.suggestedMbps < MIN_BRUTAL_RATE_MBPS && '不确定时，可以在「网络调优」里查看测速结果。'}
+              {tr('请按服务器的实际带宽填写', 'Enter your server\'s actual bandwidth as a whole number from')} {MIN_BRUTAL_RATE_MBPS} {tr('到 20000 之间的整数，单位为 Mbps。', 'to 20000 Mbps.')}
+              {rateState.suggestedMbps < MIN_BRUTAL_RATE_MBPS && tr('不确定时，可以在「网络调优」里查看测速结果。', 'If unsure, check the speed test in Network tuning.')}
             </div>
             <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
               {rateState.suggestedMbps >= MIN_BRUTAL_RATE_MBPS && (
@@ -978,10 +979,10 @@ export const BrutalWorkbenchPanel: React.FC<{
                   }}
                   className="px-2.5 py-1 rounded-lg m-teal-pill text-sm font-bold cursor-pointer"
                 >
-                  一键采用测速值 {rateState.suggestedMbps} Mbps
+                  {tr('一键采用测速值', 'Use speed test result')} {rateState.suggestedMbps} Mbps
                 </button>
               )}
-              <span className="m-muted">快速填入：</span>
+              <span className="m-muted">{tr('快速填入：', 'Quick fill:')}</span>
               {QUICK_RATE_PRESETS.map((preset) => (
                 <button
                   key={preset}
@@ -1005,11 +1006,11 @@ export const BrutalWorkbenchPanel: React.FC<{
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
           <div>
             <div className="flex items-center justify-between gap-1 mb-1">
-              <label htmlFor="brutal-server-rate" className="text-xs m-muted">共享带宽 (Mbps)</label>
+              <label htmlFor="brutal-server-rate" className="text-xs m-muted">{tr('共享带宽 (Mbps)', 'Shared bandwidth (Mbps)')}</label>
               {rateState.configured ? (
-                <span className="text-xs px-1.5 py-0.2 rounded m-teal-pill font-semibold">已设置</span>
+                <span className="text-xs px-1.5 py-0.2 rounded m-teal-pill font-semibold">{tr('已设置', 'Set')}</span>
               ) : (
-                <span className="text-xs px-1.5 py-0.2 rounded m-rose-pill font-semibold">待填写</span>
+                <span className="text-xs px-1.5 py-0.2 rounded m-rose-pill font-semibold">{tr('待填写', 'Required')}</span>
               )}
             </div>
             <div className="flex items-center gap-1.5">
@@ -1018,7 +1019,7 @@ export const BrutalWorkbenchPanel: React.FC<{
                 min={MIN_BRUTAL_RATE_MBPS}
                 max={20000}
                 id="brutal-server-rate"
-                placeholder="请输入带宽，如 500"
+                placeholder={tr('请输入带宽，如 500', 'Enter bandwidth, e.g. 500')}
                 className="m-input w-full font-mono"
                 value={rateInput}
                 onChange={(e) => {
@@ -1027,50 +1028,50 @@ export const BrutalWorkbenchPanel: React.FC<{
                 }}
               />
             </div>
-            <div className="mt-1 text-xs m-muted">未单独限速的加速节点共用这个目标，其他服务不受限制。</div>
+            <div className="mt-1 text-xs m-muted">{tr('未单独限速的加速节点共用这个目标，其他服务不受限制。', 'Accelerated nodes without their own limits share this target. Other services are unaffected.')}</div>
             {rateState.suggestedMbps >= MIN_BRUTAL_RATE_MBPS && (
               <button
                 type="button"
                 onClick={() => {
                   setRateInput(String(rateState.suggestedMbps))
                   setRateUserTouched(true)
-                  notify(`已填入测速结果：${rateState.suggestedMbps} Mbps`)
+                  notify(tr('已填入测速结果：{0} Mbps', 'Filled in the measured speed: {0} Mbps', rateState.suggestedMbps))
                 }}
                 className="mt-1 text-xs font-semibold underline cursor-pointer"
                 style={{ color: 'var(--m-teal)' }}
               >
-                采用测速值 {rateState.suggestedMbps} Mbps{rateState.suggestedSource ? ` (${rateState.suggestedSource})` : ''}
+                {tr('采用测速值', 'Use measured speed')} {rateState.suggestedMbps} Mbps{rateState.suggestedSource ? ` (${rateState.suggestedSource})` : ''}
               </button>
             )}
           </div>
 
           <div>
             <label className="block text-xs m-muted mb-1" htmlFor="brutal-client-limit">
-              {cfg.strategy === 'global_pool' ? '共用组总限速' : '每个来源 IP 限速'} (Mbps)
+              {cfg.strategy === 'global_pool' ? tr('共用组总限速', 'Group speed limit') : tr('每个来源 IP 限速', 'Speed limit per source IP')} (Mbps)
             </label>
             <input
               type="number"
               min={0}
               max={20000}
-              placeholder="0 = 不限速"
+              placeholder={tr('0 = 不限速', '0 = unlimited')}
               className="m-input w-full font-mono"
               id="brutal-client-limit"
               value={cfg.per_client_max_mbps || 0}
               onChange={(e) => setCfg((prev) => ({ ...prev, per_client_max_mbps: Math.max(0, Number(e.target.value) || 0) }))}
             />
-            <p className="mt-1 text-xs m-muted">填 0 不额外限速。公平分配时按 IP 限制，自由共用时整组共用这个上限。</p>
+            <p className="mt-1 text-xs m-muted">{tr('填 0 不额外限速。公平分配时按 IP 限制，自由共用时整组共用这个上限。', 'Enter 0 for no extra limit. Fair sharing applies the limit per IP. Free sharing applies it to the whole group.')}</p>
           </div>
 
           <div>
-            <label className="block text-xs m-muted mb-1">加速力度</label>
+            <label className="block text-xs m-muted mb-1">{tr('加速力度', 'Acceleration level')}</label>
             <SkinSelect
               value={String(cfg.cwnd_gain || 20)}
               onChange={(v) => setCfg((prev) => ({ ...prev, cwnd_gain: Number(v) || 20 }))}
               options={accelerationLevels}
-              ariaLabel="服务器加速力度"
+              ariaLabel={tr('服务器加速力度', 'Server acceleration level')}
               className="w-full"
             />
-            <p className="mt-1 text-xs m-muted">日常保持 2.0× 即可。网络丢包时会自动调整。</p>
+            <p className="mt-1 text-xs m-muted">{tr('日常保持 2.0× 即可。网络丢包时会自动调整。', 'Keep 2.0× for everyday use. This adjusts automatically when packets drop.')}</p>
           </div>
         </div>
 
@@ -1082,7 +1083,7 @@ export const BrutalWorkbenchPanel: React.FC<{
               onChange={(e) => setCfg((prev) => ({ ...prev, auto_protect: e.target.checked }))}
             />
             <Shield className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--m-teal)' }} />
-            <span>拥堵保护（推荐） · 线路严重拥堵时暂时降速，通畅后自动恢复。</span>
+            <span>{tr('拥堵保护（推荐） · 线路严重拥堵时暂时降速，通畅后自动恢复。', 'Congestion protection (recommended) · Temporarily slows traffic during severe congestion and restores speed when it clears.')}</span>
           </label>
           <button
             type="button"
@@ -1092,7 +1093,7 @@ export const BrutalWorkbenchPanel: React.FC<{
             className="px-4 py-2 rounded-xl m-cocoa text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             {busy === 'save' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-            保存配置并同步
+            {tr('保存配置并同步', 'Save and sync')}
           </button>
         </div>
       </div>
@@ -1103,11 +1104,11 @@ export const BrutalWorkbenchPanel: React.FC<{
           <div>
             <div className="text-xs font-bold flex items-center gap-1.5">
               <Zap className="w-3.5 h-3.5" style={{ color: 'var(--m-rose)' }} />
-              选择要加速的节点
+              {tr('选择要加速的节点', 'Choose nodes to accelerate')}
             </div>
             <div className="text-[11px] m-muted mt-0.5">
-              开启后默认共用服务器带宽
-              {effectiveDisplayMbps > 0 ? `（${effectiveDisplayMbps} Mbps）` : ''}。需要单独限速时，再填写右侧的数值。
+              {tr('开启后默认共用服务器带宽', 'Enabled nodes share server bandwidth by default')}
+              {effectiveDisplayMbps > 0 ? `（${effectiveDisplayMbps} Mbps）` : ''}{tr('。需要单独限速时，再填写右侧的数值。', '. Enter a value on the right only if a node needs its own limit.')}
             </div>
           </div>
           <div className="flex items-center gap-1.5">
@@ -1117,7 +1118,7 @@ export const BrutalWorkbenchPanel: React.FC<{
               onClick={() => saveConfigAndPorts({ ...cfg, enabled: true }, inbDrafts, true)}
               className="px-2.5 py-1 rounded-lg m-teal-pill text-[11px] font-semibold cursor-pointer disabled:opacity-50"
             >
-              全部 TCP 开启
+              {tr('全部 TCP 开启', 'Enable all TCP')}
             </button>
             <button
               type="button"
@@ -1125,7 +1126,7 @@ export const BrutalWorkbenchPanel: React.FC<{
               onClick={handleDisableAllTcp}
               className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold cursor-pointer"
             >
-              全部关闭
+              {tr('全部关闭', 'Disable all')}
             </button>
           </div>
         </div>
@@ -1138,23 +1139,23 @@ export const BrutalWorkbenchPanel: React.FC<{
               onClick={() => refreshAll(false)}
               className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold cursor-pointer shrink-0"
             >
-              重试
+              {tr('重试', 'Retry')}
             </button>
           </div>
         ) : inbounds.length === 0 ? (
           <div className="p-4 rounded-xl m-card border m-border text-xs m-muted text-center">
-            这台服务器还没有创建 TCP 订阅节点，创建后即可在这里一键开启加速。
+            {tr('这台服务器还没有创建 TCP 订阅节点，创建后即可在这里一键开启加速。', 'No TCP subscription nodes on this server yet. Create one to enable acceleration here.')}
           </div>
         ) : (
           <div className="rounded-xl m-card border m-border overflow-x-auto">
             <table className="w-full text-xs text-left">
               <thead>
                 <tr className="border-b m-border m-muted text-[11px]">
-                  <th className="px-3 py-2">订阅节点</th>
-                  <th className="px-3 py-2">协议 / 端口</th>
-                  <th className="px-3 py-2">加速开关</th>
-                  <th className="px-3 py-2">单节点限速 (可选)</th>
-                  <th className="px-3 py-2">实时状态</th>
+                  <th className="px-3 py-2">{tr('订阅节点', 'Subscription node')}</th>
+                  <th className="px-3 py-2">{tr('协议 / 端口', 'Protocol / port')}</th>
+                  <th className="px-3 py-2">{tr('加速开关', 'Acceleration')}</th>
+                  <th className="px-3 py-2">{tr('单节点限速 (可选)', 'Node speed limit (optional)')}</th>
+                  <th className="px-3 py-2">{tr('实时状态', 'Live status')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--m-border)]">
@@ -1176,7 +1177,7 @@ export const BrutalWorkbenchPanel: React.FC<{
                       </td>
                       <td className="px-3 py-2">
                         {!tcpOk ? (
-                          <span className="text-[10px] m-muted">自带高速协议</span>
+                          <span className="text-[10px] m-muted">{tr('自带高速协议', 'Built-in high-speed protocol')}</span>
                         ) : (
                           <button
                             type="button"
@@ -1191,16 +1192,16 @@ export const BrutalWorkbenchPanel: React.FC<{
                               draft.enabled ? 'm-teal-pill' : 'm-subtle m-muted'
                             }`}
                           >
-                            {draft.enabled ? '⚡ 已开启' : '未开启'}
+                            {draft.enabled ? tr('⚡ 已开启', '⚡ Enabled') : tr('未开启', 'Off')}
                           </button>
                         )}
                       </td>
                       <td className="px-3 py-2">
                         {tcpOk ? (
                           <PortRateInput
-                            label={`入站 #${inb.ID} 的独立限速（Mbps）`}
+                            label={tr('入站 #{0} 的独立限速（Mbps）', 'Speed limit for inbound #{0} (Mbps)', inb.ID)}
                             rate={draft.rate_mbps}
-                            placeholder={effectiveDisplayMbps > 0 ? `共用 ${effectiveDisplayMbps}M` : '留空=共用本机'}
+                            placeholder={effectiveDisplayMbps > 0 ? tr('共用 {0}M', 'Shared {0}M', effectiveDisplayMbps) : tr('留空=共用本机', 'Blank = shared')}
                             onChange={(rate_mbps) => setInbDrafts((prev) => ({
                               ...prev,
                               [inb.ID]: { ...(prev[inb.ID] || draft), rate_mbps },
@@ -1218,15 +1219,15 @@ export const BrutalWorkbenchPanel: React.FC<{
                                 {metric.engine_active.toUpperCase()} · {metric.delivery_rate_mbps.toFixed(1)}M
                               </span>
                               {metric.custom_pool && (
-                                <span className="px-1 py-0.2 rounded m-amber-pill text-[9.5px]">独立池</span>
+                                <span className="px-1 py-0.2 rounded m-amber-pill text-[9.5px]">{tr('独立池', 'Separate pool')}</span>
                               )}
                             </div>
                             <div className="text-[10px] m-muted">
-                              {metric.active_conns}流{' · '}{transportStats(metric.avg_rtt_ms, metric.retrans_pct, metric.retrans_sampled)}
+                              {metric.active_conns}{tr('流', 'flows')}{' · '}{transportStats(metric.avg_rtt_ms, metric.retrans_pct, metric.retrans_sampled)}
                             </div>
                             {(metric.loopback_conns || 0) > 0 && (
                               <div className="text-[10px] text-amber-500">
-                                检测到回环来源（可能经 443 共享入口），公网段未直接接管
+                                {tr('检测到回环来源（可能经 443 共享入口），公网段未直接接管', 'Loopback source detected, possibly via shared port 443. The public connection isn\'t handled directly.')}
                               </div>
                             )}
                             {metric.last_error && (
@@ -1236,9 +1237,9 @@ export const BrutalWorkbenchPanel: React.FC<{
                             )}
                           </div>
                         ) : draft.enabled ? (
-                          <span className="m-muted">点保存后生效</span>
+                          <span className="m-muted">{tr('点保存后生效', 'Save to apply')}</span>
                         ) : (
-                          <span className="m-muted">普通直连</span>
+                          <span className="m-muted">{tr('普通直连', 'Standard connection')}</span>
                         )}
                       </td>
                     </tr>
@@ -1255,7 +1256,7 @@ export const BrutalWorkbenchPanel: React.FC<{
         <div>
           <div className="text-xs font-bold flex items-center gap-1.5">
             <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--m-violet)' }} />
-            其他服务加速（可选）
+            {tr('其他服务加速（可选）', 'Accelerate other services (optional)')}
             {!!cfg.custom_ports?.length && (
               <button
                 type="button"
@@ -1263,12 +1264,12 @@ export const BrutalWorkbenchPanel: React.FC<{
                 onClick={() => saveConfigAndPorts()}
                 className="ml-auto m-cocoa px-2 py-1 rounded-lg cursor-pointer disabled:opacity-50"
               >
-                保存全部配置
+                {tr('保存全部配置', 'Save all settings')}
               </button>
             )}
           </div>
           <div className="text-[11px] m-muted mt-0.5">
-            只用面板里的节点时，跳过这里。其他服务需要加速时，填写一个空闲端口和要转发到的地址。
+            {tr('只用面板里的节点时，跳过这里。其他服务需要加速时，填写一个空闲端口和要转发到的地址。', 'Skip this if you only use panel nodes. To accelerate another service, enter an unused port and the forwarding address.')}
           </div>
         </div>
 
@@ -1286,7 +1287,7 @@ export const BrutalWorkbenchPanel: React.FC<{
                         cp.enabled ? 'm-teal-pill' : 'm-subtle m-muted'
                       }`}
                     >
-                      {cp.enabled ? '运行中' : '已停用'}
+                      {cp.enabled ? tr('运行中', 'Running') : tr('已停用', 'Disabled')}
                     </button>
                     <span className="font-semibold">{cp.name}</span>
                     <span className="font-mono text-[11px] m-muted">
@@ -1294,9 +1295,9 @@ export const BrutalWorkbenchPanel: React.FC<{
                     </span>
                     <label className="inline-flex items-center gap-1 m-muted">
                       <PortRateInput
-                        label={`端口 ${cp.listen_port} 的独立限速（Mbps）`}
+                        label={tr('端口 {0} 的独立限速（Mbps）', 'Speed limit for port {0} (Mbps)', cp.listen_port)}
                         rate={cp.rate_mbps}
-                        placeholder="共用本机"
+                        placeholder={tr('共用本机', 'Shared bandwidth')}
                         onChange={(rate_mbps) => setCfg((prev) => ({
                           ...prev,
                           custom_ports: prev.custom_ports?.map(p => p.id === cp.id ? { ...p, rate_mbps } : p),
@@ -1307,7 +1308,7 @@ export const BrutalWorkbenchPanel: React.FC<{
                     {cp.proxy_protocol && <span className="px-1.5 py-0.5 rounded m-violet-pill text-[10px]">PROXY v2</span>}
                     {metric && (
                       <span className="font-mono text-[10px]" style={{ color: 'var(--m-teal)' }}>
-                        {metric.active_conns}流 · {metric.delivery_rate_mbps.toFixed(1)} Mbps
+                        {metric.active_conns}{tr('流 ·', 'flows ·')} {metric.delivery_rate_mbps.toFixed(1)} Mbps
                       </span>
                     )}
                   </div>
@@ -1315,7 +1316,7 @@ export const BrutalWorkbenchPanel: React.FC<{
                     type="button"
                     onClick={() => removeCustomPort(cp.id)}
                     className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 cursor-pointer"
-                    title="删除自定义端口规则"
+                    title={tr('删除自定义端口规则', 'Delete custom port rule')}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -1327,16 +1328,16 @@ export const BrutalWorkbenchPanel: React.FC<{
 
         <div className="grid grid-cols-2 sm:grid-cols-12 gap-2 items-end text-xs">
           <div className="sm:col-span-3">
-            <label className="block text-[10px] m-muted mb-1">备注名称</label>
+            <label className="block text-[10px] m-muted mb-1">{tr('备注名称', 'Label')}</label>
             <input
               className="m-input w-full"
-              placeholder="如: 外部Reality"
+              placeholder={tr('如: 外部Reality', 'e.g. External Reality')}
               value={newPortName}
               onChange={(e) => setNewPortName(e.target.value)}
             />
           </div>
           <div className="sm:col-span-2">
-            <label className="block text-[10px] m-muted mb-1">对外监听端口</label>
+            <label className="block text-[10px] m-muted mb-1">{tr('对外监听端口', 'Public listening port')}</label>
             <input
               type="number"
               className="m-input w-full font-mono"
@@ -1346,7 +1347,7 @@ export const BrutalWorkbenchPanel: React.FC<{
             />
           </div>
           <div className="sm:col-span-3">
-            <label className="block text-[10px] m-muted mb-1">转发目标 (IP:端口)</label>
+            <label className="block text-[10px] m-muted mb-1">{tr('转发目标 (IP:端口)', 'Forward to (IP:port)')}</label>
             <input
               className="m-input w-full font-mono"
               placeholder="127.0.0.1:443"
@@ -1355,12 +1356,12 @@ export const BrutalWorkbenchPanel: React.FC<{
             />
           </div>
           <div className="sm:col-span-2">
-            <label className="block text-[10px] m-muted mb-1">单独限速（5–20000 Mbps）</label>
+            <label className="block text-[10px] m-muted mb-1">{tr('单独限速（5–20000 Mbps）', 'Speed limit (5–20000 Mbps)')}</label>
             <input
               type="number"
               min={0}
               max={20000}
-              placeholder="留空=共用"
+              placeholder={tr('留空=共用', 'Blank = shared')}
               className="m-input w-full font-mono"
               value={newPortRate}
               onChange={(e) => setNewPortRate(e.target.value)}
@@ -1373,7 +1374,7 @@ export const BrutalWorkbenchPanel: React.FC<{
               onClick={addCustomPort}
               className="w-full py-2 px-3 rounded-xl m-cocoa text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
             >
-              <Plus className="w-3.5 h-3.5" /> 添加
+              <Plus className="w-3.5 h-3.5" /> {tr('添加', 'Add')}
             </button>
           </div>
         </div>
@@ -1383,7 +1384,7 @@ export const BrutalWorkbenchPanel: React.FC<{
             checked={newPortProxyProto}
             onChange={(e) => setNewPortProxyProto(e.target.checked)}
           />
-          <span>把访客的真实 IP 发给目标服务（仅支持 PROXY Protocol v2 时勾选）</span>
+          <span>{tr('把访客的真实 IP 发给目标服务（仅支持 PROXY Protocol v2 时勾选）', 'Forward the visitor\'s real IP to the destination (requires PROXY Protocol v2)')}</span>
         </label>
       </div>
     </div>

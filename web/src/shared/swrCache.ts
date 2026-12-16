@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import { apiFetch } from './format.ts'
 
 interface CacheEntry<T = any> {
@@ -76,12 +77,12 @@ export function fetchSwr<T>(url: string, init?: RequestInit): Promise<T> {
   activeReads.set(key, reads)
   const replacement = (): CacheEntry<T> | undefined => {
     if (init?.signal?.aborted || read.superseded === 'clear') {
-      throw new DOMException('读取已取消', 'AbortError')
+      throw new DOMException(tr('读取已取消', 'Request canceled'), 'AbortError')
     }
     if (read.superseded === 'write') {
       const current = cacheStore.get(key)
       if (current) return current
-      throw new DOMException('读取已被较新数据替代', 'AbortError')
+      throw new DOMException(tr('读取已被较新数据替代', 'A newer response replaced this data'), 'AbortError')
     }
     return undefined
   }

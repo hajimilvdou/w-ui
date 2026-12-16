@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import type { BrutalHostStatus, BrutalInboundItem, BrutalInstallTask, InboundBrutalSpec, NodeBrutalConfig, NodeSummary } from '../../types'
 import { MAX_BRUTAL_RATE_MBPS, MIN_BRUTAL_RATE_MBPS, normalizeBrutalStrategy, PORT_RATE_HINT, validPortRate } from '../nodes/inboundEdit.ts'
 
@@ -8,21 +9,21 @@ export function invalidPortRateMessage(
   drafts: Record<number, InboundBrutalSpec>,
 ): string {
   const cp = cfg?.custom_ports?.find(p => !validPortRate(p.rate_mbps))
-  if (cp) return `自定义端口 ${cp.listen_port} 的限速无效。${PORT_RATE_HINT}`
+  if (cp) return tr('自定义端口 {0} 的限速无效。{1}', 'Invalid speed limit for custom port {0}. {1}', cp.listen_port, PORT_RATE_HINT)
   const entry = Object.entries(drafts).find(([, spec]) => !validPortRate(spec.rate_mbps))
-  return entry ? `入站 #${entry[0]} 的限速无效。${PORT_RATE_HINT}` : ''
+  return entry ? tr('入站 #{0} 的限速无效。{1}', 'Invalid speed limit for inbound #{0}. {1}', entry[0], PORT_RATE_HINT) : ''
 }
 
 export function brutalRuntimeNotes(status?: BrutalHostStatus | null): string[] {
   const notes: string[] = []
   if (status?.external_skyline_detected) {
-    notes.push('此节点仍提供 Skyline。新版使用 S13 Brutal，内置双发已暂停，外部组件需单独管理。')
+    notes.push(tr('此节点仍提供 Skyline。新版使用 S13 Brutal，内置双发已暂停，外部组件需单独管理。', 'Skyline is still available on this node. S13 Brutal paused built-in duplication. Manage external components separately.'))
   }
   const rt = status?.runtime
   if (rt?.group_floor_overbooked) {
-    notes.push(`共享组目标合计 ${rt.group_floor_sum_mbps} Mbps，超过当前共享池 ${rt.effective_pool_mbps} Mbps。实际吞吐以节点测量为准。`)
+    notes.push(tr('共享组目标合计 {0} Mbps，超过当前共享池 {1} Mbps。实际吞吐以节点测量为准。', 'Shared group targets total {0} Mbps, above the current pool of {1} Mbps. Check node readings for actual throughput.', rt.group_floor_sum_mbps, rt.effective_pool_mbps))
   }
-  if (rt?.unverified_param_writes) notes.push(`有 ${rt.unverified_param_writes} 次参数写入未获内核确认。`)
+  if (rt?.unverified_param_writes) notes.push(tr('有 {0} 次参数写入未获内核确认。', 'The kernel did not confirm {0} parameter writes.', rt.unverified_param_writes))
   return notes
 }
 
@@ -216,7 +217,7 @@ export function pollBrutalTask(
     try {
       next = await load(signal)
       if (!next || !VALID_BRUTAL_STATUSES.has(next.status) || (next.status !== 'idle' && !next.task_id)) {
-        throw new Error('任务状态不完整')
+        throw new Error(tr('任务状态不完整', 'Incomplete task status'))
       }
       errorStreak = 0
     } catch {

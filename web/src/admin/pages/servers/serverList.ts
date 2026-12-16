@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import { apiFetch } from '../../../shared/format.ts'
 import { clearSwrCache, fetchSwr, readSwrCache, writeSwrCache } from '../../../shared/swrCache.ts'
 import type { NodeSummary } from '../../types'
@@ -32,7 +33,7 @@ export async function enableLocalServer(): Promise<EnableLocalResult> {
   clearSwrCache([serversURL])
   if (res?.ok !== true || !Number.isSafeInteger(res?.node?.id) || res.node.id <= 0 ||
       typeof res.node.name !== 'string' || !res.node.name.trim()) {
-    throw new Error('启用本机节点回包不完整，请刷新核对服务器列表')
+    throw new Error(tr('启用本机节点回包不完整，请刷新核对服务器列表', 'Local node activation response incomplete. Refresh and check the server list.'))
   }
   return res
 }
@@ -46,7 +47,7 @@ export async function createServer(payload: Record<string, unknown>): Promise<Cr
       typeof created.install_command !== 'string' || !created.install_command.trim() ||
       typeof created.install_token !== 'string' || !created.install_token.trim() ||
       (created.docker_command != null && typeof created.docker_command !== 'string')) {
-    throw new Error('创建回包不完整，请先刷新核对服务器列表，避免重复创建')
+    throw new Error(tr('创建回包不完整，请先刷新核对服务器列表，避免重复创建', 'Incomplete response. Refresh and check the server list before creating again.'))
   }
   return created
 }
@@ -69,7 +70,7 @@ export async function loadServers(signal?: AbortSignal): Promise<NodeSummary[]> 
   if (current) return current
   if (validServers(list)) return list
   clearSwrCache([serversURL])
-  throw new Error('服务器列表格式无效，请重新加载')
+  throw new Error(tr('服务器列表格式无效，请重新加载', 'Invalid server list. Reload it.'))
 }
 
 /** 传入 null 表示删除。只有接口确认成功后才能修改列表和关联缓存。 */
@@ -77,7 +78,7 @@ export async function saveServerChange(id: number, fields: Partial<NodeSummary> 
   const reply = await apiFetch<{ ok: boolean }>(`${serversURL}/${id}`, fields === null
     ? { method: 'DELETE' }
     : { method: 'PUT', body: JSON.stringify(fields) })
-  if (reply?.ok !== true) throw new Error('未收到服务器操作确认，请刷新核对')
+  if (reply?.ok !== true) throw new Error(tr('未收到服务器操作确认，请刷新核对', 'Server action not confirmed. Refresh to check.'))
 
   const cached = cachedServers()
   const apply = (rows: NodeSummary[]) => fields === null

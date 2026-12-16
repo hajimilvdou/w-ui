@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import React from 'react'
 
 /** Single skin-adaptive shimmer bar using existing surface CSS variables. */
@@ -12,7 +13,7 @@ export const TableSkeleton: React.FC<{ rows?: number; cols?: number; bare?: bool
   bare = false,
 }) => {
   const content = (
-    <div className="space-y-3" data-page-skeleton="table" aria-busy="true" aria-label="正在加载数据">
+    <div className="space-y-3" data-page-skeleton="table" aria-busy="true" aria-label={tr('正在加载数据', 'Loading data')}>
       <div className="flex items-center gap-4 pb-2.5 border-b m-border">
         {Array.from({ length: cols }).map((_, i) => (
           <Bar
@@ -56,7 +57,7 @@ export const CardGridSkeleton: React.FC<{ count?: number; cols?: 2 | 3 }> = ({
       className={`grid ${gridCls} gap-4`}
       data-page-skeleton="cards"
       aria-busy="true"
-      aria-label="正在加载卡片"
+      aria-label={tr('正在加载卡片', 'Loading cards')}
     >
       {Array.from({ length: count }).map((_, i) => (
         <div key={i} className="m-card p-5 space-y-4">
@@ -90,7 +91,7 @@ export const CardGridSkeleton: React.FC<{ count?: number; cols?: 2 | 3 }> = ({
 
 /** Dashboard skeleton for TrafficInfoPage & TrafficDetailPage. */
 export const DashboardSkeleton: React.FC = () => (
-  <div className="space-y-4" data-page-skeleton="dashboard" aria-busy="true" aria-label="正在加载统计">
+  <div className="space-y-4" data-page-skeleton="dashboard" aria-busy="true" aria-label={tr('正在加载统计', 'Loading statistics')}>
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
       {Array.from({ length: 4 }).map((_, i) => (
         <div key={i} className="m-card p-4 space-y-2.5">
@@ -127,7 +128,7 @@ export const SplitPaneSkeleton: React.FC = () => (
     className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start"
     data-page-skeleton="split"
     aria-busy="true"
-    aria-label="正在加载配置"
+    aria-label={tr('正在加载配置', 'Loading settings')}
   >
     <div className="lg:col-span-4 m-card p-5 space-y-3">
       <Bar className="h-4 w-32" />

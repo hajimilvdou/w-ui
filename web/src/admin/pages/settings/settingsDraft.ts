@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 type Fields = Record<string, string>
 
 export const assetSettings = [
@@ -76,7 +77,7 @@ interface SettingsReply {
 
 /** 只接收本批提交过的字段，避免无关的入口地址或其他设置被回写。 */
 export function confirmedSettings(sent: Fields, reply: SettingsReply): Fields {
-  if (reply?.ok !== true) throw new Error('未收到设置保存确认，请刷新后核对')
+  if (reply?.ok !== true) throw new Error(tr('未收到设置保存确认，请刷新后核对', 'Settings save unconfirmed. Refresh to verify.'))
   const confirmed = { ...sent }
   for (const key of Object.keys(sent)) {
     const value = key === 'admin_path' || key === 'user_path' ? reply[key] : reply.normalized?.[key]

@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import { apiFetch } from '../../../shared/format.ts'
 import { clearSwrCache } from '../../../shared/swrCache.ts'
 import type { InboundModel } from '../../types'
@@ -17,7 +18,7 @@ export async function loadWizardInbounds(nodeID: number) {
     typeof row.Tag !== 'string' || typeof row.TagsJSON !== 'string' || typeof row.Name !== 'string' ||
     typeof row.Protocol !== 'string' || typeof row.Enabled !== 'boolean' || !Number.isInteger(row.ListenPort)) ||
     new Set(rows.map(row => row.Tag)).size !== rows.length || new Set(rows.map(row => row.ID)).size !== rows.length) {
-    throw new Error('入站列表无效，请重新加载')
+    throw new Error(tr('入站列表无效，请重新加载', 'Invalid inbound list. Reload it.'))
   }
   return rows
 }
@@ -25,7 +26,7 @@ export async function loadWizardInbounds(nodeID: number) {
 function confirmIdentity(row: WizardInbound, expected: Identity) {
   confirmedInbound(row, expected.NodeID, expected.Protocol, expected.ListenPort)
   if (row.Tag !== expected.Tag || row.TagsJSON !== expected.TagsJSON || typeof row.Name !== 'string') {
-    throw new Error('入站标识与本次任务不一致，请核对已创建的节点')
+    throw new Error(tr('入站标识与本次任务不一致，请核对已创建的节点', 'Inbound ID does not match this task. Check the nodes already created.'))
   }
   return row
 }
@@ -45,7 +46,7 @@ export async function createWizardInbound(identity: Identity, details: Details) 
 
 /** 重试先按本次任务的固定标识核对已保存入口，再按原顺序补建缺失项。 */
 export function wizardInboundStep(nodeID: number, planTag: string, entries: Entry[], active: () => boolean) {
-  const tags = JSON.stringify([planTag, '流口水模式'])
+  const tags = JSON.stringify([planTag, tr('流口水模式', 'Quick setup')])
   const planned = entries.map(({ protocol, port, build }) => ({
     identity: { NodeID: nodeID, Protocol: protocol, ListenPort: port, Tag: planTag + '-' + protocol, TagsJSON: tags },
     build,
@@ -59,16 +60,16 @@ export function wizardInboundStep(nodeID: number, planTag: string, entries: Entr
     for (const { identity } of planned) {
       const row = saved.get(identity.Tag)
       const id = confirmed.get(identity.Tag)
-      if (id && row?.ID !== id) throw new Error('已确认的入口发生变化，请先核对节点')
+      if (id && row?.ID !== id) throw new Error(tr('已确认的入口发生变化，请先核对节点', 'The confirmed entry changed. Check the node first.'))
       if (row) confirmIdentity(row, identity)
     }
     const result: WizardInbound[] = []
     for (const { identity, build } of planned) {
-      if (!active()) throw new Error('已离开向导，停止创建入口')
+      if (!active()) throw new Error(tr('已离开向导，停止创建入口', 'Wizard closed. Entry creation stopped.'))
       let row = saved.get(identity.Tag)
       if (!row) {
         const details = await build()
-        if (!active()) throw new Error('已离开向导，停止创建入口')
+        if (!active()) throw new Error(tr('已离开向导，停止创建入口', 'Wizard closed. Entry creation stopped.'))
         submitted = true
         row = await createWizardInbound(identity, details)
       }

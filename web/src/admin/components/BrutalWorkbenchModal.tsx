@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import React, { useEffect, useMemo, useState } from 'react'
 import { Flame, Server, WifiOff, X } from 'lucide-react'
 import { RegionFlag } from '@shared/Flags'
@@ -57,7 +58,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
                 <Flame className="w-4 h-4" />
               </div>
               <div className="text-base font-bold tracking-tight">
-                节点加速 · S13 TCP Brutal
+                {tr('节点加速 · S13 TCP Brutal', 'Node acceleration · S13 TCP Brutal')}
               </div>
               {activeNode && (
                 <span
@@ -65,19 +66,19 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
                     activeNode.online ? 'm-teal-pill' : 'm-subtle m-muted'
                   }`}
                 >
-                  {activeNode.name} · {activeNode.online ? '在线' : '离线'}
+                  {activeNode.name} · {activeNode.online ? tr('在线', 'Online') : tr('离线', 'Offline')}
                 </span>
               )}
             </div>
             <div className="text-xs m-muted">
-              先选服务器，再设置带宽和分配方式。保存后，手机和电脑不用重新导入订阅。
+              {tr('先选服务器，再设置带宽和分配方式。保存后，手机和电脑不用重新导入订阅。', 'Choose a server, then set the bandwidth and how to share it. You won\'t need to reimport subscriptions on your devices.')}
             </div>
           </div>
 
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭节点狂暴加速控制台"
+            aria-label={tr('关闭节点狂暴加速控制台', 'Close node acceleration')}
             className="p-2 rounded-xl tcpfit-tab-btn cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
@@ -89,7 +90,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
           <div className="flex items-center gap-2 py-3 border-b m-border overflow-x-auto no-scrollbar shrink-0">
             <span className="text-[11px] m-muted inline-flex items-center gap-1 shrink-0 mr-1">
               <Server className="w-3.5 h-3.5" />
-              选择服务器
+              {tr('选择服务器', 'Choose a server')}
             </span>
             {selectableNodes.map((srv) => {
               const selected = activeNode?.id === srv.id
@@ -109,7 +110,7 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
                   />
                   <RegionFlag code={srv.region_code} />
                   <span>{srv.name}</span>
-                  <span className="text-[10px] opacity-75 font-mono">({srv.inbound_count} 节点)</span>
+                  <span className="text-[10px] opacity-75 font-mono">({srv.inbound_count} {tr('节点)', 'nodes)')}</span>
                 </button>
               )
             })}
@@ -121,14 +122,14 @@ export const BrutalWorkbenchModal: React.FC<BrutalWorkbenchModalProps> = ({
           {!activeNode ? (
             <div className="h-full flex flex-col items-center justify-center gap-2 text-center m-muted py-12">
               <Server className="w-8 h-8 opacity-40" />
-              <div className="text-sm font-semibold">暂无可用代理服务器</div>
-              <div className="text-xs">请先接入至少一台代理服务器后再配置节点狂暴加速。</div>
+              <div className="text-sm font-semibold">{tr('暂无可用代理服务器', 'No proxy servers available')}</div>
+              <div className="text-xs">{tr('请先接入至少一台代理服务器后再配置节点狂暴加速。', 'Connect a proxy server before setting up node acceleration.')}</div>
             </div>
           ) : !activeNode.online ? (
             <div className="h-full flex flex-col items-center justify-center gap-2 text-center m-muted py-12">
               <WifiOff className="w-8 h-8 opacity-50" style={{ color: 'var(--m-danger)' }} />
-              <div className="text-sm font-semibold">服务器「{activeNode.name}」当前离线</div>
-              <div className="text-xs">请确认该服务器 Agent 在线后，再安装或管理 TCP Brutal 节点加速。</div>
+              <div className="text-sm font-semibold">{tr('服务器「', 'Server “')}{activeNode.name}{tr('」当前离线', '” is offline')}</div>
+              <div className="text-xs">{tr('请确认该服务器 Agent 在线后，再安装或管理 TCP Brutal 节点加速。', 'Make sure the server Agent is online before installing or managing TCP Brutal.')}</div>
             </div>
           ) : (
             <BrutalWorkbenchPanel

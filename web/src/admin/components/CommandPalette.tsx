@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import { useOwner } from '@admin/adminRole'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -103,19 +104,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       }))),
       {
         id: 'nav-drool',
-        group: '快捷操作',
-        label: '快速开通',
-        sublabel: '给自己或亲友开通订阅',
-        keywords: 'drool wizard guide 流口水 向导 新手',
+        group: tr('快捷操作', 'Quick actions'),
+        label: tr('快速开通', 'Quick setup'),
+        sublabel: tr('给自己或亲友开通订阅', 'Create subscriptions for yourself or others'),
+        keywords: tr('drool wizard guide 流口水 向导 新手', 'drool wizard guide setup beginner'),
         icon: <Sparkles className="w-4 h-4" />,
         run: () => go({ nav: 'traffic', drool: true }),
       },
       {
         id: 'act-night',
-        group: '快捷操作',
-        label: dark ? '切换至日间浅色模式' : '切换至夜间深色模式',
-        sublabel: '即时切换当前皮肤的日夜主题',
-        keywords: 'dark light night theme 夜间 日间 深色 浅色',
+        group: tr('快捷操作', 'Quick actions'),
+        label: dark ? tr('切换至日间浅色模式', 'Switch to light mode') : tr('切换至夜间深色模式', 'Switch to dark mode'),
+        sublabel: tr('即时切换当前皮肤的日夜主题', 'Toggle light and dark modes for this theme'),
+        keywords: tr('dark light night theme 夜间 日间 深色 浅色', 'dark light night theme day'),
         icon: dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />,
         run: () => {
           onToggleNight()
@@ -124,55 +125,55 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
       {
         id: 'set-probe',
-        group: '系统设置',
-        label: '设置 · 探针设置',
-        sublabel: '探针显示项、三网目标、流量与价值配置',
-        keywords: 'settings probe 探针 延迟 价值',
+        group: tr('系统设置', 'Settings'),
+        label: tr('设置 · 探针设置', 'Settings · Monitoring'),
+        sublabel: tr('探针显示项、三网目标、流量与价值配置', 'Probe display, network targets, traffic and cost'),
+        keywords: tr('settings probe 探针 延迟 价值', 'settings probe monitoring latency cost'),
         icon: <Settings className="w-4 h-4" />,
         run: () => go({ nav: 'settings', settingsTab: 'probe' }),
       },
       {
         id: 'set-skins',
-        group: '系统设置',
-        label: '设置 · 皮肤外观',
-        sublabel: '8 套匠心皮肤与自定义探针皮肤包',
-        keywords: 'settings skins theme 皮肤 主题 外观',
+        group: tr('系统设置', 'Settings'),
+        label: tr('设置 · 皮肤外观', 'Settings · Appearance'),
+        sublabel: tr('8 套匠心皮肤与自定义探针皮肤包', 'Eight built-in themes and custom monitoring themes'),
+        keywords: tr('settings skins theme 皮肤 主题 外观', 'settings skins theme appearance'),
         icon: <Palette className="w-4 h-4" />,
         run: () => go({ nav: 'settings', settingsTab: 'skins' }),
       },
       {
         id: 'set-alerts',
-        group: '系统设置',
-        label: '设置 · 通知告警',
-        sublabel: '节点离线、资源过载与订阅到期/配额告警',
-        keywords: 'settings alerts notify telegram 告警 通知 到期 配额',
+        group: tr('系统设置', 'Settings'),
+        label: tr('设置 · 通知告警', 'Settings · Alerts'),
+        sublabel: tr('节点离线、资源过载与订阅到期/配额告警', 'Offline nodes, high resource usage, subscription expiry and quotas'),
+        keywords: tr('settings alerts notify telegram 告警 通知 到期 配额', 'settings alerts notify telegram expiration quota'),
         icon: <Bell className="w-4 h-4" />,
         run: () => go({ nav: 'settings', settingsTab: 'alerts' }),
       },
       {
         id: 'set-security',
-        group: '系统设置',
-        label: '设置 · 安全设置与审计日志',
-        sublabel: '修改管理员密码、踢出所有会话、操作审计日志',
-        keywords: 'settings security password audit session 安全 密码 审计 会话',
+        group: tr('系统设置', 'Settings'),
+        label: tr('设置 · 安全设置与审计日志', 'Settings · Security and audit logs'),
+        sublabel: tr('修改管理员密码、踢出所有会话、操作审计日志', 'Change admin password, end all sessions and review activity'),
+        keywords: tr('settings security password audit session 安全 密码 审计 会话', 'settings security password audit session'),
         icon: <Shield className="w-4 h-4" />,
         run: () => go({ nav: 'settings', settingsTab: 'security' }),
       },
       {
         id: 'set-sub',
-        group: '系统设置',
-        label: '设置 · 订阅设置',
-        sublabel: '全局订阅开关、浏览器拦截与过滤正则',
-        keywords: 'settings subscription 订阅 编译',
+        group: tr('系统设置', 'Settings'),
+        label: tr('设置 · 订阅设置', 'Settings · Subscriptions'),
+        sublabel: tr('全局订阅开关、浏览器拦截与过滤正则', 'Enable subscriptions, block browsers and filter with regular expressions'),
+        keywords: tr('settings subscription 订阅 编译', 'settings subscription compilation'),
         icon: <Sliders className="w-4 h-4" />,
         run: () => go({ nav: 'settings', settingsTab: 'sub' }),
       },
       {
         id: 'set-backup',
-        group: '系统设置',
-        label: '设置 · 数据备份与在线恢复',
-        sublabel: '定时备份、迁移到新机或恢复数据库',
-        keywords: 'settings backup restore sqlite 备份 恢复 迁移',
+        group: tr('系统设置', 'Settings'),
+        label: tr('设置 · 数据备份与在线恢复', 'Settings · Backup and restore'),
+        sublabel: tr('定时备份、迁移到新机或恢复数据库', 'Schedule backups, move to a new server or restore the database'),
+        keywords: tr('settings backup restore sqlite 备份 恢复 迁移', 'settings backup restore sqlite migration'),
         icon: <Database className="w-4 h-4" />,
         run: () => go({ nav: 'settings', settingsTab: 'backup' }),
       },
@@ -181,9 +182,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     nodes.forEach((n) => {
       base.push({
         id: `node-${n.id}`,
-        group: '服务器',
+        group: tr('服务器', 'Servers'),
         label: n.name,
-        sublabel: `${n.region_code || 'AUTO'} · ${n.public_host || n.public_ipv4 || '未绑定地址'} · ${n.online ? '在线' : '离线'}`,
+        sublabel: `${n.region_code || 'AUTO'} · ${n.public_host || n.public_ipv4 || tr('未绑定地址', 'No address assigned')} · ${n.online ? tr('在线', 'Online') : tr('离线', 'Offline')}`,
         keywords: `${n.name} ${n.group_name} ${n.region_code} ${n.public_host} ${n.public_ipv4} server node`,
         icon: <Server className="w-4 h-4" />,
         run: () => go({ nav: 'servers' }),
@@ -193,7 +194,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     inbounds.forEach((inb) => {
       base.push({
         id: `inb-${inb.ID}`,
-        group: '代理节点',
+        group: tr('代理节点', 'Proxy node'),
         label: inb.Name || inb.Tag,
         sublabel: `${inb.Protocol.toUpperCase()} :${inb.ListenPort} · ${inb.TLSMode}`,
         keywords: `${inb.Name} ${inb.Tag} ${inb.Protocol} ${inb.ListenPort} ${inb.SNIOrDomain}`,
@@ -205,9 +206,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     users.forEach((u) => {
       base.push({
         id: `user-${u.id}`,
-        group: '好友用户',
+        group: tr('好友用户', 'User'),
         label: u.username + (u.nickname ? ` (${u.nickname})` : ''),
-        sublabel: `${u.plan_name || '无套餐'} · ${u.enabled ? '正常' : '已停用'}`,
+        sublabel: `${u.plan_name || tr('无套餐', 'No plan')} · ${u.enabled ? tr('正常', 'Normal') : tr('已停用', 'Disabled')}`,
         keywords: `${u.username} ${u.nickname} ${u.remark} ${u.plan_name} user`,
         icon: <Users className="w-4 h-4" />,
         run: () => go({ nav: 'users' }),
@@ -217,9 +218,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     plans.forEach((p) => {
       base.push({
         id: `plan-${p.ID}`,
-        group: '套餐',
+        group: tr('套餐', 'Plans'),
         label: p.Name,
-        sublabel: p.Description || '查看套餐限速与配额策略',
+        sublabel: p.Description || tr('查看套餐限速与配额策略', 'View plan speed limits and quotas'),
         keywords: `${p.Name} ${p.Description} plan`,
         icon: <Package className="w-4 h-4" />,
         run: () => go({ nav: 'plans' }),
@@ -227,8 +228,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     })
 
     if (owner) return base
-    return base.filter(item => item.group !== '系统设置' && item.id !== 'nav-certs')
-      .map(item => item.id === 'nav-settings' ? { ...item, label: '账号安全', sublabel: '修改密码与二步验证' } : item)
+    return base.filter(item => item.group !== tr('系统设置', 'Settings') && item.id !== 'nav-certs')
+      .map(item => item.id === 'nav-settings' ? { ...item, label: tr('账号安全', 'Account security'), sublabel: tr('修改密码与二步验证', 'Change password and two-step verification') } : item)
   }, [owner, nodes, inbounds, users, plans, dark, onClose, onNavigate, onToggleNight])
 
   const filtered = useMemo(() => {
@@ -295,7 +296,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             data-command-palette-input="true"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="快速跳转页面、设置项、服务器、节点或用户... (Esc 关闭)"
+            placeholder={tr('快速跳转页面、设置项、服务器、节点或用户... (Esc 关闭)', 'Find pages, settings, servers, nodes or users… (Esc to close)')}
             className="w-full bg-transparent outline-none text-sm"
           />
           <button
@@ -309,7 +310,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
         <div className="max-h-[55vh] overflow-y-auto p-2 space-y-1">
           {filtered.length === 0 ? (
-            <div className="py-10 text-center text-xs m-muted">未找到匹配的页面、资源或操作</div>
+            <div className="py-10 text-center text-xs m-muted">{tr('未找到匹配的页面、资源或操作', 'No matching pages, resources or actions')}</div>
           ) : (
             filtered.map((item, idx) => {
               const active = idx === activeIdx
@@ -355,7 +356,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           className="px-4 py-2 border-t flex items-center justify-between text-[11px] m-muted"
           style={{ borderColor: 'var(--m-border)' }}
         >
-          <span>↑↓ 方向键选择 · Enter 立即跳转</span>
+          <span>{tr('↑↓ 方向键选择 · Enter 立即跳转', '↑↓ to select · Enter to open')}</span>
           <span className="font-mono">Ctrl+K / ⌘K</span>
         </div>
       </div>

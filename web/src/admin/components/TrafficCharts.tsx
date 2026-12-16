@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Pin } from 'lucide-react'
 import { formatBytes, formatSpeed } from '@shared/format'
@@ -27,7 +28,7 @@ export interface StackedDailyPoint {
   other_bytes: number
 }
 
-const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+const WEEKDAYS = [tr('周日', 'Sun'), tr('周一', 'Mon'), tr('周二', 'Tue'), tr('周三', 'Wed'), tr('周四', 'Thu'), tr('周五', 'Fri'), tr('周六', 'Sat')]
 
 function formatDateWithWeekday(isoDate: string): string {
   if (!isoDate) return '—'
@@ -39,7 +40,7 @@ function formatDateWithWeekday(isoDate: string): string {
     dt.getFullYear() === today.getFullYear() &&
     dt.getMonth() === today.getMonth() &&
     dt.getDate() === today.getDate()
-  return `${isoDate} (${isToday ? '今天' : WEEKDAYS[dt.getDay()]})`
+  return `${isoDate} (${isToday ? tr('今天', 'Today') : WEEKDAYS[dt.getDay()]})`
 }
 
 function formatClock(ts?: number): string {
@@ -52,12 +53,12 @@ function formatClock(ts?: number): string {
 }
 
 function formatSpanLabel(firstTs?: number, lastTs?: number): string {
-  if (!firstTs || !lastTs || lastTs <= firstTs) return '实时采样'
+  if (!firstTs || !lastTs || lastTs <= firstTs) return tr('实时采样', 'Live samples')
   const sec = Math.max(1, Math.round((lastTs > 1e12 ? lastTs / 1000 : lastTs) - (firstTs > 1e12 ? firstTs / 1000 : firstTs)))
-  if (sec < 90) return `近 ${sec} 秒`
+  if (sec < 90) return tr('近 {0} 秒', 'Last {0} seconds', sec)
   const mins = Math.round(sec / 60)
-  if (mins < 60) return `近 ${mins} 分钟`
-  return `近 ${(sec / 3600).toFixed(1)} 小时`
+  if (mins < 60) return tr('近 {0} 分钟', 'Last {0} minutes', mins)
+  return tr('近 {0} 小时', 'Last {0} hours', (sec / 3600).toFixed(1))
 }
 
 /**
@@ -204,7 +205,7 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
   if (!data.length) {
     return (
       <div ref={containerRef} className="h-52 flex items-center justify-center text-xs m-muted">
-        暂无数据
+        {tr('暂无数据', 'No data yet')}
       </div>
     )
   }
@@ -265,13 +266,13 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
       {/* Header row with title, concrete summary chips & interactive series toggles */}
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <div className="text-sm font-semibold">近 30 天流量趋势</div>
+          <div className="text-sm font-semibold">{tr('近 30 天流量趋势', '30-day traffic trend')}</div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] m-muted mt-1">
             <span>
-              30日对账累计 <strong className="font-mono" style={{ color: 'var(--m-ink)' }}>{formatBytes(stats.total)}</strong>
+              {tr('30日对账累计', '30-day total')} <strong className="font-mono" style={{ color: 'var(--m-ink)' }}>{formatBytes(stats.total)}</strong>
             </span>
             <span>
-              单日峰值{' '}
+              {tr('单日峰值', 'Daily peak')}{' '}
               <strong className="font-mono" style={{ color: 'var(--m-rose)' }}>
                 {formatBytes(stats.peakBytes)}
               </strong>
@@ -280,11 +281,11 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
               )}
             </span>
             <span>
-              活跃日均{' '}
+              {tr('活跃日均', 'Active-day average')}{' '}
               <strong className="font-mono" style={{ color: 'var(--m-ink)' }}>
                 {formatBytes(stats.avgActive)}
               </strong>
-              {stats.activeDays > 0 && <span className="ml-1 opacity-75">({stats.activeDays}天)</span>}
+              {stats.activeDays > 0 && <span className="ml-1 opacity-75">({stats.activeDays}{tr('天)', 'days)')}</span>}
             </span>
           </div>
         </div>
@@ -298,7 +299,7 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
             }`}
           >
             <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: 'var(--m-rose)' }} />
-            日流量
+            {tr('日流量', 'Daily traffic')}
           </button>
           <button
             type="button"
@@ -308,7 +309,7 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
             }`}
           >
             <span className="w-3 border-t-2 border-dashed inline-block" style={{ borderColor: 'var(--m-cocoa)' }} />
-            7 日均线
+            {tr('7 日均线', '7-day average')}
           </button>
         </div>
       </div>
@@ -457,7 +458,7 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
               {pinnedDate === activePoint.date && (
                 <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full m-rose-pill">
                   <Pin className="w-2.5 h-2.5" />
-                  已固定
+                  {tr('已固定', 'Pinned')}
                 </span>
               )}
             </div>
@@ -465,14 +466,14 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
               <div className="flex items-center justify-between gap-2">
                 <span className="m-muted inline-flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-sm" style={{ background: 'var(--m-rose)' }} />
-                  当日总流量
+                  {tr('当日总流量', 'Daily total')}
                 </span>
                 <span className="font-mono font-bold">{formatBytes(activePoint.bytes)}</span>
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="m-muted inline-flex items-center gap-1.5">
                   <span className="w-2.5 border-t-2 border-dashed" style={{ borderColor: 'var(--m-cocoa)' }} />
-                  7 日均线
+                  {tr('7 日均线', '7-day average')}
                 </span>
                 <span className="font-mono font-medium">
                   {formatBytes(activePoint.avg7_bytes)}
@@ -491,7 +492,7 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
               </div>
               {((activePoint.tx_bytes || 0) > 0 || (activePoint.rx_bytes || 0) > 0) && (
                 <div className="flex items-center justify-between gap-2 pt-1 mt-1 border-t m-border text-[10.5px]">
-                  <span className="m-muted">上行 / 下行</span>
+                  <span className="m-muted">{tr('上行 / 下行', 'Upload / download')}</span>
                   <span className="font-mono">
                     ↑ {formatBytes(activePoint.tx_bytes)} · ↓ {formatBytes(activePoint.rx_bytes)}
                   </span>
@@ -500,17 +501,17 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
               {((activePoint.proxy_bytes || 0) > 0 || (activePoint.chain_bytes || 0) > 0 || (activePoint.other_bytes || 0) > 0) && (
                 <div className="space-y-0.5 pt-1 mt-1 border-t m-border text-[10.5px]">
                   <div className="flex items-center justify-between gap-2">
-                    <span style={{ color: 'var(--m-rose)' }}>代理业务</span>
+                    <span style={{ color: 'var(--m-rose)' }}>{tr('代理业务', 'Proxy traffic')}</span>
                     <span className="font-mono">{formatBytes(activePoint.proxy_bytes || 0)}</span>
                   </div>
                   {(activePoint.chain_bytes || 0) > 0 && (
                     <div className="flex items-center justify-between gap-2">
-                      <span style={{ color: 'var(--m-violet)' }}>中转转发</span>
+                      <span style={{ color: 'var(--m-violet)' }}>{tr('中转转发', 'Relay traffic')}</span>
                       <span className="font-mono">{formatBytes(activePoint.chain_bytes || 0)}</span>
                     </div>
                   )}
                   <div className="flex items-center justify-between gap-2">
-                    <span style={{ color: 'var(--m-teal)' }}>未归类</span>
+                    <span style={{ color: 'var(--m-teal)' }}>{tr('未归类', 'Unclassified')}</span>
                     <span className="font-mono">
                       {formatBytes(
                         activePoint.other_bytes !== undefined
@@ -523,13 +524,13 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
               )}
               {(activePoint.peak_speed_bps || 0) > 0 && (
                 <div className="flex items-center justify-between gap-2 pt-1 mt-1 border-t m-border text-[10.5px]">
-                  <span className="m-muted">当日峰值速率</span>
+                  <span className="m-muted">{tr('当日峰值速率', 'Daily peak speed')}</span>
                   <span className="font-mono">{formatSpeed(activePoint.peak_speed_bps)}</span>
                 </div>
               )}
             </div>
             <div className="text-[10px] m-muted mt-1.5 pt-1 border-t m-border opacity-80">
-              {pinnedDate === activePoint.date ? '再次点击或点空白处取消固定' : '悬停预览 · 点击柱条常驻详情'}
+              {pinnedDate === activePoint.date ? tr('再次点击或点空白处取消固定', 'Click again or outside to unpin') : tr('悬停预览 · 点击柱条常驻详情', 'Hover to preview · Click a bar to pin details')}
             </div>
           </div>
         )}
@@ -727,26 +728,26 @@ export const LiveSpeedAreaChart: React.FC<{
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <div className="text-sm font-semibold flex items-center gap-2">
-            <span>实时速率脉冲</span>
+            <span>{tr('实时速率脉冲', 'Live throughput')}</span>
             <span className="text-[10px] font-normal px-2 py-0.5 rounded-full m-subtle m-muted">
-              {summary.spanLabel} · {points.length} 点
+              {summary.spanLabel} · {points.length} {tr('点', 'points')}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] m-muted mt-1">
             <span>
-              当前{' '}
+              {tr('当前', 'Current')}{' '}
               <strong className="font-mono" style={{ color: 'var(--m-ink)' }}>
                 {formatSpeed(summary.latestTotal)}
               </strong>
             </span>
             <span>
-              均速{' '}
+              {tr('均速', 'Average')}{' '}
               <strong className="font-mono" style={{ color: 'var(--m-ink)' }}>
                 {formatSpeed(summary.avgTotal)}
               </strong>
             </span>
             <span>
-              总峰值{' '}
+              {tr('总峰值', 'Peak')}{' '}
               <strong className="font-mono" style={{ color: 'var(--m-rose)' }}>
                 {formatSpeed(summary.peakTotal)}
               </strong>
@@ -765,7 +766,7 @@ export const LiveSpeedAreaChart: React.FC<{
             style={{ color: 'var(--m-teal)' }}
           >
             <span className="w-2 h-2 rounded-full inline-block" style={{ background: 'var(--m-teal)' }} />
-            下行
+            {tr('下行', 'Download')}
           </button>
           <button
             type="button"
@@ -776,7 +777,7 @@ export const LiveSpeedAreaChart: React.FC<{
             style={{ color: 'var(--m-rose)' }}
           >
             <span className="w-2 h-2 rounded-full inline-block" style={{ background: 'var(--m-rose)' }} />
-            上行
+            {tr('上行', 'Upload')}
           </button>
         </div>
       </div>
@@ -885,7 +886,7 @@ export const LiveSpeedAreaChart: React.FC<{
                 className="font-mono"
                 fill="var(--m-muted)"
               >
-                {p.ts ? formatClock(p.ts) : i === list.length - 1 ? '现在' : `#${i + 1}`}
+                {p.ts ? formatClock(p.ts) : i === list.length - 1 ? tr('现在', 'Now') : `#${i + 1}`}
               </text>
             ) : null,
           )}
@@ -905,18 +906,18 @@ export const LiveSpeedAreaChart: React.FC<{
           >
             <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b m-border">
               <span className="font-semibold font-mono">
-                {activePoint.ts ? formatClock(activePoint.ts) : `采样点 #${activeIdx + 1}`}
+                {activePoint.ts ? formatClock(activePoint.ts) : tr('采样点 #{0}', 'Sample #{0}', activeIdx + 1)}
               </span>
               {pinnedTs !== null && (activePoint.ts ?? activeIdx) === pinnedTs && (
                 <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full m-rose-pill">
                   <Pin className="w-2.5 h-2.5" />
-                  已固定
+                  {tr('已固定', 'Pinned')}
                 </span>
               )}
             </div>
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <span className="m-muted">总吞吐速率</span>
+                <span className="m-muted">{tr('总吞吐速率', 'Total throughput')}</span>
                 <span className="font-mono font-bold">
                   {formatSpeed((activePoint.up_bps || 0) + (activePoint.down_bps || 0))}
                 </span>
@@ -924,20 +925,20 @@ export const LiveSpeedAreaChart: React.FC<{
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--m-teal)' }}>
                   <span className="w-2 h-2 rounded-full" style={{ background: 'var(--m-teal)' }} />
-                  下行 (入站)
+                  {tr('下行 (入站)', 'Download (inbound)')}
                 </span>
                 <span className="font-mono font-semibold">{formatSpeed(activePoint.down_bps)}</span>
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--m-rose)' }}>
                   <span className="w-2 h-2 rounded-full" style={{ background: 'var(--m-rose)' }} />
-                  上行 (出站)
+                  {tr('上行 (出站)', 'Upload (outbound)')}
                 </span>
                 <span className="font-mono font-semibold">{formatSpeed(activePoint.up_bps)}</span>
               </div>
               {summary.peakTotal > 0 && (
                 <div className="flex items-center justify-between gap-2 pt-1 mt-1 border-t m-border text-[10.5px] m-muted">
-                  <span>占窗口峰值</span>
+                  <span>{tr('占窗口峰值', 'Share of peak')}</span>
                   <span className="font-mono">
                     {Math.min(
                       100,
@@ -949,7 +950,7 @@ export const LiveSpeedAreaChart: React.FC<{
               )}
             </div>
             <div className="text-[10px] m-muted mt-1.5 pt-1 border-t m-border opacity-80">
-              {pinnedTs !== null ? '再次点击或点空白处取消固定' : '悬停追踪时刻 · 点击固定数值'}
+              {pinnedTs !== null ? tr('再次点击或点空白处取消固定', 'Click again or outside to unpin') : tr('悬停追踪时刻 · 点击固定数值', 'Hover to inspect · Click to pin')}
             </div>
           </div>
         )}
@@ -980,7 +981,7 @@ export const StackedBarChart: React.FC<{ data: StackedDailyPoint[] }> = ({ data 
   if (!data.length) {
     return (
       <div ref={containerRef} className="h-44 flex items-center justify-center text-xs m-muted">
-        所选区间暂无流量数据
+        {tr('所选区间暂无流量数据', 'No traffic data for the selected period')}
       </div>
     )
   }
@@ -1091,21 +1092,21 @@ export const StackedBarChart: React.FC<{ data: StackedDailyPoint[] }> = ({ data 
           </div>
           <div className="space-y-1">
             <div className="flex justify-between">
-              <span className="m-muted">对账总流量</span>
+              <span className="m-muted">{tr('对账总流量', 'Total traffic')}</span>
               <span className="font-mono font-bold">
                 {formatBytes(activePoint.proxy_bytes + activePoint.chain_bytes + activePoint.other_bytes)}
               </span>
             </div>
             <div className="flex justify-between">
-              <span style={{ color: 'var(--m-rose)' }}>代理用户流量</span>
+              <span style={{ color: 'var(--m-rose)' }}>{tr('代理用户流量', 'Proxy user traffic')}</span>
               <span className="font-mono">{formatBytes(activePoint.proxy_bytes)}</span>
             </div>
             <div className="flex justify-between">
-              <span style={{ color: 'var(--m-violet)' }}>中转链式流量</span>
+              <span style={{ color: 'var(--m-violet)' }}>{tr('中转链式流量', 'Relay chain traffic')}</span>
               <span className="font-mono">{formatBytes(activePoint.chain_bytes)}</span>
             </div>
             <div className="flex justify-between">
-              <span style={{ color: 'var(--m-teal)' }}>未归类流量</span>
+              <span style={{ color: 'var(--m-teal)' }}>{tr('未归类流量', 'Unclassified traffic')}</span>
               <span className="font-mono">{formatBytes(activePoint.other_bytes)}</span>
             </div>
           </div>

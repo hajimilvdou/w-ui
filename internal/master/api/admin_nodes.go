@@ -532,6 +532,10 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if c := currentAdminClaims(r); c != nil && !c.allowsCommand(req.Action) {
+			writeErr(w, 403, "当前账号没有此操作权限")
+			return
+		}
 		if req.Action == "self_update" {
 			writeErr(w, 403, "请由主管理员从系统更新页面升级")
 			return

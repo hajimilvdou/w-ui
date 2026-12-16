@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 export interface CustomTargetRow {
   target_id?: number
   name: string
@@ -42,7 +43,7 @@ export function customTargetFields(rows: CustomTargetRow[] | null, initial: Cust
   const targets = rows.map((row, i) => {
     const name = row.name.trim()
     const host_port = row.host_port.trim()
-    if (!name || !host_port) throw new Error(`请填写第 ${i + 1} 条线路的名称和地址，或移除该行`)
+    if (!name || !host_port) throw new Error(tr('请填写第 {0} 条线路的名称和地址，或移除该行', 'Enter a name and address for route {0} or remove the row', i + 1))
     return { ...row, name, host_port }
   })
   const encoded = JSON.stringify(targets)

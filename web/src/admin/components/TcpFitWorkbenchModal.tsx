@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import React, { useEffect, useMemo, useState } from 'react'
 import {
   Activity,
@@ -181,30 +182,30 @@ export interface TcpFitWorkbenchProps {
 }
 
 const ROLE_OPTIONS: SkinSelectOption[] = [
-  { value: 'proxy', label: '代理高并发 (proxy)', description: '默认缓冲 1 MB，适合代理转发 / 多连接节点', badge: '推荐' },
-  { value: 'mixed', label: '综合均衡 (mixed)', description: '默认缓冲 2 MB，兼顾网页、流媒体与并发' },
-  { value: 'bulk', label: '大流传输 (bulk)', description: '默认缓冲按 BDP 放大至 1~8 MB，适合大文件同步' },
+  { value: 'proxy', label: tr('代理高并发 (proxy)', 'High concurrency (proxy)'), description: tr('默认缓冲 1 MB，适合代理转发 / 多连接节点', '1 MB default buffer for proxies and nodes with many connections'), badge: tr('推荐', 'Recommended') },
+  { value: 'mixed', label: tr('综合均衡 (mixed)', 'Balanced (mixed)'), description: tr('默认缓冲 2 MB，兼顾网页、流媒体与并发', '2 MB default buffer for browsing, streaming and concurrent connections') },
+  { value: 'bulk', label: tr('大流传输 (bulk)', 'Large transfers (bulk)'), description: tr('默认缓冲按 BDP 放大至 1~8 MB，适合大文件同步', 'Default buffer scales with BDP from 1 to 8 MB for large file transfers') },
 ]
 
 const DURATION_OPTIONS: SkinSelectOption[] = [
-  { value: '4', label: '4 秒 / 档 (省流快速)' },
-  { value: '6', label: '6 秒 / 档 (TCPFit 标准)' },
-  { value: '8', label: '8 秒 / 档 (高精度)' },
+  { value: '4', label: tr('4 秒 / 档 (省流快速)', '4 s per step (quick, less data)') },
+  { value: '6', label: tr('6 秒 / 档 (TCPFit 标准)', '6 s per step (TCPFit standard)') },
+  { value: '8', label: tr('8 秒 / 档 (高精度)', '8 s per step (high precision)') },
 ]
 
 const SWAP_SIZE_OPTIONS: SkinSelectOption[] = [
-  { value: '1', label: '1 GB Swap (512MB~1GB 内存机推荐)' },
-  { value: '2', label: '2 GB Swap (多服务小内存推荐)' },
-  { value: '4', label: '4 GB Swap (重负载防 OOM)' },
+  { value: '1', label: tr('1 GB Swap (512MB~1GB 内存机推荐)', '1 GB swap (512 MB to 1 GB RAM)') },
+  { value: '2', label: tr('2 GB Swap (多服务小内存推荐)', '2 GB swap (low RAM, multiple services)') },
+  { value: '4', label: tr('4 GB Swap (重负载防 OOM)', '4 GB swap (heavy loads)') },
 ]
 
 const CATEGORY_LABELS: Record<string, string> = {
-  all: '全部 (31)',
-  congestion: '拥塞控制',
-  buffer: 'BDP 缓冲',
-  queue: '窗口与队列',
-  connection: '启动与恢复',
-  memory: '连接与内存',
+  all: tr('全部 (31)', 'All (31)'),
+  congestion: tr('拥塞控制', 'Congestion control'),
+  buffer: tr('BDP 缓冲', 'BDP buffers'),
+  queue: tr('窗口与队列', 'Windows and queues'),
+  connection: tr('启动与恢复', 'Startup and recovery'),
+  memory: tr('连接与内存', 'Connections and memory'),
 }
 
 function parseOutput(raw: any): any {
@@ -230,9 +231,9 @@ function calcPreview(role: string, bwMbps: number, rttMs: number, ramMB: number)
   const target = bdp * 2 + 2_097_152
   const cap = Math.max(4_194_304, Math.min(268_435_456, ram * 32768))
   const bufMax = Math.max(4_194_304, Math.min(target, cap))
-  let reason = '2 × BDP + 2 MB 余量'
-  if (target < 4_194_304) reason = '触底保护 (4 MB 下限)'
-  else if (target > cap) reason = `按 RAM/32 内存安全封顶 (${Math.round(cap / 1048576)} MB)`
+  let reason = tr('2 × BDP + 2 MB 余量', '2 × BDP + 2 MB headroom')
+  if (target < 4_194_304) reason = tr('触底保护 (4 MB 下限)', 'Minimum buffer (4 MB)')
+  else if (target > cap) reason = tr('按 RAM/32 内存安全封顶 ({0} MB)', 'Capped at RAM/32 ({0} MB)', Math.round(cap / 1048576))
   let bufDef = 1_048_576
   if (role === 'mixed') bufDef = 2_097_152
   else if (role === 'bulk') bufDef = Math.max(1_048_576, Math.min(8_388_608, bdp))
@@ -314,7 +315,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       body: JSON.stringify({ action, payload }),
     })
     if (res?.ok === false) {
-      throw new Error(res.error || `执行 ${action} 失败`)
+      throw new Error(res.error || tr('执行 {0} 失败', '{0} failed', action))
     }
     return parseOutput(res?.output)
   }
@@ -346,7 +347,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
         }
       }
     } catch (err: any) {
-      if (current()) setLoadError(err.message || '无法连接节点 Agent 获取内核参数')
+      if (current()) setLoadError(err.message || tr('无法连接节点 Agent 获取内核参数', 'Could not reach the node Agent to read kernel settings'))
     } finally {
       setLoading(false)
     }
@@ -387,10 +388,10 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       })
       if (out?.status) setStatus(out.status)
       else await refreshStatus(false)
-      notify(`已为「${node.name}」应用 TCPFit 31 项基础调优！`)
+      notify(tr('已为「{0}」应用 TCPFit 31 项基础调优！', 'Applied 31 TCPFit settings to “{0}”.', node.name))
       onUpdated?.()
     } catch (err: any) {
-      notify('应用调优失败: ' + err.message, 'err')
+      notify(tr('应用调优失败: ', 'Could not apply tuning: ') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -398,11 +399,9 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
 
   const handleRollback = async () => {
     const ok = await confirm({
-      title: '回滚至 0000 出厂状态',
-      message: `确定移除「${node.name}」的 TCPFit 内核调优、出向限速整形及路由 initcwnd 配置，并恢复原始 sysctl 备份？${
-        purgeSwapOnRollback ? '（同时删除由 W-UI 创建的 Swap 文件）' : ''
-      }`,
-      confirmLabel: '确认回滚',
+      title: tr('回滚至 0000 出厂状态', 'Restore factory baseline 0000'),
+      message: tr('确定移除「{0}」的 TCPFit 内核调优、出向限速整形及路由 initcwnd 配置，并恢复原始 sysctl 备份？{1}', 'Remove TCPFit kernel tuning, outbound shaping and route initcwnd settings from “{0}” and restore the original sysctl backup? {1}', node.name, purgeSwapOnRollback ? tr('（同时删除由 W-UI 创建的 Swap 文件）', '(Also deletes the swap file created by W-UI)') : ''),
+      confirmLabel: tr('确认回滚', 'Roll back'),
       danger: true,
     })
     if (!ok || !tracking.active.current) return
@@ -411,10 +410,10 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       const out = await sendNodeCmd('rollback_network', { purge_swap: purgeSwapOnRollback })
       if (out?.status) setStatus(out.status)
       else await refreshStatus(false)
-      notify(`「${node.name}」已无损回滚至出厂配置`)
+      notify(tr('「{0}」已无损回滚至出厂配置', 'Restored original settings on “{0}”', node.name))
       onUpdated?.()
     } catch (err: any) {
-      notify('回滚失败: ' + err.message, 'err')
+      notify(tr('回滚失败: ', 'Rollback failed: ') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -427,10 +426,10 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       const out = await sendNodeCmd('shape_network', fields)
       if (out?.status) setStatus(out.status)
       else await refreshStatus(false)
-      notify(out?.output || (off ? '已移除出向整形并恢复纯 FQ' : `已应用 ${fields.rate_mbit} Mbit HTB+FQ 出向整形`))
+      notify(out?.output || (off ? tr('已移除出向整形并恢复纯 FQ', 'Outbound shaping removed. Restored FQ only.') : tr('已应用 {0} Mbit HTB+FQ 出向整形', 'Applied HTB+FQ outbound shaping at {0} Mbit', fields.rate_mbit)))
       onUpdated?.()
     } catch (err: any) {
-      notify('整形配置失败: ' + err.message, 'err')
+      notify(tr('整形配置失败: ', 'Shaping failed: ') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -442,9 +441,9 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       const out = await sendNodeCmd('harden_swap', swapFields(swapGB))
       if (out?.status) setStatus(out.status)
       else await refreshStatus(false)
-      notify(out?.output || '低内存 Swap 加固完成')
+      notify(out?.output || tr('低内存 Swap 加固完成', 'Swap configured for low memory'))
     } catch (err: any) {
-      notify('Swap 创建失败: ' + err.message, 'err')
+      notify(tr('Swap 创建失败: ', 'Could not create swap: ') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -456,9 +455,9 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       const out = await sendNodeCmd('install_iperf3', {})
       if (out?.status) setStatus(out.status)
       else await refreshStatus(false)
-      notify(out?.output || 'iperf3 安装成功')
+      notify(out?.output || tr('iperf3 安装成功', 'iperf3 installed'))
     } catch (err: any) {
-      notify('安装 iperf3 失败: ' + err.message, 'err')
+      notify(tr('安装 iperf3 失败: ', 'Could not install iperf3: ') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -473,12 +472,12 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       const fastest = list.find((p) => p.online)
       if (fastest) {
         setSelectedPublicPeer(fastest.id)
-        notify(`已并行探测 18 个公共节点，最快：${fastest.label} (${fastest.rtt_ms} ms)`)
+        notify(tr('已并行探测 18 个公共节点，最快：{0} ({1} ms)', 'Checked 18 public servers in parallel. Fastest: {0} ({1} ms)', fastest.label, fastest.rtt_ms))
       } else {
-        notify('18 个公共 iperf3 节点暂不可达，可改用自定义主机或集群节点', 'err')
+        notify(tr('18 个公共 iperf3 节点暂不可达，可改用自定义主机或集群节点', 'All 18 public iperf3 servers are unavailable. Try a custom host or another cluster node.'), 'err')
       }
     } catch (err: any) {
-      notify('探测公共节点失败: ' + err.message, 'err')
+      notify(tr('探测公共节点失败: ', 'Could not check public servers: ') + err.message, 'err')
     } finally {
       setProbingPeers(false)
     }
@@ -507,13 +506,13 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       // If selectedPublicPeer === 'auto', backend automatically installs iperf3 if missing & picks fastest of 18 public peers!
     } else if (peerSource === 'wui_node') {
       if (!peerNodeId) {
-        notify('当前没有其他在线 W-UI 节点，请使用默认的「18 个公共 iperf3」', 'err')
+        notify(tr('当前没有其他在线 W-UI 节点，请使用默认的「18 个公共 iperf3」', 'No other W-UI nodes are online. Use the default 18 public iperf3 servers.'), 'err')
         return
       }
       body.peer_node_id = Number(peerNodeId)
     } else {
       if (!customHost.trim()) {
-        notify('请输入自定义 iperf3 服务端主机或 IP', 'err')
+        notify(tr('请输入自定义 iperf3 服务端主机或 IP', 'Enter the hostname or IP of your iperf3 server'), 'err')
         return
       }
       body.peer_kind = 'iperf3'
@@ -530,9 +529,9 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       })
       const st: TaskState = parseOutput(res?.output)
       if (!tracking.started(st)) return
-      notify(`已启动 TCPFit ${mode.toUpperCase()} 任务，正在实时采集数据...`)
+      notify(tr('已启动 TCPFit {0} 任务，正在实时采集数据...', 'TCPFit {0} started. Collecting live data…', mode.toUpperCase()))
     } catch (err: any) {
-      notify('启动任务失败: ' + err.message, 'err')
+      notify(tr('启动任务失败: ', 'Could not start task: ') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -550,18 +549,18 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
   const handleArchiveOp = async (op: 'save' | 'restore' | 'rename' | 'delete', id = '', name = '') => {
     if (op === 'delete') {
       const ok = await confirm({
-        title: `删除存档 #${id}`,
-        message: '删除后无法恢复该历史配置快照，确定继续？',
-        confirmLabel: '确认删除',
+        title: tr('删除存档 #{0}', 'Delete snapshot #{0}', id),
+        message: tr('删除后无法恢复该历史配置快照，确定继续？', 'This snapshot cannot be recovered once deleted. Continue?'),
+        confirmLabel: tr('确认删除', 'Delete'),
         danger: true,
       })
       if (!ok || !tracking.active.current) return
     }
     if (op === 'restore') {
       const ok = await confirm({
-        title: `恢复存档 #${id}`,
-        message: `将「${node.name}」的内核参数、出向整形与路由配置切换至存档 #${id}，确定继续？`,
-        confirmLabel: '确认恢复',
+        title: tr('恢复存档 #{0}', 'Restore snapshot #{0}', id),
+        message: tr('将「{0}」的内核参数、出向整形与路由配置切换至存档 #{1}，确定继续？', 'Restore kernel settings, outbound shaping and routes on “{0}” from snapshot #{1}?', node.name, id),
+        confirmLabel: tr('确认恢复', 'Restore'),
       })
       if (!ok || !tracking.active.current) return
     }
@@ -580,10 +579,10 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
         setRenamingId(null)
         setRenameText('')
       }
-      notify(out?.message || '存档操作已完成')
+      notify(out?.message || tr('存档操作已完成', 'Snapshot operation completed'))
       onUpdated?.()
     } catch (err: any) {
-      notify('存档操作失败: ' + err.message, 'err')
+      notify(tr('存档操作失败: ', 'Snapshot operation failed: ') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -602,14 +601,14 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
   const publicPeerOptions: SkinSelectOption[] = useMemo(() => {
     const autoOpt: SkinSelectOption = {
       value: 'auto',
-      label: '自动优选 18 个公共 iperf3 节点中最快节点',
-      badge: '推荐',
-      description: '单台服务器开箱即用，未装 iperf3 时自动补装',
+      label: tr('自动优选 18 个公共 iperf3 节点中最快节点', 'Automatically choose the fastest of 18 public iperf3 servers'),
+      badge: tr('推荐', 'Recommended'),
+      description: tr('单台服务器开箱即用，未装 iperf3 时自动补装', 'Works with a single server. Installs iperf3 if needed.'),
     }
     const probed = publicPeers.map((p) => ({
       value: p.id,
       label: `[${p.region}] ${p.label}`,
-      badge: p.online ? `${p.rtt_ms} ms` : '离线',
+      badge: p.online ? `${p.rtt_ms} ms` : tr('离线', 'Offline'),
       description: `${p.host}:${p.port}`,
       disabled: !p.online,
     }))
@@ -620,9 +619,9 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
     () =>
       siblingNodes.map((n) => ({
         value: String(n.id),
-        label: `${n.name} (${n.public_ipv4 || n.public_host || '已在线'})`,
+        label: `${n.name} (${n.public_ipv4 || n.public_host || tr('已在线', 'Online')})`,
         badge: 'Go TCP_INFO',
-        description: '两台 W-UI 节点免装 iperf3 零依赖互测',
+        description: tr('两台 W-UI 节点免装 iperf3 零依赖互测', 'Test between two W-UI nodes without installing iperf3'),
       })),
     [siblingNodes]
   )
@@ -633,7 +632,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="text-xs font-bold flex items-center gap-1.5">
           <Activity className="w-3.5 h-3.5" style={{ color: 'var(--m-teal)' }} />
-          测速对端选择
+          {tr('测速对端选择', 'Choose a test peer')}
         </div>
         <div className="tcpfit-segment text-[11px]">
           <button
@@ -644,7 +643,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               peerSource === 'public' ? 'm-cocoa' : 'm-muted hover:opacity-85'
             }`}
           >
-            18 个公共 iperf3
+            {tr('18 个公共 iperf3', '18 public iperf3 servers')}
           </button>
           <button
             type="button"
@@ -654,7 +653,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               peerSource === 'wui_node' ? 'm-cocoa' : 'm-muted hover:opacity-85'
             }`}
           >
-            W-UI 集群节点 ({siblingNodes.length})
+            {tr('W-UI 集群节点 (', 'W-UI cluster node (')}{siblingNodes.length})
           </button>
           <button
             type="button"
@@ -664,7 +663,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               peerSource === 'custom' ? 'm-cocoa' : 'm-muted hover:opacity-85'
             }`}
           >
-            自定义主机
+            {tr('自定义主机', 'Custom host')}
           </button>
         </div>
       </div>
@@ -678,7 +677,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                 onChange={setSelectedPublicPeer}
                 options={publicPeerOptions}
                 className="w-full"
-                ariaLabel="公共 iperf3 节点"
+                ariaLabel={tr('公共 iperf3 节点', 'Public iperf3 servers')}
               />
             </div>
             <button
@@ -688,12 +687,12 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               className="px-3.5 py-2 rounded-xl tcpfit-tab-btn text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               {probingPeers ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-              {probingPeers ? '探测延迟中...' : '查看 18 节点延迟'}
+              {probingPeers ? tr('探测延迟中...', 'Checking latency…') : tr('查看 18 节点延迟', 'View latency for 18 servers')}
             </button>
           </div>
           <div className="text-[11px] m-muted flex items-center justify-between gap-2 flex-wrap">
             <span>
-              默认使用全球 18 个公共 iperf3 节点（Leaseweb / Clouvider），单机开箱即用；{prof?.has_iperf3 ? '本机已就绪 iperf3。' : '启动测速时若未安装 iperf3 将自动安装。'}
+              {tr('默认使用全球 18 个公共 iperf3 节点（Leaseweb / Clouvider），单机开箱即用；', 'By default, 18 public iperf3 servers worldwide (Leaseweb / Clouvider) are available for single-server setups.')}{prof?.has_iperf3 ? tr('本机已就绪 iperf3。', 'iperf3 is ready on this server.') : tr('启动测速时若未安装 iperf3 将自动安装。', 'If needed, iperf3 will be installed when the test starts.')}
             </span>
             {!prof?.has_iperf3 && (
               <button
@@ -703,7 +702,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                 className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
               >
                 {busy === 'iperf3' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
-                提前安装 iperf3
+                {tr('提前安装 iperf3', 'Install iperf3 now')}
               </button>
             )}
           </div>
@@ -718,16 +717,16 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               onChange={setPeerNodeId}
               options={siblingOptions}
               className="w-full"
-              placeholder="选择另一台在线 W-UI 服务器作为测速接收端..."
-              ariaLabel="测速对端 W-UI 节点"
+              placeholder={tr('选择另一台在线 W-UI 服务器作为测速接收端...', 'Choose another online W-UI server as the receiver…')}
+              ariaLabel={tr('测速对端 W-UI 节点', 'W-UI test peer')}
             />
           ) : (
             <div className="text-xs m-muted p-3 rounded-xl tcpfit-metric-tile">
-              当前仅有一台在线服务器。请直接使用默认的「18 个公共 iperf3」测速对端即可。
+              {tr('当前仅有一台在线服务器。请直接使用默认的「18 个公共 iperf3」测速对端即可。', 'Only one server is online. Use the default 18 public iperf3 servers for this test.')}
             </div>
           )}
           <div className="text-[11px] m-muted">
-            多机用户可选集群内另一台 W-UI 服务器：内置 Go <code className="font-mono">TCP_INFO</code> 加密临时接收端（39980~39989），免装 iperf3 且不受公共节点限流影响。
+            {tr('多机用户可选集群内另一台 W-UI 服务器：内置 Go', 'With multiple servers, you can use another W-UI server in the cluster. The built-in Go')} <code className="font-mono">TCP_INFO</code> {tr('加密临时接收端（39980~39989），免装 iperf3 且不受公共节点限流影响。', 'receiver uses temporary encrypted connections (39980–39989) without iperf3 or public server rate limits.')}
           </div>
         </div>
       )}
@@ -737,14 +736,14 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
           <input
             value={customHost}
             onChange={(e) => setCustomHost(e.target.value)}
-            placeholder="自建 iperf3 主机域名或 IP"
+            placeholder={tr('自建 iperf3 主机域名或 IP', 'Your iperf3 hostname or IP')}
             className="sm:col-span-2 px-3 py-2 rounded-xl m-input text-xs font-mono"
           />
           <input
             type="number"
             value={customPort}
             onChange={(e) => setCustomPort(e.target.value)}
-            placeholder="端口 (5201)"
+            placeholder={tr('端口 (5201)', 'Port (5201)')}
             className="px-3 py-2 rounded-xl m-input text-xs font-mono"
           />
         </div>
@@ -780,16 +779,16 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
     return (
       <div className="p-3.5 rounded-2xl m-subtle border m-border space-y-2">
         <div className="flex items-center justify-between text-[11px] flex-wrap gap-2">
-          <span className="font-semibold">限速器拐点曲线（吞吐 Mbps vs 重传丢包 %）</span>
+          <span className="font-semibold">{tr('限速器拐点曲线（吞吐 Mbps vs 重传丢包 %）', 'Rate limit threshold (throughput in Mbps vs retransmission %)')}</span>
           <div className="flex items-center gap-3 m-muted">
             <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-0.5 inline-block" style={{ background: 'var(--m-teal)' }} /> 实测吞吐
+              <span className="w-2.5 h-0.5 inline-block" style={{ background: 'var(--m-teal)' }} /> {tr('实测吞吐', 'Measured throughput')}
             </span>
             <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: 'var(--m-rose)' }} /> 丢包重传%
+              <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: 'var(--m-rose)' }} /> {tr('丢包重传%', 'Retransmissions %')}
             </span>
             <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-0.5 inline-block border-t border-dashed" style={{ borderColor: 'var(--m-amber)' }} /> 拐点阈值 ({threshold}%)
+              <span className="w-2.5 h-0.5 inline-block border-t border-dashed" style={{ borderColor: 'var(--m-amber)' }} /> {tr('拐点阈值 (', 'Threshold (')}{threshold}%)
             </span>
           </div>
         </div>
@@ -840,7 +839,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                 />
                 {isInf && (
                   <text x={cx} y={cy - 8} textAnchor="middle" fontSize="9.5" fontWeight="700" fill="var(--m-rose)">
-                    拐点 {p.rate_mbit}M
+                    {tr('拐点', 'Knee point')} {p.rate_mbit}M
                   </text>
                 )}
               </g>
@@ -868,9 +867,9 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               <span>{task.stage || task.status}</span>
             </div>
             <div className="flex items-center gap-2 text-[11px] m-muted font-mono">
-              <span>对端: {task.peer_label || '—'}</span>
+              <span>{tr('对端:', 'Peer:')} {task.peer_label || '—'}</span>
               <span>·</span>
-              <span>已耗: {(task.traffic_mb || 0).toFixed(1)} MB</span>
+              <span>{tr('已耗:', 'Used:')} {(task.traffic_mb || 0).toFixed(1)} MB</span>
               <span>·</span>
               <span>{task.progress_pct || 0}%</span>
             </div>
@@ -902,20 +901,20 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
             <table className="w-full text-xs text-left">
               <thead>
                 <tr className="border-b m-border m-muted text-[11px]">
-                  <th className="px-3 py-2">档位</th>
-                  <th className="px-3 py-2">阶段</th>
-                  <th className="px-3 py-2">实测吞吐</th>
-                  <th className="px-3 py-2">重传数</th>
-                  <th className="px-3 py-2">丢包率</th>
+                  <th className="px-3 py-2">{tr('档位', 'Step')}</th>
+                  <th className="px-3 py-2">{tr('阶段', 'Stage')}</th>
+                  <th className="px-3 py-2">{tr('实测吞吐', 'Measured throughput')}</th>
+                  <th className="px-3 py-2">{tr('重传数', 'Retransmissions')}</th>
+                  <th className="px-3 py-2">{tr('丢包率', 'Packet loss')}</th>
                   <th className="px-3 py-2">RTT</th>
-                  <th className="px-3 py-2">结论</th>
+                  <th className="px-3 py-2">{tr('结论', 'Result')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--m-border)] font-mono">
                 {task.sweep_points.map((pt, idx) => (
                   <tr key={idx}>
                     <td className="px-3 py-1.5 font-semibold">
-                      {pt.rate_mbit === 0 ? '无整形' : `${pt.rate_mbit} Mbit`}
+                      {pt.rate_mbit === 0 ? tr('无整形', 'No shaping') : `${pt.rate_mbit} Mbit`}
                     </td>
                     <td className="px-3 py-1.5 font-sans m-muted">{pt.phase}</td>
                     <td className="px-3 py-1.5">{pt.goodput_mbps.toFixed(1)} Mbps</td>
@@ -959,37 +958,37 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               <div className="w-8 h-8 rounded-xl m-teal-pill flex items-center justify-center shrink-0">
                 <Gauge className="w-4 h-4" />
               </div>
-              <div className="text-base font-bold tracking-tight">TCPFit 服务器调优 · {node.name}</div>
+              <div className="text-base font-bold tracking-tight">{tr('TCPFit 服务器调优 ·', 'TCPFit server tuning ·')} {node.name}</div>
               {status?.applied ? (
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] m-teal-pill font-semibold">
-                  已应用 TCPFit 调优
+                  {tr('已应用 TCPFit 调优', 'TCPFit applied')}
                 </span>
               ) : (
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] m-amber-pill font-semibold">
-                  尚未调优
+                  {tr('尚未调优', 'Not tuned')}
                 </span>
               )}
               {prof && prof.shaper_rate_mbit > 0 && (
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] m-violet-pill font-semibold">
-                  出向整形 {prof.shaper_rate_mbit} Mbit
+                  {tr('出向整形', 'Outbound shaping')} {prof.shaper_rate_mbit} Mbit
                 </span>
               )}
               {isRunning && (
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] m-amber-pill font-semibold inline-flex items-center gap-1">
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  运行中 ({task?.progress_pct || 0}%)
+                  {tr('运行中 (', 'Running (')}{task?.progress_pct || 0}%)
                 </span>
               )}
             </div>
             <div className="text-xs m-muted">
-              参考 Kylin010/tcpfit：按每台机器实测 BDP 与限速器拐点推导参数，自动保存 0000 出厂基线，随时无损回滚。
+              {tr('参考 Kylin010/tcpfit：按每台机器实测 BDP 与限速器拐点推导参数，自动保存 0000 出厂基线，随时无损回滚。', 'Based on Kylin010/tcpfit. Uses each server\'s measured BDP and rate limit threshold to tune settings. Saves the original baseline as 0000 for rollback.')}
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => refreshStatus(false)}
-              title="刷新检测状态"
+              title={tr('刷新检测状态', 'Refresh status')}
               className="p-2 rounded-xl tcpfit-tab-btn cursor-pointer"
             >
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -998,7 +997,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="关闭调优工作台"
+                aria-label={tr('关闭调优工作台', 'Close tuning panel')}
                 className="p-2 rounded-xl tcpfit-tab-btn cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -1011,12 +1010,12 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
         <div className="flex items-center gap-1.5 py-3 overflow-x-auto shrink-0 tcpfit-tab-bar">
           {(
             [
-              ['overview', '状态总览', LayoutDashboard],
-              ['auto', '一键调优 (推荐)', Zap],
-              ['tune', '基础调优', Sliders],
-              ['sweep', '拐点与整形', Wrench],
-              ['verify', '端口验证', ShieldCheck],
-              ['archives', `存档与加固 (${status?.archives?.length || 0})`, Archive],
+              ['overview', tr('状态总览', 'Overview'), LayoutDashboard],
+              ['auto', tr('一键调优 (推荐)', 'Auto tune (recommended)'), Zap],
+              ['tune', tr('基础调优', 'Basic tuning'), Sliders],
+              ['sweep', tr('拐点与整形', 'Threshold and shaping'), Wrench],
+              ['verify', tr('端口验证', 'Port checks'), ShieldCheck],
+              ['archives', tr('存档与加固 ({0})', 'Snapshots & swap ({0})', status?.archives?.length || 0), Archive],
             ] as Array<[WorkbenchTab, string, React.ComponentType<{ className?: string }>]>
           ).map(([id, label, Icon]) => (
             <button
@@ -1039,7 +1038,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
           {loading ? (
             <div className="h-full flex flex-col items-center justify-center gap-2.5 m-muted">
               <Loader2 className="w-6 h-6 animate-spin" style={{ color: 'var(--m-cocoa)' }} />
-              <span>正在探测服务器网卡、内存、拥塞算法、qdisc 与路由参数...</span>
+              <span>{tr('正在探测服务器网卡、内存、拥塞算法、qdisc 与路由参数...', 'Checking network interfaces, memory, congestion control, queues and routes…')}</span>
             </div>
           ) : loadError ? (
             <div className="p-4 rounded-2xl m-rose-pill flex items-center justify-between gap-3">
@@ -1049,7 +1048,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                 onClick={() => refreshStatus(true)}
                 className="px-3 py-1.5 rounded-xl tcpfit-tab-btn text-xs font-semibold cursor-pointer"
               >
-                重试
+                {tr('重试', 'Retry')}
               </button>
             </div>
           ) : (
@@ -1061,7 +1060,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
                     <div className="tcpfit-metric-tile space-y-0.5">
                       <div className="text-[10px] m-muted flex items-center gap-1">
-                        <Activity className="w-3 h-3" /> 出口网卡
+                        <Activity className="w-3 h-3" /> {tr('出口网卡', 'Outbound interface')}
                       </div>
                       <div className="font-mono font-bold truncate">{prof.iface}</div>
                       <div className="text-[10px] m-muted truncate">
@@ -1070,7 +1069,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                     </div>
                     <div className="tcpfit-metric-tile space-y-0.5">
                       <div className="text-[10px] m-muted flex items-center gap-1">
-                        <Cpu className="w-3 h-3" /> 内核与虚拟化
+                        <Cpu className="w-3 h-3" /> {tr('内核与虚拟化', 'Kernel and virtualization')}
                       </div>
                       <div className="font-mono font-bold truncate">{prof.kernel.split('-')[0]}</div>
                       <div className="text-[10px] m-muted truncate">
@@ -1079,32 +1078,32 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                     </div>
                     <div className="tcpfit-metric-tile space-y-0.5">
                       <div className="text-[10px] m-muted flex items-center gap-1">
-                        <HardDrive className="w-3 h-3" /> 内存与 Swap
+                        <HardDrive className="w-3 h-3" /> {tr('内存与 Swap', 'Memory and swap')}
                       </div>
                       <div className="font-mono font-bold">{prof.ram_mb} MB</div>
                       <div className="text-[10px]" style={{ color: prof.low_ram_warning ? 'var(--m-amber)' : 'var(--m-muted)' }}>
-                        Swap {prof.swap_total_mb > 0 ? `${prof.swap_total_mb} MB` : '未开启'}
+                        Swap {prof.swap_total_mb > 0 ? `${prof.swap_total_mb} MB` : tr('未开启', 'Off')}
                       </div>
                     </div>
                     <div className="tcpfit-metric-tile space-y-0.5">
-                      <div className="text-[10px] m-muted">拥塞 / 队列</div>
+                      <div className="text-[10px] m-muted">{tr('拥塞 / 队列', 'Congestion / queue')}</div>
                       <div
                         className="font-mono font-bold truncate"
                         style={{ color: status?.current?.['net.ipv4.tcp_congestion_control'] === 'bbr' ? 'var(--m-teal)' : 'var(--m-amber)' }}
                       >
                         {status?.current?.['net.ipv4.tcp_congestion_control'] || '—'} · {prof.active_qdisc}
                       </div>
-                      <div className="text-[10px] m-muted">{prof.bbr_available ? '内核支持 BBR' : '仅支持 cubic'}</div>
+                      <div className="text-[10px] m-muted">{prof.bbr_available ? tr('内核支持 BBR', 'Kernel supports BBR') : tr('仅支持 cubic', 'Cubic only')}</div>
                     </div>
                     <div className="tcpfit-metric-tile space-y-0.5">
-                      <div className="text-[10px] m-muted">出向整形 / 首窗</div>
+                      <div className="text-[10px] m-muted">{tr('出向整形 / 首窗', 'Outbound shaping / initial window')}</div>
                       <div className="font-mono font-bold truncate">
-                        {prof.shaper_rate_mbit > 0 ? `${prof.shaper_rate_mbit} Mbit` : '无整形 (纯 FQ)'}
+                        {prof.shaper_rate_mbit > 0 ? `${prof.shaper_rate_mbit} Mbit` : tr('无整形 (纯 FQ)', 'No shaping (FQ only)')}
                       </div>
-                      <div className="text-[10px] m-muted">initcwnd {prof.initcwnd > 0 ? prof.initcwnd : '默认(10)'}</div>
+                      <div className="text-[10px] m-muted">initcwnd {prof.initcwnd > 0 ? prof.initcwnd : tr('默认(10)', 'Default (10)')}</div>
                     </div>
                     <div className="tcpfit-metric-tile space-y-0.5">
-                      <div className="text-[10px] m-muted">开机累计重传率</div>
+                      <div className="text-[10px] m-muted">{tr('开机累计重传率', 'Retransmission rate since boot')}</div>
                       <div
                         className="font-mono font-bold"
                         style={{ color: prof.boot_retrans_pct > 1.5 ? 'var(--m-rose)' : prof.boot_retrans_pct > 0.5 ? 'var(--m-amber)' : 'var(--m-teal)' }}
@@ -1127,11 +1126,11 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                           <AlertTriangle className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />
                         )}
                         {status?.applied
-                          ? `当前已启用 TCPFit 调优（${status.current?.['net.ipv4.tcp_congestion_control'] || 'bbr'} + ${prof.active_qdisc}，单连接缓冲上限 ${fmtMB(status.current?.['net.core.rmem_max'])}）`
-                          : '这台服务器尚未进行 TCPFit 调优，建议根据需要选择调优方式：'}
+                          ? tr('当前已启用 TCPFit 调优（{0} + {1}，单连接缓冲上限 {2}）', 'TCPFit active ({0} + {1}, buffer limit per connection {2})', status.current?.['net.ipv4.tcp_congestion_control'] || 'bbr', prof.active_qdisc, fmtMB(status.current?.['net.core.rmem_max']))
+                          : tr('这台服务器尚未进行 TCPFit 调优，建议根据需要选择调优方式：', 'TCPFit has not been applied. Choose how to tune this server.')}
                       </div>
                       <div className="text-[11px] m-muted">
-                        不想等待选「基础调优」（约 3 秒立即可用）；追求极限带宽与零限速器丢包选「一键调优」（实测口子与拐点）。
+                        {tr('不想等待选「基础调优」（约 3 秒立即可用）；追求极限带宽与零限速器丢包选「一键调优」（实测口子与拐点）。', 'Basic tuning takes about 3 seconds. Auto tune measures bandwidth and the rate limit threshold to reduce packet loss.')}
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -1141,7 +1140,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-3.5 py-1.5 rounded-xl tcpfit-tab-btn text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Sliders className="w-3.5 h-3.5" />
-                        去基础调优 (3 秒)
+                        {tr('去基础调优 (3 秒)', 'Basic tuning (3 seconds)')}
                       </button>
                       <button
                         type="button"
@@ -1149,7 +1148,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-4 py-1.5 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Zap className="w-3.5 h-3.5" />
-                        去一键自动调优 (推荐)
+                        {tr('去一键自动调优 (推荐)', 'Auto tune (recommended)')}
                       </button>
                     </div>
                   </div>
@@ -1158,14 +1157,14 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                     <div className="p-3 rounded-xl m-amber-pill flex items-center justify-between gap-2 flex-wrap text-xs">
                       <span className="flex items-center gap-1.5 font-medium">
                         <AlertTriangle className="w-4 h-4 shrink-0" />
-                        低内存提醒：本机仅 {prof.ram_mb} MB RAM 且无 Swap，建议前往「存档与加固」添加 1~2 GB Swap 防止 OOM。
+                        {tr('低内存提醒：本机仅', 'Low memory: this server has only')} {prof.ram_mb} {tr('MB RAM 且无 Swap，建议前往「存档与加固」添加 1~2 GB Swap 防止 OOM。', 'MB RAM and no swap. Add 1–2 GB of swap in Snapshots & swap to avoid running out of memory.')}
                       </span>
                       <button
                         type="button"
                         onClick={() => setTab('archives')}
                         className="px-3 py-1 rounded-lg m-cocoa text-[11px] font-semibold cursor-pointer"
                       >
-                        去加固 Swap
+                        {tr('去加固 Swap', 'Set up swap')}
                       </button>
                     </div>
                   )}
@@ -1188,7 +1187,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         ))}
                       </div>
                       <span className="text-[11px] m-muted">
-                        {status?.backup_exists ? '0000 出厂基线已备份' : '首次调优将自动备份 0000 出厂基线'}
+                        {status?.backup_exists ? tr('0000 出厂基线已备份', 'Original baseline 0000 saved') : tr('首次调优将自动备份 0000 出厂基线', 'The first tuning run will save the original baseline as 0000')}
                       </span>
                     </div>
 
@@ -1209,13 +1208,13 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                               </div>
                               <div className="text-right font-mono shrink-0">
                                 {isSkipped ? (
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill">内核不支持已跳过</span>
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill">{tr('内核不支持已跳过', 'Skipped: unsupported by kernel')}</span>
                                 ) : (
                                   <div className="flex flex-col items-end">
                                     <span style={{ color: matched ? 'var(--m-teal)' : 'var(--m-amber)' }} className="font-semibold">
                                       {cur}
                                     </span>
-                                    {!matched && <span className="text-[10px] m-muted">推荐: {p.value}</span>}
+                                    {!matched && <span className="text-[10px] m-muted">{tr('推荐:', 'Recommended:')} {p.value}</span>}
                                   </div>
                                 )}
                               </div>
@@ -1233,7 +1232,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                 <div className="space-y-4">
                   <div className="p-3.5 rounded-2xl m-teal-pill text-xs flex items-center justify-between gap-3 flex-wrap">
                     <span className="font-medium">
-                      对应 <code className="font-mono">tcpfit</code> 菜单「1. 一键调优」：自动探顶实测带宽 → 按实测 BDP 写入 31 项参数 → 检测机房硬限速拐点并按需整形 → 复验测速 → 自动存档。
+                      {tr('对应', 'Matches')} <code className="font-mono">tcpfit</code> {tr('菜单「1. 一键调优」：自动探顶实测带宽 → 按实测 BDP 写入 31 项参数 → 检测机房硬限速拐点并按需整形 → 复验测速 → 自动存档。', '“1. Auto tune”: measure bandwidth → apply 31 settings based on measured BDP → detect rate limits and apply shaping as needed → retest → save a snapshot.')}
                     </span>
                   </div>
 
@@ -1241,22 +1240,22 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                     <div className="space-y-1">
-                      <div className="text-[11px] m-muted font-medium">机器用途 (Role)</div>
-                      <SkinSelect value={role} onChange={setRole} options={ROLE_OPTIONS} size="sm" className="w-full" ariaLabel="机器用途" />
+                      <div className="text-[11px] m-muted font-medium">{tr('机器用途 (Role)', 'Server role')}</div>
+                      <SkinSelect value={role} onChange={setRole} options={ROLE_OPTIONS} size="sm" className="w-full" ariaLabel={tr('机器用途', 'Server usage')} />
                     </div>
                     <div className="space-y-1">
-                      <div className="text-[11px] m-muted font-medium">单档测速时长</div>
-                      <SkinSelect value={stepDuration} onChange={setStepDuration} options={DURATION_OPTIONS} size="sm" className="w-full" ariaLabel="单档时长" />
+                      <div className="text-[11px] m-muted font-medium">{tr('单档测速时长', 'Test duration per step')}</div>
+                      <SkinSelect value={stepDuration} onChange={setStepDuration} options={DURATION_OPTIONS} size="sm" className="w-full" ariaLabel={tr('单档时长', 'Time per step')} />
                     </div>
                     <div className="space-y-1">
-                      <div className="text-[11px] m-muted font-medium">名义带宽上限 Mbps (留空自动实测)</div>
+                      <div className="text-[11px] m-muted font-medium">{tr('名义带宽上限 Mbps (留空自动实测)', 'Nominal bandwidth in Mbps (blank for automatic)')}</div>
                       <input
                         type="number"
                         min={20}
                         max={40000}
                         value={sweepCeiling}
                         onChange={(e) => setSweepCeiling(e.target.value)}
-                        placeholder="留空则先无整形现场实测"
+                        placeholder={tr('留空则先无整形现场实测', 'Leave blank to measure without shaping first')}
                         className="w-full px-3 py-1.5 rounded-xl m-input text-xs font-mono"
                       />
                     </div>
@@ -1270,10 +1269,10 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         onChange={(e) => setForceSweepInAuto(e.target.checked)}
                         className="accent-[var(--m-cocoa)]"
                       />
-                      <span>即使初始重传极低也强制执行全档位拐点扫描</span>
+                      <span>{tr('即使初始重传极低也强制执行全档位拐点扫描', 'Scan all rates even if initial retransmissions are very low')}</span>
                     </label>
                     <span className="text-[11px] m-muted">
-                      若触发拐点扫描预计消耗 ~{preview.estTrafficGB} GB 流量。取消会清理临时队列，已应用的设置会保留。
+                      {tr('若触发拐点扫描预计消耗 ~', 'A full scan may use about')}{preview.estTrafficGB} {tr('GB 流量。取消会清理临时队列，已应用的设置会保留。', 'GB of traffic. Canceling clears temporary queues but keeps applied settings.')}
                     </span>
                   </div>
 
@@ -1288,7 +1287,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                           className="px-5 py-2.5 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           {busy === 'task_auto' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
-                          开始一键全自动调优
+                          {tr('开始一键全自动调优', 'Start auto tuning')}
                         </button>
                         <button
                           type="button"
@@ -1298,7 +1297,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                           className="px-4 py-2.5 rounded-xl tcpfit-tab-btn text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           <Activity className="w-3.5 h-3.5" style={{ color: 'var(--m-violet)' }} />
-                          仅探测真实带宽 (Probe)
+                          {tr('仅探测真实带宽 (Probe)', 'Measure bandwidth only (Probe)')}
                         </button>
                       </>
                     ) : (
@@ -1309,7 +1308,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-4 py-2.5 rounded-xl m-rose-pill text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Square className="w-3.5 h-3.5" />
-                        取消调优任务
+                        {tr('取消调优任务', 'Cancel tuning')}
                       </button>
                     )}
                   </div>
@@ -1322,18 +1321,18 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               {tab === 'tune' && (
                 <div className="space-y-4">
                   <div className="p-3.5 rounded-2xl m-subtle border m-border text-xs m-muted">
-                    对应 <code className="font-mono">tcpfit</code> 菜单「2. 基础调优」：不做耗时测速，仅根据本机内存与所选口子带宽立即计算并写入 31 项内核参数（BBR + FQ + BDP 缓冲 + initcwnd=32），约 3 秒生效。
+                    {tr('对应', 'Matches')} <code className="font-mono">tcpfit</code> {tr('菜单「2. 基础调优」：不做耗时测速，仅根据本机内存与所选口子带宽立即计算并写入 31 项内核参数（BBR + FQ + BDP 缓冲 + initcwnd=32），约 3 秒生效。', '“2. Basic tuning” skips speed tests and uses RAM and bandwidth to apply 31 kernel settings (BBR + FQ + BDP buffers + initcwnd=32) in about 3 seconds.')}
                   </div>
 
                   <div className="p-4 rounded-2xl m-subtle border m-border space-y-4">
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div className="space-y-1.5">
-                        <div className="text-xs font-semibold">1. 机器用途 (Role)</div>
-                        <SkinSelect value={role} onChange={setRole} options={ROLE_OPTIONS} className="w-full" ariaLabel="机器用途" />
+                        <div className="text-xs font-semibold">{tr('1. 机器用途 (Role)', '1. Server role')}</div>
+                        <SkinSelect value={role} onChange={setRole} options={ROLE_OPTIONS} className="w-full" ariaLabel={tr('机器用途', 'Server usage')} />
                       </div>
                       <div className="space-y-1.5">
                         <div className="text-xs font-semibold flex items-center justify-between gap-2">
-                          <span>2. 机器口子带宽 (Mbps)</span>
+                          <span>{tr('2. 机器口子带宽 (Mbps)', '2. Server bandwidth (Mbps)')}</span>
                           <span className="flex gap-1">
                             {[200, 500, 1000, 2500].map((v) => (
                               <button
@@ -1361,14 +1360,14 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                     {/* Clean 8-Skin-Adapted Metric Preview Tiles (.tcpfit-metric-tile) */}
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                       <div className="tcpfit-metric-tile space-y-0.5">
-                        <div className="text-[11px] m-muted">理论 BDP 缓冲基线</div>
+                        <div className="text-[11px] m-muted">{tr('理论 BDP 缓冲基线', 'Theoretical BDP buffer')}</div>
                         <div className="font-mono font-bold text-base" style={{ color: 'var(--m-teal)' }}>
                           {fmtMB(preview.bdp)}
                         </div>
                         <div className="text-[10px] m-muted font-mono">{preview.bdp.toLocaleString()} B</div>
                       </div>
                       <div className="tcpfit-metric-tile space-y-0.5">
-                        <div className="text-[11px] m-muted">单连接缓冲上限 (rmem_max)</div>
+                        <div className="text-[11px] m-muted">{tr('单连接缓冲上限 (rmem_max)', 'Buffer limit per connection (rmem_max)')}</div>
                         <div className="font-mono font-bold text-base" style={{ color: 'var(--m-cocoa)' }}>
                           {fmtMB(preview.bufMax)}
                         </div>
@@ -1377,12 +1376,12 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         </div>
                       </div>
                       <div className="tcpfit-metric-tile space-y-0.5">
-                        <div className="text-[11px] m-muted">默认缓冲 (rmem_default)</div>
+                        <div className="text-[11px] m-muted">{tr('默认缓冲 (rmem_default)', 'Default buffer (rmem_default)')}</div>
                         <div className="font-mono font-bold text-base">{fmtMB(preview.bufDef)}</div>
-                        <div className="text-[10px] m-muted">按 {role} 并发模型推导</div>
+                        <div className="text-[10px] m-muted">{tr('按', 'Based on the')} {role} {tr('并发模型推导', 'concurrency model')}</div>
                       </div>
                       <div className="tcpfit-metric-tile space-y-0.5">
-                        <div className="text-[11px] m-muted">tcp_mem 全局内存页</div>
+                        <div className="text-[11px] m-muted">{tr('tcp_mem 全局内存页', 'Global tcp_mem pages')}</div>
                         <div className="font-mono font-bold text-xs pt-1">
                           {preview.low} / {preview.press} / {preview.max}
                         </div>
@@ -1398,12 +1397,12 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="inline-flex items-center gap-1.5 text-xs font-medium m-muted hover:opacity-100 cursor-pointer"
                       >
                         {showAdvancedTune ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                        高级微调选项（普通用户保持默认即可：自动按 150ms 跨国链路 + 首包窗口 32 计算）
+                        {tr('高级微调选项（普通用户保持默认即可：自动按 150ms 跨国链路 + 首包窗口 32 计算）', 'Advanced settings (defaults use 150 ms RTT and an initial window of 32)')}
                       </button>
                       {showAdvancedTune && (
                         <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-3 p-3 rounded-xl tcpfit-metric-tile text-xs">
                           <div className="space-y-1">
-                            <div className="text-[11px] font-semibold">跨国链路参考延迟 RTT (ms)</div>
+                            <div className="text-[11px] font-semibold">{tr('跨国链路参考延迟 RTT (ms)', 'Reference round-trip time (ms)')}</div>
                             <input
                               type="number"
                               min={1}
@@ -1413,7 +1412,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                               className="w-full px-3 py-1.5 rounded-xl m-input text-xs font-mono"
                             />
                             <div className="text-[10px] m-muted">
-                              仅用于公式 BDP = 带宽 × RTT 计算最大窗口。tcpfit 源码默认 150ms，美西/日新跨国线路无需修改。
+                              {tr('仅用于公式 BDP = 带宽 × RTT 计算最大窗口。tcpfit 源码默认 150ms，美西/日新跨国线路无需修改。', 'Used only to size the maximum window (BDP = bandwidth × RTT). The 150 ms default suits most long-distance routes.')}
                             </div>
                           </div>
                           <div className="flex flex-col justify-center gap-1.5">
@@ -1424,10 +1423,10 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                                 onChange={(e) => setEnableInitCWND(e.target.checked)}
                                 className="accent-[var(--m-cocoa)]"
                               />
-                              <span>开启默认路由 <code className="font-mono">initcwnd=32 / initrwnd=32</code></span>
+                              <span>{tr('开启默认路由', 'Enable on the default route')} <code className="font-mono">initcwnd=32 / initrwnd=32</code></span>
                             </label>
                             <div className="text-[10px] m-muted">
-                              将 TCP 初始拥塞窗口从默认 10 提升至 32，显著加快网页首屏与短视频起播速度。
+                              {tr('将 TCP 初始拥塞窗口从默认 10 提升至 32，显著加快网页首屏与短视频起播速度。', 'Raises the initial TCP congestion window from 10 to 32 to help pages and short videos load faster.')}
                             </div>
                           </div>
                         </div>
@@ -1445,18 +1444,18 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                     {renderPeerSelector()}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                       <div className="space-y-1">
-                        <div className="text-[11px] m-muted font-medium">单档测速时长</div>
-                        <SkinSelect value={stepDuration} onChange={setStepDuration} options={DURATION_OPTIONS} size="sm" className="w-full" ariaLabel="单档时长" />
+                        <div className="text-[11px] m-muted font-medium">{tr('单档测速时长', 'Test duration per step')}</div>
+                        <SkinSelect value={stepDuration} onChange={setStepDuration} options={DURATION_OPTIONS} size="sm" className="w-full" ariaLabel={tr('单档时长', 'Time per step')} />
                       </div>
                       <div className="space-y-1">
-                        <div className="text-[11px] m-muted font-medium">扫描上限 Mbps (留空自动探顶)</div>
+                        <div className="text-[11px] m-muted font-medium">{tr('扫描上限 Mbps (留空自动探顶)', 'Scan limit in Mbps (blank for automatic)')}</div>
                         <input
                           type="number"
                           min={20}
                           max={40000}
                           value={sweepCeiling}
                           onChange={(e) => setSweepCeiling(e.target.value)}
-                          placeholder="留空则先无整形探顶"
+                          placeholder={tr('留空则先无整形探顶', 'Leave blank to measure peak speed without shaping')}
                           className="w-full px-3 py-1.5 rounded-xl m-input text-xs font-mono"
                         />
                       </div>
@@ -1469,7 +1468,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                           onChange={(e) => setApplySweepResult(e.target.checked)}
                           className="accent-[var(--m-cocoa)]"
                         />
-                        <span>扫出限速器拐点后自动应用并持久化 HTB+FQ 整形</span>
+                        <span>{tr('扫出限速器拐点后自动应用并持久化 HTB+FQ 整形', 'Apply and save HTB+FQ shaping after finding the rate limit threshold')}</span>
                       </label>
                       {!isRunning ? (
                         <button
@@ -1480,7 +1479,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                           className="px-4 py-2 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           {busy === 'task_sweep' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-                          开始拐点扫描 (Sweep)
+                          {tr('开始拐点扫描 (Sweep)', 'Start threshold scan (Sweep)')}
                         </button>
                       ) : (
                         <button
@@ -1489,7 +1488,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                           onClick={handleCancelTask}
                           className="px-4 py-2 rounded-xl m-rose-pill text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                         >
-                          <Square className="w-3.5 h-3.5" /> 取消任务
+                          <Square className="w-3.5 h-3.5" /> {tr('取消任务', 'Cancel task')}
                         </button>
                       )}
                     </div>
@@ -1502,20 +1501,20 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                       <div>
                         <div className="text-xs font-bold flex items-center gap-1.5">
                           <Wrench className="w-3.5 h-3.5" style={{ color: 'var(--m-violet)' }} />
-                          手动 HTB + FQ 出向限速整形（绕开上游硬限速器丢包）
+                          {tr('手动 HTB + FQ 出向限速整形（绕开上游硬限速器丢包）', 'Manual HTB + FQ outbound shaping to reduce upstream rate-limit loss')}
                         </div>
                         <div className="text-[11px] m-muted mt-0.5">
-                          在发包离卡前平滑限速 pacing，支持多队列 mq 保护与 systemd 开机持久化。
+                          {tr('在发包离卡前平滑限速 pacing，支持多队列 mq 保护与 systemd 开机持久化。', 'Smooths outbound traffic before it leaves the interface. Supports mq and persists across systemd restarts.')}
                         </div>
                       </div>
                       <span className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${prof?.shaper_rate_mbit ? 'm-violet-pill' : 'm-teal-pill'}`}>
-                        当前：{prof?.shaper_rate_mbit ? `HTB+FQ ${prof.shaper_rate_mbit} Mbit` : `纯 ${prof?.active_qdisc || 'fq'} (无限速)`}
+                        {tr('当前：', 'Current:')}{prof?.shaper_rate_mbit ? `HTB+FQ ${prof.shaper_rate_mbit} Mbit` : tr('纯 {0} (无限速)', '{0} only (unlimited)', prof?.active_qdisc || 'fq')}
                       </span>
                     </div>
 
                     <div className="flex items-end gap-3 flex-wrap">
                       <div className="w-44 space-y-1">
-                        <div className="text-[11px] m-muted">目标出向速率 (Mbit)</div>
+                        <div className="text-[11px] m-muted">{tr('目标出向速率 (Mbit)', 'Target outbound rate (Mbit)')}</div>
                         <input
                           type="number"
                           min={1}
@@ -1540,7 +1539,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                     </div>
 
                     <div className="text-[11px] m-muted font-mono">
-                      自动推导：burst = cburst = {Math.max(32768, (Number(shapeRateInput) || 1) * 500).toLocaleString()} B · quantum = 1514 · leaf fq maxrate {Number(shapeRateInput) || 0}mbit
+                      {tr('自动推导：burst = cburst =', 'Calculated: burst = cburst =')} {Math.max(32768, (Number(shapeRateInput) || 1) * 500).toLocaleString()} B · quantum = 1514 · leaf fq maxrate {Number(shapeRateInput) || 0}mbit
                     </div>
 
                     <div className="flex items-center gap-2.5 flex-wrap pt-1">
@@ -1552,7 +1551,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-4 py-2 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         {busy === 'shape' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                        应用并持久化 HTB+FQ 整形
+                        {tr('应用并持久化 HTB+FQ 整形', 'Apply and save HTB+FQ shaping')}
                       </button>
                       <button
                         type="button"
@@ -1562,7 +1561,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-4 py-2 rounded-xl tcpfit-tab-btn text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         {busy === 'shape_off' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
-                        移除整形（恢复纯 FQ）
+                        {tr('移除整形（恢复纯 FQ）', 'Remove shaping (restore FQ only)')}
                       </button>
                     </div>
                   </div>
@@ -1576,7 +1575,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
 
                   <div className="flex items-center justify-between gap-3 flex-wrap">
                     <div className="text-xs m-muted">
-                      不改动当前配置，实测「单流 (1 Stream)」与「四流并发 (4 Streams)」的真实吞吐与丢包重传率。
+                      {tr('不改动当前配置，实测「单流 (1 Stream)」与「四流并发 (4 Streams)」的真实吞吐与丢包重传率。', 'Measure throughput and retransmissions with one stream and four parallel streams without changing settings.')}
                     </div>
                     {!isRunning ? (
                       <button
@@ -1587,7 +1586,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-4 py-2 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         {busy === 'task_verify' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
-                        开始端口能力验证 (1流 + 4流)
+                        {tr('开始端口能力验证 (1流 + 4流)', 'Test port capacity (1 + 4 streams)')}
                       </button>
                     ) : (
                       <button
@@ -1596,7 +1595,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         onClick={handleCancelTask}
                         className="px-4 py-2 rounded-xl m-rose-pill text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
-                        <Square className="w-3.5 h-3.5" /> 停止验证
+                        <Square className="w-3.5 h-3.5" /> {tr('停止验证', 'Stop test')}
                       </button>
                     )}
                   </div>
@@ -1605,7 +1604,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                     <div className="p-3 rounded-xl m-subtle border m-border text-xs flex items-center justify-between">
                       <span className="inline-flex items-center gap-2 font-medium">
                         <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--m-cocoa)' }} />
-                        {task?.stage || '正在验证端口吞吐与重传...'}
+                        {task?.stage || tr('正在验证端口吞吐与重传...', 'Checking port throughput and retransmissions…')}
                       </span>
                       <span className="font-mono m-muted">{task?.progress_pct || 0}%</span>
                     </div>
@@ -1613,8 +1612,8 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                     {[
-                      { title: '单流能力 (1 Stream)', sub: '决定单连接 4K 播放 / 单线程下载上限', data: task?.verify_single },
-                      { title: '四流并发 (4 Streams)', sub: '决定多人共用与满口子极限吞吐', data: task?.verify_multi },
+                      { title: tr('单流能力 (1 Stream)', 'Single stream'), sub: tr('决定单连接 4K 播放 / 单线程下载上限', 'Indicates 4K playback and single-connection download capacity'), data: task?.verify_single },
+                      { title: tr('四流并发 (4 Streams)', 'Four parallel streams'), sub: tr('决定多人共用与满口子极限吞吐', 'Indicates shared and peak throughput'), data: task?.verify_multi },
                     ].map(({ title, sub, data }) => {
                       const attainment =
                         data && prof?.shaper_rate_mbit && prof.shaper_rate_mbit > 0
@@ -1636,31 +1635,31 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                           {data ? (
                             <div className="grid grid-cols-2 gap-2.5 font-mono text-xs">
                               <div className="tcpfit-metric-tile">
-                                <div className="text-[10px] font-sans m-muted">有效吞吐</div>
+                                <div className="text-[10px] font-sans m-muted">{tr('有效吞吐', 'Goodput')}</div>
                                 <div className="text-lg font-bold mt-0.5" style={{ color: 'var(--m-teal)' }}>
                                   {data.goodput_mbps.toFixed(1)} <span className="text-xs font-normal">Mbps</span>
                                 </div>
                               </div>
                               <div className="tcpfit-metric-tile">
-                                <div className="text-[10px] font-sans m-muted">重传 / 丢包率</div>
+                                <div className="text-[10px] font-sans m-muted">{tr('重传 / 丢包率', 'Retransmission / packet loss')}</div>
                                 <div className="text-lg font-bold mt-0.5" style={{ color: data.loss_pct > 0.25 ? 'var(--m-rose)' : 'var(--m-text)' }}>
                                   {data.loss_pct.toFixed(3)}%
                                 </div>
                                 <div className="text-[10px] m-muted">{data.retrans} retrans</div>
                               </div>
                               <div className="tcpfit-metric-tile">
-                                <div className="text-[10px] font-sans m-muted">实测平均 RTT</div>
+                                <div className="text-[10px] font-sans m-muted">{tr('实测平均 RTT', 'Mean measured RTT')}</div>
                                 <div className="font-bold mt-0.5">{data.rtt_ms > 0 ? `${data.rtt_ms.toFixed(1)} ms` : '—'}</div>
                               </div>
                               <div className="tcpfit-metric-tile">
-                                <div className="text-[10px] font-sans m-muted">整形达标率 / 引擎</div>
+                                <div className="text-[10px] font-sans m-muted">{tr('整形达标率 / 引擎', 'Shaping target reached / engine')}</div>
                                 <div className="font-bold mt-0.5">
                                   {attainment !== null ? `${attainment}%` : data.engine === 'native_tcp_info' ? 'TCP_INFO' : 'iperf3'}
                                 </div>
                               </div>
                             </div>
                           ) : (
-                            <div className="py-8 text-center text-xs m-muted">尚未运行验证，点击上方按钮开始实测</div>
+                            <div className="py-8 text-center text-xs m-muted">{tr('尚未运行验证，点击上方按钮开始实测', 'No results yet. Start a test above.')}</div>
                           )}
                         </div>
                       )
@@ -1678,7 +1677,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                       <input
                         value={saveLabel}
                         onChange={(e) => setSaveLabel(e.target.value)}
-                        placeholder="输入存档名称（如 晚高峰-300M、纯FQ满速）..."
+                        placeholder={tr('输入存档名称（如 晚高峰-300M、纯FQ满速）...', 'Snapshot name, e.g. Evening 300M or Full-speed FQ…')}
                         className="flex-1 px-3 py-2 rounded-xl m-input text-xs"
                       />
                       <button
@@ -1689,7 +1688,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-4 py-2 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
                       >
                         {busy.startsWith('arch_save') ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                        保存当前状态
+                        {tr('保存当前状态', 'Save current settings')}
                       </button>
                     </div>
                     <div className="flex items-center gap-3 flex-wrap">
@@ -1701,7 +1700,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                             onChange={(e) => setPurgeSwapOnRollback(e.target.checked)}
                             className="accent-[var(--m-cocoa)]"
                           />
-                          <span>回滚时一并清理 W-UI Swap</span>
+                          <span>{tr('回滚时一并清理 W-UI Swap', 'Remove W-UI swap on rollback')}</span>
                         </label>
                       )}
                       <button
@@ -1711,7 +1710,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-3.5 py-2 rounded-xl m-rose-pill text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
-                        一键出厂回滚 (0000)
+                        {tr('一键出厂回滚 (0000)', 'Restore original baseline (0000)')}
                       </button>
                     </div>
                   </div>
@@ -1720,7 +1719,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                   <div className="space-y-2">
                     {(status?.archives || []).length === 0 ? (
                       <div className="p-6 rounded-2xl m-subtle border m-border text-center text-xs m-muted">
-                        尚无调优存档。首次调优后会自动生成受保护的 <code className="font-mono">0000</code> 出厂基线。
+                        {tr('尚无调优存档。首次调优后会自动生成受保护的', 'No snapshots yet. The first tuning run will save the protected')} <code className="font-mono">0000</code> {tr('出厂基线。', 'original baseline.')}
                       </div>
                     ) : (
                       (status?.archives || []).map((arch) => (
@@ -1744,32 +1743,32 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                                     onClick={() => handleArchiveOp('rename', arch.id, renameText)}
                                     className="px-2.5 py-1 rounded-lg m-cocoa text-[11px] font-semibold cursor-pointer"
                                   >
-                                    保存
+                                    {tr('保存', 'Save')}
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => setRenamingId(null)}
                                     className="px-2 py-1 rounded-lg tcpfit-tab-btn text-[11px] cursor-pointer"
                                   >
-                                    取消
+                                    {tr('取消', 'Cancel')}
                                   </button>
                                 </div>
                               ) : (
                                 <span className="font-bold">{arch.name}</span>
                               )}
                               {arch.is_factory && (
-                                <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill font-semibold">出厂基线 · 受保护</span>
+                                <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill font-semibold">{tr('出厂基线 · 受保护', 'Original baseline · Protected')}</span>
                               )}
                               {arch.is_current && (
-                                <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-semibold">当前生效</span>
+                                <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-semibold">{tr('当前生效', 'Active')}</span>
                               )}
                             </div>
                             <div className="text-[11px] m-muted font-mono flex items-center gap-2.5 flex-wrap">
-                              <span>算法: {arch.congestion_control || '—'}</span>
-                              <span>缓冲: {fmtMB(arch.rmem_max)}</span>
-                              <span>整形: {arch.shaper_rate_mbit > 0 ? `${arch.shaper_rate_mbit} Mbit` : '无整形'}</span>
-                              <span>initcwnd: {arch.initcwnd > 0 ? arch.initcwnd : '默认'}</span>
-                              <span>时间: {arch.created_at ? new Date(arch.created_at).toLocaleString() : '—'}</span>
+                              <span>{tr('算法:', 'Algorithm:')} {arch.congestion_control || '—'}</span>
+                              <span>{tr('缓冲:', 'Buffer:')} {fmtMB(arch.rmem_max)}</span>
+                              <span>{tr('整形:', 'Shaping:')} {arch.shaper_rate_mbit > 0 ? `${arch.shaper_rate_mbit} Mbit` : tr('无整形', 'No shaping')}</span>
+                              <span>initcwnd: {arch.initcwnd > 0 ? arch.initcwnd : tr('默认', 'Default')}</span>
+                              <span>{tr('时间:', 'Time:')} {arch.created_at ? new Date(arch.created_at).toLocaleString() : '—'}</span>
                             </div>
                           </div>
 
@@ -1780,7 +1779,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                               onClick={() => handleArchiveOp('restore', arch.id)}
                               className="px-3 py-1.5 rounded-xl m-cocoa text-[11px] font-semibold cursor-pointer"
                             >
-                              恢复此档
+                              {tr('恢复此档', 'Restore')}
                             </button>
                             {!arch.is_factory && (
                               <>
@@ -1793,14 +1792,14 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                                   }}
                                   className="px-2.5 py-1.5 rounded-xl tcpfit-tab-btn text-[11px] cursor-pointer"
                                 >
-                                  重命名
+                                  {tr('重命名', 'Rename')}
                                 </button>
                                 <button
                                   type="button"
                                   disabled={!!busy}
                                   onClick={() => handleArchiveOp('delete', arch.id)}
                                   className="p-1.5 rounded-xl tcpfit-tab-btn text-red-500 cursor-pointer"
-                                  title="删除存档"
+                                  title={tr('删除存档', 'Delete snapshot')}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -1818,10 +1817,10 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                       <div>
                         <div className="text-xs font-bold flex items-center gap-1.5">
                           <HardDrive className="w-3.5 h-3.5" style={{ color: 'var(--m-amber)' }} />
-                          低内存防 OOM Swap 加固与组件检查
+                          {tr('低内存防 OOM Swap 加固与组件检查', 'Swap and component checks for low-memory servers')}
                         </div>
                         <div className="text-[11px] m-muted mt-0.5">
-                          当前 Swap：{prof?.swap_total_mb || 0} MB（已用 {prof?.swap_used_mb || 0} MB） · tc: {prof?.has_tc ? '就绪' : '缺失'} · iperf3: {prof?.has_iperf3 ? '已安装' : '测速时自动安装'}
+                          {tr('当前 Swap：', 'Current swap:')}{prof?.swap_total_mb || 0} {tr('MB（已用', 'MB (used')} {prof?.swap_used_mb || 0} MB） · tc: {prof?.has_tc ? tr('就绪', 'Ready') : tr('缺失', 'Missing')} · iperf3: {prof?.has_iperf3 ? tr('已安装', 'Installed') : tr('测速时自动安装', 'Installs automatically during a test')}
                         </div>
                       </div>
                       {!prof?.has_iperf3 && (
@@ -1832,13 +1831,13 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                           className="px-3 py-1.5 rounded-xl tcpfit-tab-btn text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                         >
                           {busy === 'iperf3' ? <Loader2 className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
-                          手动安装 iperf3
+                          {tr('手动安装 iperf3', 'Install iperf3 manually')}
                         </button>
                       )}
                     </div>
                     <div className="flex items-center gap-2.5 flex-wrap">
                       <div className="w-72">
-                        <SkinSelect value={swapGB} onChange={setSwapGB} options={SWAP_SIZE_OPTIONS} size="sm" className="w-full" ariaLabel="Swap 大小" />
+                        <SkinSelect value={swapGB} onChange={setSwapGB} options={SWAP_SIZE_OPTIONS} size="sm" className="w-full" ariaLabel={tr('Swap 大小', 'Swap size')} />
                       </div>
                       <button
                         type="button"
@@ -1847,7 +1846,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         className="px-4 py-2 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         {busy === 'swap' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
-                        创建 Swap / 应用 swappiness=10
+                        {tr('创建 Swap / 应用 swappiness=10', 'Create swap / set swappiness=10')}
                       </button>
                     </div>
                   </div>
@@ -1867,7 +1866,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
               className="px-4 py-2 rounded-xl tcpfit-tab-btn text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               {busy === 'rollback' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
-              回滚至 0000 出厂状态
+              {tr('回滚至 0000 出厂状态', 'Restore factory baseline 0000')}
             </button>
             <div className="flex items-center gap-2">
               <button
@@ -1876,7 +1875,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                 className="px-4 py-2 rounded-xl tcpfit-tab-btn text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Zap className="w-3.5 h-3.5" style={{ color: 'var(--m-amber)' }} />
-                改用全自动实测调优
+                {tr('改用全自动实测调优', 'Switch to auto tuning with speed tests')}
               </button>
               <button
                 type="button"
@@ -1886,7 +1885,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                 className="px-5 py-2 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 {busy === 'tune' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                应用基础调优 (3 秒生效)
+                {tr('应用基础调优 (3 秒生效)', 'Apply basic tuning (3 seconds)')}
               </button>
             </div>
           </div>

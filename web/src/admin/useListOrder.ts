@@ -1,3 +1,4 @@
+import { tr } from '../shared/language.ts'
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { apiFetch } from '@shared/format'
 import { readSwrCache, writeSwrCache } from '@shared/swrCache'
@@ -36,12 +37,12 @@ export function useListOrder<T>(
         signal: ctrl.signal,
         body: JSON.stringify({ ids: next.map(getId), previous_ids: items.map(getId) }),
       })
-      if (reply?.ok !== true) throw new Error('未收到排序保存确认，请刷新核对')
+      if (reply?.ok !== true) throw new Error(tr('未收到排序保存确认，请刷新核对', 'Save not confirmed. Refresh to check the order.'))
       saved = true
       if (!ctrl.signal.aborted && success) notify(success)
     } catch (err: unknown) {
       if (!ctrl.signal.aborted) {
-        notify(err instanceof Error ? err.message : '保存排序失败', 'err')
+        notify(err instanceof Error ? err.message : tr('保存排序失败', 'Could not save the order'), 'err')
       }
     } finally {
       // --- 只替换当前列表的旧读取，避免中断同页其他设置的加载 ---
@@ -59,7 +60,7 @@ export function useListOrder<T>(
         try {
           await reload()
         } catch (err: unknown) {
-          if (!ctrl.signal.aborted) notify(err instanceof Error ? err.message : '刷新列表失败', 'err')
+          if (!ctrl.signal.aborted) notify(err instanceof Error ? err.message : tr('刷新列表失败', 'Could not refresh the list'), 'err')
         }
       }
       active.current = null

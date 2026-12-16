@@ -82,7 +82,7 @@ func registerExternalSubRoutes(pr chi.Router, st *store.Store, fetch subscriptio
 
 	pr.Get("/api/external-subs", func(w http.ResponseWriter, r *http.Request) {
 		db := st.ReadDB().WithContext(r.Context()).Order("id asc")
-		if r.URL.Query().Get("summary") == "1" {
+		if viewOnly(r, "nodes") || r.URL.Query().Get("summary") == "1" {
 			// --- 在 SQLite 内计数，列表不加载订阅原文。损坏的旧记录以空值区别于零节点 ---
 			var list []struct {
 				ID          uint

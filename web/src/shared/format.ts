@@ -1,3 +1,4 @@
+import { english, tr } from './language.ts'
 export function formatBytes(bytes: number | undefined | null): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
@@ -13,24 +14,24 @@ export function formatBytes(bytes: number | undefined | null): string {
 
 /** 套餐计费方式，与网卡进出流量的统计口径分开。 */
 export function calcModeShort(mode?: string): string {
-  if (mode === 'double_2x') return '双向×2'
-  if (mode === 'down_only') return '仅下行'
-  if (mode === 'up_only') return '仅上行'
-  return '双向'
+  if (mode === 'double_2x') return tr('双向×2', 'Both directions ×2')
+  if (mode === 'down_only') return tr('仅下行', 'Download only')
+  if (mode === 'up_only') return tr('仅上行', 'Upload only')
+  return tr('双向', 'Both directions')
 }
 
 /** 限速以整数 Kbps 下发，展示 Mbps 时保留原始精度。 */
 export function formatLimitSpeed(kbps: number, prefix = ''): string {
-  if (!kbps || kbps <= 0) return '不限速'
+  if (!kbps || kbps <= 0) return tr('不限速', 'No speed limit')
   return prefix + (kbps >= 1000 ? `${kbps / 1000} Mbps` : `${kbps} Kbps`)
 }
 
 /** 节点独立执行并发与 IP 规则，不能用在线节点合计数计算使用比例。 */
 export function formatNodeLimits(policy: { max_connections: number; max_online_ips: number; over_limit_action?: string }): string {
   const { max_connections: connections, max_online_ips: ips } = policy
-  if (!connections && !ips) return '连接数和 IP 数不限'
-  const limits = [connections && `${connections} 个连接`, ips && `${ips} 个 IP`].filter(Boolean).join(' · ')
-  return policy.over_limit_action === 'warn_only' ? `每节点参考值 ${limits}（允许超限）` : `每节点上限 ${limits}`
+  if (!connections && !ips) return tr('连接数和 IP 数不限', 'Unlimited connections and IPs')
+  const limits = [connections && tr('{0} 个连接', '{0} connections', connections), ips && tr('{0} 个 IP', '{0} IPs', ips)].filter(Boolean).join(' · ')
+  return policy.over_limit_action === 'warn_only' ? tr('每节点参考值 {0}（允许超限）', 'Target per node {0} (can be exceeded)', limits) : tr('每节点上限 {0}', 'Limit per node {0}', limits)
 }
 
 export function formatSpeed(bps: number | undefined | null): string {
@@ -47,25 +48,25 @@ export function formatSpeed(bps: number | undefined | null): string {
 }
 
 export function formatShortDate(iso: string | null | undefined): string {
-  if (!iso) return '长期'
+  if (!iso) return tr('长期', 'No expiry')
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return '—'
   const diffMs = d.getTime() - Date.now()
-  if (diffMs <= 0) return '已过期'
+  if (diffMs <= 0) return tr('已过期', 'Expired')
   const days = Math.ceil(diffMs / 86400000)
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} (剩 ${days} 天)`
+  return tr('{0}-{1}-{2} (剩 {3} 天)', '{0}-{1}-{2} ({3} days left)', d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'), days)
 }
 
 export function formatEntryExitLabel(mode: string | undefined): string {
   switch (mode) {
     case 'ipv4_only':
-      return '仅 IPv4'
+      return tr('仅 IPv4', 'IPv4 only')
     case 'ipv6_only':
-      return '仅 IPv6'
+      return tr('仅 IPv6', 'IPv6 only')
     case 'dual_prefer_v6':
-      return '双栈·优先 V6'
+      return tr('双栈·优先 V6', 'Dual stack · Prefer IPv6')
     default:
-      return '双栈·优先 V4'
+      return tr('双栈·优先 V4', 'Dual stack · Prefer IPv4')
   }
 }
 
@@ -175,6 +176,10 @@ export async function apiFetch<T = any>(
       if (errBody?.error) msg = errBody.error
     } catch {
       // ignore
+    }
+    if (english && /\p{Script=Han}/u.test(msg)) {
+      const { errorMessage } = await import('./apiErrors.ts')
+      msg = errorMessage(msg)
     }
     throw new ApiHTTPError(resp.status, msg)
   }

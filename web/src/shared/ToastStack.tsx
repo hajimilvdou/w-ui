@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, RotateCcw, X } from 'lucide-react'
 import { ToastAction, ToastFn } from './apiTypes'
@@ -110,7 +111,7 @@ export const ToastStack: React.FC<{
             <button
               type="button"
               onClick={() => onDismiss(toast.id)}
-              aria-label="关闭通知"
+              aria-label={tr('关闭通知', 'Dismiss notification')}
               className="p-0.5 rounded-full hover:bg-white/15 cursor-pointer opacity-80 hover:opacity-100"
             >
               <X className="w-3.5 h-3.5" />

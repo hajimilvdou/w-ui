@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
@@ -44,7 +45,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
   const [subTab, setSubTab] = useState<SubTab>('dashboard')
   const [range, setRange] = useState<RangeOpt>('month')
   const onError = useCallback((err: unknown) => {
-    notify(err instanceof Error ? err.message : '加载流量统计失败', 'err')
+    notify(err instanceof Error ? err.message : tr('加载流量统计失败', 'Couldn\'t load traffic statistics'), 'err')
   }, [notify])
   const { data, loading, failed, load } = useKeyedSwr<any>(analyticsURL(subTab, range), onError)
   const dash = subTab === 'dashboard' ? data ?? null : null
@@ -115,10 +116,10 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
   }, [load])
 
   const subTabs: { id: SubTab; label: string }[] = [
-    { id: 'dashboard', label: '仪表盘' },
-    { id: 'users', label: '用户' },
-    { id: 'nodes', label: '节点' },
-    { id: 'servers', label: '服务器' },
+    { id: 'dashboard', label: tr('仪表盘', 'Dashboard') },
+    { id: 'users', label: tr('用户', 'Users') },
+    { id: 'nodes', label: tr('节点', 'Nodes') },
+    { id: 'servers', label: tr('服务器', 'Servers') },
   ]
 
   return (
@@ -147,13 +148,13 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
               onClick={() => setIpCertModalOpen(true)}
               className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full m-amber-pill border text-xs font-semibold transition cursor-pointer hover:opacity-90 shadow-sm"
               style={{ borderColor: 'var(--m-amber)' }}
-              title="点击查看 Let's Encrypt 公网 IP HTTPS 证书检测详情与解决方案"
+              title={tr('点击查看 Let\'s Encrypt 公网 IP HTTPS 证书检测详情与解决方案', 'View Let\'s Encrypt HTTPS certificate checks and fixes for public IPs')}
             >
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {ipCert.cert_valid
-                  ? `IP 证书续签失败（剩约 ${ipCert.hours_left ?? 0}h）· 点击排查`
-                  : '订阅 HTTPS IP 证书未就绪 · 点击排查'}
+                  ? tr('IP 证书续签失败（剩约 {0}h）· 点击排查', 'IP certificate renewal failed (about {0}h left) · Troubleshoot', ipCert.hours_left ?? 0)
+                  : tr('订阅 HTTPS IP 证书未就绪 · 点击排查', 'Subscription IP certificate not ready · Troubleshoot')}
               </span>
             </button>
           )}
@@ -164,9 +165,9 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
             <div className="inline-flex items-center gap-1 p-1 rounded-full m-card">
               {(
                 [
-                  ['today', '今天'],
-                  ['week', '本周'],
-                  ['month', '本月'],
+                  ['today', tr('今天', 'Today')],
+                  ['week', tr('本周', 'This week')],
+                  ['month', tr('本月', 'This month')],
                 ] as [RangeOpt, string][]
               ).map(([r, label]) => (
                 <button
@@ -189,7 +190,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full m-card text-xs font-medium hover:opacity-80 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            刷新
+            {tr('刷新', 'Refresh')}
           </button>
         </div>
       </div>
@@ -204,7 +205,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
       />
 
       {!data && (failed
-        ? <div className="m-card m-muted p-4 text-xs" role="status">加载流量统计失败，请点击刷新重试。</div>
+        ? <div className="m-card m-muted p-4 text-xs" role="status">{tr('加载流量统计失败，请点击刷新重试。', 'Couldn\'t load traffic statistics. Select Refresh to retry.')}</div>
         : <DashboardSkeleton />)}
 
       {/* ==================== TAB 1: DASHBOARD ==================== */}
@@ -214,37 +215,37 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <KpiCard
               icon={<HardDrive className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
-              label="周期对账流量"
+              label={tr('周期对账流量', 'Total traffic this period')}
               value={formatBytes(dash.kpi.period_used_bytes)}
               sub={
                 (dash.kpi.period_other_bytes || 0) > 0
-                  ? `代理 ${formatBytes(dash.kpi.period_proxy_bytes || 0)} · 未归类 ${formatBytes(dash.kpi.period_other_bytes || 0)}`
-                  : `计入 ${dash.kpi.counted_servers} 台服务器`
+                  ? tr('代理 {0} · 未归类 {1}', 'Proxy {0} · Unclassified {1}', formatBytes(dash.kpi.period_proxy_bytes || 0), formatBytes(dash.kpi.period_other_bytes || 0))
+                  : tr('计入 {0} 台服务器', 'Includes {0} servers', dash.kpi.counted_servers)
               }
             />
             <KpiCard
               icon={<Activity className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />}
-              label="实时总速率"
+              label={tr('实时总速率', 'Current total speed')}
               value={formatSpeed((dash.kpi.live_up_bps || 0) + (dash.kpi.live_down_bps || 0))}
-              sub={`上 ${formatSpeed(dash.kpi.live_up_bps)} / 下 ${formatSpeed(dash.kpi.live_down_bps)}`}
+              sub={tr('上 {0} / 下 {1}', 'Up {0} / Down {1}', formatSpeed(dash.kpi.live_up_bps), formatSpeed(dash.kpi.live_down_bps))}
             />
             <KpiCard
               icon={<Users className="w-4 h-4" style={{ color: 'var(--m-blue)' }} />}
-              label="在线会话"
-              value={`${dash.kpi.online_users} 人`}
-              sub={`${dash.kpi.active_conns} 连接 · ${dash.kpi.online_ips} 在线 IP`}
+              label={tr('在线会话', 'Active sessions')}
+              value={tr('{0} 人', '{0} users', dash.kpi.online_users)}
+              sub={tr('{0} 连接 · {1} 在线 IP', '{0} connections · {1} active IPs', dash.kpi.active_conns, dash.kpi.online_ips)}
             />
             <KpiCard
               icon={<Server className="w-4 h-4" style={{ color: 'var(--m-violet)' }} />}
-              label="服务器状态"
+              label={tr('服务器状态', 'Server status')}
               value={`${dash.kpi.online_servers} / ${dash.kpi.total_servers}`}
-              sub={`限额池消耗 ${dash.kpi.limited_quota_pct}%`}
+              sub={tr('限额池消耗 {0}%', '{0}% of pooled quota used', dash.kpi.limited_quota_pct)}
             />
             <KpiCard
               icon={<ShieldAlert className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />}
-              label="待处理关注"
-              value={`${(dash.alerts || []).length} 项`}
-              sub={`超额 ${dash.kpi.over_limit_users} · 快到期 ${dash.kpi.expiring_users}`}
+              label={tr('待处理关注', 'Needs attention')}
+              value={tr('{0} 项', '{0} items', (dash.alerts || []).length)}
+              sub={tr('超额 {0} · 快到期 {1}', 'Over quota {0} · Expiring soon {1}', dash.kpi.over_limit_users, dash.kpi.expiring_users)}
             />
           </div>
 
@@ -268,13 +269,13 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
               label: u.username,
               value: u.total_bytes || 0,
               sub: u.deleted
-                ? `已删账号历史记录 · 上 ${formatBytes(u.up_bytes)} · 下 ${formatBytes(u.down_bytes)}`
-                : `上 ${formatBytes(u.up_bytes)} · 下 ${formatBytes(u.down_bytes)}`,
+                ? tr('已删账号历史记录 · 上 {0} · 下 {1}', 'Deleted accounts · Up {0} · Down {1}', formatBytes(u.up_bytes), formatBytes(u.down_bytes))
+                : tr('上 {0} · 下 {1}', 'Up {0} · Down {1}', formatBytes(u.up_bytes), formatBytes(u.down_bytes)),
             }))
             const topNodeItems = (dash.top_nodes || []).map((n: any) => ({
               label: n.name,
               value: n.bytes || 0,
-              sub: n.inbound_id === 0 ? '历史记录' : `${(n.protocol || '').toUpperCase()} · ${n.server_name || '—'}`,
+              sub: n.inbound_id === 0 ? tr('历史记录', 'History') : `${(n.protocol || '').toUpperCase()} · ${n.server_name || '—'}`,
             }))
             const nicTotal = Number(dash.kpi.period_used_bytes) || 0
             const proxyTotal = Number(dash.kpi.period_proxy_bytes) || 0
@@ -287,28 +288,28 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
 
             const compSegments = [
               {
-                name: '代理业务流量',
+                name: tr('代理业务流量', 'Proxy traffic'),
                 value: proxyTotal,
                 valueText: formatBytes(proxyTotal),
-                sub: '用户经节点产生的代理流量',
+                sub: tr('用户经节点产生的代理流量', 'Proxy traffic through user nodes'),
                 color: 'var(--m-rose)',
               },
               ...(chainTotal > 0
                 ? [
                     {
-                      name: '中转转发流量',
+                      name: tr('中转转发流量', 'Relay traffic'),
                       value: chainTotal,
                       valueText: formatBytes(chainTotal),
-                      sub: '链式入口转发开销',
+                      sub: tr('链式入口转发开销', 'Relay overhead at chain entry'),
                       color: 'var(--m-violet)',
                     },
                   ]
                 : []),
               {
-                name: '未归类流量',
+                name: tr('未归类流量', 'Unclassified traffic'),
                 value: otherTotal,
                 valueText: formatBytes(otherTotal),
-                sub: '测速 / 探针 / 更新等非代理流量',
+                sub: tr('测速 / 探针 / 更新等非代理流量', 'Other traffic such as speed tests, monitoring and updates'),
                 color: 'var(--m-teal)',
               },
             ]
@@ -317,9 +318,9 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
               const p = Number(s.proxy_bytes) || 0
               const c = Number(s.chain_bytes) || 0
               const o = Number(s.other_bytes) || 0
-              const parts = [`代理 ${formatBytes(p)}`]
-              if (c > 0) parts.push(`转发 ${formatBytes(c)}`)
-              if (o > 0) parts.push(`未归类 ${formatBytes(o)}`)
+              const parts = [tr('代理 {0}', 'Proxy {0}', formatBytes(p))]
+              if (c > 0) parts.push(tr('转发 {0}', 'Relay {0}', formatBytes(c)))
+              if (o > 0) parts.push(tr('未归类 {0}', 'Unclassified {0}', formatBytes(o)))
               return {
                 name: s.name,
                 value: Number(s.bytes) || 0,
@@ -333,9 +334,9 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 <div className="lg:col-span-4 m-card p-5">
                   <div className="flex items-center justify-between gap-2 mb-3">
-                    <div className="text-sm font-semibold">用户流量排行</div>
+                    <div className="text-sm font-semibold">{tr('用户流量排行', 'Top users by traffic')}</div>
                     <span className="text-[10px] font-mono m-muted">
-                      代理口径 · {formatBytes(userBase)}
+                      {tr('代理口径 ·', 'Proxy traffic ·')} {formatBytes(userBase)}
                     </span>
                   </div>
                   <HorizontalRankBars
@@ -343,15 +344,15 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                     color="var(--m-rose)"
                     totalBase={userBase}
                     nicTotal={nicTotal}
-                    baseLabel="周期代理流量"
+                    baseLabel={tr('周期代理流量', 'Proxy traffic this period')}
                   />
                 </div>
 
                 <div className="lg:col-span-4 m-card p-5">
                   <div className="flex items-center justify-between gap-2 mb-3">
-                    <div className="text-sm font-semibold">节点流量排行</div>
+                    <div className="text-sm font-semibold">{tr('节点流量排行', 'Top nodes by traffic')}</div>
                     <span className="text-[10px] font-mono m-muted">
-                      代理口径 · {formatBytes(nodeBase)}
+                      {tr('代理口径 ·', 'Proxy traffic ·')} {formatBytes(nodeBase)}
                     </span>
                   </div>
                   <HorizontalRankBars
@@ -359,7 +360,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                     color="var(--m-teal)"
                     totalBase={nodeBase}
                     nicTotal={nicTotal}
-                    baseLabel="周期代理流量"
+                    baseLabel={tr('周期代理流量', 'Proxy traffic this period')}
                   />
                 </div>
 
@@ -367,7 +368,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-3">
                       <div className="text-sm font-semibold">
-                        {donutMode === 'composition' ? '对账流量构成' : '各服务器占比'}
+                        {donutMode === 'composition' ? tr('对账流量构成', 'Traffic mix') : tr('各服务器占比', 'Share by server')}
                       </div>
                       <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full m-subtle text-[10px]">
                         <button
@@ -377,7 +378,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                             donutMode === 'composition' ? 'm-cocoa font-medium shadow-xs' : 'm-muted hover:opacity-80'
                           }`}
                         >
-                          按构成
+                          {tr('按构成', 'By category')}
                         </button>
                         <button
                           type="button"
@@ -386,23 +387,23 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                             donutMode === 'servers' ? 'm-cocoa font-medium shadow-xs' : 'm-muted hover:opacity-80'
                           }`}
                         >
-                          按服务器
+                          {tr('按服务器', 'By server')}
                         </button>
                       </div>
                     </div>
                     <SimpleDonut
                       segments={donutMode === 'composition' ? compSegments : serverSegments}
                       centerLabel={formatBytes(nicTotal)}
-                      centerSub="对账总计"
+                      centerSub={tr('对账总计', 'Total traffic')}
                       valueFormatter={(v) => formatBytes(v)}
                     />
                   </div>
                   <div className="text-[10px] m-muted mt-3 pt-2 border-t m-border leading-relaxed">
                     {donutMode === 'composition'
                       ? otherTotal > proxyTotal && nicTotal > 0
-                        ? `当前 ${formatSharePct(otherTotal, nicTotal)} 为非代理系统流量（如测速/更新/探针），实际代理仅占 ${formatSharePct(proxyTotal, nicTotal)}。`
-                        : '按天核对网卡与业务合计，取较大值。网卡多出的部分列为未归类。'
-                      : '各服务器对账总流量占比，含代理、转发和未归类流量。'}
+                        ? tr('当前 {0} 为非代理系统流量（如测速/更新/探针），实际代理仅占 {1}。', 'System traffic such as speed tests, updates and monitoring accounts for {0}. Proxy traffic accounts for {1}.', formatSharePct(otherTotal, nicTotal), formatSharePct(proxyTotal, nicTotal))
+                        : tr('按天核对网卡与业务合计，取较大值。网卡多出的部分列为未归类。', 'Each day uses the higher of network traffic and service totals. Excess network traffic appears as unclassified.')
+                      : tr('各服务器对账总流量占比，含代理、转发和未归类流量。', 'Each server’s share of total traffic, including proxy, relay and unclassified traffic.')}
                   </div>
                 </div>
               </div>
@@ -412,12 +413,12 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           {/* Row 4: Needs Attention & Server Quota Progress with Cycle Tick */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <div className="lg:col-span-5 m-card p-5">
-              <div className="text-sm font-semibold mb-3">需要关注</div>
+              <div className="text-sm font-semibold mb-3">{tr('需要关注', 'Attention needed')}</div>
               {(dash.alerts || []).length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-6 text-center">
                   <SleepingCatIllustration />
-                  <div className="text-xs font-medium mt-2">一切平稳，小猫安心打盹中</div>
-                  <div className="text-[11px] m-muted mt-0.5">当前无离线服务器、无超额或临期告警</div>
+                  <div className="text-xs font-medium mt-2">{tr('一切平稳，小猫安心打盹中', 'All clear. The cat can nap.')}</div>
+                  <div className="text-[11px] m-muted mt-0.5">{tr('当前无离线服务器、无超额或临期告警', 'All servers are online. No quota or expiry alerts.')}</div>
                 </div>
               ) : (
                 <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
@@ -442,12 +443,12 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
 
             <div className="lg:col-span-7 m-card p-5">
               <div className="flex items-center justify-between mb-3">
-                <div className="text-sm font-semibold">服务器配额消耗与周期进度</div>
-                <span className="text-[11px] m-muted">竖线标记为当前计费周期已过比例</span>
+                <div className="text-sm font-semibold">{tr('服务器配额消耗与周期进度', 'Server quota and billing cycle')}</div>
+                <span className="text-[11px] m-muted">{tr('竖线标记为当前计费周期已过比例', 'The vertical line shows how much of the billing cycle has passed')}</span>
               </div>
               <div className="space-y-3">
                 {(dash.server_statuses || []).length === 0 ? (
-                  <div className="text-xs m-muted py-6 text-center">尚未接入服务器</div>
+                  <div className="text-xs m-muted py-6 text-center">{tr('尚未接入服务器', 'No servers connected yet')}</div>
                 ) : (
                   (dash.server_statuses || []).map((s: any) => (
                     <div key={s.node_id} className="space-y-1">
@@ -461,18 +462,18 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                           <span className="font-medium">{s.name}</span>
                           {(s.pace_status === 'exhausted' || s.pace_status === 'exhaust_early') && (
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-red-500/15 text-red-500">
-                              {s.pace_status === 'exhausted' ? '配额已耗尽' : '预计提前耗尽'}
+                              {s.pace_status === 'exhausted' ? tr('配额已耗尽', 'Quota used up') : tr('预计提前耗尽', 'Likely to run out early')}
                             </span>
                           )}
                           {s.pace_status === 'fast' && (
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-medium m-amber-pill">
-                              消耗偏快
+                              {tr('消耗偏快', 'Usage running high')}
                             </span>
                           )}
                         </div>
                         <div className="font-mono text-[11px] m-muted">
                           {formatBytes(s.used_bytes)} /{' '}
-                          {s.monthly_quota_bytes > 0 ? formatBytes(s.monthly_quota_bytes) : '不限'} · ↓
+                          {s.monthly_quota_bytes > 0 ? formatBytes(s.monthly_quota_bytes) : tr('不限', 'Unlimited')} · ↓
                           {formatSpeed(s.down_bps)}
                         </div>
                       </div>
@@ -485,15 +486,15 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                               ? 'var(--m-amber)'
                               : 'var(--m-teal)'
                         }
-                        label={`${s.name} · 月度配额`}
-                        valueText={`${formatBytes(s.used_bytes)} / ${s.monthly_quota_bytes > 0 ? formatBytes(s.monthly_quota_bytes) : '不限'}`}
+                        label={tr('{0} · 月度配额', '{0} · Monthly quota', s.name)}
+                        valueText={`${formatBytes(s.used_bytes)} / ${s.monthly_quota_bytes > 0 ? formatBytes(s.monthly_quota_bytes) : tr('不限', 'Unlimited')}`}
                         detailText={
                           s.monthly_quota_bytes > 0
-                            ? `实时下行 ${formatSpeed(s.down_bps)} · 已耗 ${(s.quota_pct || 0).toFixed(1)}%`
-                            : `实时下行 ${formatSpeed(s.down_bps)} · 未设月限额`
+                            ? tr('实时下行 {0} · 已耗 {1}%', 'Download {0} · {1}% used', formatSpeed(s.down_bps), (s.quota_pct || 0).toFixed(1))
+                            : tr('实时下行 {0} · 未设月限额', 'Download {0} · No monthly limit', formatSpeed(s.down_bps))
                         }
                         markerPct={s.monthly_quota_bytes > 0 ? Math.min(99, Math.max(1, s.elapsed_pct || 0)) : undefined}
-                        markerTitle={s.monthly_quota_bytes > 0 ? `周期已过 ${s.elapsed_pct}%` : undefined}
+                        markerTitle={s.monthly_quota_bytes > 0 ? tr('周期已过 {0}%', '{0}% of cycle elapsed', s.elapsed_pct) : undefined}
                       />
                     </div>
                   ))
@@ -510,33 +511,33 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <KpiCard
               icon={<Users className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
-              label="用户总数"
+              label={tr('用户总数', 'Total users')}
               value={`${usersData.kpi.total_users}`}
-              sub={`今日活跃 ${usersData.kpi.today_active} 人`}
+              sub={tr('今日活跃 {0} 人', '{0} active today', usersData.kpi.today_active)}
             />
             <KpiCard
               icon={<HardDrive className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />}
-              label="人均已用流量"
+              label={tr('人均已用流量', 'Average traffic per user')}
               value={formatBytes(usersData.kpi.avg_bytes)}
-              sub="按当前计费周期汇总"
+              sub={tr('按当前计费周期汇总', 'Current billing cycle')}
             />
             <KpiCard
               icon={<ShieldAlert className="w-4 h-4" style={{ color: 'var(--m-danger)' }} />}
-              label="流量预警"
-              value={`${usersData.kpi.over_limit} 超额`}
-              sub={`接近上限 (≥80%) ${usersData.kpi.near_limit} 人`}
+              label={tr('流量预警', 'Quota alerts')}
+              value={tr('{0} 超额', '{0} over quota', usersData.kpi.over_limit)}
+              sub={tr('接近上限 (≥80%) {0} 人', '{0} near the limit (≥80%)', usersData.kpi.near_limit)}
             />
             <KpiCard
               icon={<AlertTriangle className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />}
-              label="到期预警"
-              value={`${usersData.kpi.expiring_7d} 临期`}
-              sub={`已过期 ${usersData.kpi.expired_count} 人`}
+              label={tr('到期预警', 'Expiry alerts')}
+              value={tr('{0} 临期', '{0} expiring soon', usersData.kpi.expiring_7d)}
+              sub={tr('已过期 {0} 人', '{0} expired', usersData.kpi.expired_count)}
             />
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
             <div className="lg:col-span-4 m-card p-5">
-              <div className="text-sm font-semibold mb-3">用户配额消耗分段</div>
+              <div className="text-sm font-semibold mb-3">{tr('用户配额消耗分段', 'Users by quota usage')}</div>
               <div className="space-y-2.5">
                 {[
                   ...((usersData.quota_buckets?.['不限流量'] || 0) > 0 ? ['不限流量'] : []),
@@ -559,17 +560,17 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                   return (
                     <div key={bk} className="space-y-1">
                       <div className="flex justify-between text-xs">
-                        <span>{bk}</span>
+                        <span>{bk === '不限流量' ? tr('不限流量', 'Unlimited') : bk === '超额' ? tr('超额', 'Over quota') : bk}</span>
                         <span className="font-mono m-muted">
-                          {cnt} 人 ({formatSharePct(cnt, usersData.kpi.total_users || 0)})
+                          {cnt} {tr('人 (', 'users (')}{formatSharePct(cnt, usersData.kpi.total_users || 0)})
                         </span>
                       </div>
                       <SkinMeterBar
                         pct={(cnt / max) * 100}
                         color={colorMap[bk] || 'var(--m-teal)'}
-                        label={`配额分段 ${bk}`}
-                        valueText={`${cnt} / ${usersData.kpi.total_users || 0} 人`}
-                        detailText={`占比 ${formatSharePct(cnt, usersData.kpi.total_users || 0)}`}
+                        label={tr('配额分段 {0}', 'Quota range {0}', bk)}
+                        valueText={tr('{0} / {1} 人', '{0} / {1} users', cnt, usersData.kpi.total_users || 0)}
+                        detailText={tr('占比 {0}', 'Share {0}', formatSharePct(cnt, usersData.kpi.total_users || 0))}
                       />
                     </div>
                   )
@@ -588,7 +589,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                 return (
                   <>
                     <div className="flex items-center justify-between gap-2 mb-3">
-                      <div className="text-sm font-semibold">套餐人数与流量分布</div>
+                      <div className="text-sm font-semibold">{tr('套餐人数与流量分布', 'Users and traffic by plan')}</div>
                       <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full m-subtle text-[10px]">
                         <button
                           type="button"
@@ -598,7 +599,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                             showBytes ? 'm-cocoa font-medium shadow-xs' : 'm-muted hover:opacity-80'
                           }`}
                         >
-                          按流量
+                          {tr('按流量', 'By traffic')}
                         </button>
                         <button
                           type="button"
@@ -607,21 +608,21 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                             !showBytes ? 'm-cocoa font-medium shadow-xs' : 'm-muted hover:opacity-80'
                           }`}
                         >
-                          按人数
+                          {tr('按人数', 'By users')}
                         </button>
                       </div>
                     </div>
                     <SimpleDonut
                       segments={dist.map((p: any, i: number) => ({
-                        name: p.name || '未分组',
+                        name: p.name || tr('未分组', 'Ungrouped'),
                         value: showBytes ? Number(p.bytes) || 0 : Number(p.users) || 0,
-                        valueText: showBytes ? formatBytes(p.bytes || 0) : `${p.users || 0} 人`,
-                        sub: showBytes ? `${p.users || 0} 人` : `已用 ${formatBytes(p.bytes || 0)}`,
+                        valueText: showBytes ? formatBytes(p.bytes || 0) : tr('{0} 人', '{0} users', p.users || 0),
+                        sub: showBytes ? tr('{0} 人', '{0} users', p.users || 0) : tr('已用 {0}', 'Used {0}', formatBytes(p.bytes || 0)),
                         color: PALETTE[i % PALETTE.length],
                       }))}
-                      centerLabel={showBytes ? formatBytes(totalPlanBytes) : `${usersData.kpi.total_users} 人`}
-                      centerSub={showBytes ? '套餐总流量' : '用户总数'}
-                      valueFormatter={(v) => (showBytes ? formatBytes(v) : `${v} 人`)}
+                      centerLabel={showBytes ? formatBytes(totalPlanBytes) : tr('{0} 人', '{0} users', usersData.kpi.total_users)}
+                      centerSub={showBytes ? tr('套餐总流量', 'Total plan traffic') : tr('用户总数', 'Total users')}
+                      valueFormatter={(v) => (showBytes ? formatBytes(v) : tr('{0} 人', '{0} users', v))}
                     />
                   </>
                 )
@@ -629,18 +630,18 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
             </div>
 
             <div className="lg:col-span-4 m-card p-5">
-              <div className="text-sm font-semibold mb-1">近 30 天日活用户 (DAU)</div>
+              <div className="text-sm font-semibold mb-1">{tr('近 30 天日活用户 (DAU)', 'Daily active users, past 30 days')}</div>
               <MiniBarChart
                 values={(usersData.dau_30d || []).map((d: any) => ({ label: d.date, val: d.count }))}
                 color="var(--m-blue)"
-                unit="人"
+                unit={tr('人', 'users')}
               />
             </div>
           </div>
 
           <div className="m-card p-5">
             <div className="flex items-center justify-between mb-3">
-              <div className="text-sm font-semibold">用户实时流量明细</div>
+              <div className="text-sm font-semibold">{tr('用户实时流量明细', 'Live user traffic')}</div>
               <label className="inline-flex items-center gap-1.5 text-xs m-muted cursor-pointer">
                 <input
                   type="checkbox"
@@ -648,20 +649,20 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                   onChange={(e) => setOnlyOnline(e.target.checked)}
                   className="rounded"
                 />
-                仅看当前在线
+                {tr('仅看当前在线', 'Online only')}
               </label>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left">
                 <thead>
                   <tr className="m-muted border-b m-border">
-                    <th className="py-2 pr-3">用户</th>
-                    <th className="py-2 pr-3">套餐</th>
-                    <th className="py-2 pr-3">已用 / 配额</th>
-                    <th className="py-2 pr-3">周期上/下行</th>
-                    <th className="py-2 pr-3">实时速率</th>
-                    <th className="py-2 pr-3">连接 / IP</th>
-                    <th className="py-2">到期时间</th>
+                    <th className="py-2 pr-3">{tr('用户', 'Users')}</th>
+                    <th className="py-2 pr-3">{tr('套餐', 'Plans')}</th>
+                    <th className="py-2 pr-3">{tr('已用 / 配额', 'Used / Quota')}</th>
+                    <th className="py-2 pr-3">{tr('周期上/下行', 'Up / Down this cycle')}</th>
+                    <th className="py-2 pr-3">{tr('实时速率', 'Live speed')}</th>
+                    <th className="py-2 pr-3">{tr('连接 / IP', 'Connections / IPs')}</th>
+                    <th className="py-2">{tr('到期时间', 'Expires')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y m-border">
@@ -681,16 +682,16 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                           <td className="py-2.5 pr-3 m-muted">{u.plan_name || '—'}</td>
                           <td className="py-2.5 pr-3 min-w-[140px]">
                             <div className="font-mono text-[11px]">
-                              {formatBytes(u.used_bytes)} / {u.limit_bytes > 0 ? formatBytes(u.limit_bytes) : '不限'}
+                              {formatBytes(u.used_bytes)} / {u.limit_bytes > 0 ? formatBytes(u.limit_bytes) : tr('不限', 'Unlimited')}
                             </div>
                             {u.limit_bytes > 0 && (
                               <div className="mt-1">
                                 <SkinMeterBar
                                   pct={pct}
                                   color={pct >= 100 ? 'var(--m-danger)' : pct >= 80 ? 'var(--m-amber)' : 'var(--m-rose)'}
-                                  label={`${u.username} · 配额消耗`}
+                                  label={tr('{0} · 配额消耗', '{0} · Quota usage', u.username)}
                                   valueText={`${formatBytes(u.used_bytes)} / ${formatBytes(u.limit_bytes)}`}
-                                  detailText={`当前周期已使用 ${pct.toFixed(1)}%`}
+                                  detailText={tr('当前周期已使用 {0}%', '{0}% used this cycle', pct.toFixed(1))}
                                 />
                               </div>
                             )}
@@ -704,7 +705,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                                 ↑{formatSpeed(u.live_up_bps)} ↓{formatSpeed(u.live_down_bps)}
                               </span>
                             ) : (
-                              <span className="m-muted">离线</span>
+                              <span className="m-muted">{tr('离线', 'Offline')}</span>
                             )}
                           </td>
                           <td className="py-2.5 pr-3 font-mono">
@@ -727,27 +728,27 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <KpiCard
               icon={<Wifi className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
-              label="入站节点总数"
+              label={tr('入站节点总数', 'Total inbound nodes')}
               value={`${nodesData.kpi.total_nodes}`}
-              sub={`分布于 ${nodesData.kpi.server_count} 台服务器`}
+              sub={tr('分布于 {0} 台服务器', 'Across {0} servers', nodesData.kpi.server_count)}
             />
             <KpiCard
               icon={<Activity className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />}
-              label="活跃节点"
+              label={tr('活跃节点', 'Active nodes')}
               value={`${nodesData.kpi.active_nodes}`}
-              sub="所选周期内有流量记录"
+              sub={tr('所选周期内有流量记录', 'Recorded traffic in the selected period')}
             />
             <KpiCard
               icon={<Cpu className="w-4 h-4" style={{ color: 'var(--m-violet)' }} />}
-              label="最繁忙节点"
-              value={nodesData.kpi.busiest_name || '暂无'}
+              label={tr('最繁忙节点', 'Busiest node')}
+              value={nodesData.kpi.busiest_name || tr('暂无', 'None')}
               sub={formatBytes(nodesData.kpi.busiest_bytes)}
             />
             <KpiCard
               icon={<Server className="w-4 h-4" style={{ color: 'var(--m-blue)' }} />}
-              label="协议种类"
-              value={`${(nodesData.protocol_dist || []).filter((p: any) => p.count > 0).length} 种`}
-              sub={`代理总计 ${formatBytes(nodesData.kpi.period_total_bytes || 0)}`}
+              label={tr('协议种类', 'Protocols')}
+              value={tr('{0} 种', '{0} types', (nodesData.protocol_dist || []).filter((p: any) => p.count > 0).length)}
+              sub={tr('代理总计 {0}', 'Total proxy traffic {0}', formatBytes(nodesData.kpi.period_total_bytes || 0))}
             />
           </div>
 
@@ -763,7 +764,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                 return (
                   <>
                     <div className="flex items-center justify-between gap-2 mb-3">
-                      <div className="text-sm font-semibold">协议分布占比</div>
+                      <div className="text-sm font-semibold">{tr('协议分布占比', 'Protocol mix')}</div>
                       <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full m-subtle text-[10px]">
                         <button
                           type="button"
@@ -773,7 +774,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                             showBytes ? 'm-cocoa font-medium shadow-xs' : 'm-muted hover:opacity-80'
                           }`}
                         >
-                          按流量
+                          {tr('按流量', 'By traffic')}
                         </button>
                         <button
                           type="button"
@@ -782,21 +783,21 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                             !showBytes ? 'm-cocoa font-medium shadow-xs' : 'm-muted hover:opacity-80'
                           }`}
                         >
-                          按节点数
+                          {tr('按节点数', 'By node count')}
                         </button>
                       </div>
                     </div>
                     <SimpleDonut
                       segments={pdist.filter((p: any) => showBytes || p.count > 0).map((p: any, i: number) => ({
-                        name: p.count === 0 ? '已删除入站' : p.protocol,
+                        name: p.count === 0 ? tr('已删除入站', 'Deleted inbound') : p.protocol,
                         value: showBytes ? Number(p.bytes) || 0 : Number(p.count) || 0,
-                        valueText: showBytes ? formatBytes(p.bytes || 0) : `${p.count || 0} 个`,
-                        sub: p.count === 0 ? '历史记录' : showBytes ? `${p.count || 0} 个入站` : formatBytes(p.bytes || 0),
+                        valueText: showBytes ? formatBytes(p.bytes || 0) : tr('{0} 个', '{0} items', p.count || 0),
+                        sub: p.count === 0 ? tr('历史记录', 'History') : showBytes ? tr('{0} 个入站', '{0} inbounds', p.count || 0) : formatBytes(p.bytes || 0),
                         color: PALETTE[i % PALETTE.length],
                       }))}
-                      centerLabel={showBytes ? formatBytes(totalProtoBytes) : `${nodesData.kpi.total_nodes} 个`}
-                      centerSub={showBytes ? '代理总流量' : '入站总数'}
-                      valueFormatter={(v) => (showBytes ? formatBytes(v) : `${v} 个`)}
+                      centerLabel={showBytes ? formatBytes(totalProtoBytes) : tr('{0} 个', '{0} items', nodesData.kpi.total_nodes)}
+                      centerSub={showBytes ? tr('代理总流量', 'Total proxy traffic') : tr('入站总数', 'Total inbounds')}
+                      valueFormatter={(v) => (showBytes ? formatBytes(v) : tr('{0} 个', '{0} items', v))}
                     />
                   </>
                 )
@@ -810,12 +811,12 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                 return (
                   <>
                     <div className="flex items-center justify-between gap-2 mb-3">
-                      <div className="text-sm font-semibold">节点流量热力分布</div>
-                      <span className="text-[10px] font-mono m-muted">代理总计 {formatBytes(totalNodeBytes)}</span>
+                      <div className="text-sm font-semibold">{tr('节点流量热力分布', 'Node traffic heatmap')}</div>
+                      <span className="text-[10px] font-mono m-muted">{tr('代理总计', 'Proxy total')} {formatBytes(totalNodeBytes)}</span>
                     </div>
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                       {nodeRows.length === 0 ? (
-                        <div className="col-span-full text-xs m-muted py-8 text-center">暂无代理入站</div>
+                        <div className="col-span-full text-xs m-muted py-8 text-center">{tr('暂无代理入站', 'No proxy inbounds')}</div>
                       ) : (
                         nodeRows.map((n: any, idx: number) => {
                           const bytes = Number(n.total_bytes) || 0
@@ -831,7 +832,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                               <div className="flex items-center justify-between gap-1">
                                 <span className="text-xs font-semibold truncate">{n.name}</span>
                                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded m-card shrink-0">
-                                  {n.id === 0 ? '历史' : n.protocol}
+                                  {n.id === 0 ? tr('历史', 'History') : n.protocol}
                                 </span>
                               </div>
                               <div className="mt-2 flex items-end justify-between gap-1">
@@ -860,13 +861,13 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
             <table className="w-full text-xs text-left">
               <thead>
                 <tr className="m-muted border-b m-border">
-                  <th className="py-2 pr-3">节点名称</th>
-                  <th className="py-2 pr-3">所属服务器</th>
-                  <th className="py-2 pr-3">协议</th>
-                  <th className="py-2 pr-3">双栈入口 / 出口</th>
-                  <th className="py-2 pr-3">上传</th>
-                  <th className="py-2 pr-3">下载</th>
-                  <th className="py-2">总计</th>
+                  <th className="py-2 pr-3">{tr('节点名称', 'Node name')}</th>
+                  <th className="py-2 pr-3">{tr('所属服务器', 'Server')}</th>
+                  <th className="py-2 pr-3">{tr('协议', 'Protocol')}</th>
+                  <th className="py-2 pr-3">{tr('双栈入口 / 出口', 'Dual-stack entry / exit')}</th>
+                  <th className="py-2 pr-3">{tr('上传', 'Upload')}</th>
+                  <th className="py-2 pr-3">{tr('下载', 'Download')}</th>
+                  <th className="py-2">{tr('总计', 'Total')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y m-border">
@@ -881,7 +882,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                     </td>
                     <td className="py-2.5 pr-3 font-mono">{n.id === 0 ? '—' : n.protocol}</td>
                     <td className="py-2.5 pr-3 text-[11px] m-muted">
-                      {n.id === 0 ? '—' : `入:${formatEntryExitLabel(n.entry_ip_mode)} / 出:${formatEntryExitLabel(n.exit_ip_mode)}`}
+                      {n.id === 0 ? '—' : tr('入:{0} / 出:{1}', 'In: {0} / Out: {1}', formatEntryExitLabel(n.entry_ip_mode), formatEntryExitLabel(n.exit_ip_mode))}
                     </td>
                     <td className="py-2.5 pr-3 font-mono">{formatBytes(n.up_bytes)}</td>
                     <td className="py-2.5 pr-3 font-mono">{formatBytes(n.down_bytes)}</td>
@@ -900,33 +901,33 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <KpiCard
               icon={<Server className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />}
-              label="在线服务器"
+              label={tr('在线服务器', 'Online servers')}
               value={`${serversData.kpi.online_servers} / ${serversData.kpi.total_servers}`}
-              sub={`${serversData.kpi.active_conns} 活跃连接`}
+              sub={tr('{0} 活跃连接', '{0} active connections', serversData.kpi.active_conns)}
             />
             <KpiCard
               icon={<ArrowDown className="w-4 h-4" style={{ color: 'var(--m-blue)' }} />}
-              label="合计实时带宽"
+              label={tr('合计实时带宽', 'Total live bandwidth')}
               value={formatSpeed((serversData.kpi.total_up_bps || 0) + (serversData.kpi.total_down_bps || 0))}
               sub={`↑${formatSpeed(serversData.kpi.total_up_bps)} ↓${formatSpeed(serversData.kpi.total_down_bps)}`}
             />
             <KpiCard
               icon={<HardDrive className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
-              label="本周期总耗流量"
+              label={tr('本周期总耗流量', 'Traffic this cycle')}
               value={formatBytes(serversData.kpi.period_used)}
-              sub={`按各机重置日 · 吃紧 ${serversData.kpi.tight_servers} 台`}
+              sub={tr('按各机重置日 · 吃紧 {0} 台', 'Based on each server’s reset date · {0} running low', serversData.kpi.tight_servers)}
             />
             <KpiCard
               icon={<AlertTriangle className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />}
-              label="30 天内待续费"
+              label={tr('30 天内待续费', 'Renewals due within 30 days')}
               value={`¥${Number(serversData.kpi.this_month_cny || 0).toFixed(2)}`}
-              sub="按汇率自动折算人民币"
+              sub={tr('按汇率自动折算人民币', 'Converted to CNY at current rates')}
             />
             <KpiCard
               icon={<ArrowUp className="w-4 h-4" style={{ color: 'var(--m-violet)' }} />}
-              label="下月预估续费"
+              label={tr('下月预估续费', 'Estimated renewals next month')}
               value={`¥${Number(serversData.kpi.next_month_cny || 0).toFixed(2)}`}
-              sub="未来 31-60 天到期"
+              sub={tr('未来 31-60 天到期', 'Due in 31–60 days')}
             />
           </div>
 
@@ -935,19 +936,19 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
             <div className="lg:col-span-6 m-card p-5">
               <div className="flex items-center justify-between mb-2">
                 <div>
-                  <div className="text-sm font-semibold">45° 配额消耗斜率散点图</div>
-                  <div className="text-[11px] m-muted">对角线上方代表流量消耗快于时间流逝</div>
+                  <div className="text-sm font-semibold">{tr('45° 配额消耗斜率散点图', 'Quota usage vs. time elapsed')}</div>
+                  <div className="text-[11px] m-muted">{tr('对角线上方代表流量消耗快于时间流逝', 'Points above the diagonal are using quota faster than expected')}</div>
                 </div>
               </div>
               <QuotaSlopeScatter points={serversData.slope_points || []} />
             </div>
 
             <div className="lg:col-span-6 m-card p-5">
-              <div className="text-sm font-semibold mb-2">未来 60 天服务器续费日历</div>
+              <div className="text-sm font-semibold mb-2">{tr('未来 60 天服务器续费日历', 'Server renewals in the next 60 days')}</div>
               {(serversData.renewals_60d || []).length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-8 text-center">
                   <SleepingCatIllustration />
-                  <div className="text-xs m-muted mt-2">未来 60 天内暂无待续费服务器</div>
+                  <div className="text-xs m-muted mt-2">{tr('未来 60 天内暂无待续费服务器', 'No server renewals due in the next 60 days')}</div>
                 </div>
               ) : (
                 <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
@@ -962,7 +963,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                             r.days_left <= 7 ? 'bg-red-500/15 text-red-500' : 'm-rose-pill'
                           }`}
                         >
-                          {r.expire_date} · 剩 {r.days_left} 天
+                          {r.expire_date} {tr('· 剩', '· Left')} {r.days_left} {tr('天', 'days')}
                         </span>
                         <span className="font-medium">{r.name}</span>
                       </div>
@@ -993,7 +994,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                     <span className="text-xs font-semibold">{s.name}</span>
                   </div>
                   <span className="text-[11px] font-mono m-muted">
-                    {s.online_users} 人 · {s.conns} 连
+                    {s.online_users} {tr('人 ·', 'users ·')} {s.conns} {tr('连', 'connections')}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-[11px] font-mono">
@@ -1003,10 +1004,10 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                 <LiveSpeedAreaChart points={s.speed_history || []} compact />
                 <div className="flex items-center justify-between text-[11px] m-muted pt-1 border-t m-border">
                   <span>
-                    已用 {formatBytes(s.used_bytes)} /{' '}
-                    {s.monthly_quota_bytes > 0 ? formatBytes(s.monthly_quota_bytes) : '不限'}
+                    {tr('已用', 'Used')} {formatBytes(s.used_bytes)} /{' '}
+                    {s.monthly_quota_bytes > 0 ? formatBytes(s.monthly_quota_bytes) : tr('不限', 'Unlimited')}
                   </span>
-                  <span>每月 {s.reset_day} 日重置</span>
+                  <span>{tr('每月', 'Monthly reset on day')} {s.reset_day} {tr('日重置', 'of the month')}</span>
                 </div>
               </div>
             ))}
@@ -1041,8 +1042,8 @@ const HorizontalRankBars: React.FC<{
   totalBase?: number
   nicTotal?: number
   baseLabel?: string
-}> = ({ items, color, totalBase, nicTotal, baseLabel = '总量' }) => {
-  if (!items.length) return <div className="text-xs m-muted py-6 text-center">暂无记录</div>
+}> = ({ items, color, totalBase, nicTotal, baseLabel = tr('总量', 'Total') }) => {
+  if (!items.length) return <div className="text-xs m-muted py-6 text-center">{tr('暂无记录', 'No records')}</div>
   const sumItems = items.reduce((acc, x) => acc + Math.max(0, x.value), 0)
   const denom = Math.max(totalBase || 0, sumItems)
   return (
@@ -1054,7 +1055,7 @@ const HorizontalRankBars: React.FC<{
         const shareText = formatSharePct(val, denom)
         const nicShare =
           nicTotal && nicTotal > 0 && nicTotal !== denom
-            ? ` · 占对账总计 ${formatSharePct(val, nicTotal)}`
+            ? tr(' · 占对账总计 {0}', ' · {0} of total', formatSharePct(val, nicTotal))
             : ''
         return (
           <div key={idx} className="space-y-1">
@@ -1070,7 +1071,7 @@ const HorizontalRankBars: React.FC<{
               color={color}
               label={item.label}
               valueText={`${formatBytes(val)} (${shareText})`}
-              detailText={`占${baseLabel} ${shareText}${nicShare} · ${item.sub}`}
+              detailText={tr('占{0} {1}{2} · {3}', 'Share of {0}: {1}{2} · {3}', baseLabel, shareText, nicShare, item.sub)}
             />
             <div className="text-[10px] m-muted truncate">{item.sub}</div>
           </div>
@@ -1103,7 +1104,7 @@ const SimpleDonut: React.FC<{
       : [
           ...clean.slice(0, 5),
           {
-            name: `其他 (${clean.length - 5}项)`,
+            name: tr('其他 ({0}项)', 'Other ({0} items)', clean.length - 5),
             value: clean.slice(5).reduce((a, x) => a + x.value, 0),
             color: 'var(--m-cocoa)',
           },
@@ -1157,7 +1158,7 @@ const SimpleDonut: React.FC<{
       </svg>
       <div className="flex-1 space-y-1.5 text-[11px] min-w-0">
         {displaySegments.length === 0 ? (
-          <div className="text-xs m-muted py-4 text-center">暂无数据</div>
+          <div className="text-xs m-muted py-4 text-center">{tr('暂无数据', 'No data yet')}</div>
         ) : (
           displaySegments.map((s, i) => {
             const isHovered = hoverIdx === i
@@ -1208,7 +1209,7 @@ const MiniBarChart: React.FC<{
               {active.label} · <strong>{active.val}</strong> {unit}
             </span>
           ) : (
-            <>峰值 {peak} {unit} · 活跃 {activeDays} 天</>
+            <>{tr('峰值', 'Peak')} {peak} {unit} {tr('· 活跃', '· Active')} {activeDays} {tr('天', 'days')}</>
           )}
         </span>
       </div>
@@ -1246,10 +1247,10 @@ const QuotaSlopeScatter: React.FC<{
       <div className="h-4 text-[11px] m-muted font-mono">
         {active ? (
           <span style={{ color: 'var(--m-text)' }}>
-            {active.name}：时间已过 {active.elapsed_pct}% · 配额已用 {active.used_pct}%
+            {active.name}{tr('：时间已过', ': Time elapsed')} {active.elapsed_pct}{tr('% · 配额已用', '% · Quota used')} {active.used_pct}%
           </span>
         ) : (
-          <span>悬停散点查看各服务器时间与配额对比</span>
+          <span>{tr('悬停散点查看各服务器时间与配额对比', 'Hover over a point to compare elapsed time and quota usage for each server')}</span>
         )}
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-44" onMouseLeave={() => setHoverId(null)}>
@@ -1270,7 +1271,7 @@ const QuotaSlopeScatter: React.FC<{
           strokeWidth="1.5"
         />
         <text x={pad + pw / 2} y={h - 6} textAnchor="middle" fontSize="9" fill="var(--m-muted)">
-          周期时间已过比例 (0% - 100%)
+          {tr('周期时间已过比例 (0% - 100%)', 'Billing cycle elapsed (0% – 100%)')}
         </text>
         <text
           x={8}
@@ -1280,7 +1281,7 @@ const QuotaSlopeScatter: React.FC<{
           transform={`rotate(-90 8 ${pad + ph / 2})`}
           textAnchor="middle"
         >
-          配额消耗比例
+          {tr('配额消耗比例', 'Quota used')}
         </text>
         {points.map((p) => {
           const cx = pad + (Math.min(100, p.elapsed_pct) / 100) * pw

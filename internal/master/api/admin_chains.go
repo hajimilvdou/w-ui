@@ -21,7 +21,7 @@ func registerAdminChainRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	pr.Get("/api/chains", func(w http.ResponseWriter, r *http.Request) {
 		db := st.ReadDB().WithContext(r.Context()).Order("id asc")
-		if r.URL.Query().Get("summary") == "1" {
+		if viewOnly(r, "chains") || r.URL.Query().Get("summary") == "1" {
 			// --- 列表与向导只需要认证状态，避免把出口账密装入页面缓存 ---
 			var rows []struct {
 				ID, TransitNodeID, TransitInboundID, LandingNodeID, LandingInboundID uint

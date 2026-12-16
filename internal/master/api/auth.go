@@ -29,11 +29,12 @@ const (
 )
 
 type AuthClaims struct {
-	OperatorRevision int64  `json:"op,omitempty"`
-	SubjectID        uint   `json:"sid"`
-	Username         string `json:"usr"`
-	Role             string `json:"role"` // admin | user
-	Epoch            int64  `json:"ep,omitempty"`
+	Access           map[string]string `json:"-"`
+	OperatorRevision int64             `json:"op,omitempty"`
+	SubjectID        uint              `json:"sid"`
+	Username         string            `json:"usr"`
+	Role             string            `json:"role"` // admin | user
+	Epoch            int64             `json:"ep,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -199,9 +200,10 @@ func (a *AuthService) ParseToken(tokenStr, expectedRole string) (*AuthClaims, er
 		}
 		if claims.OperatorRevision != 0 {
 			var adm store.AdminUser
-			if err := a.store.ReadDB().Select("operator_revision").First(&adm, claims.SubjectID).Error; err != nil || adm.OperatorRevision != claims.OperatorRevision {
+			if err := a.store.ReadDB().Select("operator_revision", "access").First(&adm, claims.SubjectID).Error; err != nil || adm.OperatorRevision != claims.OperatorRevision {
 				return nil, errors.New("管理员会话已失效")
 			}
+			claims.Access = adm.Access
 		}
 	}
 	return claims, nil

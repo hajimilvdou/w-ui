@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 export type TlsCertSource = 'acme' | 'custom' | 'self_signed'
 
 export interface ManagedCertItem {
@@ -11,10 +12,10 @@ export interface ManagedCertItem {
 }
 
 export const IP_MODE_OPTIONS = [
-  { value: 'dual_prefer_v4', label: '双栈 · 优先 IPv4 (自动回退 V6)' },
-  { value: 'dual_prefer_v6', label: '双栈 · 优先 IPv6 (自动回退 V4)' },
-  { value: 'ipv4_only', label: '仅 IPv4' },
-  { value: 'ipv6_only', label: '仅 IPv6' },
+  { value: 'dual_prefer_v4', label: tr('双栈 · 优先 IPv4 (自动回退 V6)', 'Dual stack · Prefer IPv4, fall back to IPv6') },
+  { value: 'dual_prefer_v6', label: tr('双栈 · 优先 IPv6 (自动回退 V4)', 'Dual stack · Prefer IPv6, fall back to IPv4') },
+  { value: 'ipv4_only', label: tr('仅 IPv4', 'IPv4 only') },
+  { value: 'ipv6_only', label: tr('仅 IPv6', 'IPv6 only') },
 ]
 
 export interface CertMetaSummary {

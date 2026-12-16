@@ -112,6 +112,10 @@ func inboundForAdmin(r *http.Request, inb store.Inbound) (store.Inbound, error) 
 	if claims == nil || claims.OperatorRevision == 0 {
 		return inb, nil
 	}
+	if viewOnly(r, "nodes") {
+		inb.SettingsJSON = "{}"
+		return inb, nil
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(inb.SettingsJSON), &fields); err != nil {
 		return inb, err

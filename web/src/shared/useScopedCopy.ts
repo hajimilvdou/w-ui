@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import { useLayoutEffect, useRef } from 'react'
 import type { ToastFn } from './apiTypes'
 import { copyToClipboard } from './format'
@@ -20,8 +21,8 @@ export function useScopedCopy(scope?: string) {
 /** 管理端复制操作共用反馈，账号或链接改变后不再显示旧提示。 */
 export function useCopyWithToast(scope: string | undefined, notify: ToastFn) {
   const copy = useScopedCopy(scope)
-  return async (text: string, message = '已复制到剪贴板') => {
+  return async (text: string, message = tr('已复制到剪贴板', 'Copied to clipboard')) => {
     const ok = await copy(text)
-    if (ok !== undefined) notify(ok ? message : '复制失败，请手动选中复制', ok ? 'ok' : 'err')
+    if (ok !== undefined) notify(ok ? message : tr('复制失败，请手动选中复制', 'Copy failed. Select the text and copy it manually.'), ok ? 'ok' : 'err')
   }
 }

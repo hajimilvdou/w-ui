@@ -74,8 +74,10 @@ func TestOfflineAdminMFA(t *testing.T) {
 	ownerBody := `{"username":"first","password":"offline-owner"}`
 	operatorBody := `{"username":"second","password":"offline-operator"}`
 	owner := send(nil, "POST", "auth/setup", ownerBody, 200).Result().Cookies()[0]
-	send(owner, "POST", "admins", operatorBody, 201)
-	send(owner, "POST", "admins", operatorBody, 409)
+	send(owner, "POST", "admins", operatorBody, 400)
+	createOperator := strings.TrimSuffix(operatorBody, "}") + `,"access":{"users":"read","plans":"write","templates":"read","servers":"read","nodes":"write"}}`
+	send(owner, "POST", "admins", createOperator, 201)
+	send(owner, "POST", "admins", createOperator, 409)
 	send(owner, "DELETE", "admins/1", "", 404)
 	operator := send(nil, "POST", "auth/login", operatorBody, 200).Result().Cookies()[0]
 	for _, path := range []string{"admins", "backup/download", "settings", "system/version", "audit-logs"} {

@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import React, { useEffect, useState } from 'react'
 import {
   AlertTriangle,
@@ -102,13 +103,13 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
       signal,
       body: JSON.stringify({ action, payload }),
     })
-    if (res?.ok === false) throw new Error(res.error || '执行失败')
+    if (res?.ok === false) throw new Error(res.error || tr('执行失败', 'Action failed'))
     return parseOut(res?.output)
   }
 
   const tracking = useTcpFitTask<SimpleTask>(
     async (action, payload, signal) => {
-      if (!selectedNode) throw new Error('请选择节点')
+      if (!selectedNode) throw new Error(tr('请选择节点', 'Select a node'))
       return sendCmd(selectedNode.id, action, payload, signal)
     },
     notify,
@@ -149,10 +150,10 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
       })
       if (out?.status) setStatus(out.status)
       else await refresh(selectedNode.id)
-      notify(`「${selectedNode.name}」已完成 3 秒极速基础调优（BBR + FQ + 智能缓冲 + 首屏加速）！`)
+      notify(tr('「{0}」已完成 3 秒极速基础调优（BBR + FQ + 智能缓冲 + 首屏加速）！', 'Basic tuning complete on “{0}” in 3 seconds (BBR + FQ, adaptive buffering and faster startup).', selectedNode.name))
       onUpdated()
     } catch (err: any) {
-      notify('基础调优失败：' + err.message, 'err')
+      notify(tr('基础调优失败：', 'Basic tuning failed:') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -174,9 +175,9 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
       })
       const st: SimpleTask = parseOut(res?.output)
       if (!tracking.started(st)) return
-      notify('已开始一键全面深度调优，正在自动优选公共测速节点并实测优化...')
+      notify(tr('已开始一键全面深度调优，正在自动优选公共测速节点并实测优化...', 'Full tuning started. Selecting public speed test servers and checking performance…'))
     } catch (err: any) {
-      notify('启动全面调优失败：' + err.message, 'err')
+      notify(tr('启动全面调优失败：', 'Couldn\'t start full tuning:') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -195,9 +196,9 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
   const runRollback = async () => {
     if (!selectedNode) return
     const ok = await confirm({
-      title: '一键还原出厂网络设置',
-      message: `确定将「${selectedNode.name}」恢复到调优前的原始网络状态？`,
-      confirmLabel: '确认还原',
+      title: tr('一键还原出厂网络设置', 'Restore original network settings'),
+      message: tr('确定将「{0}」恢复到调优前的原始网络状态？', 'Restore “{0}” to its network settings before tuning?', selectedNode.name),
+      confirmLabel: tr('确认还原', 'Confirm restore'),
       danger: true,
     })
     if (!ok || !tracking.active.current) return
@@ -206,10 +207,10 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
       const out = await sendCmd(selectedNode.id, 'rollback_network', { purge_swap: false })
       if (out?.status) setStatus(out.status)
       else await refresh(selectedNode.id)
-      notify(`「${selectedNode.name}」已无损还原至出厂设置`)
+      notify(tr('「{0}」已无损还原至出厂设置', 'Restored original settings on “{0}”', selectedNode.name))
       onUpdated()
     } catch (err: any) {
-      notify('还原失败：' + err.message, 'err')
+      notify(tr('还原失败：', 'Restore failed:') + err.message, 'err')
     } finally {
       setBusy('')
     }
@@ -235,11 +236,11 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
-            <span className="text-sm font-bold">第二步：挑一种最适合你的服务器调优方式（不用懂任何参数）</span>
+            <span className="text-sm font-bold">{tr('第二步：挑一种最适合你的服务器调优方式（不用懂任何参数）', 'Step 2: Choose how to tune your server. No manual settings needed.')}</span>
           </div>
           {loading && (
             <span className="text-xs m-muted inline-flex items-center gap-1.5">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" /> 检测状态中...
+              <Loader2 className="w-3.5 h-3.5 animate-spin" /> {tr('检测状态中...', 'Checking status…')}
             </span>
           )}
         </div>
@@ -253,18 +254,18 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
               <div className="w-10 h-10 rounded-2xl m-teal-pill flex items-center justify-center">
                 <Zap className="w-5 h-5" />
               </div>
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] m-teal-pill font-semibold">约 3 秒 · 零等待</span>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] m-teal-pill font-semibold">{tr('约 3 秒 · 零等待', 'About 3 seconds · No speed test')}</span>
             </div>
             <div>
-              <div className="text-sm font-bold">极速基础调优（不想等选这个）</div>
+              <div className="text-sm font-bold">{tr('极速基础调优（不想等选这个）', 'Quick basic tuning')}</div>
               <p className="text-xs m-muted leading-relaxed mt-1 mb-0">
-                立即开启 BBR 拥塞加速 + FQ 调度 + 按本机内存自动算安全大缓冲 + 首包提速，全程无需测速等待，零流量消耗，3 秒直接起飞。
+                {tr('立即开启 BBR 拥塞加速 + FQ 调度 + 按本机内存自动算安全大缓冲 + 首包提速，全程无需测速等待，零流量消耗，3 秒直接起飞。', 'Enable BBR and FQ, adjust buffers to available memory and speed up initial packets. Takes about 3 seconds with no test traffic.')}
               </p>
             </div>
             <div className="flex flex-wrap gap-1.5 text-[10px]">
-              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">开启 BBR + FQ</span>
-              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">防卡顿智能缓冲</span>
-              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">不消耗流量</span>
+              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('开启 BBR + FQ', 'Enable BBR + FQ')}</span>
+              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('防卡顿智能缓冲', 'Adaptive buffering')}</span>
+              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('不消耗流量', 'No traffic used')}</span>
             </div>
           </div>
           <button
@@ -275,7 +276,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
             className="w-full py-2.5 rounded-xl tcpfit-tab-btn text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
             {busy === 'base' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Zap className="w-4 h-4" />}
-            {busy === 'base' ? '正在应用基础加速...' : isTuned ? '重新应用 3 秒基础调优' : '立即 3 秒基础调优'}
+            {busy === 'base' ? tr('正在应用基础加速...', 'Applying basic tuning…') : isTuned ? tr('重新应用 3 秒基础调优', 'Reapply 3-second basic tuning') : tr('立即 3 秒基础调优', 'Run 3-second basic tuning')}
           </button>
         </div>
 
@@ -286,18 +287,18 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
               <div className="w-10 h-10 rounded-2xl m-rose-pill flex items-center justify-center">
                 <Gauge className="w-5 h-5" />
               </div>
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] m-rose-pill font-semibold">约 1~2 分钟 · 效果最好</span>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] m-rose-pill font-semibold">{tr('约 1~2 分钟 · 效果最好', 'About 1–2 minutes · Best results')}</span>
             </div>
             <div>
-              <div className="text-sm font-bold">全面深度调优（实测带宽与防限速）</div>
+              <div className="text-sm font-bold">{tr('全面深度调优（实测带宽与防限速）', 'Full tuning with bandwidth and throttling checks')}</div>
               <p className="text-xs m-muted leading-relaxed mt-1 mb-0">
-                自动挑选最近的全球公共测速节点（没装组件自动补装），现场实测真实口子并排查机房限速器，自动定制专属参数并测速验证效果。
+                {tr('自动挑选最近的全球公共测速节点（没装组件自动补装），现场实测真实口子并排查机房限速器，自动定制专属参数并测速验证效果。', 'Choose a nearby public test server, install missing components, measure bandwidth, check provider limits, tune settings and retest.')}
               </p>
             </div>
             <div className="flex flex-wrap gap-1.5 text-[10px]">
-              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">自动选最近公共测速点</span>
-              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">防机房限速暴跌</span>
-              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">调完自动测速复验</span>
+              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('自动选最近公共测速点', 'Choose nearest test server')}</span>
+              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('防机房限速暴跌', 'Reduce speed drops from throttling')}</span>
+              <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('调完自动测速复验', 'Automatic retest')}</span>
             </div>
           </div>
           {!isRunning ? (
@@ -309,7 +310,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
               className="w-full py-2.5 rounded-xl m-cocoa text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               {busy === 'auto' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Gauge className="w-4 h-4" />}
-              {busy === 'auto' ? '正在启动全面调优...' : '一键全面深度调优（推荐）'}
+              {busy === 'auto' ? tr('正在启动全面调优...', 'Starting full tuning…') : tr('一键全面深度调优（推荐）', 'Run full tuning (recommended)')}
             </button>
           ) : (
             <button
@@ -319,7 +320,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
               className="w-full py-2.5 rounded-xl m-rose-pill text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Square className="w-3.5 h-3.5" />
-              取消调优，保留已应用的设置
+              {tr('取消调优，保留已应用的设置', 'Cancel tuning and keep applied settings')}
             </button>
           )}
         </div>
@@ -337,10 +338,10 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
               ) : (
                 <AlertTriangle className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
               )}
-              <span>{task.stage || '处理中...'}</span>
+              <span>{task.stage || tr('处理中...', 'Processing…')}</span>
             </div>
             <span className="font-mono text-[11px] m-muted">
-              {task.peer_label ? `测速点：${task.peer_label} · ` : ''}
+              {task.peer_label ? tr('测速点：{0} · ', 'Test server: {0} · ', task.peer_label) : ''}
               {task.progress_pct || 0}%
             </span>
           </div>
@@ -367,20 +368,20 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
               {task.verify_single && (
                 <div className="p-3 rounded-xl m-subtle flex items-center justify-between">
                   <div>
-                    <div className="text-[11px] m-muted">单线程看视频 / 下载实测</div>
+                    <div className="text-[11px] m-muted">{tr('单线程看视频 / 下载实测', 'Single-stream video / download test')}</div>
                     <div className="text-base font-mono font-bold mt-0.5" style={{ color: 'var(--m-teal)' }}>
                       {task.verify_single.goodput_mbps.toFixed(1)} Mbps
                     </div>
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full text-[11px] m-teal-pill font-semibold">
-                    丢包 {task.verify_single.loss_pct.toFixed(2)}%
+                    {tr('丢包', 'Packet loss')} {task.verify_single.loss_pct.toFixed(2)}%
                   </span>
                 </div>
               )}
               {task.verify_multi && (
                 <div className="p-3 rounded-xl m-subtle flex items-center justify-between">
                   <div>
-                    <div className="text-[11px] m-muted">多人并发极限带宽实测</div>
+                    <div className="text-[11px] m-muted">{tr('多人并发极限带宽实测', 'Multi-user maximum bandwidth test')}</div>
                     <div className="text-base font-mono font-bold mt-0.5" style={{ color: 'var(--m-teal)' }}>
                       {task.verify_multi.goodput_mbps.toFixed(1)} Mbps
                     </div>
@@ -401,8 +402,8 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
           <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: 'var(--m-teal)' }} />
           <span>
             {status?.backup_exists
-              ? '已安全备份出厂网络设置，不满意可随时一键还原。'
-              : '首次调优将自动备份出厂设置，绝对不怕改坏机器。'}
+              ? tr('已安全备份出厂网络设置，不满意可随时一键还原。', 'Original network settings backed up. Restore them at any time.')
+              : tr('首次调优将自动备份出厂设置，绝对不怕改坏机器。', 'The first tuning run automatically backs up the original settings.')}
           </span>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
@@ -413,7 +414,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
             className="px-3 py-1.5 rounded-xl tcpfit-tab-btn text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
           >
             {busy === 'rollback' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
-            还原出厂设置
+            {tr('还原出厂设置', 'Restore original settings')}
           </button>
           <button
             type="button"
@@ -422,7 +423,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
             className="px-3 py-1.5 rounded-xl m-subtle m-muted hover:opacity-100 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
           >
             <Sliders className="w-3.5 h-3.5" />
-            专业面板（高级）
+            {tr('专业面板（高级）', 'Full panel (advanced)')}
           </button>
         </div>
       </div>
@@ -454,22 +455,22 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
                 </div>
                 <div className="text-base font-bold tracking-tight">
                   {modalMode === 'brutal'
-                    ? `节点狂暴加速 · ${selectedNode?.name || '当前服务器'}`
-                    : `一键服务器加速 · ${selectedNode?.name || '当前服务器'}`}
+                    ? tr('节点狂暴加速 · {0}', 'Node acceleration · {0}', selectedNode?.name || tr('当前服务器', 'Current server'))
+                    : tr('一键服务器加速 · {0}', 'Server acceleration · {0}', selectedNode?.name || tr('当前服务器', 'Current server'))}
                 </div>
                 {modalMode === 'server' && status && (
                   <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${isTuned ? 'm-teal-pill' : 'm-amber-pill'}`}>
                     {isTuned
-                      ? `已加速 · ${cc.toUpperCase() || 'BBR'} + ${status.profile?.active_qdisc || 'fq'} · ${rmemMB} MB`
-                      : '尚未调优'}
+                      ? tr('已加速 · {0} + {1} · {2} MB', 'Accelerated · {0} + {1} · {2} MB', cc.toUpperCase() || 'BBR', status.profile?.active_qdisc || 'fq', rmemMB)
+                      : tr('尚未调优', 'Not tuned')}
                   </span>
                 )}
                 {modalMode === 'server' && loading && <Loader2 className="w-3.5 h-3.5 animate-spin m-muted" />}
               </div>
               <div className="text-xs m-muted">
                 {modalMode === 'brutal'
-                  ? '给选中的 TCP 节点开启 S13 自适应加速（可选融合首包双发秒开，手机/电脑订阅不用改）。'
-                  : '给整台服务器做基础网络提速和测速（测出来的带宽可直接给节点加速使用，随时可一键还原）。'}
+                  ? tr('给选中的 TCP 节点开启 S13 自适应加速（可选融合首包双发秒开，手机/电脑订阅不用改）。', 'Enable S13 adaptive acceleration for selected TCP nodes, with optional first-packet duplication. No subscription changes needed.')
+                  : tr('给整台服务器做基础网络提速和测速（测出来的带宽可直接给节点加速使用，随时可一键还原）。', 'Tune and test the server network. Use measured bandwidth for node acceleration or restore original settings at any time.')}
               </div>
 
               {/* Clean Segmented Option Switcher separating Server Tuning vs Node Brutal Optimization */}
@@ -484,7 +485,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
                     }`}
                   >
                     <Gauge className="w-3.5 h-3.5" />
-                    服务器调优与测速
+                    {tr('服务器调优与测速', 'Server tuning & speed test')}
                   </button>
                   <button
                     type="button"
@@ -495,7 +496,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
                     }`}
                   >
                     <Flame className="w-3.5 h-3.5" />
-                    节点加速 (S13 Brutal)
+                    {tr('节点加速 (S13 Brutal)', 'Node acceleration (S13 Brutal)')}
                   </button>
                 </div>
               )}
@@ -505,7 +506,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="关闭加速弹窗"
+                aria-label={tr('关闭加速弹窗', 'Close acceleration dialog')}
                 className="p-2 rounded-xl tcpfit-tab-btn cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
@@ -544,20 +545,20 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <Server className="w-4 h-4" style={{ color: 'var(--m-cocoa)' }} />
-            <span className="text-sm font-bold">第一步：点选要加速的服务器</span>
+            <span className="text-sm font-bold">{tr('第一步：点选要加速的服务器', 'Step 1: Select the server to accelerate')}</span>
           </div>
           {selectedNode && status && (
             <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${isTuned ? 'm-teal-pill' : 'm-amber-pill'}`}>
               {isTuned
-                ? `当前已加速 · ${cc.toUpperCase() || 'BBR'} + ${status.profile?.active_qdisc || 'fq'} · 缓冲 ${rmemMB} MB`
-                : '当前尚未调优 · 建议立即加速'}
+                ? tr('当前已加速 · {0} + {1} · 缓冲 {2} MB', 'Accelerated · {0} + {1} · Buffer {2} MB', cc.toUpperCase() || 'BBR', status.profile?.active_qdisc || 'fq', rmemMB)
+                : tr('当前尚未调优 · 建议立即加速', 'Not tuned yet · Acceleration recommended')}
             </span>
           )}
         </div>
 
         {nodes.length === 0 ? (
           <div className="p-4 rounded-xl m-subtle text-xs flex flex-wrap items-center justify-between gap-3">
-            <span className="m-muted">当前还没有在线服务器，可一键启用本机节点或先接入一台 VPS。</span>
+            <span className="m-muted">{tr('当前还没有在线服务器，可一键启用本机节点或先接入一台 VPS。', 'No servers online. Enable the local node or connect a VPS first.')}</span>
             {onEnableLocal && (
               <button
                 type="button"
@@ -566,7 +567,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl m-cocoa font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
               >
                 {enablingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
-                {enablingLocal ? '正在启用本机...' : '一键启用本机节点'}
+                {enablingLocal ? tr('正在启用本机...', 'Enabling local node…') : tr('一键启用本机节点', 'Enable local node')}
               </button>
             )}
           </div>
@@ -595,7 +596,7 @@ const NodePanel: React.FC<SimpleProps & { selectedNode: NodeSummary | null }> = 
                     {active && <Check className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />}
                   </div>
                   <div className="text-[11px] font-mono m-muted mt-1 truncate">
-                    {n.public_ipv4 || n.public_host || (n.online ? '已在线' : '离线')}
+                    {n.public_ipv4 || n.public_host || (n.online ? tr('已在线', 'Online') : tr('离线', 'Offline'))}
                   </div>
                 </button>
               )

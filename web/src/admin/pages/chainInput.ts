@@ -1,6 +1,7 @@
+import { tr } from '../../shared/language.ts'
 export type ExternalChainType = 'node_to_http' | 'node_to_socks5'
 
-export const chainInputHint = '请填写 HTTP 或 SOCKS5 地址，例如 example.invalid:1080。不支持 HTTPS、路径或查询参数。'
+export const chainInputHint = tr('请填写 HTTP 或 SOCKS5 地址，例如 example.invalid:1080。不支持 HTTPS、路径或查询参数。', 'Enter an HTTP or SOCKS5 address, e.g. example.invalid:1080. HTTPS, paths and query parameters aren\'t supported.')
 
 /** 沿用面板的缺省端口，仅当输入未提供端口时使用。 */
 export function defaultChainPort(type: ExternalChainType) {

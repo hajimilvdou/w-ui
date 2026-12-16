@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import React, { useId } from 'react'
 
 export type CatgirlMood =
@@ -21,7 +22,7 @@ const MOOD_META: Record<
   }
 > = {
   welcome: {
-    badge: '欢迎光临',
+    badge: tr('欢迎光临', 'Welcome'),
     accent: 'var(--m-cocoa)',
     bgTop: '#FFF6EB',
     bgBot: '#FBE4CF',
@@ -29,7 +30,7 @@ const MOOD_META: Record<
     pillClass: 'm-subtle',
   },
   drool: {
-    badge: '流口水待命中',
+    badge: tr('流口水待命中', 'Ready to help'),
     accent: 'var(--m-rose)',
     bgTop: '#FFF1F4',
     bgBot: '#FAD3DF',
@@ -37,7 +38,7 @@ const MOOD_META: Record<
     pillClass: 'm-rose-pill',
   },
   thinking: {
-    badge: '认真思考中',
+    badge: tr('认真思考中', 'Thinking it over'),
     accent: 'var(--m-violet)',
     bgTop: '#F5F1FD',
     bgBot: '#E4DAFA',
@@ -45,7 +46,7 @@ const MOOD_META: Record<
     pillClass: 'm-violet-pill',
   },
   alert: {
-    badge: '贴心提醒',
+    badge: tr('贴心提醒', 'A quick reminder'),
     accent: 'var(--m-amber)',
     bgTop: '#FFF8EC',
     bgBot: '#FDE4BA',
@@ -53,7 +54,7 @@ const MOOD_META: Record<
     pillClass: 'm-amber-pill',
   },
   working: {
-    badge: '全力施工中',
+    badge: tr('全力施工中', 'Working on it'),
     accent: 'var(--m-teal)',
     bgTop: '#EDFAF6',
     bgBot: '#CEEFE5',
@@ -61,7 +62,7 @@ const MOOD_META: Record<
     pillClass: 'm-teal-pill',
   },
   celebrate: {
-    badge: '搞定发车啦',
+    badge: tr('搞定发车啦', 'You\'re all set!'),
     accent: 'var(--m-rose)',
     bgTop: '#FFF4EF',
     bgBot: '#FCD8CC',
@@ -69,7 +70,7 @@ const MOOD_META: Record<
     pillClass: 'm-rose-pill',
   },
   error: {
-    badge: '别慌我来修',
+    badge: tr('别慌我来修', 'Let\'s fix this'),
     accent: 'var(--m-danger)',
     bgTop: '#FDF1F0',
     bgBot: '#F7D3D0',
@@ -104,7 +105,7 @@ export const CatgirlAvatar: React.FC<{ mood: CatgirlMood; size?: number }> = ({ 
         viewBox="0 0 120 120"
         fill="none"
         role="img"
-        aria-label={`小喵导游 - ${meta.badge}`}
+        aria-label={tr('小喵导游 - {0}', 'Kitty guide - {0}', meta.badge)}
         className="block overflow-visible"
       >
         <defs>
@@ -525,7 +526,7 @@ export const CatgirlGuide: React.FC<CatgirlGuideProps> = ({ mood, title, message
       <div className="flex flex-col items-center gap-2 shrink-0">
         <CatgirlAvatar mood={mood} size={96} />
         <span className={`text-[11px] font-semibold px-3 py-0.5 rounded-full tracking-tight ${meta.pillClass}`}>
-          小喵导游 · {meta.badge}
+          {tr('小喵导游 ·', 'Kitty guide ·')} {meta.badge}
         </span>
       </div>
 

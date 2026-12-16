@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import type { SkinID } from '@shared/themes'
 import type { ProbeSkinModel } from '../../types'
 
@@ -31,7 +32,7 @@ export class SkinWriter {
     if (this.busy) return null
     this.busy = true
     try {
-      const invalid = new Error('未收到皮肤保存确认，请刷新核对')
+      const invalid = new Error(tr('未收到皮肤保存确认，请刷新核对', 'Theme save unconfirmed. Refresh to verify.'))
       if (change.kind === 'upload') {
         const skin = await request<ProbeSkinModel>(skinsURL + '/upload', { method: 'POST', body: change.body })
         if (!skin?.ID || typeof skin.ID !== 'string') throw invalid

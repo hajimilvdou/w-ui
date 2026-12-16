@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CalendarClock,
@@ -35,34 +36,34 @@ export const DEFAULT_FX_RATES: Record<string, number> = {
 }
 
 export const CURRENCY_OPTIONS = [
-  { value: 'USD', label: '$ 美元 (USD)' },
-  { value: 'CNY', label: '¥ 人民币 (CNY)' },
-  { value: 'EUR', label: '€ 欧元 (EUR)' },
-  { value: 'GBP', label: '£ 英镑 (GBP)' },
-  { value: 'HKD', label: 'HK$ 港币 (HKD)' },
-  { value: 'JPY', label: 'JP¥ 日元 (JPY)' },
-  { value: 'TWD', label: 'NT$ 台币 (TWD)' },
-  { value: 'SGD', label: 'S$ 新元 (SGD)' },
-  { value: 'AUD', label: 'A$ 澳元 (AUD)' },
-  { value: 'CAD', label: 'C$ 加元 (CAD)' },
+  { value: 'USD', label: tr('$ 美元 (USD)', '$ US dollar (USD)') },
+  { value: 'CNY', label: tr('¥ 人民币 (CNY)', '¥ Chinese yuan (CNY)') },
+  { value: 'EUR', label: tr('€ 欧元 (EUR)', '€ Euro (EUR)') },
+  { value: 'GBP', label: tr('£ 英镑 (GBP)', '£ British pound (GBP)') },
+  { value: 'HKD', label: tr('HK$ 港币 (HKD)', 'HK$ Hong Kong dollar (HKD)') },
+  { value: 'JPY', label: tr('JP¥ 日元 (JPY)', 'JP¥ Japanese yen (JPY)') },
+  { value: 'TWD', label: tr('NT$ 台币 (TWD)', 'NT$ New Taiwan dollar (TWD)') },
+  { value: 'SGD', label: tr('S$ 新元 (SGD)', 'S$ Singapore dollar (SGD)') },
+  { value: 'AUD', label: tr('A$ 澳元 (AUD)', 'A$ Australian dollar (AUD)') },
+  { value: 'CAD', label: tr('C$ 加元 (CAD)', 'C$ Canadian dollar (CAD)') },
 ]
 
 export const BILLING_CYCLE_OPTIONS = [
-  { value: 'monthly', label: '月付 (1 个月)' },
-  { value: 'quarterly', label: '季付 (3 个月)' },
-  { value: 'semiannual', label: '半年付 (6 个月)' },
-  { value: 'yearly', label: '年付 (12 个月)' },
-  { value: 'biennial', label: '两年付 (24 个月)' },
-  { value: 'triennial', label: '三年付 (36 个月)' },
-  { value: 'onetime', label: '永久 / 一次性买断' },
-  { value: 'free', label: '免费机器' },
+  { value: 'monthly', label: tr('月付 (1 个月)', 'Monthly (1 month)') },
+  { value: 'quarterly', label: tr('季付 (3 个月)', 'Quarterly (3 months)') },
+  { value: 'semiannual', label: tr('半年付 (6 个月)', 'Twice a year (6 months)') },
+  { value: 'yearly', label: tr('年付 (12 个月)', 'Yearly (12 months)') },
+  { value: 'biennial', label: tr('两年付 (24 个月)', 'Every 2 years (24 months)') },
+  { value: 'triennial', label: tr('三年付 (36 个月)', 'Every 3 years (36 months)') },
+  { value: 'onetime', label: tr('永久 / 一次性买断', 'Lifetime / One-time purchase') },
+  { value: 'free', label: tr('免费机器', 'Free server') },
 ]
 
 export const TRAFFIC_CALC_OPTIONS = [
-  { value: 'both', label: '上行 + 下行 (双向计费)' },
-  { value: 'up_only', label: '仅上行 (单向出站)' },
-  { value: 'down_only', label: '仅下行 (单向入站)' },
-  { value: 'max', label: '上下行取大值 (Max)' },
+  { value: 'both', label: tr('上行 + 下行 (双向计费)', 'Upload + download (both directions)') },
+  { value: 'up_only', label: tr('仅上行 (单向出站)', 'Upload only (outbound)') },
+  { value: 'down_only', label: tr('仅下行 (单向入站)', 'Download only (inbound)') },
+  { value: 'max', label: tr('上下行取大值 (Max)', 'Higher of upload or download') },
 ]
 
 export function currencySymbol(code: string): string {
@@ -96,34 +97,34 @@ export function currencySymbol(code: string): string {
 export function cycleShortLabel(cycle: string): string {
   switch ((cycle || '').toLowerCase()) {
     case 'quarterly':
-      return '季'
+      return tr('季', 'quarter')
     case 'semiannual':
-      return '半年'
+      return tr('半年', '6 months')
     case 'yearly':
-      return '年'
+      return tr('年', 'year')
     case 'biennial':
-      return '2年'
+      return tr('2年', '2 years')
     case 'triennial':
-      return '3年'
+      return tr('3年', '3 years')
     case 'onetime':
-      return '永久'
+      return tr('永久', 'Permanent')
     case 'free':
-      return '免费'
+      return tr('免费', 'Free')
     default:
-      return '月'
+      return tr('月', 'month')
   }
 }
 
 export function calcModeShortLabel(mode?: string): string {
   switch ((mode || 'both').toLowerCase()) {
     case 'up_only':
-      return '仅上行'
+      return tr('仅上行', 'Upload only')
     case 'down_only':
-      return '仅下行'
+      return tr('仅下行', 'Download only')
     case 'max':
-      return '取单向最大'
+      return tr('取单向最大', 'Larger direction')
     default:
-      return '双向'
+      return tr('双向', 'Both directions')
   }
 }
 
@@ -188,7 +189,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
       setNodes(await loadServers())
     } catch (e: any) {
       if (e?.name === 'AbortError') return
-      notify(e.message || '加载服务器流量与价值列表失败', 'err')
+      notify(e.message || tr('加载服务器流量与价值列表失败', 'Failed to load server data usage and costs'), 'err')
     } finally {
       setLoadingNodes(false)
     }
@@ -259,7 +260,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
     const serialized = JSON.stringify(DEFAULT_FX_RATES)
     lastSerializedFxRef.current = serialized
     setVal('fx_rates_json', serialized)
-    notify('已填入默认汇率表，点击「保存价值与汇率设置」后生效')
+    notify(tr('已填入默认汇率表，点击「保存价值与汇率设置」后生效', 'Default rates filled in. Select Save costs and exchange rates to apply.'))
   }
 
   const toggleExpand = (n: NodeSummary) => {
@@ -297,19 +298,19 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
         ? { public_visible: !n.public_visible }
         : nodeBillingFields({ ...initial, ...sent }, initial)
       if (!Object.keys(fields).length) {
-        notify('当前节点没有待保存的修改')
+        notify(tr('当前节点没有待保存的修改', 'No pending changes for this node'))
         return
       }
       setNodes(await saveServerChange(n.id, fields))
       if (visibilityOnly) {
-        notify(n.public_visible ? `已将「${n.name}」从公共探针隐藏` : `已在公共探针恢复展示「${n.name}」`)
+        notify(n.public_visible ? tr('已将「{0}」从公共探针隐藏', '“{0}” hidden from the public status page', n.name) : tr('已在公共探针恢复展示「{0}」', '“{0}” restored to the public status page', n.name))
       } else {
         finishDraft(n.id, sent)
-        notify(`「${n.name}」本次提交的流量与价值设置已保存`)
+        notify(tr('「{0}」本次提交的流量与价值设置已保存', 'Data and cost settings saved for “{0}”', n.name))
       }
       await loadNodes()
     } catch (e: any) {
-      notify(e.message || '保存服务器设置失败', 'err')
+      notify(e.message || tr('保存服务器设置失败', 'Failed to save server settings'), 'err')
     } finally {
       writing.current = false
       setSavingNodeId(null)
@@ -324,10 +325,10 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
           <div>
             <div className="text-sm font-bold flex items-center gap-2">
               <Coins className="w-4 h-4" />
-              <span>服务器资产价值、残值折算与多币种汇率</span>
+              <span>{tr('服务器资产价值、残值折算与多币种汇率', 'Server costs, remaining value and exchange rates')}</span>
             </div>
             <div className="text-xs m-muted mt-0.5">
-              控制公共探针顶部「资产概览」卡片的展示币种、统计口径与单机剩余价值（残值）计算汇率，修改后立即热广播至全站。
+              {tr('控制公共探针顶部「资产概览」卡片的展示币种、统计口径与单机剩余价值（残值）计算汇率，修改后立即热广播至全站。', 'Set the currency, calculation method and exchange rates for the public status page\'s asset overview. Changes appear immediately.')}
             </div>
           </div>
           <button
@@ -336,68 +337,68 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-subtle border m-border text-xs cursor-pointer hover:opacity-85"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            <span>恢复默认汇率</span>
+            <span>{tr('恢复默认汇率', 'Restore default exchange rates')}</span>
           </button>
         </div>
 
         {/* Live 4-KPI Preview Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3" data-asset-summary-strip="true">
           <div className="p-3.5 rounded-2xl m-subtle border m-border">
-            <div className="text-[11px] m-muted">月均费用折算</div>
+            <div className="text-[11px] m-muted">{tr('月均费用折算', 'Average monthly cost')}</div>
             <div className="text-lg font-bold font-mono mt-1">
               {assetSym} {fleetTotals.monthly.toFixed(2)}
             </div>
-            <div className="text-[10.5px] m-muted mt-0.5">按各机周期平摊至每月</div>
+            <div className="text-[10.5px] m-muted mt-0.5">{tr('按各机周期平摊至每月', 'Cost per server spread over the billing term')}</div>
           </div>
           <div className="p-3.5 rounded-2xl m-subtle border m-border">
-            <div className="text-[11px] m-muted">年化总投入</div>
+            <div className="text-[11px] m-muted">{tr('年化总投入', 'Annualized cost')}</div>
             <div className="text-lg font-bold font-mono mt-1">
               {assetSym} {fleetTotals.yearly.toFixed(2)}
             </div>
-            <div className="text-[10.5px] m-muted mt-0.5">年度周期性续费总成本</div>
+            <div className="text-[10.5px] m-muted mt-0.5">{tr('年度周期性续费总成本', 'Total recurring renewals per year')}</div>
           </div>
           <div className="p-3.5 rounded-2xl m-subtle border m-border">
-            <div className="text-[11px] m-muted">当前总剩余价值（残值）</div>
+            <div className="text-[11px] m-muted">{tr('当前总剩余价值（残值）', 'Total remaining value')}</div>
             <div className="text-lg font-bold font-mono mt-1" style={{ color: 'var(--m-teal)' }}>
               {assetSym} {fleetTotals.remaining.toFixed(2)}
             </div>
-            <div className="text-[10.5px] m-muted mt-0.5">按剩余天数比例 + 买断价实时核算</div>
+            <div className="text-[10.5px] m-muted mt-0.5">{tr('按剩余天数比例 + 买断价实时核算', 'Prorated by days remaining, plus one-time purchases')}</div>
           </div>
           <div className="p-3.5 rounded-2xl m-subtle border m-border">
-            <div className="text-[11px] m-muted">已配置资产 / 配额机器</div>
+            <div className="text-[11px] m-muted">{tr('已配置资产 / 配额机器', 'Servers with costs / quotas')}</div>
             <div className="text-lg font-bold font-mono mt-1">
               {fleetTotals.pricedCount} / {nodes.length}
             </div>
-            <div className="text-[10.5px] m-muted mt-0.5">已设月流量限额：{fleetTotals.quotaCount} 台</div>
+            <div className="text-[10.5px] m-muted mt-0.5">{tr('已设月流量限额：', 'Monthly data cap set on:')}{fleetTotals.quotaCount} {tr('台', 'servers')}</div>
           </div>
         </div>
 
         {/* Asset Display Policy */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
           <div>
-            <label className="block m-muted mb-1.5">资产概览展示币种</label>
+            <label className="block m-muted mb-1.5">{tr('资产概览展示币种', 'Asset overview currency')}</label>
             <SkinSelect
               value={assetCurrency}
               onChange={(v) => setVal('probe_asset_currency', v)}
               options={[
-                { value: 'CNY', label: '¥ 人民币 (CNY)' },
-                { value: 'USD', label: '$ 美元 (USD)' },
-                { value: 'EUR', label: '€ 欧元 (EUR)' },
-                { value: 'HKD', label: 'HK$ 港币 (HKD)' },
+                { value: 'CNY', label: tr('¥ 人民币 (CNY)', '¥ Chinese yuan (CNY)') },
+                { value: 'USD', label: tr('$ 美元 (USD)', '$ US dollar (USD)') },
+                { value: 'EUR', label: tr('€ 欧元 (EUR)', '€ Euro (EUR)') },
+                { value: 'HKD', label: tr('HK$ 港币 (HKD)', 'HK$ Hong Kong dollar (HKD)') },
               ]}
               className="w-full"
               testId="probe-asset-currency"
             />
           </div>
           <div>
-            <label className="block m-muted mb-1.5">首页资产卡片主指标</label>
+            <label className="block m-muted mb-1.5">{tr('首页资产卡片主指标', 'Main cost indicator on the home page')}</label>
             <SkinSelect
               value={settings.probe_asset_period || 'monthly'}
               onChange={(v) => setVal('probe_asset_period', v)}
               options={[
-                { value: 'monthly', label: '按月折算费用（附带残值）' },
-                { value: 'yearly', label: '按年折算费用（附带残值）' },
-                { value: 'remaining', label: '实时总剩余价值（附带月均）' },
+                { value: 'monthly', label: tr('按月折算费用（附带残值）', 'Monthly cost (plus remaining value)') },
+                { value: 'yearly', label: tr('按年折算费用（附带残值）', 'Annual cost (plus remaining value)') },
+                { value: 'remaining', label: tr('实时总剩余价值（附带月均）', 'Total remaining value (plus monthly average)') },
               ]}
               className="w-full"
               testId="probe-asset-period"
@@ -409,13 +410,13 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
               checked={settings.probe_show_remaining_value !== 'false'}
               onChange={(e) => setVal('probe_show_remaining_value', e.target.checked ? 'true' : 'false')}
             />
-            <span>卡片与详情页显示单机剩余价值</span>
+            <span>{tr('卡片与详情页显示单机剩余价值', 'Show individual server values on cards and detail pages')}</span>
           </label>
         </div>
 
         {/* Multi-Currency Exchange Rate Grid */}
         <div className="space-y-2">
-          <div className="text-xs font-medium m-muted">自定义汇率表（1 单位外币 ≈ 人民币 CNY，基准 CNY = 1.00）</div>
+          <div className="text-xs font-medium m-muted">{tr('自定义汇率表（1 单位外币 ≈ 人民币 CNY，基准 CNY = 1.00）', 'Custom exchange rates (CNY per currency unit, CNY = 1.00)')}</div>
           <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-2.5">
             {FX_EDIT_KEYS.map((code) => (
               <div key={code} className="space-y-1">
@@ -445,12 +446,12 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-cocoa font-medium cursor-pointer disabled:opacity-60"
           >
             <Save className="w-3.5 h-3.5" />
-            <span>保存价值与汇率设置</span>
+            <span>{tr('保存价值与汇率设置', 'Save costs and exchange rates')}</span>
           </button>
-          {!draftRates && <span role="alert">汇率必须大于 0，当前预览使用上一次有效输入。</span>}
+          {!draftRates && <span role="alert">{tr('汇率必须大于 0，当前预览使用上一次有效输入。', 'Rates must be positive. The preview uses the last valid input.')}</span>}
           {settings.probe_show_billing !== 'true' && (
             <span className="text-[11.5px] m-muted">
-              如需公开资产与价值徽章，请在上方勾选「公开显示 VPS 续费价格与资产概览」，再保存探针全局设置。
+              {tr('如需公开资产与价值徽章，请在上方勾选「公开显示 VPS 续费价格与资产概览」，再保存探针全局设置。', 'To publish cost and value badges, select Show VPS renewal prices and asset overview above, then save the global status page settings.')}
             </span>
           )}
         </div>
@@ -462,10 +463,10 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
           <div>
             <div className="text-sm font-bold flex items-center gap-2">
               <Gauge className="w-4 h-4" />
-              <span>各服务器月流量配额、校准与价值管理</span>
+              <span>{tr('各服务器月流量配额、校准与价值管理', 'Monthly data limits, usage adjustments and server costs')}</span>
             </div>
             <div className="text-xs m-muted mt-0.5">
-              直接在探针后台配置每台机器的月流量上限（GB/TB）、双向/单向/Max 计费口径、重置日、统计网卡、上下行流量校正，以及续费价格、周期、到期日与自动续费。
+              {tr('直接在探针后台配置每台机器的月流量上限（GB/TB）、双向/单向/Max 计费口径、重置日、统计网卡、上下行流量校正，以及续费价格、周期、到期日与自动续费。', 'Configure each server\'s monthly allowance, billing direction, reset day, network interface, usage adjustments, renewal cost, billing cycle, expiry and automatic renewal.')}
             </div>
           </div>
           <button
@@ -474,15 +475,15 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-subtle border m-border text-xs cursor-pointer hover:opacity-85"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingNodes ? 'animate-spin' : ''}`} />
-            <span>刷新实测流量</span>
+            <span>{tr('刷新实测流量', 'Refresh measured usage')}</span>
           </button>
         </div>
 
         {loadingNodes && nodes.length === 0 ? (
-          <div className="text-xs m-muted py-6 text-center">正在加载服务器列表...</div>
+          <div className="text-xs m-muted py-6 text-center">{tr('正在加载服务器列表...', 'Loading servers…')}</div>
         ) : nodes.length === 0 ? (
           <div className="text-xs m-muted py-6 text-center rounded-2xl m-subtle border m-border">
-            暂无纳管服务器，请先在「服务管理」中添加服务器。
+            {tr('暂无纳管服务器，请先在「服务管理」中添加服务器。', 'No managed servers. Add one under Servers first.')}
           </div>
         ) : (
           <div className="space-y-3">
@@ -497,7 +498,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
 
               const priceBadge =
                 (n.billing_cycle || '').toLowerCase() === 'free' || (n.billing_amount || 0) <= 0
-                  ? '免费'
+                  ? tr('免费', 'Free')
                   : `${currencySymbol(n.billing_currency)}${(n.billing_amount || 0).toFixed(2)}/${cycleShortLabel(n.billing_cycle)}`
 
               return (
@@ -512,7 +513,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                       <span
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: n.online ? 'var(--m-teal)' : '#ef4444' }}
-                        title={n.online ? '在线' : '离线'}
+                        title={n.online ? tr('在线', 'Online') : tr('离线', 'Offline')}
                       />
                       <RegionFlag code={n.region_code} />
                       <div className="min-w-0">
@@ -523,18 +524,18 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                           </span>
                           {!n.public_visible && (
                             <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-amber-500/15 text-amber-600 dark:text-amber-400">
-                              探针已隐藏
+                              {tr('探针已隐藏', 'Hidden on status page')}
                             </span>
                           )}
                         </div>
                         <div className="text-[11px] m-muted mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                           <span>
-                            流量：{formatBytes(usedBytes)} / {quotaBytes > 0 ? formatBytes(quotaBytes) : '不限'}
+                            {tr('流量：', 'Data:')}{formatBytes(usedBytes)} / {quotaBytes > 0 ? formatBytes(quotaBytes) : tr('不限', 'Unlimited')}
                             {quotaBytes > 0 ? ` (${pct.toFixed(1)}%)` : ''}
                           </span>
-                          <span>口径：{calcModeShortLabel(n.traffic_calc_mode)}</span>
-                          <span>每月 {n.quota_reset_day || 1} 日重置</span>
-                          {n.nic_interface && <span>网卡：{n.nic_interface}</span>}
+                          <span>{tr('口径：', 'Counting:')}{calcModeShortLabel(n.traffic_calc_mode)}</span>
+                          <span>{tr('每月', 'Monthly reset on day')} {n.quota_reset_day || 1} {tr('日重置', 'of the month')}</span>
+                          {n.nic_interface && <span>{tr('网卡：', 'Interface:')}{n.nic_interface}</span>}
                         </div>
                       </div>
                     </div>
@@ -543,14 +544,14 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="px-2.5 py-1 rounded-xl border m-border font-mono font-medium">
                         {priceBadge}
-                        {n.billing_auto_renew ? ' · 自动续费' : ''}
+                        {n.billing_auto_renew ? tr(' · 自动续费', ' · Auto-renew') : ''}
                       </span>
                       {n.effective_expire_date && (
                         <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl border m-border m-muted font-mono text-[11px]">
                           <CalendarClock className="w-3 h-3" />
                           <span>
                             {n.effective_expire_date}
-                            {typeof n.expire_days === 'number' ? ` (${n.expire_days}天)` : ''}
+                            {typeof n.expire_days === 'number' ? tr(' ({0}天)', ' ({0} days)', n.expire_days) : ''}
                           </span>
                         </span>
                       )}
@@ -562,7 +563,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                             color: 'var(--m-teal)',
                           }}
                         >
-                          残值 {assetSym}
+                          {tr('残值', 'Remaining value')} {assetSym}
                           {convertCNY(n.remaining_cny || 0).toFixed(2)}
                         </span>
                       )}
@@ -571,7 +572,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                         type="button"
                         disabled={savingNodeId !== null}
                         onClick={() => saveNode(n, true)}
-                        title={n.public_visible ? '点击在公共探针隐藏' : '点击在公共探针显示'}
+                        title={n.public_visible ? tr('点击在公共探针隐藏', 'Hide on public status page') : tr('点击在公共探针显示', 'Show on public status page')}
                         className="p-1.5 rounded-xl border m-border m-muted hover:opacity-80 cursor-pointer"
                       >
                         {n.public_visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -583,7 +584,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                         onClick={() => toggleExpand(n)}
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
                       >
-                        <span>{isOpen ? '收起' : '配置流量与价值'}</span>
+                        <span>{isOpen ? tr('收起', 'Collapse') : tr('配置流量与价值', 'Edit usage and costs')}</span>
                         {isOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                       </button>
                     </div>
@@ -600,15 +601,15 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                         {/* Left Column: Traffic Quota, Mode, Reset Day, NIC & RX/TX Calibration */}
                         <div className="space-y-3 p-4 rounded-2xl border m-border m-subtle">
                           <div className="text-xs font-bold flex items-center justify-between">
-                            <span>月流量配额、计费口径与校正</span>
+                            <span>{tr('月流量配额、计费口径与校正', 'Monthly allowance, counting method and adjustments')}</span>
                             <span className="font-mono text-[11px] m-muted font-normal">
-                              周期起点：{n.cycle_start_date || '本月 1 日'}
+                              {tr('周期起点：', 'Cycle start:')}{n.cycle_start_date || tr('本月 1 日', 'First of this month')}
                             </span>
                           </div>
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div>
-                              <label className="block text-[11.5px] m-muted mb-1">月流量限制（0 = 不限）</label>
+                              <label className="block text-[11.5px] m-muted mb-1">{tr('月流量限制（0 = 不限）', 'Monthly data limit (0 = unlimited)')}</label>
                               <div className="flex gap-1.5">
                                 <input
                                   type="number"
@@ -635,7 +636,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                             </div>
 
                             <div>
-                              <label className="block text-[11.5px] m-muted mb-1">月流量计算类型</label>
+                              <label className="block text-[11.5px] m-muted mb-1">{tr('月流量计算类型', 'Monthly counting method')}</label>
                               <SkinSelect
                                 value={d.calcMode}
                                 onChange={(v) => patchDraft(n, { calcMode: v })}
@@ -646,7 +647,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                             </div>
 
                             <div>
-                              <label className="block text-[11.5px] m-muted mb-1">月流量重置日（1–28 号）</label>
+                              <label className="block text-[11.5px] m-muted mb-1">{tr('月流量重置日（1–28 号）', 'Monthly reset day (1–28)')}</label>
                               <input
                                 type="number"
                                 min={1}
@@ -659,17 +660,17 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                             </div>
 
                             <div>
-                              <label className="block text-[11.5px] m-muted mb-1">统计网卡（留空自动聚合）</label>
+                              <label className="block text-[11.5px] m-muted mb-1">{tr('统计网卡（留空自动聚合）', 'Network interfaces (blank to combine automatically)')}</label>
                               <input
                                 className="m-input w-full font-mono"
-                                placeholder="如 eth0 或 eth0,ens3"
+                                placeholder={tr('如 eth0 或 eth0,ens3', 'e.g. eth0 or eth0,ens3')}
                                 value={d.nic}
                                 onChange={(e) => patchDraft(n, { nic: e.target.value })}
                               />
                             </div>
 
                             <div>
-                              <label className="block text-[11.5px] m-muted mb-1">下行流量校正偏移（GB，支持正负）</label>
+                              <label className="block text-[11.5px] m-muted mb-1">{tr('下行流量校正偏移（GB，支持正负）', 'Download adjustment (GB, positive or negative)')}</label>
                               <input
                                 type="number"
                                 step="0.1"
@@ -681,7 +682,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                             </div>
 
                             <div>
-                              <label className="block text-[11.5px] m-muted mb-1">上行流量校正偏移（GB，支持正负）</label>
+                              <label className="block text-[11.5px] m-muted mb-1">{tr('上行流量校正偏移（GB，支持正负）', 'Upload adjustment (GB, positive or negative)')}</label>
                               <input
                                 type="number"
                                 step="0.1"
@@ -695,11 +696,11 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
 
                           <div className="text-[11px] m-muted pt-1 border-t m-border flex flex-wrap justify-between gap-2 font-mono">
                             <span>
-                              本周期原始实测：↓ {formatBytes(n.raw_monthly_rx_bytes || 0)} · ↑{' '}
+                              {tr('本周期原始实测：↓', 'Raw usage this cycle: ↓')} {formatBytes(n.raw_monthly_rx_bytes || 0)} · ↑{' '}
                               {formatBytes(n.raw_monthly_tx_bytes || 0)}
                             </span>
                             <span>
-                              当前计费已用：{formatBytes(usedBytes)}
+                              {tr('当前计费已用：', 'Billable usage:')}{formatBytes(usedBytes)}
                             </span>
                           </div>
                         </div>
@@ -707,16 +708,16 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                         {/* Right Column: Server Billing, Cycle, Expiry, Auto-Renew & Live Value Preview */}
                         <div className="space-y-3 p-4 rounded-2xl border m-border m-subtle">
                           <div className="text-xs font-bold flex items-center justify-between">
-                            <span>服务器价值、计费周期与续费</span>
+                            <span>{tr('服务器价值、计费周期与续费', 'Server cost, billing cycle and renewal')}</span>
                             <span className="font-mono text-[11px]" style={{ color: 'var(--m-teal)' }}>
-                              实时残值 {assetSym}
+                              {tr('实时残值', 'Current remaining value')} {assetSym}
                               {remConv.toFixed(2)}
                             </span>
                           </div>
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div>
-                              <label className="block text-[11.5px] m-muted mb-1">计费币种</label>
+                              <label className="block text-[11.5px] m-muted mb-1">{tr('计费币种', 'Billing currency')}</label>
                               <SkinSelect
                                 value={d.currency}
                                 onChange={(v) => patchDraft(n, { currency: v })}
@@ -727,7 +728,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                             </div>
 
                             <div>
-                              <label className="block text-[11.5px] m-muted mb-1">单周期价格</label>
+                              <label className="block text-[11.5px] m-muted mb-1">{tr('单周期价格', 'Price per cycle')}</label>
                               <input
                                 type="number"
                                 step="0.01"
@@ -740,7 +741,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                             </div>
 
                             <div>
-                              <label className="block text-[11.5px] m-muted mb-1">计费周期</label>
+                              <label className="block text-[11.5px] m-muted mb-1">{tr('计费周期', 'Billing cycle')}</label>
                               <SkinSelect
                                 value={d.cycle}
                                 onChange={(v) => patchDraft(n, { cycle: v })}
@@ -752,7 +753,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
 
                             <div>
                               <label className="block text-[11.5px] m-muted mb-1">
-                                到期时间 {d.cycle === 'onetime' ? '（买断永久）' : '（留空不显示）'}
+                                {tr('到期时间', 'Expires')} {d.cycle === 'onetime' ? tr('（买断永久）', '(lifetime purchase)') : tr('（留空不显示）', '(leave blank to hide)')}
                               </label>
                               <input
                                 type="date"
@@ -773,21 +774,21 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                               checked={d.cycle === 'onetime' ? false : d.autoRenew}
                               onChange={(e) => patchDraft(n, { autoRenew: e.target.checked })}
                             />
-                            <span>自动续费（到期日过后自动按周期顺延剩余天数与剩余价值）</span>
+                            <span>{tr('自动续费（到期日过后自动按周期顺延剩余天数与剩余价值）', 'Auto-renew (rolls remaining days and value forward by one cycle after expiry)')}</span>
                           </label>
 
                           <div className="text-[11px] m-muted pt-1 border-t m-border flex flex-wrap justify-between gap-2 font-mono">
                             <span>
-                              折合月费：{assetSym}
-                              {monthlyConv.toFixed(2)}/月 · 年化：{assetSym}
-                              {yearlyConv.toFixed(2)}/年
+                              {tr('折合月费：', 'Monthly equivalent:')}{assetSym}
+                              {monthlyConv.toFixed(2)}{tr('/月 · 年化：', 'per month · Annualized:')}{assetSym}
+                              {yearlyConv.toFixed(2)}{tr('/年', 'per year')}
                             </span>
                             <span>
                               {d.cycle === 'onetime'
-                                ? '永久买断资产'
+                                ? tr('永久买断资产', 'Lifetime purchase')
                                 : previewVal.daysLeft !== null
-                                  ? `预计剩余 ${previewVal.daysLeft} 天`
-                                  : '未设置到期日'}
+                                  ? tr('预计剩余 {0} 天', 'About {0} days left', previewVal.daysLeft)
+                                  : tr('未设置到期日', 'No expiry date set')}
                             </span>
                           </div>
                         </div>
@@ -800,7 +801,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                           onClick={() => finishDraft(n.id)}
                           className="px-3.5 py-1.5 rounded-xl m-subtle border m-border text-xs cursor-pointer"
                         >
-                          取消
+                          {tr('取消', 'Cancel')}
                         </button>
                         <button
                           type="button"
@@ -810,7 +811,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                           className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer disabled:opacity-60"
                         >
                           <Save className="w-3.5 h-3.5" />
-                          <span>{savingNodeId === n.id ? '保存中...' : '保存此节点流量与价值'}</span>
+                          <span>{savingNodeId === n.id ? tr('保存中...', 'Saving…') : tr('保存此节点流量与价值', 'Save server usage and costs')}</span>
                         </button>
                       </div>
                     </div>

@@ -23,15 +23,40 @@ func writeUserDetails(w http.ResponseWriter, code int, data any) {
 	writeJSON(w, code, data)
 }
 
+// --- 两种入口共用凭据生成、套餐验证、静态认证更新和提交后的节点同步。 ---
+func (deps AdminDeps) pushCommittedUser(user store.User, nodeIDs []uint) {
+	if deps.Hub != nil {
+		go deps.Hub.PushPlanScopedUserDelta(context.Background(), &user, nodeIDs...)
+	}
+}
+
+func provisionUser(db *gorm.DB, u *store.User, password string, days int, permanent bool, expectedDays *int) ([]uint, error) {
+	hash, err := HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	subToken, err := protocol.GenerateSecureToken(16)
+	if err != nil {
+		return nil, err
+	}
+	u.PasswordHash, u.UUID, u.SubToken = hash, uuid.NewString(), subToken
+	u.Enabled, u.SubEnabled = true, true
+	return createPlanUsers(db, u.PlanID, days, permanent, func(tx *gorm.DB, plan store.Plan, expiry *time.Time) error {
+		if !permanent && days == 0 && expectedDays != nil && *expectedDays != plan.DefaultExpireDays {
+			return errPlanExpiryChanged
+		}
+		u.ExpireAt = expiry
+		if err := requireSingleWrite(tx.Create(u)); err != nil {
+			return err
+		}
+		u.Plan = plan
+		return nil
+	})
+}
+
 func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
-
-	pushCommittedUser := func(user store.User, nodeIDs []uint) {
-		if h != nil {
-			go h.PushPlanScopedUserDelta(context.Background(), &user, nodeIDs...)
-		}
-	}
 
 	// --- 管理员仍能导出地址。按生成的地址判断能否订阅，整张用户表只查一次 ---
 	subscriptionOrigin := func(r *http.Request) (string, bool) {
@@ -45,6 +70,10 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		writeUserDetails(w, 200, map[string]string{"url": origin + st.GetSetting(r.Context(), store.SettingUserPath, "")})
 	})
 	pr.Get("/api/users", func(w http.ResponseWriter, r *http.Request) {
+		if viewOnly(r, "users") {
+			serveUserSummaries(w, st.ReadDB().WithContext(r.Context()), false)
+			return
+		}
 		var list []store.User
 		var saved []store.UserPlanTerm
 		err := st.ReadDB().WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
@@ -157,46 +186,13 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "用户密码长度不能超过 72 字节")
 			return
 		}
-		pwHash, err := HashPassword(req.Password)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "密码加密失败: "+err.Error())
-			return
-		}
-		subTok, err := protocol.GenerateSecureToken(16)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "生成订阅令牌失败")
-			return
-		}
-
-		u := store.User{
-			Username:     strings.TrimSpace(req.Username),
-			Nickname:     strings.TrimSpace(req.Nickname),
-			Remark:       strings.TrimSpace(req.Remark),
-			PasswordHash: pwHash,
-			UUID:         uuid.NewString(),
-			SubToken:     subTok,
-			PlanID:       req.PlanID,
-			Enabled:      true,
-			SubEnabled:   true,
-			PortalAccess: req.PortalAccess,
-		}
-		nodeIDs, err := createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expiry *time.Time) error {
-			// --- 仅继承模式依赖预览的套餐有效期，旧客户端仍使用事务内的最新值 ---
-			if !req.NeverExpire && req.ExpireDays == 0 && req.ExpectedDefaultDays != nil && *req.ExpectedDefaultDays != plan.DefaultExpireDays {
-				return errPlanExpiryChanged
-			}
-			u.ExpireAt = expiry
-			if err := requireSingleWrite(tx.Create(&u)); err != nil {
-				return err
-			}
-			u.Plan = plan
-			return nil
-		})
+		u := store.User{Username: strings.TrimSpace(req.Username), Nickname: strings.TrimSpace(req.Nickname), Remark: strings.TrimSpace(req.Remark), PlanID: req.PlanID, PortalAccess: req.PortalAccess}
+		nodeIDs, err := provisionUser(db, &u, req.Password, req.ExpireDays, req.NeverExpire, req.ExpectedDefaultDays)
 		if err != nil {
 			writePlanError(w, err)
 			return
 		}
-		pushCommittedUser(u, nodeIDs)
+		deps.pushCommittedUser(u, nodeIDs)
 		auditAdmin(r, st, "user.create", u.Username, fmt.Sprintf("创建用户 id=%d plan=%s", u.ID, u.Plan.Name))
 		subOrigin, allowed := subscriptionOrigin(r)
 		writeUserDetails(w, http.StatusCreated, map[string]any{
@@ -293,7 +289,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		if sync {
-			pushCommittedUser(u, nodeIDs)
+			deps.pushCommittedUser(u, nodeIDs)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
@@ -335,7 +331,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "续期保存失败")
 			return
 		}
-		pushCommittedUser(u, nodeIDs)
+		deps.pushCommittedUser(u, nodeIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "expire_at": u.ExpireAt})
 	})
 
@@ -368,7 +364,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "流量重置保存失败")
 			return
 		}
-		pushCommittedUser(u, nodeIDs)
+		deps.pushCommittedUser(u, nodeIDs)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 

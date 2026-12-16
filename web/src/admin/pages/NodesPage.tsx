@@ -1,3 +1,5 @@
+import { useAccess } from '../adminRole'
+import { tr } from '../../shared/language.ts'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { NetworkButton } from './nodes/NetworkPanel'
 import { checkNetwork, networkAdvice } from './nodes/networkCheck'
@@ -78,6 +80,8 @@ function parseCmdOutput(raw: any): any {
 export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
   const mountedRef = useRef(true)
+  const access = useAccess()
+  const manageHost = access.servers === 'write'
   const [nodes, setNodes] = useState<NodeSummary[]>(() => readSwrCache<NodeSummary[]>('./api/nodes') || [])
   const [inbounds, setInbounds] = useState<InboundModel[]>(() => readSwrCache<InboundModel[]>('./api/inbounds') || [])
   const [extSubs, setExtSubs] = useState(cachedExternalSources)
@@ -107,7 +111,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [extName, setExtName] = useState('')
   const [extType, setExtType] = useState<'sub_url' | 'manual_uri'>('manual_uri')
   const [extBody, setExtBody] = useState('')
-  const [extTags, setExtTags] = useState('外部')
+  const [extTags, setExtTags] = useState(tr('外部', 'External'))
   const [preview] = useState(externalPreview)
   const [extPreview, setExtPreview] = useState<number | 'pending' | null>(null)
   const [pendingExt, setPendingExt] = useState(() => new Set<number>())
@@ -162,6 +166,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   }
 
   const probeOnlineNodesBrutal = (nodeList: NodeSummary[], force = false) => {
+    if (!manageHost) return
     const targets = nodeList.filter((n) => n.online && !n.monitor_only)
     targets.forEach((n) => {
       if (!force && readFreshBrutalCache(n.id)) return
@@ -171,17 +176,18 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   // --- 保存已完成，诊断失败只提示核对，避免管理员重复新建 ---
   const diagnoseAfterSave = async (nodeID: number, entry: number) => {
+    if (!manageHost) return
     try {
       const report = await checkNetwork(nodeID, undefined, [entry])
       if (!mountedRef.current) return
       if (report.warning) return notify(report.warning, 'err')
-      if (!report.rows.length) return notify('未收到该入口的状态，请重新诊断')
+      if (!report.rows.length) return notify(tr('未收到该入口的状态，请重新诊断', 'No status received for this entry. Run diagnostics again.'))
       for (const row of report.rows) {
         const issue = row.risk || networkAdvice(row)
         if (issue) return notify(`${row.port}/${row.protocol.toUpperCase()} · ${issue}`)
       }
     } catch {
-      if (mountedRef.current) notify('配置已保存，网络状态未确认，请点击网络诊断')
+      if (mountedRef.current) notify(tr('配置已保存，网络状态未确认，请点击网络诊断', 'Settings saved. Run network diagnostics to confirm connectivity.'))
     }
   }
 
@@ -211,7 +217,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     } catch (err: any) {
       if (err?.name === 'AbortError') return
       if (mountedRef.current) {
-        notify(err.message || '加载节点失败', 'err')
+        notify(err.message || tr('加载节点失败', 'Failed to load nodes'), 'err')
       }
     } finally {
       if (mountedRef.current) {
@@ -278,7 +284,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         headers: inb.EditVersion ? { 'If-Match': JSON.stringify(inb.EditVersion) } : undefined,
         body: JSON.stringify({ enabled: !inb.Enabled }),
       })
-      notify(inb.Enabled ? '已保存停用设置，等待节点同步' : '已保存启用设置，等待节点同步')
+      notify(inb.Enabled ? tr('已保存停用设置，等待节点同步', 'Disabled. Waiting for node sync.') : tr('已保存启用设置，等待节点同步', 'Enabled. Waiting for node sync.'))
       if (!inb.Enabled) void diagnoseAfterSave(inb.NodeID, inb.ID)
       loadAll()
     } catch (err: any) {
@@ -290,13 +296,13 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     const srv = nodeById[inb.NodeID]
     const parsed = parseInboundSettings(inb.SettingsJSON)
     if (!parsed.ok) {
-      notify('当前入站设置 JSON 已损坏，无法切换狂暴加速，请先修复原配置', 'err')
+      notify(tr('当前入站设置 JSON 已损坏，无法切换狂暴加速，请先修复原配置', 'Fix the invalid inbound JSON before changing node acceleration.'), 'err')
       return
     }
     const curEnabled = Boolean(parsed.settings?.tcpBrutal?.enabled)
 
     if (srv && !srv.online) {
-      notify(`所属服务器「${srv.name}」当前离线，无法切换节点狂暴加速`, 'err')
+      notify(tr('所属服务器「{0}」当前离线，无法切换节点狂暴加速', 'Server “{0}” is offline. Node acceleration can\'t be changed.', srv.name), 'err')
       return
     }
 
@@ -310,24 +316,24 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
       if (!curEnabled) {
         if (!readiness) {
-          notify(`无法检测「${srv?.name || '该服务器'}」的加速引擎与带宽配置，请稍后重试或打开加速控制台`, 'err')
+          notify(tr('无法检测「{0}」的加速引擎与带宽配置，请稍后重试或打开加速控制台', 'Couldn\'t read the engine and bandwidth settings on “{0}”. Retry later or open the acceleration panel.', srv?.name || tr('该服务器', 'this server')), 'err')
           return
         }
         if (!readiness.loaded) {
           if (!readiness.supported) {
             notify(
-              `「${srv?.name || '该服务器'}」不支持内核加速：${readiness.unsupportedReason || '需独立内核 Linux ≥ 5.10'}`,
+              tr('「{0}」不支持内核加速：{1}', '“{0}” doesn\'t support kernel acceleration: {1}', srv?.name || tr('该服务器', 'this server'), readiness.unsupportedReason || tr('需独立内核 Linux ≥ 5.10', 'Requires a dedicated Linux kernel (5.10+)')),
               'err',
             )
             return
           }
-          notify(`「${srv?.name || '该服务器'}」还没安装加速引擎，已为你打开加速控制台，一键装好后随时秒开关！`)
+          notify(tr('「{0}」还没安装加速引擎，已为你打开加速控制台，一键装好后随时秒开关！', '“{0}” has no acceleration engine. Install it in the panel that just opened.', srv?.name || tr('该服务器', 'this server')))
           openBrutalWorkbench(inb.NodeID)
           return
         }
         const portOwnRate = Number(parsed.settings?.tcpBrutal?.rate_mbps || 0)
         if (readiness && portOwnRate < MIN_BRUTAL_RATE_MBPS && !readiness.rateConfigured) {
-          notify(`「${srv?.name || '该服务器'}」还没设置过服务器带宽上限，已为你打开加速台设置一次（测过速可直接采用测速值，设好后本机节点以后一键秒开）`)
+          notify(tr('「{0}」还没设置过服务器带宽上限，已为你打开加速台设置一次（测过速可直接采用测速值，设好后本机节点以后一键秒开）', 'Set a bandwidth limit for “{0}” in the acceleration panel. If available, you can use the speed test result. All nodes on this server can then use the setting.', srv?.name || tr('该服务器', 'this server')))
           openBrutalWorkbench(inb.NodeID)
           return
         }
@@ -343,7 +349,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           headers: built.headers,
           body: JSON.stringify(built.patch),
         })
-        notify(`已保存关闭「${inb.Name}」狂暴加速标记，等待节点同步（如需使用请先为所属服务器安装引擎）`)
+        notify(tr('已保存关闭「{0}」狂暴加速标记，等待节点同步（如需使用请先为所属服务器安装引擎）', 'Acceleration for “{0}” turned off. Waiting for node sync. Install the engine on the server before using it.', inb.Name))
         loadAll()
         return
       }
@@ -361,22 +367,22 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       })
       notify(
         nextEnabled
-          ? `已保存开启「${inb.Name}」TCP 狂暴加速，等待节点同步`
-          : `已保存关闭「${inb.Name}」TCP 狂暴加速，等待节点同步`,
+          ? tr('已保存开启「{0}」TCP 狂暴加速，等待节点同步', 'TCP acceleration enabled for “{0}”. Waiting for node sync.', inb.Name)
+          : tr('已保存关闭「{0}」TCP 狂暴加速，等待节点同步', 'TCP acceleration disabled for “{0}”. Waiting for node sync.', inb.Name),
       )
       loadAll()
     } catch (err: any) {
-      notify(err.message || '切换狂暴加速失败', 'err')
+      notify(err.message || tr('切换狂暴加速失败', 'Failed to change acceleration'), 'err')
     } finally {
       setTogglingBrutalId(null)
     }
   }
 
   const deleteInbound = async (inb: InboundModel) => {
-    if (!(await confirm({ title: '删除代理节点', message: `确认删除入站节点「${inb.Name}」吗？`, confirmLabel: '确认删除', danger: true }))) return
+    if (!(await confirm({ title: tr('删除代理节点', 'Delete proxy node'), message: tr('确认删除入站节点「{0}」吗？', 'Delete inbound node “{0}”?', inb.Name), confirmLabel: tr('确认删除', 'Delete'), danger: true }))) return
     try {
       await apiFetch(`./api/inbounds/${inb.ID}`, { method: 'DELETE' })
-      notify('入站已删除，等待 Agent 同步')
+      notify(tr('入站已删除，等待 Agent 同步', 'Inbound deleted. Waiting for Agent sync.'))
       loadAll()
     } catch (err: any) {
       notify(err.message, 'err')
@@ -395,7 +401,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       if (count !== undefined) setExtPreview(count)
     } catch (err: any) {
       setExtPreview(null)
-      notify(err.message || '解析失败', 'err')
+      notify(err.message || tr('解析失败', 'Parsing failed'), 'err')
     }
   }
 
@@ -410,7 +416,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         await loadExternal()
       }
     } catch (err: any) {
-      if (mountedRef.current) notify(err.message || '外部订阅操作失败', 'err')
+      if (mountedRef.current) notify(err.message || tr('外部订阅操作失败', 'External subscription operation failed'), 'err')
     } finally {
       if (mountedRef.current) {
         setPendingExt(prev => {
@@ -424,7 +430,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
   const createExt = () => {
     if (!extName.trim() || !extBody.trim()) {
-      notify('请填写外部来源名称与订阅链接/节点 URI', 'err')
+      notify(tr('请填写外部来源名称与订阅链接/节点 URI', 'Enter a source name and a subscription URL or node URI.'), 'err')
       return
     }
     resetPreview()
@@ -436,16 +442,16 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         setExtName('')
         setExtBody('')
       }
-      return `导入成功，已解析 ${count} 个外部节点`
+      return tr('导入成功，已解析 {0} 个外部节点', 'Imported {0} external nodes', count)
     })
   }
 
   const changeExt = (es: ExternalSubModel, action: 'sync' | 'delete') => runExternal(es.ID, async () => {
     if (action === 'delete') {
-      const ok = await confirm({ title: '移除外部订阅源', message: `确认移除「${es.Name}」及其导入的外部节点？`, confirmLabel: '确认移除', danger: true })
+      const ok = await confirm({ title: tr('移除外部订阅源', 'Remove external subscription'), message: tr('确认移除「{0}」及其导入的外部节点？', 'Remove “{0}” and all nodes imported from it?', es.Name), confirmLabel: tr('确认移除', 'Remove'), danger: true })
       if (!ok || !mountedRef.current) return
       await changeExternalSource(es.ID, 'delete')
-      return '已移除外部订阅源'
+      return tr('已移除外部订阅源', 'External subscription removed')
     }
     const result = await syncExternalSource(es.ID)
     return formatExternalSyncNotice(result)
@@ -464,9 +470,9 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         >
           <div className="flex items-center gap-2.5">
             <Globe className="w-4 h-4" style={{ color: 'var(--m-violet)' }} />
-            <span className="text-sm font-semibold">导入外部机场订阅 / 单节点 URI</span>
+            <span className="text-sm font-semibold">{tr('导入外部机场订阅 / 单节点 URI', 'Import external subscription or node URI')}</span>
             <span className="text-[11px] px-2 py-0.5 rounded-full m-violet-pill">
-              {extLoadFailed ? '订阅列表加载失败' : `已接入 ${extSubs.length} 个外部源`}
+              {extLoadFailed ? tr('订阅列表加载失败', 'Failed to load subscriptions') : tr('已接入 {0} 个外部源', '{0} external sources added', extSubs.length)}
             </span>
           </div>
           {extOpen ? <ChevronUp className="w-4 h-4 m-muted" /> : <ChevronDown className="w-4 h-4 m-muted" />}
@@ -479,7 +485,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
                     className="m-input"
-                    placeholder="来源名称 (如: 备用机场)"
+                    placeholder={tr('来源名称 (如: 备用机场)', 'Source name (e.g. Backup provider)')}
                     value={extName}
                     disabled={savingExt}
                     onChange={(e) => setExtName(e.target.value)}
@@ -492,15 +498,15 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       setExtType(v as 'sub_url' | 'manual_uri')
                     }}
                     options={[
-                      { value: 'manual_uri', label: '手工粘贴分享链接 / Base64' },
-                      { value: 'sub_url', label: '远程机场订阅 URL' },
+                      { value: 'manual_uri', label: tr('手工粘贴分享链接 / Base64', 'Paste share links / Base64') },
+                      { value: 'sub_url', label: tr('远程机场订阅 URL', 'Remote subscription URL') },
                     ]}
                     className="w-full"
                     testId="ext-sub-type"
                   />
                   <input
                     className="m-input"
-                    placeholder="标签 (逗号分隔)"
+                    placeholder={tr('标签 (逗号分隔)', 'Tags (comma-separated)')}
                     value={extTags}
                     disabled={savingExt}
                     onChange={(e) => {
@@ -514,8 +520,8 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   className="m-input w-full font-mono"
                   placeholder={
                     extType === 'sub_url'
-                      ? '输入 https://... 外部机场订阅链接 (拉取时自动过滤“剩余/流量/到期”噪音节点)'
-                      : '粘贴 anytls:// / vless:// / hysteria2:// / trojan:// / vmess:// / ss:// / socks:// 链接，或整段 Base64 订阅内容'
+                      ? tr('输入 https://... 外部机场订阅链接 (拉取时自动过滤“剩余/流量/到期”噪音节点)', 'Enter an https:// subscription URL. Entries showing usage or expiry will be filtered out.')
+                      : tr('粘贴 anytls:// / vless:// / hysteria2:// / trojan:// / vmess:// / ss:// / socks:// 链接，或整段 Base64 订阅内容', 'Paste anytls://, vless://, hysteria2://, trojan://, vmess://, ss:// or socks:// links, or a full Base64 subscription.')
                   }
                   value={extBody}
                   disabled={savingExt}
@@ -531,7 +537,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       disabled={savingExt || extPreview === 'pending' || !extBody.trim()}
                       className="px-3.5 py-1.5 rounded-xl m-subtle text-xs font-medium hover:opacity-80 disabled:opacity-50"
                     >
-                      {extPreview === 'pending' ? '解析中…' : '解析预览'}
+                      {extPreview === 'pending' ? tr('解析中…', 'Parsing…') : tr('解析预览', 'Preview')}
                     </button>
                   )}
                   <button
@@ -539,22 +545,22 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     disabled={savingExt}
                     className="px-4 py-1.5 rounded-xl m-cocoa text-xs font-medium hover:opacity-90 disabled:opacity-50"
                   >
-                    {savingExt ? '正在导入…' : '保存并混编入套餐'}
+                    {savingExt ? tr('正在导入…', 'Importing…') : tr('保存并混编入套餐', 'Save and include in plans')}
                   </button>
                   {typeof extPreview === 'number' && (
                     <span role="status" className="text-xs m-teal-pill px-2.5 py-1 rounded-full">
-                      已识别 {extPreview} 个有效节点
+                      {tr('已识别', 'Found')} {extPreview} {tr('个有效节点', 'valid nodes')}
                     </span>
                   )}
                 </div>
               </div>
 
               <div className="lg:col-span-5 space-y-2">
-                <div className="text-xs font-semibold m-muted">已保存的外部订阅源</div>
+                <div className="text-xs font-semibold m-muted">{tr('已保存的外部订阅源', 'Saved external subscriptions')}</div>
                 {extLoadFailed ? (
-                  <button className="text-xs m-muted underline" onClick={loadExternal}>加载失败，点击重新获取外部订阅</button>
+                  <button className="text-xs m-muted underline" onClick={loadExternal}>{tr('加载失败，点击重新获取外部订阅', 'Load failed. Click to fetch subscriptions again.')}</button>
                 ) : extSubs.length === 0 ? (
-                  <div className="text-xs m-muted py-6 text-center rounded-xl m-subtle">暂无外部导入源</div>
+                  <div className="text-xs m-muted py-6 text-center rounded-xl m-subtle">{tr('暂无外部导入源', 'No external sources yet')}</div>
                 ) : (
                   <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
                     {extSubs.map((es) => {
@@ -567,14 +573,14 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                           <div className="min-w-0">
                             <div className="font-medium truncate">{es.Name}</div>
                             <div className="text-[10px] m-muted">
-                              {es.SourceType === 'sub_url' ? '订阅 URL' : '手工 URI'} · {es.ParsedCount == null ? '数据异常' : `${es.ParsedCount} 个节点`}
+                              {es.SourceType === 'sub_url' ? tr('订阅 URL', 'Subscription URL') : tr('手工 URI', 'Manual URI')} · {es.ParsedCount == null ? tr('数据异常', 'Invalid data') : tr('{0} 个节点', '{0} nodes', es.ParsedCount)}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               onClick={() => changeExt(es, 'sync')}
                               disabled={pending}
-                              title="重新拉取同步"
+                              title={tr('重新拉取同步', 'Fetch and sync again')}
                               className="p-1.5 rounded-lg hover:bg-black/5 disabled:opacity-50"
                             >
                               <RefreshCw className="w-3.5 h-3.5" />
@@ -582,7 +588,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                             <button
                               onClick={() => changeExt(es, 'delete')}
                               disabled={pending}
-                              title="删除"
+                              title={tr('删除', 'Delete')}
                               className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10 disabled:opacity-50"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -605,7 +611,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-2xl m-card">
             {(
               [
-                ['ALL', '全部'],
+                ['ALL', tr('全部', 'All')],
                 ['VLESS', 'VLESS'],
                 ['ANYTLS', 'AnyTLS'],
                 ['HYSTERIA2', 'Hysteria2'],
@@ -631,7 +637,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索节点或服务器..."
+              placeholder={tr('搜索节点或服务器...', 'Search nodes or servers…')}
               className="m-input pl-9 w-52"
             />
           </div>
@@ -643,24 +649,24 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full m-card text-xs m-muted cursor-pointer"
           >
             {hideAddr ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-            {hideAddr ? '显示地址' : '隐藏地址'}
+            {hideAddr ? tr('显示地址', 'Show address') : tr('隐藏地址', 'Hide address')}
           </button>
-          <button
+          {manageHost && <button
             type="button"
             data-nodes-brutal-btn="true"
             onClick={() => openBrutalWorkbench()}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full m-rose-pill text-xs font-semibold shadow-xs hover:opacity-90 cursor-pointer"
-            title="节点级 TCP 狂暴加速控制台（安装引擎、策略池、按端口细调）"
+            title={tr('节点级 TCP 狂暴加速控制台（安装引擎、策略池、按端口细调）', 'TCP node acceleration (engine, shared bandwidth and per-port settings)')}
           >
             <Flame className="w-3.5 h-3.5" />
-            狂暴加速
-          </button>
+            {tr('狂暴加速', 'Acceleration')}
+          </button>}
           <button
             onClick={() => setWizardOpen(true)}
             className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium shadow-sm hover:opacity-90 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
-            新增自建节点
+            {tr('新增自建节点', 'Add self-hosted node')}
           </button>
         </div>
       </div>
@@ -671,22 +677,22 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           <TableSkeleton rows={5} cols={6} bare />
         ) : filteredInbounds.length === 0 ? (
           <div className="py-12 text-center space-y-2">
-            <div className="text-sm font-medium">暂无自建代理入站节点</div>
+            <div className="text-sm font-medium">{tr('暂无自建代理入站节点', 'No self-hosted proxy nodes yet')}</div>
             <div className="text-xs m-muted">
-              点击右上角「新增自建节点」通过 2 步向导快速下发 AnyTLS / VLESS / Hysteria2 / Trojan / VMess / Shadowsocks / SOCKS5 / HTTP
+              {tr('点击右上角「新增自建节点」通过 2 步向导快速下发 AnyTLS / VLESS / Hysteria2 / Trojan / VMess / Shadowsocks / SOCKS5 / HTTP', 'Select Add self-hosted node at the top right. The two-step wizard supports AnyTLS, VLESS, Hysteria2, Trojan, VMess, Shadowsocks, SOCKS5 and HTTP.')}
             </div>
           </div>
         ) : (
           <table className="w-full text-xs text-left">
             <thead>
               <tr className="m-muted border-b m-border">
-                <th className="py-2 pr-3">节点名称</th>
-                <th className="py-2 pr-3">所属服务器</th>
-                <th className="py-2 pr-3">协议 / TLS</th>
-                <th className="py-2 pr-3">端口 / 跳跃</th>
-                <th className="py-2 pr-3">入口 & 出口双栈策略</th>
-                <th className="py-2 pr-3">状态</th>
-                <th className="py-2 text-right">操作</th>
+                <th className="py-2 pr-3">{tr('节点名称', 'Node name')}</th>
+                <th className="py-2 pr-3">{tr('所属服务器', 'Server')}</th>
+                <th className="py-2 pr-3">{tr('协议 / TLS', 'Protocol / TLS')}</th>
+                <th className="py-2 pr-3">{tr('端口 / 跳跃', 'Port / Hopping')}</th>
+                <th className="py-2 pr-3">{tr('入口 & 出口双栈策略', 'Entry and exit IP preferences')}</th>
+                <th className="py-2 pr-3">{tr('状态', 'Status')}</th>
+                <th className="py-2 text-right">{tr('操作', 'Actions')}</th>
               </tr>
             </thead>
             <tbody className="divide-y m-border">
@@ -724,7 +730,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         })()}
                       </div>
                       <div className="text-[10px] font-mono m-muted">
-                        {hideAddr ? '***.***.***.***' : srv?.public_host || srv?.public_ipv4 || srv?.public_ipv6 || '自动'}
+                        {hideAddr ? '***.***.***.***' : srv?.public_host || srv?.public_ipv4 || srv?.public_ipv6 || tr('自动', 'Auto')}
                       </div>
                     </td>
                     <td className="py-3 pr-3">
@@ -738,11 +744,11 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         const isTls = p === 'hysteria2' || p === 'anytls' || inb.TLSMode?.toLowerCase() === 'tls'
                         if (isTls) {
                           if (src === 'acme') {
-                            certBadge = { text: 'ACME正规', cls: 'm-teal-pill' }
+                            certBadge = { text: tr('ACME正规', 'ACME'), cls: 'm-teal-pill' }
                           } else if (src === 'custom' || (s?.certFile && s?.keyFile)) {
-                            certBadge = { text: '自有证书', cls: 'm-teal-pill' }
+                            certBadge = { text: tr('自有证书', 'Custom certificate'), cls: 'm-teal-pill' }
                           } else {
-                            certBadge = { text: '自签SHA256', cls: 'm-subtle m-muted' }
+                            certBadge = { text: tr('自签SHA256', 'Self-signed SHA-256'), cls: 'm-subtle m-muted' }
                           }
                         }
                         if (p === 'hysteria2') {
@@ -773,19 +779,19 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     </td>
                     <td className="py-3 pr-3 font-mono">
                       <div>:{inb.ListenPort}</div>
-                      {srv && inb.Enabled && <NetworkButton node={srv} entry={inb.ID} reload={loadAll} />}
+                      {manageHost && srv && inb.Enabled && <NetworkButton node={srv} entry={inb.ID} reload={loadAll} />}
                       {inb.PortHopRange && (
-                        <div className="text-[10px] m-muted">跳跃 {inb.PortHopRange}</div>
+                        <div className="text-[10px] m-muted">{tr('跳跃', 'Hopping')} {inb.PortHopRange}</div>
                       )}
                     </td>
                     <td className="py-3 pr-3">
                       <div className="flex flex-wrap items-center gap-1">
                         <span className="px-2 py-0.5 rounded-md text-[10px] m-subtle">
-                          入: {formatEntryExitLabel(inb.EntryIPMode)}
+                          {tr('入:', 'In:')} {formatEntryExitLabel(inb.EntryIPMode)}
                         </span>
                         <ArrowRight className="w-3 h-3 m-muted" />
                         <span className="px-2 py-0.5 rounded-md text-[10px] m-teal-pill">
-                          出: {formatEntryExitLabel(inb.ExitIPMode)}
+                          {tr('出:', 'Out:')} {formatEntryExitLabel(inb.ExitIPMode)}
                         </span>
                       </div>
                     </td>
@@ -797,9 +803,9 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                             inb.Enabled ? 'm-teal-pill' : 'm-subtle m-muted'
                           }`}
                         >
-                          {inb.Enabled ? '运行中' : '已停用'}
+                          {inb.Enabled ? tr('运行中', 'Running') : tr('已停用', 'Disabled')}
                         </button>
-                        {(() => {
+                        {manageHost && (() => {
                           const pLow = inb.Protocol.toLowerCase()
                           if (pLow === 'hysteria2' || pLow === 'hysteria') return null
                           const brutalOn = Boolean(parsedSettings?.tcpBrutal?.enabled)
@@ -818,28 +824,28 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                           let label = brutalOn
                             ? `Brutal${brutalRate > 0 ? ` ${brutalRate}M` : ''}`
                             : hostNeedsRate
-                              ? '先设带宽'
-                              : '节点加速'
+                              ? tr('先设带宽', 'Set bandwidth')
+                              : tr('节点加速', 'Node acceleration')
                           let cls = brutalOn ? 'm-rose-pill' : 'm-subtle m-muted hover:opacity-90'
                           let tip = brutalOn
-                            ? '已开启节点加速 · 点击一键关闭'
+                            ? tr('已开启节点加速 · 点击一键关闭', 'Acceleration is on. Click to turn it off.')
                             : hostNeedsRate
-                              ? `「${srv?.name || ''}」还没设置过带宽上限 · 点击去填一次（测过速可直接采用，设好后以后秒开）`
-                              : '服务器加速引擎与带宽已就绪 · 点击一键开启加速（自动共用本机带宽，无需重复设置）'
+                              ? tr('「{0}」还没设置过带宽上限 · 点击去填一次（测过速可直接采用，设好后以后秒开）', 'Set a bandwidth limit for “{0}” first. You can use the speed test result.', srv?.name || '')
+                              : tr('服务器加速引擎与带宽已就绪 · 点击一键开启加速（自动共用本机带宽，无需重复设置）', 'Engine and bandwidth ready. Click to enable acceleration using this server\'s shared bandwidth.')
 
                           if (hostUnsupported) {
-                            label = brutalOn ? '未生效' : '不支持'
+                            label = brutalOn ? tr('未生效', 'Not active') : tr('不支持', 'Unsupported')
                             cls = 'm-subtle m-muted opacity-65'
-                            tip = `所属服务器暂不支持内核加速：${hostReady?.unsupportedReason || '需独立内核 Linux ≥ 5.10'}`
+                            tip = tr('所属服务器暂不支持内核加速：{0}', 'This server doesn\'t support kernel acceleration: {0}', hostReady?.unsupportedReason || tr('需独立内核 Linux ≥ 5.10', 'Requires a dedicated Linux kernel (5.10+)'))
                           } else if (hostMissingEngine) {
                             if (brutalOn) {
-                              label = '缺引擎'
+                              label = tr('缺引擎', 'No engine')
                               cls = 'm-amber-pill'
-                              tip = `该节点勾选了加速，但所属服务器「${srv?.name || ''}」还没装加速引擎 · 点击关闭或点右上角「狂暴加速」安装`
+                              tip = tr('该节点勾选了加速，但所属服务器「{0}」还没装加速引擎 · 点击关闭或点右上角「狂暴加速」安装', 'Acceleration is enabled but “{0}” has no engine. Click to turn it off or open Acceleration at the top right to install.', srv?.name || '')
                             } else {
-                              label = '需装引擎'
+                              label = tr('需装引擎', 'Install required')
                               cls = 'm-subtle m-muted hover:opacity-90'
-                              tip = `所属服务器「${srv?.name || ''}」还没安装加速引擎 · 点击直接打开加速台一键安装`
+                              tip = tr('所属服务器「{0}」还没安装加速引擎 · 点击直接打开加速台一键安装', 'Server “{0}” has no engine. Click to open the acceleration panel and install it.', srv?.name || '')
                             }
                           }
 
@@ -875,17 +881,17 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         <button
                           onClick={() => setEditingInb(inb)}
                           className="p-1.5 rounded-lg m-subtle hover:opacity-80"
-                          title="编辑节点与双栈策略"
+                          title={tr('编辑节点与双栈策略', 'Edit node and IP preferences')}
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
-                        <button
+                        {access.chains === 'write' && <button
                           onClick={() => deleteInbound(inb)}
                           className="p-1.5 rounded-lg text-red-500 hover:bg-red-500/10"
-                          title="删除节点"
+                          title={tr('删除节点', 'Delete node')}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        </button>}
                       </div>
                     </td>
                   </tr>

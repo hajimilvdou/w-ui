@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import React, { useEffect, useRef, useState } from 'react'
 import { Check, Moon, Palette, RotateCcw, Sun } from 'lucide-react'
 import { getSkinMeta, SKINS, SkinID } from './themes'
@@ -77,13 +78,13 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
         onClick={() => setOpen((v) => !v)}
         data-skin-picker-trigger="true"
         aria-expanded={open}
-        aria-label="切换皮肤风格"
+        aria-label={tr('切换皮肤风格', 'Change theme')}
         className={
           variant === 'probe'
             ? 'p-btn px-2.5 py-1.5 inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer'
             : 'px-2.5 py-1.5 rounded-full m-subtle inline-flex items-center gap-1.5 text-xs font-medium hover:opacity-90 cursor-pointer border m-border'
         }
-        title={`当前皮肤: ${current.name} (${current.enName})`}
+        title={tr('当前皮肤: {0} ({1})', 'Current theme: {0} ({1})', current.name, current.enName)}
       >
         <span
           className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/15"
@@ -100,9 +101,9 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
         >
           <div className="flex items-center justify-between gap-2 pb-2 border-b" style={{ borderColor }}>
             <div>
-              <div className="text-xs font-bold tracking-tight">皮肤与材质切换</div>
+              <div className="text-xs font-bold tracking-tight">{tr('皮肤与材质切换', 'Themes and textures')}</div>
               <div className="text-[11px]" style={{ color: mutedColor }}>
-                7 款护眼材质样板 + 经典默认，日夜双色同步适配
+                {tr('7 款护眼材质样板 + 经典默认，日夜双色同步适配', 'Choose from seven textures and the classic theme. Each has a light and dark mode.')}
               </div>
             </div>
             <button
@@ -113,7 +114,7 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
               style={{ background: subtleBg, borderColor }}
             >
               {night ? <Sun className="w-3 h-3" /> : <Moon className="w-3 h-3" />}
-              <span>{night ? '日间' : '夜间'}</span>
+              <span>{night ? tr('日间', 'Light') : tr('夜间', 'Dark')}</span>
             </button>
           </div>
 
@@ -165,7 +166,7 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
           {showResetDefault && onResetDefault && (
             <div className="pt-2 border-t flex items-center justify-between" style={{ borderColor }}>
               <span className="text-[10px]" style={{ color: mutedColor }}>
-                当前为浏览器本地偏好
+                {tr('当前为浏览器本地偏好', 'Using this browser\'s preference')}
               </span>
               <button
                 type="button"
@@ -177,7 +178,7 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
                 style={{ color: accentColor }}
               >
                 <RotateCcw className="w-3 h-3" />
-                跟随站点默认
+                {tr('跟随站点默认', 'Use site default')}
               </button>
             </div>
           )}

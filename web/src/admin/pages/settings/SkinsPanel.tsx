@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import React, { useRef, useState } from 'react'
 import { Check, CheckCircle2, Monitor, Moon, Palette, RotateCcw, Sun, Trash2, Upload } from 'lucide-react'
 import { formatBytes } from '@shared/format'
@@ -44,7 +45,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
     if (skinName.trim()) fd.append('name', skinName.trim())
     try {
       if (await changeSkin({ kind: 'upload', body: fd })) {
-        notify('自定义探针皮肤已上传，点击「立即启用」即可生效')
+        notify(tr('自定义探针皮肤已上传，点击「立即启用」即可生效', 'Custom status page theme uploaded. Click “Activate now” to apply it.'))
         setSkinName('')
       }
     } finally {
@@ -54,28 +55,28 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
   }
 
   const activateSkin = async (id: string) => {
-    if (await changeSkin({ kind: 'activate', id })) notify('已热切换公共探针皮肤，访问 / 立即生效')
+    if (await changeSkin({ kind: 'activate', id })) notify(tr('已热切换公共探针皮肤，访问 / 立即生效', 'Status page theme updated. Visit / to see it.'))
   }
 
   const useBuiltin = (theme: SkinID) => changeSkin({ kind: 'builtin', theme, expected: activeSkinId })
 
   const resetDefaultSkin = async () => {
     const ok = await confirm({
-      title: '恢复内置默认探针皮肤',
-      message: '确认停用当前自定义皮肤包并恢复内置默认探针皮肤？',
-      confirmLabel: '确认恢复',
+      title: tr('恢复内置默认探针皮肤', 'Restore built-in status page theme'),
+      message: tr('确认停用当前自定义皮肤包并恢复内置默认探针皮肤？', 'Disable the custom theme and restore the default status page theme?'),
+      confirmLabel: tr('确认恢复', 'Restore'),
     })
-    if (ok && await useBuiltin(normalizeSkinID(settings.probe_builtin_theme))) notify('已恢复内置探针皮肤')
+    if (ok && await useBuiltin(normalizeSkinID(settings.probe_builtin_theme))) notify(tr('已恢复内置探针皮肤', 'Built-in status page theme restored'))
   }
 
   const deleteSkin = async (id: string) => {
     const ok = await confirm({
-      title: '永久删除自定义皮肤包',
-      message: '确认永久删除该自定义皮肤包？此操作不可撤销。',
-      confirmLabel: '确认删除',
+      title: tr('永久删除自定义皮肤包', 'Permanently delete custom theme'),
+      message: tr('确认永久删除该自定义皮肤包？此操作不可撤销。', 'Permanently delete this custom theme? This cannot be undone.'),
+      confirmLabel: tr('确认删除', 'Delete'),
       danger: true,
     })
-    if (ok && await changeSkin({ kind: 'delete', id })) notify('皮肤包已删除')
+    if (ok && await changeSkin({ kind: 'delete', id })) notify(tr('皮肤包已删除', 'Theme deleted'))
   }
 
   return (
@@ -86,14 +87,14 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
           <div>
             <div className="text-base font-bold flex items-center gap-2">
               <Palette className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
-              <span>内置护眼皮肤预设（8 套 · 含 7 款深度定制材质样板）</span>
+              <span>{tr('内置护眼皮肤预设（8 套 · 含 7 款深度定制材质样板）', '8 built-in themes, including 7 custom designs')}</span>
             </div>
             <div className="text-xs m-muted mt-0.5">
-              一键设定公共探针 <code>/</code> 与管理面板的默认皮肤和日夜模式；保存公共探针皮肤后通过 WebSocket 实时广播至所有在线访客。
+              {tr('一键设定公共探针', 'Choose the default theme and color mode for the public status page')} <code>/</code> {tr('与管理面板的默认皮肤和日夜模式；保存公共探针皮肤后通过 WebSocket 实时广播至所有在线访客。', 'and the admin panel. Saved status page themes are sent to all online visitors in real time via WebSocket.')}
             </div>
             {settings.probe_enabled !== 'true' && (
               <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium m-subtle border m-border">
-                当前处于「纯代理模式（探针已关闭）」：下方管理面板皮肤立即生效，公共探针皮肤将在「探针设置」开启探针后生效。
+                {tr('当前处于「纯代理模式（探针已关闭）」：下方管理面板皮肤立即生效，公共探针皮肤将在「探针设置」开启探针后生效。', 'Proxy-only mode is on. Admin themes apply immediately. Status page themes take effect when you enable the public page in its settings.')}
               </div>
             )}
           </div>
@@ -103,13 +104,13 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
               onClick={async () => {
                 const next = settings.probe_builtin_night === 'false' ? 'true' : 'false'
                 if (await changeSkin({ kind: 'settings', fields: { probe_builtin_night: next } })) {
-                  notify(`公共探针默认已切为${next === 'true' ? '夜间深色' : '日间浅色'}`)
+                  notify(tr('公共探针默认已切为{0}', 'Default status page mode changed to {0}', next === 'true' ? tr('夜间深色', 'Dark') : tr('日间浅色', 'Light')))
                 }
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-subtle font-medium cursor-pointer border m-border"
             >
               {settings.probe_builtin_night !== 'false' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-              <span>探针默认：{settings.probe_builtin_night !== 'false' ? '夜间' : '日间'}</span>
+              <span>{tr('探针默认：', 'Status page default')}{settings.probe_builtin_night !== 'false' ? tr('夜间', 'Dark') : tr('日间', 'Light')}</span>
             </button>
             <button
               type="button"
@@ -117,13 +118,13 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
                 const nextNight = !panelNight
                 if (await changeSkin({ kind: 'settings', fields: { panel_builtin_night: String(nextNight) } })) {
                   onApplyPanelSkin?.(activePanelSkin, nextNight)
-                  notify(`管理面板默认已切为${nextNight ? '夜间深色' : '日间浅色'}`)
+                  notify(tr('管理面板默认已切为{0}', 'Default admin panel mode changed to {0}', nextNight ? tr('夜间深色', 'Dark') : tr('日间浅色', 'Light')))
                 }
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-subtle font-medium cursor-pointer border m-border"
             >
               {panelNight ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-              <span>面板默认：{panelNight ? '夜间' : '日间'}</span>
+              <span>{tr('面板默认：', 'Admin panel default')}{panelNight ? tr('夜间', 'Dark') : tr('日间', 'Light')}</span>
             </button>
           </div>
         </div>
@@ -169,20 +170,20 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
                     onClick={async () => {
                       if (activeSkinId) {
                         const ok = await confirm({
-                          title: '切换内置探针皮肤',
-                          message: `当前已启用自定义皮肤包，切换到内置皮肤「${sk.name}」将停用该自定义皮肤包，是否继续？`,
-                          confirmLabel: '确认切换',
+                          title: tr('切换内置探针皮肤', 'Switch to a built-in status page theme'),
+                          message: tr('当前已启用自定义皮肤包，切换到内置皮肤「{0}」将停用该自定义皮肤包，是否继续？', 'Switching to “{0}” will disable the active custom theme. Continue?', sk.name),
+                          confirmLabel: tr('确认切换', 'Switch theme'),
                         })
                         if (!ok) return
                       }
-                      if (await useBuiltin(sk.id)) notify(`公共探针默认皮肤已热切换为「${sk.name}」`)
+                      if (await useBuiltin(sk.id)) notify(tr('公共探针默认皮肤已热切换为「{0}」', 'Default status page theme changed to “{0}”', sk.name))
                     }}
                     className={`flex-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
                       probeSel ? 'm-cocoa' : 'm-subtle hover:opacity-85 border m-border'
                     }`}
                   >
                     {probeSel ? <Check className="w-3 h-3" /> : <Monitor className="w-3 h-3" />}
-                    <span>{probeSel ? '探针当前' : '应用探针'}</span>
+                    <span>{probeSel ? tr('探针当前', 'Active on status page') : tr('应用探针', 'Apply to status page')}</span>
                   </button>
 
                   <button
@@ -191,7 +192,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
                     onClick={async () => {
                       if (await changeSkin({ kind: 'settings', fields: { panel_builtin_theme: sk.id } })) {
                         onApplyPanelSkin?.(sk.id)
-                        notify(`面板默认皮肤已设为「${sk.name}」并实时生效`)
+                        notify(tr('面板默认皮肤已设为「{0}」并实时生效', '“{0}” is now the default admin panel theme', sk.name))
                       }
                     }}
                     className={`flex-1 px-2.5 py-1.5 rounded-xl text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
@@ -199,7 +200,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
                     }`}
                   >
                     {panelSel ? <Check className="w-3 h-3" /> : <Palette className="w-3 h-3" />}
-                    <span>{panelSel ? '面板当前' : '应用面板'}</span>
+                    <span>{panelSel ? tr('面板当前', 'Active on admin panel') : tr('应用面板', 'Apply to admin panel')}</span>
                   </button>
                 </div>
               </div>
@@ -212,9 +213,9 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
       <div className="m-card p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div className="text-sm font-semibold">自定义探针皮肤包 (.zip 主题 / .css 样式覆盖)</div>
+            <div className="text-sm font-semibold">{tr('自定义探针皮肤包 (.zip 主题 / .css 样式覆盖)', 'Custom status page theme (.zip package or .css overrides)')}</div>
             <div className="text-[11px] m-muted mt-0.5">
-              上传静态前端皮肤包（≤10MB，含 index.html）或自定义 CSS 文件即可热替换公共探针 <code>/</code>，安全隔离后台 Cookie 且支持一键恢复默认。
+              {tr('上传静态前端皮肤包（≤10MB，含 index.html）或自定义 CSS 文件即可热替换公共探针', 'Upload a static theme (up to 10 MB, including index.html) or a custom CSS file to update the public status page')} <code>/</code>{tr('，安全隔离后台 Cookie 且支持一键恢复默认。', '. Admin cookies stay isolated, and you can restore the default at any time.')}
             </div>
           </div>
           <button
@@ -223,7 +224,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl m-subtle font-medium hover:opacity-80 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            恢复内置默认皮肤
+            {tr('恢复内置默认皮肤', 'Restore built-in theme')}
           </button>
         </div>
 
@@ -231,7 +232,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
           <input
             className="m-input w-56"
             style={{ background: 'var(--m-card)' }}
-            placeholder="皮肤名称 (可选)"
+            placeholder={tr('皮肤名称 (可选)', 'Theme name (optional)')}
             value={skinName}
             onChange={(e) => setSkinName(e.target.value)}
           />
@@ -251,13 +252,13 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
             }`}
           >
             <Upload className="w-3.5 h-3.5" />
-            {uploadingSkin ? '校验上传中...' : '上传 .zip / .css 皮肤'}
+            {uploadingSkin ? tr('校验上传中...', 'Validating upload…') : tr('上传 .zip / .css 皮肤', 'Upload .zip or .css theme')}
           </label>
           <span className="text-[11px] m-muted">
-            当前激活:{' '}
+            {tr('当前激活:', 'Active theme')}{' '}
             {activeSkinId
               ? skins.find((s) => s.ID === activeSkinId)?.Name || activeSkinId
-              : `内置皮肤 · ${SKINS.find((s) => s.id === normalizeSkinID(settings.probe_builtin_theme))?.name || '经典默认'}`}
+              : tr('内置皮肤 · {0}', 'Built-in theme · {0}', SKINS.find((s) => s.id === normalizeSkinID(settings.probe_builtin_theme))?.name || tr('经典默认', 'Classic'))}
           </span>
         </div>
 
@@ -285,7 +286,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
                     {isAct ? (
                       <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        当前生效中
+                        {tr('当前生效中', 'Active')}
                       </span>
                     ) : (
                       <button
@@ -293,7 +294,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
                         onClick={() => activateSkin(sk.ID)}
                         className="px-3 py-1 rounded-lg m-cocoa text-[11px] font-medium cursor-pointer"
                       >
-                        立即启用
+                        {tr('立即启用', 'Activate now')}
                       </button>
                     )}
                     <button

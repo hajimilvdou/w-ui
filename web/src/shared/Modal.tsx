@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import React, { useEffect } from 'react'
 import { X } from 'lucide-react'
 
@@ -75,7 +76,7 @@ export const Modal: React.FC<ModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="关闭弹窗"
+                aria-label={tr('关闭弹窗', 'Close dialog')}
                 className="p-1.5 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />

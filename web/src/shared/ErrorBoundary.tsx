@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import React from 'react'
 
 interface ErrorBoundaryState {
@@ -21,7 +22,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   state: ErrorBoundaryState = { hasError: false, message: '', isChunkError: false }
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
-    const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error || '未知渲染错误')
+    const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error || tr('未知渲染错误', 'Unknown rendering error'))
     return { hasError: true, message: msg, isChunkError: detectChunkLoadError(msg) }
   }
 
@@ -58,12 +59,12 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
           }}
         >
           <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>
-            {isChunkError ? '检测到面板已更新到新版本' : '页面遇到了意外错误'}
+            {isChunkError ? tr('检测到面板已更新到新版本', 'A new panel version is available') : tr('页面遇到了意外错误', 'Something went wrong')}
           </div>
           <div style={{ fontSize: 13, opacity: 0.8, lineHeight: 1.6, marginBottom: 14 }}>
             {isChunkError
-              ? '当前标签页引用的旧版静态模块已在升级后失效，请点击下方按钮一次性刷新以加载最新界面（后台服务与节点不受影响）：'
-              : '刚才的操作触发了前端异常（后台服务与节点不会受影响）。点击下方按钮即可恢复页面：'}
+              ? tr('当前标签页引用的旧版静态模块已在升级后失效，请点击下方按钮一次性刷新以加载最新界面（后台服务与节点不受影响）：', 'This tab is using files from an older version. Reload once to get the latest interface. Services and nodes are unaffected.')
+              : tr('刚才的操作触发了前端异常（后台服务与节点不会受影响）。点击下方按钮即可恢复页面：', 'The interface ran into an error. Reload to restore the page. Services and nodes are unaffected.')}
           </div>
           {message && (
             <pre
@@ -97,7 +98,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
                 cursor: 'pointer',
               }}
             >
-              {isChunkError ? '立即刷新加载新版本' : '刷新恢复页面'}
+              {isChunkError ? tr('立即刷新加载新版本', 'Reload new version') : tr('刷新恢复页面', 'Reload page')}
             </button>
             {!isChunkError && (
               <button
@@ -113,7 +114,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
                   cursor: 'pointer',
                 }}
               >
-                尝试继续
+                {tr('尝试继续', 'Try to continue')}
               </button>
             )}
           </div>

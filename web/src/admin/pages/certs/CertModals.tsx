@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, FileKey2, Globe, KeyRound, Lock, RefreshCw, ShieldCheck, Upload, X } from 'lucide-react'
 import { apiFetch, copyToClipboard } from '@shared/format'
@@ -41,11 +42,11 @@ export const ApplyCertModal: React.FC<{
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!domain.trim()) {
-      notify('请填写域名（例如 example.com 或 *.example.com）', 'err')
+      notify(tr('请填写域名（例如 example.com 或 *.example.com）', 'Enter a domain (e.g. example.com or *.example.com)'), 'err')
       return
     }
     if (challengeType === 'dns01' && dnsProviderId === 0 && dnsProviders.length === 0) {
-      notify('DNS-01 验证需要先添加一个 DNS 提供商，请点击「+ 新增 DNS 提供商」', 'err')
+      notify(tr('DNS-01 验证需要先添加一个 DNS 提供商，请点击「+ 新增 DNS 提供商」', 'DNS-01 requires a DNS provider. Select “+ Add DNS provider” first.'), 'err')
       return
     }
     setIssuing(true)
@@ -64,13 +65,11 @@ export const ApplyCertModal: React.FC<{
         }),
       })
       notify(
-        `证书 ${res.domain} 签发成功（有效期 ${res.days_left} 天）${
-          res.deployed_nodes > 0 ? `，已更新 ${res.deployed_nodes} 个节点的配置` : ''
-        }`
+        tr('证书 {0} 签发成功（有效期 {1} 天）{2}', 'Certificate issued for {0} (valid for {1} days){2}', res.domain, res.days_left, res.deployed_nodes > 0 ? tr('，已更新 {0} 个节点的配置', '. Updated {0} nodes', res.deployed_nodes) : '')
       )
       onIssued()
     } catch (err: any) {
-      notify(err.message || '申请证书失败', 'err')
+      notify(err.message || tr('申请证书失败', 'Couldn\'t issue certificate'), 'err')
     } finally {
       setIssuing(false)
     }
@@ -85,8 +84,8 @@ export const ApplyCertModal: React.FC<{
       >
         <div className="px-6 py-4 border-b m-border flex items-center justify-between shrink-0">
           <div>
-            <div className="text-base font-bold">申请 SSL/TLS 证书</div>
-            <div className="text-xs m-muted mt-0.5">支持通配符证书 (*.example.com)、DNS 验证和多 CA</div>
+            <div className="text-base font-bold">{tr('申请 SSL/TLS 证书', 'Request SSL/TLS certificate')}</div>
+            <div className="text-xs m-muted mt-0.5">{tr('支持通配符证书 (*.example.com)、DNS 验证和多 CA', 'Supports wildcard certificates (*.example.com), DNS validation and multiple certificate authorities')}</div>
           </div>
           <button type="button" onClick={onClose} className="p-1.5 rounded-lg m-muted hover:opacity-80 cursor-pointer">
             <X className="w-4 h-4" />
@@ -96,8 +95,8 @@ export const ApplyCertModal: React.FC<{
         <div className="p-6 overflow-y-auto no-scrollbar flex-1 space-y-4 text-[13px]">
           <div>
             <div className="flex items-center gap-2 mb-1.5">
-              <label className="font-semibold">域名 *</label>
-              <span className="text-xs m-muted">建议申请通配符证书</span>
+              <label className="font-semibold">{tr('域名 *', 'Domain *')}</label>
+              <span className="text-xs m-muted">{tr('建议申请通配符证书', 'Wildcard certificate recommended')}</span>
             </div>
             <input
               className="m-input w-full font-mono"
@@ -106,23 +105,23 @@ export const ApplyCertModal: React.FC<{
               placeholder="example.com / *.example.com"
               autoFocus
             />
-            <div className="text-[11px] m-muted mt-1">通配符证书 (*.example.com) 需使用 DNS-01 验证</div>
+            <div className="text-[11px] m-muted mt-1">{tr('通配符证书 (*.example.com) 需使用 DNS-01 验证', 'Wildcard certificates (*.example.com) require DNS-01 validation')}</div>
           </div>
 
           <div>
-            <label className="block font-semibold mb-1.5">邮箱 *</label>
+            <label className="block font-semibold mb-1.5">{tr('邮箱 *', 'Email *')}</label>
             <input
               type="email"
               className="m-input w-full"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="admin@example.com（用于 CA 到期提醒，可留空）"
+              placeholder={tr('admin@example.com（用于 CA 到期提醒，可留空）', 'admin@example.com (optional expiry reminders from your CA)')}
             />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
-              <label className="block font-semibold mb-1.5">CA 提供商</label>
+              <label className="block font-semibold mb-1.5">{tr('CA 提供商', 'Certificate authority')}</label>
               <SkinSelect
                 value={caProvider}
                 onChange={setCaProvider}
@@ -132,7 +131,7 @@ export const ApplyCertModal: React.FC<{
               />
             </div>
             <div>
-              <label className="block font-semibold mb-1.5">验证方式</label>
+              <label className="block font-semibold mb-1.5">{tr('验证方式', 'Validation method')}</label>
               <SkinSelect
                 value={challengeType}
                 onChange={(v) => setChallengeType(v as 'dns01' | 'http01')}
@@ -146,20 +145,20 @@ export const ApplyCertModal: React.FC<{
           {challengeType === 'dns01' && (
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="font-semibold">DNS 提供商</label>
+                <label className="font-semibold">{tr('DNS 提供商', 'DNS providers')}</label>
                 <button
                   type="button"
                   onClick={onOpenAddDNS}
                   className="text-xs font-semibold hover:opacity-80 cursor-pointer"
                   style={{ color: 'var(--m-rose)' }}
                 >
-                  + 新增 DNS 提供商
+                  {tr('+ 新增 DNS 提供商', '+ Add DNS provider')}
                 </button>
               </div>
               <SkinSelect
                 value={dnsProviderId}
                 onChange={(v) => setDnsProviderId(Number(v))}
-                placeholder="请选择已配置的 DNS 提供商..."
+                placeholder={tr('请选择已配置的 DNS 提供商...', 'Select a configured DNS provider…')}
                 options={dnsProviders.map((p) => ({
                   value: p.id,
                   label: `${p.name} (${DNS_PROVIDER_META[p.provider_type]?.label || p.provider_type})`,
@@ -169,7 +168,7 @@ export const ApplyCertModal: React.FC<{
               />
               {dnsProviders.length === 0 && (
                 <div className="text-[11px] m-muted mt-1">
-                  还没有 DNS 提供商，点击右上角「+ 新增 DNS 提供商」直接添加，添加后会自动选中。
+                  {tr('还没有 DNS 提供商，点击右上角「+ 新增 DNS 提供商」直接添加，添加后会自动选中。', 'No DNS provider yet. Select “+ Add DNS provider” at the top right. The new provider will be selected automatically.')}
                 </div>
               )}
             </div>
@@ -178,11 +177,11 @@ export const ApplyCertModal: React.FC<{
           {/* Wildcard + Auto Renew + Auto Deploy Toggles matching Screenshot 5 */}
           <div className="p-4 rounded-2xl border m-border flex items-start justify-between gap-3">
             <div className="space-y-1">
-              <div className="font-semibold text-[13px]">同时申请根域名和泛域名</div>
+              <div className="font-semibold text-[13px]">{tr('同时申请根域名和泛域名', 'Request the root and wildcard domains together')}</div>
               <div className="text-xs m-muted leading-relaxed">
-                填写 <span className="font-mono">example.com</span>，即可同时申请 <span className="font-mono">example.com</span> 和 <span className="font-mono">*.example.com</span>。
+                {tr('填写', 'Enter')} <span className="font-mono">example.com</span>{tr('，即可同时申请', 'to request both')} <span className="font-mono">example.com</span> {tr('和', 'and')} <span className="font-mono">*.example.com</span>。
                 <span className="block" style={{ color: 'var(--m-amber)' }}>
-                  泛域名证书只能使用 DNS-01 验证。
+                  {tr('泛域名证书只能使用 DNS-01 验证。', 'Wildcard certificates require DNS-01 validation.')}
                 </span>
               </div>
             </div>
@@ -190,24 +189,24 @@ export const ApplyCertModal: React.FC<{
               checked={challengeType === 'dns01' && includeWildcard}
               disabled={challengeType !== 'dns01'}
               onChange={setIncludeWildcard}
-              ariaLabel="同时申请根域名和泛域名"
+              ariaLabel={tr('同时申请根域名和泛域名', 'Request the root and wildcard domains together')}
             />
           </div>
 
           <div className="flex items-center justify-between py-1">
             <div>
-              <div className="font-semibold text-[13px]">自动续期</div>
-              <div className="text-xs m-muted">证书到期前 30 天内自动通过 ACME 静默续签</div>
+              <div className="font-semibold text-[13px]">{tr('自动续期', 'Auto-renew')}</div>
+              <div className="text-xs m-muted">{tr('证书到期前 30 天内自动通过 ACME 静默续签', 'Renew automatically via ACME in the last 30 days before expiry')}</div>
             </div>
-            <ToggleSwitch checked={autoRenew} onChange={setAutoRenew} ariaLabel="自动续期" />
+            <ToggleSwitch checked={autoRenew} onChange={setAutoRenew} ariaLabel={tr('自动续期', 'Auto-renew')} />
           </div>
 
           <div className="flex items-center justify-between py-1">
             <div>
-              <div className="font-semibold text-[13px]">自动部署</div>
-              <div className="text-xs m-muted">签发或续期后自动热同步至面板 TLS 与所有匹配此域名的代理节点</div>
+              <div className="font-semibold text-[13px]">{tr('自动部署', 'Auto-deploy')}</div>
+              <div className="text-xs m-muted">{tr('签发或续期后自动热同步至面板 TLS 与所有匹配此域名的代理节点', 'After issue or renewal, apply to panel TLS and matching proxy nodes without restarting')}</div>
             </div>
-            <ToggleSwitch checked={autoDeploy} onChange={setAutoDeploy} ariaLabel="自动部署" />
+            <ToggleSwitch checked={autoDeploy} onChange={setAutoDeploy} ariaLabel={tr('自动部署', 'Auto-deploy')} />
           </div>
         </div>
 
@@ -217,14 +216,14 @@ export const ApplyCertModal: React.FC<{
             onClick={onClose}
             className="px-4 py-2 rounded-xl m-subtle text-xs sm:text-[13px] font-medium cursor-pointer"
           >
-            取消
+            {tr('取消', 'Cancel')}
           </button>
           <button
             type="submit"
             disabled={issuing}
             className="px-5 py-2 rounded-xl m-cocoa text-xs sm:text-[13px] font-semibold disabled:opacity-50 cursor-pointer"
           >
-            {issuing ? '正在向 CA 申请...' : '申请证书'}
+            {issuing ? tr('正在向 CA 申请...', 'Requesting certificate…') : tr('申请证书', 'Request certificate')}
           </button>
         </div>
       </form>
@@ -260,7 +259,7 @@ export const UploadCertModal: React.FC<{
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!certPem.trim() || !keyPem.trim()) {
-      notify('请填写完整的证书内容 (PEM) 和私钥内容 (PEM)', 'err')
+      notify(tr('请填写完整的证书内容 (PEM) 和私钥内容 (PEM)', 'Enter the complete certificate and private key in PEM format'), 'err')
       return
     }
     setUploading(true)
@@ -275,13 +274,11 @@ export const UploadCertModal: React.FC<{
         }),
       })
       notify(
-        `证书 ${res.domain} 上传并校验通过（剩余 ${res.days_left} 天）${
-          res.deployed_nodes > 0 ? `，已更新 ${res.deployed_nodes} 个节点的配置` : ''
-        }`
+        tr('证书 {0} 上传并校验通过（剩余 {1} 天）{2}', 'Certificate for {0} uploaded and verified ({1} days left){2}', res.domain, res.days_left, res.deployed_nodes > 0 ? tr('，已更新 {0} 个节点的配置', '. Updated {0} nodes', res.deployed_nodes) : '')
       )
       onUploaded()
     } catch (err: any) {
-      notify(err.message || '上传证书失败', 'err')
+      notify(err.message || tr('上传证书失败', 'Certificate upload failed'), 'err')
     } finally {
       setUploading(false)
     }
@@ -301,8 +298,8 @@ export const UploadCertModal: React.FC<{
       >
         <div className="px-6 py-4 border-b m-border flex items-center justify-between shrink-0">
           <div>
-            <div className="text-base font-bold">上传证书</div>
-            <div className="text-xs m-muted mt-0.5">手动上传 SSL/TLS 证书，粘贴 PEM 格式或从本地导入证书与私钥</div>
+            <div className="text-base font-bold">{tr('上传证书', 'Upload certificate')}</div>
+            <div className="text-xs m-muted mt-0.5">{tr('手动上传 SSL/TLS 证书，粘贴 PEM 格式或从本地导入证书与私钥', 'Upload an SSL/TLS certificate by pasting PEM or importing certificate and private key files')}</div>
           </div>
           <button type="button" onClick={onClose} className="p-1.5 rounded-lg m-muted hover:opacity-80 cursor-pointer">
             <X className="w-4 h-4" />
@@ -320,18 +317,18 @@ export const UploadCertModal: React.FC<{
             }}
           >
             <div className="font-bold flex items-center justify-between gap-2">
-              <span>API 上传（支持 acme.sh / 自动化脚本推送）</span>
+              <span>{tr('API 上传（支持 acme.sh / 自动化脚本推送）', 'API upload (supports acme.sh and automation scripts)')}</span>
               <div className="flex items-center gap-1.5">
                 {certAPIToken && (
                   <button
                     type="button"
                     onClick={async () => {
                       const ok = await copyToClipboard(certAPIToken)
-                      notify(ok ? '已复制证书上传 API Token' : '复制失败，请手动复制', ok ? 'ok' : 'err')
+                      notify(ok ? tr('已复制证书上传 API Token', 'Certificate upload API token copied') : tr('复制失败，请手动复制', 'Couldn\'t copy automatically. Copy manually.'), ok ? 'ok' : 'err')
                     }}
                     className="px-2 py-0.5 rounded-md bg-white/70 dark:bg-black/25 text-[11px] font-semibold cursor-pointer"
                   >
-                    复制 Token
+                    {tr('复制 Token', 'Copy token')}
                   </button>
                 )}
                 <button
@@ -339,17 +336,17 @@ export const UploadCertModal: React.FC<{
                   onClick={onRotateToken}
                   className="px-2 py-0.5 rounded-md bg-white/70 dark:bg-black/25 text-[11px] font-semibold cursor-pointer"
                 >
-                  重置 Token
+                  {tr('重置 Token', 'Reset token')}
                 </button>
               </div>
             </div>
             <div className="leading-relaxed opacity-90 font-mono text-[11px] break-all">
-              POST {apiEndpoint} · Header: Authorization: Bearer {certAPIToken || '<API Token>'} · Body JSON: {'{"domain":"example.com","cert_pem":"<PEM或base64>","key_pem":"<PEM或base64>"}'}
+              POST {apiEndpoint} · Header: Authorization: Bearer {certAPIToken || '<API Token>'} · Body JSON: {tr('{"domain":"example.com","cert_pem":"<PEM或base64>","key_pem":"<PEM或base64>"}', '{"domain":"example.com","cert_pem":"<PEM or base64>","key_pem":"<PEM or base64>"}')}
             </div>
           </div>
 
           <div>
-            <label className="block font-semibold mb-1.5">域名（选填，留空自动从证书 SAN 提取）</label>
+            <label className="block font-semibold mb-1.5">{tr('域名（选填，留空自动从证书 SAN 提取）', 'Domain (optional, leave blank to use the certificate SAN)')}</label>
             <input
               className="m-input w-full font-mono"
               value={domain}
@@ -360,14 +357,14 @@ export const UploadCertModal: React.FC<{
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
-              <label className="font-semibold">证书内容 (PEM) *</label>
+              <label className="font-semibold">{tr('证书内容 (PEM) *', 'Certificate (PEM) *')}</label>
               <input ref={certFileRef} type="file" accept=".pem,.crt,.cer" className="hidden" onChange={(e) => readFileInto(e, setCertPem)} />
               <button
                 type="button"
                 onClick={() => certFileRef.current?.click()}
                 className="text-xs m-teal-pill px-2.5 py-0.5 rounded-full font-medium cursor-pointer"
               >
-                导入 .crt / .pem 文件
+                {tr('导入 .crt / .pem 文件', 'Import .crt or .pem file')}
               </button>
             </div>
             <textarea
@@ -381,14 +378,14 @@ export const UploadCertModal: React.FC<{
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
-              <label className="font-semibold">私钥内容 (PEM) *</label>
+              <label className="font-semibold">{tr('私钥内容 (PEM) *', 'Private key (PEM) *')}</label>
               <input ref={keyFileRef} type="file" accept=".key,.pem" className="hidden" onChange={(e) => readFileInto(e, setKeyPem)} />
               <button
                 type="button"
                 onClick={() => keyFileRef.current?.click()}
                 className="text-xs m-teal-pill px-2.5 py-0.5 rounded-full font-medium cursor-pointer"
               >
-                导入 .key 文件
+                {tr('导入 .key 文件', 'Import .key file')}
               </button>
             </div>
             <textarea
@@ -402,10 +399,10 @@ export const UploadCertModal: React.FC<{
 
           <div className="flex items-center justify-between pt-1">
             <div>
-              <div className="font-semibold text-[13px]">上传后自动部署至匹配节点</div>
-              <div className="text-xs m-muted">同时热加载至面板 HTTPS 内存证书池并推送至匹配该域名的代理节点</div>
+              <div className="font-semibold text-[13px]">{tr('上传后自动部署至匹配节点', 'Deploy to matching nodes after upload')}</div>
+              <div className="text-xs m-muted">{tr('同时热加载至面板 HTTPS 内存证书池并推送至匹配该域名的代理节点', 'Reload the panel’s HTTPS certificate and push it to proxy nodes matching this domain')}</div>
             </div>
-            <ToggleSwitch checked={autoDeploy} onChange={setAutoDeploy} ariaLabel="上传后自动部署" />
+            <ToggleSwitch checked={autoDeploy} onChange={setAutoDeploy} ariaLabel={tr('上传后自动部署', 'Deploy automatically after upload')} />
           </div>
         </div>
 
@@ -415,14 +412,14 @@ export const UploadCertModal: React.FC<{
             onClick={onClose}
             className="px-4 py-2 rounded-xl m-subtle text-xs sm:text-[13px] font-medium cursor-pointer"
           >
-            取消
+            {tr('取消', 'Cancel')}
           </button>
           <button
             type="submit"
             disabled={uploading}
             className="px-5 py-2 rounded-xl m-cocoa text-xs sm:text-[13px] font-semibold disabled:opacity-50 cursor-pointer"
           >
-            {uploading ? '校验并上传中...' : '上传证书'}
+            {uploading ? tr('校验并上传中...', 'Checking and uploading…') : tr('上传证书', 'Upload certificate')}
           </button>
         </div>
       </form>
@@ -447,7 +444,7 @@ export const DNSProviderModal: React.FC<{
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!name.trim()) {
-      notify('请填写 DNS 提供商名称', 'err')
+      notify(tr('请填写 DNS 提供商名称', 'Enter a DNS provider name'), 'err')
       return
     }
     setSaving(true)
@@ -457,18 +454,18 @@ export const DNSProviderModal: React.FC<{
           method: 'PUT',
           body: JSON.stringify({ name: name.trim(), provider_type: providerType, credentials: creds }),
         })
-        notify('DNS 提供商已更新')
+        notify(tr('DNS 提供商已更新', 'DNS provider updated'))
         onSaved(existing.id)
       } else {
         const res = await apiFetch<{ id: number }>('./api/dns-providers', {
           method: 'POST',
           body: JSON.stringify({ name: name.trim(), provider_type: providerType, credentials: creds }),
         })
-        notify('DNS 提供商已添加')
+        notify(tr('DNS 提供商已添加', 'DNS provider added'))
         onSaved(res.id)
       }
     } catch (err: any) {
-      notify(err.message || '保存失败', 'err')
+      notify(err.message || tr('保存失败', 'Couldn\'t save'), 'err')
     } finally {
       setSaving(false)
     }
@@ -483,8 +480,8 @@ export const DNSProviderModal: React.FC<{
       >
         <div className="px-6 py-4 border-b m-border flex items-center justify-between shrink-0">
           <div>
-            <div className="text-base font-bold">{existing ? '编辑 DNS 提供商' : '添加 DNS 提供商'}</div>
-            <div className="text-xs m-muted mt-0.5">配置 DNS API 凭证，用于 DNS-01 自动验证签发通配符证书</div>
+            <div className="text-base font-bold">{existing ? tr('编辑 DNS 提供商', 'Edit DNS provider') : tr('添加 DNS 提供商', 'Add DNS provider')}</div>
+            <div className="text-xs m-muted mt-0.5">{tr('配置 DNS API 凭证，用于 DNS-01 自动验证签发通配符证书', 'Configure DNS API credentials to validate wildcard certificates automatically via DNS-01')}</div>
           </div>
           <button type="button" onClick={onClose} className="p-1.5 rounded-lg m-muted hover:opacity-80 cursor-pointer">
             <X className="w-4 h-4" />
@@ -493,18 +490,18 @@ export const DNSProviderModal: React.FC<{
 
         <div className="p-6 overflow-y-auto no-scrollbar flex-1 space-y-4 text-[13px]">
           <div>
-            <label className="block font-semibold mb-1.5">名称</label>
+            <label className="block font-semibold mb-1.5">{tr('名称', 'Name')}</label>
             <input
               className="m-input w-full"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="我的 API 凭证（如 Cloudflare 主号）"
+              placeholder={tr('我的 API 凭证（如 Cloudflare 主号）', 'My API credentials (e.g. main Cloudflare account)')}
               autoFocus
             />
           </div>
 
           <div>
-            <label className="block font-semibold mb-1.5">提供商类型</label>
+            <label className="block font-semibold mb-1.5">{tr('提供商类型', 'Provider type')}</label>
             <SkinSelect
               value={providerType}
               onChange={(v) => {
@@ -518,7 +515,7 @@ export const DNSProviderModal: React.FC<{
           </div>
 
           <div className="space-y-3 pt-1">
-            <div className="font-semibold text-[13px]">API 凭证</div>
+            <div className="font-semibold text-[13px]">{tr('API 凭证', 'API credentials')}</div>
             {spec.fields.map((f) => (
               <div key={f.key}>
                 <label className="block text-xs m-muted mb-1">{f.label}</label>
@@ -527,13 +524,13 @@ export const DNSProviderModal: React.FC<{
                   className="m-input w-full font-mono"
                   value={creds[f.key] || ''}
                   onChange={(e) => setCreds((prev) => ({ ...prev, [f.key]: e.target.value }))}
-                  placeholder={existing ? `留空保持原值（当前 ${existing.masked_credentials?.[f.key] || '已配置'}）` : f.placeholder}
+                  placeholder={existing ? tr('留空保持原值（当前 {0}）', 'Leave blank to keep the current value ({0})', existing.masked_credentials?.[f.key] || tr('已配置', 'Configured')) : f.placeholder}
                 />
                 <div className="text-[11px] font-mono m-muted mt-1">{f.envHint}</div>
               </div>
             ))}
             <div className="text-xs m-muted pt-1">
-              请填写当前服务商要求的全部字段，系统会自动校验并安全持久化配置。
+              {tr('请填写当前服务商要求的全部字段，系统会自动校验并安全持久化配置。', 'Enter all fields required by the provider. W-UI will validate and save them.')}
             </div>
           </div>
         </div>
@@ -544,14 +541,14 @@ export const DNSProviderModal: React.FC<{
             onClick={onClose}
             className="px-4 py-2 rounded-xl m-subtle text-xs sm:text-[13px] font-medium cursor-pointer"
           >
-            取消
+            {tr('取消', 'Cancel')}
           </button>
           <button
             type="submit"
             disabled={saving}
             className="px-5 py-2 rounded-xl m-cocoa text-xs sm:text-[13px] font-semibold disabled:opacity-50 cursor-pointer"
           >
-            {saving ? '保存中...' : existing ? '保存修改' : '添加'}
+            {saving ? tr('保存中...', 'Saving…') : existing ? tr('保存修改', 'Save changes') : tr('添加', 'Add')}
           </button>
         </div>
       </form>

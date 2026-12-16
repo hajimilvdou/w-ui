@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ExternalLink, Eye, FileCode2, Globe, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
 import { apiFetch } from '@shared/format'
@@ -10,7 +11,7 @@ import { canonicalClientTemplateKey } from './planExtras'
 import { applyCustomRulePatch, groupReferences, isMrsRule, nextTemplateName, renameGroup, ruleFormatSelection, schedulePreview, templateDraft, type TemplatePreview } from './templateContent'
 
 const DEFAULT_GROUP: GroupSpec = {
-  name: '自动测速',
+  name: tr('自动测速', 'Auto speed test'),
   type: 'url-test',
   include_all: true,
   filter: '',
@@ -20,9 +21,9 @@ const DEFAULT_GROUP: GroupSpec = {
 }
 
 const MIRROR_PRESETS = [
-  { id: 'fastly_jsdelivr', label: 'Fastly jsDelivr 国内加速（推荐）' },
-  { id: 'github_raw', label: 'GitHub Raw 官方直连' },
-  { id: 'custom', label: '自定义 GitHub 反代前缀' },
+  { id: 'fastly_jsdelivr', label: tr('Fastly jsDelivr 国内加速（推荐）', 'Fastly jsDelivr for China (recommended)') },
+  { id: 'github_raw', label: tr('GitHub Raw 官方直连', 'GitHub Raw (direct)') },
+  { id: 'custom', label: tr('自定义 GitHub 反代前缀', 'Custom GitHub proxy prefix') },
 ]
 
 const previewFamily = (family: string) => {
@@ -122,7 +123,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       CustomRulesJSON: repairRules ?? '[]',
     })
     if (draft.repairGroups !== null || draft.repairRules !== null) {
-      notify('请检查列表 JSON 中的组名、固定成员和规则目标，名称应为文本，固定成员应为文本数组', 'err')
+      notify(tr('请检查列表 JSON 中的组名、固定成员和规则目标，名称应为文本，固定成员应为文本数组', 'Check group names, fixed members and rule targets in the list JSON. Names must be strings and fixed members must be arrays of strings.'), 'err')
       return
     }
     if (repairGroups !== null) setGroups(draft.groups)
@@ -164,25 +165,25 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     try {
       const names = new Set(list.map((item) => item.Name))
       let index = list.length + 1
-      while (names.has(`自定义模板 ${index}`)) index++
+      while (names.has(tr('自定义模板 {0}', 'Custom template {0}', index))) index++
       const res = await apiFetch<SubTemplateModel>('./api/templates', {
         method: 'POST',
         body: JSON.stringify({
-          Name: `自定义模板 ${index}`,
+          Name: tr('自定义模板 {0}', 'Custom template {0}', index),
           ClientFamily: 'clash',
           RuleSource: 'metacubex_official',
           CDNMirror: 'fastly_jsdelivr',
           UserVisible: true,
           GroupsSpecJSON: JSON.stringify([
-            { name: '节点选择', type: 'select', include_all: true, proxies: ['自动测速', 'DIRECT'] },
+            { name: '节点选择', type: 'select', include_all: true, proxies: [DEFAULT_GROUP.name, 'DIRECT'] },
             DEFAULT_GROUP,
-            { name: 'AI 服务', type: 'select', include_all: true, proxies: ['节点选择'] },
-            { name: '流媒体', type: 'select', include_all: true, proxies: ['节点选择'] },
+            { name: tr('AI 服务', 'AI services'), type: 'select', include_all: true, proxies: ['节点选择'] },
+            { name: tr('流媒体', 'Streaming'), type: 'select', include_all: true, proxies: ['节点选择'] },
           ]),
           CustomRulesJSON: '[]',
         }),
       })
-      notify('已新建可视化分流模板')
+      notify(tr('已新建可视化分流模板', 'Visual routing template created'))
       clearSwrCache(['./api/templates'])
       await load(res.ID, expected)
     } catch (err: any) {
@@ -209,7 +210,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           custom_rules_json: JSON.stringify(customRules),
         }),
       })
-      notify(expected === revision.current ? '分流模板与上游规则源已保存' : '已保存提交时的内容，后续修改未保存')
+      notify(expected === revision.current ? tr('分流模板与上游规则源已保存', 'Routing template and upstream rule sources saved') : tr('已保存提交时的内容，后续修改未保存', 'Saved the submitted version. Later changes are still unsaved.'))
       clearSwrCache(['./api/templates'])
       await load(selected.ID, expected)
     } catch (err: any) {
@@ -223,9 +224,9 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     if (!selected || selected.IsBuiltin || writing) return
     const expected = revision.current
     if (!(await confirm({
-      title: '删除订阅模板',
-      message: `确认删除模板「${selected.Name}」？套餐和用户中指向此模板的设置会一并清除，订阅将按剩余配置选择模板。`,
-      confirmLabel: '确认删除',
+      title: tr('删除订阅模板', 'Delete subscription template'),
+      message: tr('确认删除模板「{0}」？套餐和用户中指向此模板的设置会一并清除，订阅将按剩余配置选择模板。', 'Delete “{0}”? References to this template will be cleared from plans and users. Subscriptions will use the remaining settings to select a template.', selected.Name),
+      confirmLabel: tr('确认删除', 'Delete'),
       danger: true,
     }))) return
     if (expected !== revision.current) return
@@ -234,7 +235,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
       await apiFetch(`./api/templates/${selected.ID}`, { method: 'DELETE' })
       clearSwrCache(['./api/templates', './api/plans', './api/users'])
       setList((prev) => prev.filter((item) => item.ID !== selected.ID))
-      notify('模板已删除')
+      notify(tr('模板已删除', 'Template deleted'))
       if (expected === revision.current) {
         const next = list.find((item) => item.ID !== selected.ID)
         if (next) pickTemplate(next)
@@ -268,17 +269,17 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     const { parents, rules } = groupReferences({ groups, customRules }, index, family)
     if (parents.length || rules.length) {
       const affected = [
-        ...parents.map((group) => `策略组「${group.name}」`),
-        ...rules.map((rule) => `规则「${rule.name || '未命名'}」`),
+        ...parents.map((group) => tr('策略组「{0}」', 'Policy group “{0}”', group.name)),
+        ...rules.map((rule) => tr('规则「{0}」', 'Rule “{0}”', rule.name || tr('未命名', 'Unnamed'))),
       ]
-      notify(`请先修改${affected.join('、')}中的引用，再删除此组`, 'err')
+      notify(tr('请先修改{0}中的引用，再删除此组', 'Update the references in {0} before deleting this group.', affected.join('、')), 'err')
       return
     }
     const expected = revision.current
     if (index === 0 && !(await confirm({
-      title: '删除主策略组',
-      message: groups.length > 1 ? `保存后，默认流量将改由「${groups[1].name}」处理。` : '保存后将恢复默认策略组。',
-      confirmLabel: '删除主策略组',
+      title: tr('删除主策略组', 'Delete main policy group'),
+      message: groups.length > 1 ? tr('保存后，默认流量将改由「{0}」处理。', 'After saving, “{0}” will handle default traffic.', groups[1].name) : tr('保存后将恢复默认策略组。', 'Saving will restore the default policy group.'),
+      confirmLabel: tr('删除主策略组', 'Delete main policy group'),
       danger: true,
     }))) return
     if (expected === revision.current) setGroups((prev) => prev.filter((_, i) => i !== index))
@@ -302,7 +303,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               }`}
             >
               {t.Name}
-              {t.IsBuiltin && <span className="ml-1 opacity-70 text-[10px]">内置</span>}
+              {t.IsBuiltin && <span className="ml-1 opacity-70 text-[10px]">{tr('内置', 'Built-in')}</span>}
             </button>
           ))}
         </div>
@@ -313,7 +314,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full m-cocoa text-xs font-medium"
         >
           <Plus className="w-3.5 h-3.5" />
-          新建分流模板
+          {tr('新建分流模板', 'New routing template')}
         </button>
       </div>
 
@@ -326,12 +327,12 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b m-border">
               <div className="flex items-center gap-2">
                 <FileCode2 className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
-                <span className="text-sm font-semibold">GitHub 高星上游规则集与策略组编排</span>
+                <span className="text-sm font-semibold">{tr('GitHub 高星上游规则集与策略组编排', 'Popular GitHub rule sets and policy groups')}</span>
               </div>
               <div className="flex items-center gap-2">
                 {!selected.IsBuiltin && (
                   <button onClick={deleteCurrent} disabled={!!writing} className="px-3 py-1.5 rounded-xl text-red-500 hover:bg-red-500/10">
-                    删除模板
+                    {tr('删除模板', 'Delete template')}
                   </button>
                 )}
                 <button
@@ -340,7 +341,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl m-cocoa font-medium disabled:opacity-50"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  {writing === 'save' ? '正在保存…' : '保存模板'}
+                  {writing === 'save' ? tr('正在保存…', 'Saving…') : tr('保存模板', 'Save template')}
                 </button>
               </div>
             </div>
@@ -355,39 +356,39 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   }}
                   className="px-3 py-1.5 rounded-xl m-cocoa"
                 >
-                  编辑列表 JSON
+                  {tr('编辑列表 JSON', 'Edit lists as JSON')}
                 </button>
               </div>
             )}
             {needsRepair && (
               <div className="rounded-2xl m-subtle p-4 space-y-3">
-                <p role="alert">请修正下方列表并重新载入，确认预览后再保存。空列表请填写 []。</p>
+                <p role="alert">{tr('请修正下方列表并重新载入，确认预览后再保存。空列表请填写 []。', 'Fix and reload the lists below, then check the preview before saving. Use [] for an empty list.')}</p>
                 {repairGroups !== null && (
                   <label className="block space-y-1">
-                    <span>策略组 JSON</span>
+                    <span>{tr('策略组 JSON', 'Policy groups (JSON)')}</span>
                     <textarea className="m-input w-full font-mono" rows={6}
                       value={repairGroups} onChange={(e) => setRepairGroups(e.target.value)} />
                   </label>
                 )}
                 {repairRules !== null && (
                   <label className="block space-y-1">
-                    <span>自定义规则 JSON</span>
+                    <span>{tr('自定义规则 JSON', 'Custom rules (JSON)')}</span>
                     <textarea className="m-input w-full font-mono" rows={6}
                       value={repairRules} onChange={(e) => setRepairRules(e.target.value)} />
                   </label>
                 )}
-                <button onClick={applyRepair} className="px-3 py-1.5 rounded-xl m-cocoa">重新载入列表</button>
+                <button onClick={applyRepair} className="px-3 py-1.5 rounded-xl m-cocoa">{tr('重新载入列表', 'Reload lists')}</button>
               </div>
             )}
 
             {/* Basic Meta */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
               <div>
-                <label className="block m-muted mb-1">模板名称</label>
+                <label className="block m-muted mb-1">{tr('模板名称', 'Template name')}</label>
                 <input className="m-input w-full" value={name} onChange={(e) => setName(e.target.value)} />
               </div>
               <div>
-                <label className="block m-muted mb-1">主要客户端族</label>
+                <label className="block m-muted mb-1">{tr('主要客户端族', 'Primary client family')}</label>
                 <SkinSelect
                   value={family}
                   onChange={(value) => {
@@ -410,7 +411,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   checked={userVisible}
                   onChange={(e) => setUserVisible(e.target.checked)}
                 />
-                <span>好友自助门户可见</span>
+                <span>{tr('好友自助门户可见', 'Show in user portal')}</span>
               </label>
             </div>
 
@@ -419,7 +420,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               <div className="flex items-center justify-between">
                 <span className="font-semibold flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--m-teal)' }} />
-                  开源上游分流规则源（每日自动同步，客户端直拉官方 rule-providers / .srs）
+                  {tr('开源上游分流规则源（每日自动同步，客户端直拉官方 rule-providers / .srs）', 'Open-source routing rules (updated daily, clients fetch rule-providers / .srs directly from the source)')}
                 </span>
               </div>
               <div className="grid grid-cols-1 gap-2">
@@ -453,7 +454,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       </div>
                       <div className="text-[11px] opacity-80 mt-1">{src.description}</div>
                       <div className="text-[10px] opacity-70 mt-1">
-                        更新频率：{src.update_freq} · 内含 {src.rule_count} 组上游规则集 · sing-box 同步使用 {src.singbox_repo}
+                        {tr('更新频率：', 'Update frequency')}{src.update_freq} {tr('· 内含', '· Includes')} {src.rule_count} {tr('组上游规则集 · sing-box 同步使用', 'upstream rule sets · Also used by sing-box')} {src.singbox_repo}
                       </div>
                     </div>
                   )
@@ -465,7 +466,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 <div>
                   <label className="block m-muted mb-1 flex items-center gap-1">
                     <Globe className="w-3 h-3" />
-                    GitHub 规则集拉取加速源
+                    {tr('GitHub 规则集拉取加速源', 'GitHub rule download source')}
                   </label>
                   <SkinSelect
                     value={cdnMirror}
@@ -477,12 +478,12 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 </div>
                 {cdnMirror === 'custom' && (
                   <div>
-                    <label className="block m-muted mb-1">自定义反代前缀（将拼接在 raw.githubusercontent.com 前）</label>
+                    <label className="block m-muted mb-1">{tr('自定义反代前缀（将拼接在 raw.githubusercontent.com 前）', 'Custom proxy prefix (prepended to raw.githubusercontent.com)')}</label>
                     <input
                       className="m-input w-full font-mono"
                       value={customMirror}
                       onChange={(e) => setCustomMirror(e.target.value)}
-                      placeholder="例如: https://gh-proxy.com/"
+                      placeholder={tr('例如: https://gh-proxy.com/', 'Example: https://gh-proxy.com/')}
                     />
                   </div>
                 )}
@@ -492,7 +493,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             {/* Extra Custom Remote Rule Providers */}
             <div hidden={needsRepair} className="space-y-2 pt-2 border-t m-border">
               <div className="flex items-center justify-between">
-                <span className="font-semibold">自定义远程规则集</span>
+                <span className="font-semibold">{tr('自定义远程规则集', 'Custom remote rule sets')}</span>
                 <button
                   type="button"
                   onClick={() =>
@@ -510,18 +511,18 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full m-subtle font-medium"
                 >
                   <Plus className="w-3 h-3" />
-                  添加远程规则 URL
+                  {tr('添加远程规则 URL', 'Add remote rule URL')}
                 </button>
               </div>
               <p className="text-[11px] m-muted">
-                Mihomo 和 sing-box 在基础保护规则之后优先匹配兼容的自定义规则。Surge 默认使用 MetaCubeX 每日规则集（仅在选择 blackmatrix7 时回退至归档源），暂不加载自定义规则。规则地址会随订阅发送，请勿填写私人凭据。
+                {tr('Mihomo 和 sing-box 在基础保护规则之后优先匹配兼容的自定义规则。Surge 默认使用 MetaCubeX 每日规则集（仅在选择 blackmatrix7 时回退至归档源），暂不加载自定义规则。规则地址会随订阅发送，请勿填写私人凭据。', 'Mihomo and sing-box check compatible custom rules immediately after the basic protection rules. Surge uses daily MetaCubeX rules by default and the archive only if you select blackmatrix7. Surge does not yet load custom rules. Rule URLs are included in subscriptions. Keep private credentials out of them.')}
               </p>
               {customRules.map((cr, idx) => (
                 <div key={idx} className="p-3 rounded-xl m-subtle grid grid-cols-12 gap-2 items-center">
                   <input
                     className="col-span-4 m-input font-mono text-[11px]"
                     style={{ background: 'var(--m-card)' }}
-                    placeholder="标识名"
+                    placeholder={tr('标识名', 'Identifier')}
                     value={cr.name ?? ''}
                     onChange={(e) => updateCustomRule(idx, { name: e.target.value })}
                   />
@@ -534,14 +535,14 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   />
                   <div className="col-span-4">
                     <SkinSelect
-                      ariaLabel="规则文件格式"
+                      ariaLabel={tr('规则文件格式', 'Rule file format')}
                       value={ruleFormatSelection(cr.format)}
                       onChange={(format) => updateCustomRule(idx, { format })}
                       options={[
-                        { value: '', label: '自动识别（默认 YAML）' },
+                        { value: '', label: tr('自动识别（默认 YAML）', 'Auto-detect (defaults to YAML)') },
                         { value: 'yml', label: 'Mihomo · YAML' },
                         { value: 'mrs', label: 'Mihomo · MRS' },
-                        { value: 'text', label: 'Mihomo · 文本' },
+                        { value: 'text', label: tr('Mihomo · 文本', 'Mihomo · Text') },
                         { value: 'binary', label: 'sing-box · SRS' },
                         { value: 'source', label: 'sing-box · JSON' },
                       ]}
@@ -556,11 +557,11 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       const invalidLegacyMrs = isMrs && currentBehavior === 'classical'
                       return (
                         <SkinSelect
-                          ariaLabel="Mihomo 匹配类型"
+                          ariaLabel={tr('Mihomo 匹配类型', 'Mihomo match type')}
                           value={currentBehavior}
                           onChange={(v) => updateCustomRule(idx, { behavior: v })}
                           options={isMrs ? [
-                            ...(invalidLegacyMrs ? [{ value: 'classical', label: 'classical（MRS 无效，请改选）' }] : []),
+                            ...(invalidLegacyMrs ? [{ value: 'classical', label: tr('classical（MRS 无效，请改选）', 'classical (unsupported by MRS, select another type)') }] : []),
                             { value: 'domain', label: 'domain' },
                             { value: 'ipcidr', label: 'ipcidr' },
                           ] : [
@@ -577,7 +578,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   <input
                     className="col-span-4 m-input text-[11px]"
                     style={{ background: 'var(--m-card)' }}
-                    placeholder="目标策略组"
+                    placeholder={tr('目标策略组', 'Target policy group')}
                     value={cr.target_group ?? ''}
                     onChange={(e) => updateCustomRule(idx, { target_group: e.target.value })}
                   />
@@ -595,17 +596,17 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
             {/* Visual Proxy Groups */}
             <div hidden={needsRepair} className="space-y-3 pt-2 border-t m-border">
               <div className="flex items-center justify-between">
-                <span className="font-semibold">代理策略组列表 ({groups.length})</span>
+                <span className="font-semibold">{tr('代理策略组列表 (', 'Proxy groups (')}{groups.length})</span>
                 <button
-                  onClick={() => setGroups((prev) => [...prev, { ...DEFAULT_GROUP, name: nextTemplateName(prev, '策略组 ') }])}
+                  onClick={() => setGroups((prev) => [...prev, { ...DEFAULT_GROUP, name: nextTemplateName(prev, tr('策略组 ', 'Policy group ')) }])}
                   className="inline-flex items-center gap-1 px-3 py-1 rounded-full m-rose-pill font-medium"
                 >
                   <Plus className="w-3 h-3" />
-                  添加策略组
+                  {tr('添加策略组', 'Add group')}
                 </button>
               </div>
               <p className="text-[11px] m-muted">
-                改名后按回车或离开输入框，固定成员和规则目标会同步更新。DIRECT 表示直连，删除其他成员前请检查顺序。
+                {tr('改名后按回车或离开输入框，固定成员和规则目标会同步更新。DIRECT 表示直连，删除其他成员前请检查顺序。', 'Press Enter or leave the field to update fixed members and rule targets after renaming. DIRECT means a direct connection. Check the order before removing other members.')}
               </p>
 
               {groups.map((g, idx) => (
@@ -622,17 +623,17 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         if (e.key === 'Enter') e.currentTarget.blur()
                         if (e.key === 'Escape') setRename(null)
                       }}
-                      placeholder="策略组名称 (含 AI/流媒体/Telegram 将自动承接对应上游规则)"
+                      placeholder={tr('策略组名称 (含 AI/流媒体/Telegram 将自动承接对应上游规则)', 'Group name (include AI, streaming or Telegram to receive matching upstream rules)')}
                     />
                     <div className="col-span-4">
                       <SkinSelect
                         value={g.type}
                         onChange={(v) => updateGroup(idx, { type: v as any })}
                         options={[
-                          { value: 'select', label: '手动选择 (select)' },
-                          { value: 'url-test', label: '延迟自动测速 (url-test)' },
-                          { value: 'fallback', label: '故障自动切换 (fallback)' },
-                          { value: 'load-balance', label: '负载均衡 (load-balance)' },
+                          { value: 'select', label: tr('手动选择 (select)', 'Manual (select)') },
+                          { value: 'url-test', label: tr('延迟自动测速 (url-test)', 'Lowest latency (url-test)') },
+                          { value: 'fallback', label: tr('故障自动切换 (fallback)', 'Automatic failover (fallback)') },
+                          { value: 'load-balance', label: tr('负载均衡 (load-balance)', 'Load balancing (load-balance)') },
                         ]}
                         className="w-full"
                       />
@@ -643,18 +644,18 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         checked={g.include_all}
                         onChange={(e) => updateGroup(idx, { include_all: e.target.checked })}
                       />
-                      全节点
+                      {tr('全节点', 'All nodes')}
                     </label>
                     <button
                       onClick={() => removeGroup(idx)}
-                      aria-label={`删除策略组${g.name}`}
+                      aria-label={tr('删除策略组{0}', 'Delete group {0}', g.name)}
                       className="col-span-1 p-1.5 text-red-500 justify-self-end"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                   <label className="block space-y-1 text-[11px] m-muted">
-                    <span>固定成员（每行一个组名或节点名，按顺序优先选择；代理手选组会将默认直连延后，自动组剔除直连分支）</span>
+                    <span>{tr('固定成员（每行一个组名或节点名，按顺序优先选择；代理手选组会将默认直连延后，自动组剔除直连分支）', 'Fixed members, in priority order. Enter one group or node per line. Manual proxy groups put the default direct route last. Automatic groups omit direct routes.')}</span>
                     <textarea
                       className="m-input w-full font-mono text-[11px]"
                       style={{ background: 'var(--m-card)' }}
@@ -669,14 +670,14 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       style={{ background: 'var(--m-card)' }}
                       value={g.filter || ''}
                       onChange={(e) => updateGroup(idx, { filter: e.target.value })}
-                      placeholder="包含正则 (如: 日本|JP|香港|HK)"
+                      placeholder={tr('包含正则 (如: 日本|JP|香港|HK)', 'Include regex (e.g. Japan|JP|Hong Kong|HK)')}
                     />
                     <input
                       className="m-input font-mono text-[11px]"
                       style={{ background: 'var(--m-card)' }}
                       value={g.exclude_filter || ''}
                       onChange={(e) => updateGroup(idx, { exclude_filter: e.target.value })}
-                      placeholder="排除正则 (如: 过期|备用)"
+                      placeholder={tr('排除正则 (如: 过期|备用)', 'Exclude regex (e.g. expired|backup)')}
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-4 text-[11px] m-muted">
@@ -686,7 +687,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         checked={!!g.only_self_host}
                         onChange={(e) => updateGroup(idx, { only_self_host: e.target.checked, only_external: false })}
                       />
-                      仅含自建节点
+                      {tr('仅含自建节点', 'Self-hosted nodes only')}
                     </label>
                     <label className="inline-flex items-center gap-1 cursor-pointer">
                       <input
@@ -694,7 +695,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                         checked={!!g.only_external}
                         onChange={(e) => updateGroup(idx, { only_external: e.target.checked, only_self_host: false })}
                       />
-                      仅含外部机场节点
+                      {tr('仅含外部机场节点', 'External provider nodes only')}
                     </label>
                   </div>
                 </div>
@@ -706,13 +707,13 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           <div className="lg:col-span-5 m-card p-5 flex flex-col space-y-3 lg:sticky lg:top-20 self-start">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="text-sm font-semibold">实时订阅编译预览</div>
+                <div className="text-sm font-semibold">{tr('实时订阅编译预览', 'Live subscription preview')}</div>
                 <div className="text-[11px] m-muted">
-                  {needsRepair ? '等待修复模板' : previewError ? '预览失败' : preview
+                  {needsRepair ? tr('等待修复模板', 'Fix the template to preview') : previewError ? tr('预览失败', 'Preview failed') : preview
                     ? (preview.total_node_count != null && preview.total_node_count !== preview.node_count
-                      ? `已编译 ${preview.node_count} / ${preview.total_node_count} 个兼容节点`
-                      : `已编译 ${preview.node_count} 个节点`)
-                    : '正在生成预览…'}
+                      ? tr('已编译 {0} / {1} 个兼容节点', 'Compiled {0} of {1} compatible nodes', preview.node_count, preview.total_node_count)
+                      : tr('已编译 {0} 个节点', 'Compiled {0} nodes', preview.node_count))
+                    : tr('正在生成预览…', 'Generating preview…')}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-1">
@@ -737,14 +738,14 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               className="inline-flex items-center justify-center gap-1.5 py-1.5 rounded-xl m-subtle text-xs font-medium hover:opacity-80"
             >
               <Eye className="w-3.5 h-3.5" />
-              刷新编译预览
+              {tr('刷新编译预览', 'Refresh preview')}
             </button>
 
             <pre
               className="p-4 rounded-2xl text-[11px] font-mono leading-relaxed overflow-auto h-[640px] whitespace-pre-wrap break-all"
               style={{ background: '#1e1917', color: '#f3eae1' }}
             >
-              {previewError || preview?.preview || '# 暂无预览内容'}
+              {previewError || preview?.preview || tr('# 暂无预览内容', '# No preview yet')}
             </pre>
           </div>
         </div>

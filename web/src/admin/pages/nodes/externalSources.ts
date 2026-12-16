@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import { apiFetch } from '../../../shared/format.ts'
 import { clearSwrCache, fetchSwr, readSwrCache } from '../../../shared/swrCache.ts'
 import type { ExternalSubModel } from '../../types'
@@ -33,7 +34,7 @@ export async function loadExternalSources() {
   const rows = await fetchSwr(externalSummaryURL)
   if (validSummary(rows)) return rows
   clearSwrCache([base])
-  throw new Error('外部订阅列表格式无效')
+  throw new Error(tr('外部订阅列表格式无效', 'Invalid external subscription list'))
 }
 
 /** 预览与保存共用原文和标签，保留空行以便定位错误。 */
@@ -59,7 +60,7 @@ export function externalPreview() {
         body: JSON.stringify({ raw: input.url_or_uri, tags: input.tags }),
       })
       if (request.signal.aborted) return
-      if (!Number.isSafeInteger(data?.count) || data.count < 0) throw new Error('预览结果无效，请重新解析')
+      if (!Number.isSafeInteger(data?.count) || data.count < 0) throw new Error(tr('预览结果无效，请重新解析', 'Invalid preview. Parse again.'))
       return data.count
     } catch (err) {
       if (!request.signal.aborted) throw err
@@ -72,7 +73,7 @@ export function externalPreview() {
 
 function parsedCount(reply: { parsed_count: number }) {
   if (!Number.isSafeInteger(reply?.parsed_count) || reply.parsed_count <= 0) {
-    throw new Error('未收到有效的节点数量，请刷新核对外部订阅')
+    throw new Error(tr('未收到有效的节点数量，请刷新核对外部订阅', 'No valid node count received. Refresh to check the external subscription.'))
   }
   return reply.parsed_count
 }
@@ -86,7 +87,7 @@ export async function createExternalSource(input: ExternalInput, options?: { wiz
       method: 'POST', body: JSON.stringify(input),
     })
     invalidate = true
-    createdID(reply?.external_sub, '外部订阅')
+    createdID(reply?.external_sub, tr('外部订阅', 'External subscription'))
     return parsedCount(reply)
   } finally {
     if (invalidate) clearSwrCache(affectedLists)
@@ -104,7 +105,7 @@ export async function syncExternalSource(id: number): Promise<ExternalSyncResult
     `${base}/${id}/sync`, { method: 'POST' },
   )
   clearSwrCache(affectedLists)
-  if (reply?.ok !== true) throw new Error('未收到操作确认，请刷新核对外部订阅')
+  if (reply?.ok !== true) throw new Error(tr('未收到操作确认，请刷新核对外部订阅', 'No confirmation received. Refresh to check the external subscription.'))
   const rawInv = reply.invalidated_refs
   const invalidatedRefs = typeof rawInv === 'number' && Number.isInteger(rawInv) && rawInv > 0 ? rawInv : 0
   return { parsedCount: parsedCount(reply), invalidatedRefs }
@@ -113,9 +114,9 @@ export async function syncExternalSource(id: number): Promise<ExternalSyncResult
 /** 同步结果提示文案：出现旧节点目录标识失效时明确提醒核对手选套餐。 */
 export function formatExternalSyncNotice(result: ExternalSyncResult) {
   if (result.invalidatedRefs > 0) {
-    return `同步成功，当前 ${result.parsedCount} 个节点（有 ${result.invalidatedRefs} 个旧节点标识失效，请核对手选套餐）`
+    return tr('同步成功，当前 {0} 个节点（有 {1} 个旧节点标识失效，请核对手选套餐）', 'Synced {0} nodes. {1} previous node IDs are invalid. Check plans with manual selections.', result.parsedCount, result.invalidatedRefs)
   }
-  return `同步成功，当前 ${result.parsedCount} 个节点`
+  return tr('同步成功，当前 {0} 个节点', 'Synced {0} nodes', result.parsedCount)
 }
 
 /** 同步与删除均需服务端明确确认，避免将无效回包展示为成功。 */
@@ -125,6 +126,6 @@ export async function changeExternalSource(id: number, action: 'sync' | 'delete'
   }
   const reply = await apiFetch<{ ok: boolean }>(`${base}/${id}`, { method: 'DELETE' })
   clearSwrCache(affectedLists)
-  if (reply?.ok !== true) throw new Error('未收到操作确认，请刷新核对外部订阅')
+  if (reply?.ok !== true) throw new Error(tr('未收到操作确认，请刷新核对外部订阅', 'No confirmation received. Refresh to check the external subscription.'))
   return null
 }

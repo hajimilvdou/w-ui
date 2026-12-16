@@ -1,10 +1,11 @@
+import { tr } from '../../../shared/language.ts'
 import type { InboundBrutalSpec, InboundModel, NodeSummary } from '../../types'
 import { DEFAULT_ANYTLS_PADDING, type TlsCertSource } from './nodeTypes.ts'
 
 // --- 节点编辑、快捷开关与加速工作台共用同一速率范围 ---
 export const MIN_BRUTAL_RATE_MBPS = 5
 export const MAX_BRUTAL_RATE_MBPS = 20000
-export const PORT_RATE_HINT = '端口限速请填 5–20000 的整数（Mbps），留空或 0 表示共用本机带宽'
+export const PORT_RATE_HINT = tr('端口限速请填 5–20000 的整数（Mbps），留空或 0 表示共用本机带宽', 'Enter a port limit of 5–20000 Mbps as a whole number. Leave blank or enter 0 to share server bandwidth.')
 
 export function validPortRate(rate = 0): boolean {
   return rate === 0 || (Number.isInteger(rate) && rate >= MIN_BRUTAL_RATE_MBPS && rate <= MAX_BRUTAL_RATE_MBPS)
@@ -76,14 +77,14 @@ export function validateStandardTlsCertInput(input: StandardTlsCertInput): strin
     input.certSource === 'acme' &&
     (!input.sni.trim() || !input.tlsCertPem.trim() || !input.tlsKeyPem.trim())
   ) {
-    return '请填写自有域名并先点击「一键申请正规证书」，或切换为「免域名自签兜底」'
+    return tr('请填写自有域名并先点击「一键申请正规证书」，或切换为「免域名自签兜底」', 'Enter your domain and select Request a trusted certificate, or switch to self-signed without a domain')
   }
   if (input.certSource === 'custom') {
     if (input.customInputMode === 'path' && (!input.certFile.trim() || !input.keyFile.trim())) {
-      return '请填写完整的证书链路径 (certFile) 与私钥路径 (keyFile)'
+      return tr('请填写完整的证书链路径 (certFile) 与私钥路径 (keyFile)', 'Enter full certificate chain (certFile) and private key (keyFile) paths')
     }
     if (input.customInputMode === 'pem' && (!input.tlsCertPem.trim() || !input.tlsKeyPem.trim())) {
-      return '请粘贴完整的证书链 PEM 与私钥 PEM'
+      return tr('请粘贴完整的证书链 PEM 与私钥 PEM', 'Paste both the full certificate chain and private key in PEM format')
     }
   }
   return null
@@ -139,8 +140,8 @@ export function normalizeBrutalStrategy(raw?: string): '' | 'smart_auto' | 'glob
 
 // --- 服务器和单个节点共用选项，空值始终表示跟随，不能写成当前的默认值 ---
 export const bandwidthModes = [
-  { value: 'smart_auto', label: '多人公平分配', description: '适合多人使用。按来源 IP 分带宽，同一网络下的设备可能算作一组。空闲带宽可以让其他人用。' },
-  { value: 'global_pool', label: '自由共用', description: '适合自己使用。所有连接一起用，不按人分配。大文件下载可能影响其他设备。' },
+  { value: 'smart_auto', label: tr('多人公平分配', 'Fair sharing'), description: tr('适合多人使用。按来源 IP 分带宽，同一网络下的设备可能算作一组。空闲带宽可以让其他人用。', 'For multiple users. Shares bandwidth by source IP, so devices on one network may count as one group. Others can use spare bandwidth.') },
+  { value: 'global_pool', label: tr('自由共用', 'Shared pool'), description: tr('适合自己使用。所有连接一起用，不按人分配。大文件下载可能影响其他设备。', 'For personal use. Connections share bandwidth without per-user allocation. Large downloads may slow other devices.') },
 ] as const
 
 export function serverBandwidthMode(strategy?: string) {
@@ -148,11 +149,11 @@ export function serverBandwidthMode(strategy?: string) {
 }
 
 export const accelerationLevels = [
-  { value: '15', label: '1.5× 温和' },
-  { value: '20', label: '2.0× 推荐' },
-  { value: '25', label: '2.5× 较强' },
-  { value: '30', label: '3.0× 强' },
-  { value: '40', label: '4.0× 最强' },
+  { value: '15', label: tr('1.5× 温和', '1.5× Mild') },
+  { value: '20', label: tr('2.0× 推荐', '2.0× Recommended') },
+  { value: '25', label: tr('2.5× 较强', '2.5× Stronger') },
+  { value: '30', label: tr('3.0× 强', '3.0× Strong') },
+  { value: '40', label: tr('4.0× 最强', '4.0× Maximum') },
 ]
 
 export function normalizeInboundTags(raw: string): string[] {
@@ -252,11 +253,11 @@ export function buildInboundEditRequest(
 ): InboundEditBuildResult {
   const numPort = Number(next.port)
   if (!Number.isInteger(numPort) || numPort < 1 || numPort > 65535) {
-    return { ok: false, error: '监听端口必须是 1 ~ 65535 之间的整数' }
+    return { ok: false, error: tr('监听端口必须是 1 ~ 65535 之间的整数', 'Listening port must be an integer from 1 to 65535') }
   }
   const nextSniTrim = next.sni.trim()
   if (nextSniTrim.includes('*')) {
-    return { ok: false, error: 'TLS SNI / 域名不能包含通配符 *，请填写具体子域名（如 node.example.com）' }
+    return { ok: false, error: tr('TLS SNI / 域名不能包含通配符 *，请填写具体子域名（如 node.example.com）', 'TLS SNI / domain cannot contain *. Enter a specific subdomain such as node.example.com.') }
   }
 
   const base = init.draft
@@ -270,7 +271,7 @@ export function buildInboundEditRequest(
   const anySettingsEdited = tlsChanged || anytlsChanged || hy2ObfsChanged || hy2UpChanged || hy2DownChanged || brutalChanged
 
   if (!init.settingsValid && anySettingsEdited) {
-    return { ok: false, error: '当前入站设置 JSON 已损坏，禁止隐式重建高级配置，请先修复原配置' }
+    return { ok: false, error: tr('当前入站设置 JSON 已损坏，禁止隐式重建高级配置，请先修复原配置', 'Invalid inbound JSON. Repair the original settings before rebuilding advanced options.') }
   }
 
   if (init.isStandardTls && init.settingsValid && tlsChanged) {
@@ -391,7 +392,7 @@ export function buildInboundBrutalTogglePatch(
 ): InboundEditBuildResult {
   const parsed = parseInboundSettings(inb.SettingsJSON)
   if (!parsed.ok) {
-    return { ok: false, error: '当前入站设置 JSON 已损坏，无法切换狂暴加速，请先修复原配置' }
+    return { ok: false, error: tr('当前入站设置 JSON 已损坏，无法切换狂暴加速，请先修复原配置', 'Fix the invalid inbound JSON before changing node acceleration.') }
   }
   const cur =
     parsed.settings.tcpBrutal && typeof parsed.settings.tcpBrutal === 'object'
@@ -416,16 +417,16 @@ export function describeNodeConfigSync(
   node?: Pick<NodeSummary, 'online' | 'config_version' | 'applied_config_version' | 'last_config_error'> | null,
 ): NodeConfigSyncBadge {
   if (!node || !node.online) {
-    return { state: 'offline', label: '节点离线，待上线同步' }
+    return { state: 'offline', label: tr('节点离线，待上线同步', 'Node offline. Will sync when online.') }
   }
   const err = String(node.last_config_error || '').trim()
   if (err) {
-    return { state: 'error', label: '同步失败', detail: err }
+    return { state: 'error', label: tr('同步失败', 'Sync failed'), detail: err }
   }
   const target = Number(node.config_version || 0)
   const applied = Number(node.applied_config_version || 0)
   if (target > 0 && applied >= target) {
-    return { state: 'applied', label: `已应用 v${applied}` }
+    return { state: 'applied', label: tr('已应用 v{0}', 'Applied v{0}', applied) }
   }
-  return { state: 'pending', label: '等待节点同步' }
+  return { state: 'pending', label: tr('等待节点同步', 'Waiting for node sync') }
 }

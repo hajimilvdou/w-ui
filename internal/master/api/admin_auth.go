@@ -24,6 +24,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusServiceUnavailable, "读取初始化状态失败")
 			return
 		}
+		var access map[string]string
 		authed, owner := false, false
 		username := ""
 		if ck, err := r.Cookie(AdminCookieName); err == nil && ck.Value != "" {
@@ -31,12 +32,13 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 				authed = true
 				owner = claims.OperatorRevision == 0
 				username = claims.Username
+				access = claims.Access
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"initialized": cnt > 0,
 			"authed":      authed, "owner": owner,
-			"username":    username,
+			"username": username, "access": access,
 			"panel_theme": st.GetSetting(r.Context(), store.SettingPanelTheme, "classic"),
 			"panel_night": strings.EqualFold(st.GetSetting(r.Context(), store.SettingPanelNight, "false"), "true"),
 		})
@@ -95,7 +97,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 		}
 		auth.SetSessionCookie(w, r, AdminCookieName, token, adminPath, 7*86400)
 		st.RecordAudit(ctx, adm.Username, "admin", "admin.setup", adm.Username, "初始化创建首个管理员账户", ClientIP(r), "ok")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": adm.Username, "owner": adm.OperatorRevision == 0})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": adm.Username, "owner": adm.OperatorRevision == 0, "access": adm.Access})
 	})
 
 	r.Post("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +148,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 		adminPath := st.GetSetting(ctx, store.SettingAdminPath, "/")
 		auth.SetSessionCookie(w, r, AdminCookieName, tok, adminPath, 7*86400)
 		st.RecordAudit(ctx, adm.Username, "admin", "admin.login", adm.Username, "管理员登录成功", ClientIP(r), "ok")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": adm.Username, "owner": adm.OperatorRevision == 0})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": adm.Username, "owner": adm.OperatorRevision == 0, "access": adm.Access})
 	})
 
 	r.Post("/api/auth/logout", func(w http.ResponseWriter, r *http.Request) {

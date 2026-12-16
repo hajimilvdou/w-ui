@@ -1,3 +1,5 @@
+import { LanguageButton } from '@shared/LanguageButton'
+import { tr } from '../shared/language.ts'
 import { canExport, SubscriptionAvailability, type Availability } from '@shared/SubscriptionAvailability'
 import { portal, PortalUsage } from '@shared/PortalUsage'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -238,7 +240,7 @@ const UserPortalInner: React.FC = () => {
       allowProfileReads.current = true
       await loadMe()
     } catch (ex: any) {
-      setErr(ex.message || '登录失败')
+      setErr(ex.message || tr('登录失败', 'Sign-in failed'))
     } finally {
       authBusyRef.current = false
     }
@@ -278,7 +280,7 @@ const UserPortalInner: React.FC = () => {
     const ok = await copySubscription(links.plain[format])
     if (ok === undefined) return
     if (!ok) {
-      setErr('复制失败，请手动选中上方订阅链接复制')
+      setErr(tr('复制失败，请手动选中上方订阅链接复制', 'Copy failed. Select and copy the subscription link above.'))
       return
     }
     setCopiedFmt(format)
@@ -310,7 +312,7 @@ const UserPortalInner: React.FC = () => {
         isCurrent,
       )
       if (!isCurrent()) return
-      setNotice('分流模板已更新，在代理客户端刷新订阅即可生效')
+      setNotice(tr('分流模板已更新，在代理客户端刷新订阅即可生效', 'Routing template updated. Refresh the subscription in your client to apply it.'))
       if (allowProfileReads.current) await loadMe()
     } catch (ex: any) {
       if (isCurrent()) setErr(ex.message)
@@ -325,9 +327,9 @@ const UserPortalInner: React.FC = () => {
     const reqSeq = sessionSeqRef.current
     const isCurrent = () => reqSeq === sessionSeqRef.current
     const ok = await confirm({
-      title: '重置专属订阅链接',
-      message: '确认重置订阅链接？重置后旧链接会立即失效，需要在所有客户端重新导入新链接。',
-      confirmLabel: '确认重置',
+      title: tr('重置专属订阅链接', 'Reset personal subscription link'),
+      message: tr('确认重置订阅链接？重置后旧链接会立即失效，需要在所有客户端重新导入新链接。', 'Reset this link? The old link will stop working immediately. Import the new link on all your devices.'),
+      confirmLabel: tr('确认重置', 'Reset link'),
       danger: true,
     })
     if (!ok || !isCurrent() || authBusyRef.current || !allowProfileReads.current) return
@@ -340,15 +342,15 @@ const UserPortalInner: React.FC = () => {
       const reply = await apiFetch<{ ok: boolean; sub_url: string }>('./api/me/reset-token', { method: 'POST' }, isCurrent)
       if (!isCurrent()) return
       if (reply?.ok !== true || typeof reply.sub_url !== 'string') {
-        throw new Error('无法确认重置结果，请刷新核对后再操作')
+        throw new Error(tr('无法确认重置结果，请刷新核对后再操作', 'Reset unconfirmed. Refresh and check before trying again.'))
       }
       setProfile(prev => prev ? { ...prev, sub_url: reply.sub_url } : prev)
       setCopiedFmt('')
-      setNotice(reply.sub_url ? '旧链接已失效，请重新导入新链接' : '旧链接已失效，订阅恢复后可获取新链接')
+      setNotice(reply.sub_url ? tr('旧链接已失效，请重新导入新链接', 'The old link no longer works. Import the new link.') : tr('旧链接已失效，订阅恢复后可获取新链接', 'The old link no longer works. Get a new link when your subscription resumes.'))
     } catch (ex: any) {
       if (isCurrent()) {
         setProfile(prev => prev ? { ...prev, sub_url: '' } : prev)
-        setErr(ex.message || '重置结果未确认，请刷新核对')
+        setErr(ex.message || tr('重置结果未确认，请刷新核对', 'Reset unconfirmed. Refresh to verify.'))
       }
     } finally {
       // --- 丢失回包时也要核对服务端结果，避免继续复制旧链接或重复重置 ---
@@ -363,11 +365,11 @@ const UserPortalInner: React.FC = () => {
     setErr('')
     setNotice('')
     if (newPwd.length < 4) {
-      setErr('新密码至少需要 4 位字符')
+      setErr(tr('新密码至少需要 4 位字符', 'New password must be at least 4 characters'))
       return
     }
     if (newPwd !== confirmPwd) {
-      setErr('两次输入的新密码不一致')
+      setErr(tr('两次输入的新密码不一致', 'New passwords do not match'))
       return
     }
     if (authBusyRef.current) return
@@ -392,9 +394,9 @@ const UserPortalInner: React.FC = () => {
       setNewPwd('')
       setConfirmPwd('')
       setPwdModalOpen(false)
-      setNotice('登录密码已修改成功，下次登录请使用新密码')
+      setNotice(tr('登录密码已修改成功，下次登录请使用新密码', 'Password changed. Use your new password next time you sign in.'))
     } catch (ex: any) {
-      if (isCurrent()) setErr(ex.message || '修改密码失败')
+      if (isCurrent()) setErr(ex.message || tr('修改密码失败', 'Could not change password'))
     } finally {
       passwordSessionChangingRef.current = false
       authBusyRef.current = false
@@ -415,14 +417,15 @@ const UserPortalInner: React.FC = () => {
       <SkinSvgFilters />
       <StatusTooltipHost />
       <div className="max-w-3xl mx-auto space-y-5">
-        <div className="m-card skin-header-card px-4 py-2.5 flex items-center justify-between relative z-30">
+        <div className="m-card skin-header-card px-4 py-2.5 flex flex-wrap gap-2 items-center justify-between relative z-30">
           <div className="flex items-center gap-2.5">
             <span className="w-9 h-9 rounded-full flex items-center justify-center m-rose-pill border m-border">
               <SmilingCatLogo size={24} />
             </span>
-            <span className="font-bold text-sm tracking-tight">个人订阅中心</span>
+            <span className="font-bold text-sm tracking-tight">{tr('个人订阅中心', 'My subscription')}</span>
           </div>
           <div className="flex items-center gap-2">
+            <LanguageButton />
             <SkinPicker
               theme={skin}
               night={dark}
@@ -435,7 +438,7 @@ const UserPortalInner: React.FC = () => {
               onClick={onToggleNight}
               data-night-toggle="true"
               className="w-8 h-8 rounded-full m-subtle m-muted flex items-center justify-center cursor-pointer"
-              aria-label="切换日夜模式"
+              aria-label={tr('切换日夜模式', 'Toggle light and dark mode')}
             >
               {dark ? <Sun size={15} /> : <Moon size={15} />}
             </button>
@@ -448,7 +451,7 @@ const UserPortalInner: React.FC = () => {
                   onClick={() => setPwdModalOpen(true)}
                   className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:opacity-85 disabled:opacity-50"
                 >
-                  <KeyRound size={13} /> 改密
+                  <KeyRound size={13} /> {tr('改密', 'Change password')}
                 </button>
                 <button
                   type="button"
@@ -456,7 +459,7 @@ const UserPortalInner: React.FC = () => {
                   onClick={onLogout}
                   className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:text-red-500 disabled:opacity-50"
                 >
-                  <LogOut size={13} /> 退出
+                  <LogOut size={13} /> {tr('退出', 'Sign out')}
                 </button>
               </>
             )}
@@ -464,42 +467,42 @@ const UserPortalInner: React.FC = () => {
         </div>
 
         {loading ? (
-          <div className="m-card p-10 text-center text-xs m-muted">加载中...</div>
+          <div className="m-card p-10 text-center text-xs m-muted">{tr('加载中...', 'Loading…')}</div>
         ) : !profile ? (
           <form onSubmit={onLogin} className="m-card max-w-md mx-auto p-6 space-y-4">
             <div className="text-center space-y-1">
               <div className="w-12 h-12 rounded-full m-rose-pill border m-border mx-auto flex items-center justify-center">
                 <SmilingCatLogo size={30} />
               </div>
-              <h1 className="text-base font-bold pt-1">登录查看个人订阅</h1>
-              <p className="text-xs m-muted">请输入管理员分配的用户名与密码</p>
+              <h1 className="text-base font-bold pt-1">{tr('登录查看个人订阅', 'Sign in to view your subscription')}</h1>
+              <p className="text-xs m-muted">{tr('请输入管理员分配的用户名与密码', 'Use the username and password your admin gave you')}</p>
             </div>
             {err && <div className="text-xs p-2.5 rounded-xl m-rose-pill">{err}</div>}
             <div className="space-y-3 text-xs">
               <div>
-                <label className="block m-muted mb-1">用户名</label>
+                <label className="block m-muted mb-1">{tr('用户名', 'Username')}</label>
                 <input
                   required
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   className="m-input w-full"
-                  placeholder="输入用户名"
+                  placeholder={tr('输入用户名', 'Enter username')}
                 />
               </div>
               <div>
-                <label className="block m-muted mb-1">密码</label>
+                <label className="block m-muted mb-1">{tr('密码', 'Password')}</label>
                 <input
                   required
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="m-input w-full"
-                  placeholder="输入密码"
+                  placeholder={tr('输入密码', 'Enter password')}
                 />
               </div>
             </div>
             <button type="submit" className="w-full py-2.5 rounded-full m-cocoa text-xs font-semibold cursor-pointer">
-              立即登录
+              {tr('立即登录', 'Sign in')}
             </button>
           </form>
         ) : (
@@ -549,35 +552,35 @@ const UserPortalInner: React.FC = () => {
 
             <div className="m-card p-5 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <div className="text-base font-bold">你好，{profile.nickname || profile.username}</div>
+                <div className="text-base font-bold">{tr('你好，', 'Hello,')}{profile.nickname || profile.username}</div>
                 <div className="text-xs m-muted mt-0.5">
-                  套餐：{profile.plan_name} · 订阅节点 {profile.node_count} 个
+                  {tr('套餐：', 'Plan')}{profile.plan_name} {tr('· 订阅节点', '· Subscription nodes')} {profile.node_count} {tr('个', 'total')}
                 </div>
               </div>
               <span className="px-3 py-1 rounded-full m-rose-pill text-xs font-semibold">
-                {formatLimitSpeed(profile.speed_limit_kbps, '每节点限速 ')}
+                {formatLimitSpeed(profile.speed_limit_kbps, tr('每节点限速 ', 'Speed per node '))}
               </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="m-card p-4 space-y-2">
                 <div className="m-muted">
-                  本周期已用流量
-                  {profile.traffic_calc_mode && `（${calcModeShort(profile.traffic_calc_mode)}×倍率）`}
+                  {tr('本周期已用流量', 'Data used this cycle')}
+                  {profile.traffic_calc_mode && tr('（{0}×倍率）', '({0}× usage rate)', calcModeShort(profile.traffic_calc_mode))}
                 </div>
                 <div className="skin-kpi-num text-xl font-bold font-mono">
                   {formatBytes(profile.traffic_used_bytes)}{' '}
                   <span className="text-xs font-normal font-sans m-muted">
-                    / {profile.traffic_limit_bytes > 0 ? formatBytes(profile.traffic_limit_bytes) : '不限'}
+                    / {profile.traffic_limit_bytes > 0 ? formatBytes(profile.traffic_limit_bytes) : tr('不限', 'Unlimited')}
                   </span>
                 </div>
                 {profile.traffic_limit_bytes > 0 && (
                   <SkinMeterBar
                     pct={usedPct}
                     color={usedPct >= 95 ? 'var(--m-danger)' : usedPct >= 80 ? 'var(--m-amber)' : 'var(--m-teal)'}
-                    label="本周期已用流量"
+                    label={tr('本周期已用流量', 'Data used this cycle')}
                     valueText={`${formatBytes(profile.traffic_used_bytes)} / ${formatBytes(profile.traffic_limit_bytes)}`}
-                    detailText={`已消耗 ${usedPct.toFixed(1)}% · ${resetLabel}`}
+                    detailText={tr('已消耗 {0}% · {1}', '{0}% used · {1}', usedPct.toFixed(1), resetLabel)}
                   />
                 )}
                 {/* U10: Traffic Reset Countdown */}
@@ -590,16 +593,16 @@ const UserPortalInner: React.FC = () => {
                       style={{ color: 'var(--m-teal)' }}
                     >
                       <CalendarClock size={11} />
-                      {profile.days_until_reset === 0 ? '今日重置' : `距重置 ${profile.days_until_reset} 天`}
+                      {profile.days_until_reset === 0 ? tr('今日重置', 'Resets today') : tr('距重置 {0} 天', '{0} days until reset', profile.days_until_reset)}
                     </span>
                   )}
                 </div>
               </div>
 
               <div className="m-card p-4 space-y-1.5">
-                <div className="m-muted">在线节点合计</div>
+                <div className="m-muted">{tr('在线节点合计', 'Nodes online')}</div>
                 <div className="skin-kpi-num text-xl font-bold font-mono">
-                  {profile.online_ips} IP · {profile.active_conns} 连接
+                  {profile.online_ips} IP · {profile.active_conns} {tr('连接', 'Connections')}
                 </div>
                 <div className="font-mono">
                   <span style={{ color: 'var(--m-blue)' }}>↓ {formatSpeed(profile.live_down_bps)}</span>
@@ -610,14 +613,14 @@ const UserPortalInner: React.FC = () => {
               </div>
 
               <div className="m-card p-4 space-y-1.5">
-                <div className="m-muted">到期时间</div>
+                <div className="m-muted">{tr('到期时间', 'Expires')}</div>
                 <div className="skin-kpi-num text-base font-bold font-mono">{formatShortDate(profile.expire_at)}</div>
                 <div
                   className="flex items-center gap-1.5 pt-1"
                   style={{ color: canImport ? 'var(--m-teal)' : 'var(--m-danger)' }}
                 >
                   {canImport ? <ShieldCheck size={14} /> : <ShieldAlert size={14} />}
-                  <span>{canImport ? '订阅可更新' : '订阅已暂停'}</span>
+                  <span>{canImport ? tr('订阅可更新', 'Subscription updates available') : tr('订阅已暂停', 'Subscription paused')}</span>
                 </div>
               </div>
             </div>
@@ -632,8 +635,8 @@ const UserPortalInner: React.FC = () => {
               <div className="m-card p-5 space-y-4 text-xs" data-device-onboarding="true">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="text-sm font-bold">客户端一键导入与离线二维码</div>
-                    <div className="m-muted mt-0.5">选择设备和客户端，或打开二维码扫码导入。</div>
+                    <div className="text-sm font-bold">{tr('客户端一键导入与离线二维码', 'Import into a client or scan a QR code')}</div>
+                    <div className="m-muted mt-0.5">{tr('选择设备和客户端，或打开二维码扫码导入。', 'Choose your device and client, or open the QR code and scan it to import.')}</div>
                   </div>
                   <div className="inline-flex items-center gap-1 p-1 rounded-full m-subtle border m-border">
                     {(
@@ -641,7 +644,7 @@ const UserPortalInner: React.FC = () => {
                         ['ios', 'iOS', <Smartphone key="i" size={12} />],
                         ['android', 'Android', <Smartphone key="a" size={12} />],
                         ['desktop', 'Win / Mac', <Laptop key="d" size={12} />],
-                        ['qr', '离线二维码', <QrCode key="q" size={12} />],
+                        ['qr', tr('离线二维码', 'Offline QR code'), <QrCode key="q" size={12} />],
                       ] as const
                     ).map(([id, label, icon]) => (
                       <button
@@ -668,8 +671,8 @@ const UserPortalInner: React.FC = () => {
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
                     >
                       <div>
-                        <div className="font-bold">Shadowrocket (小火箭)</div>
-                        <div className="text-[11px] m-muted mt-0.5">一键拉起添加 Base64 托管节点</div>
+                        <div className="font-bold">{tr('Shadowrocket (小火箭)', 'Shadowrocket')}</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('一键拉起添加 Base64 托管节点', 'Open and import a Base64 subscription')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -679,8 +682,8 @@ const UserPortalInner: React.FC = () => {
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
                     >
                       <div>
-                        <div className="font-bold">Stash (Clash 核心)</div>
-                        <div className="text-[11px] m-muted mt-0.5">一键导入 Clash/Mihomo 分流规则</div>
+                        <div className="font-bold">{tr('Stash (Clash 核心)', 'Stash (Clash core)')}</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('一键导入 Clash/Mihomo 分流规则', 'Import Clash/Mihomo routing rules')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -691,7 +694,7 @@ const UserPortalInner: React.FC = () => {
                     >
                       <div>
                         <div className="font-bold">Surge iOS</div>
-                        <div className="text-[11px] m-muted mt-0.5">一键导入原生 Surge 托管配置</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('一键导入原生 Surge 托管配置', 'Import a native Surge managed profile')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -702,7 +705,7 @@ const UserPortalInner: React.FC = () => {
                     >
                       <div>
                         <div className="font-bold">sing-box (SFI)</div>
-                        <div className="text-[11px] m-muted mt-0.5">原生支持 AnyTLS / Hysteria2 / REALITY</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('原生支持 AnyTLS / Hysteria2 / REALITY', 'Native support for AnyTLS, Hysteria2 and REALITY')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -718,7 +721,7 @@ const UserPortalInner: React.FC = () => {
                     >
                       <div>
                         <div className="font-bold">FlClash / Clash Meta</div>
-                        <div className="text-[11px] m-muted mt-0.5">推荐 · 内置分流规则与主流代理协议</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('推荐 · 内置分流规则与主流代理协议', 'Recommended · Built-in routing rules and popular protocols')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -729,7 +732,7 @@ const UserPortalInner: React.FC = () => {
                     >
                       <div>
                         <div className="font-bold">sing-box (SFA)</div>
-                        <div className="text-[11px] m-muted mt-0.5">轻量高性能原生内核</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('轻量高性能原生内核', 'Fast, lightweight native core')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -740,7 +743,7 @@ const UserPortalInner: React.FC = () => {
                     >
                       <div>
                         <div className="font-bold">v2rayNG</div>
-                        <div className="text-[11px] m-muted mt-0.5">通用 V2Ray / Xray 节点订阅</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('通用 V2Ray / Xray 节点订阅', 'Standard V2Ray / Xray node subscription')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -756,7 +759,7 @@ const UserPortalInner: React.FC = () => {
                     >
                       <div>
                         <div className="font-bold">Clash Verge / Mihomo Party</div>
-                        <div className="text-[11px] m-muted mt-0.5">Windows / macOS / Linux 一键拉起</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('Windows / macOS / Linux 一键拉起', 'Open on Windows, macOS or Linux')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -767,7 +770,7 @@ const UserPortalInner: React.FC = () => {
                     >
                       <div>
                         <div className="font-bold">Surge Mac</div>
-                        <div className="text-[11px] m-muted mt-0.5">macOS 原生托管配置文件</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('macOS 原生托管配置文件', 'Native managed profile for macOS')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -778,7 +781,7 @@ const UserPortalInner: React.FC = () => {
                     >
                       <div>
                         <div className="font-bold">sing-box (SFM)</div>
-                        <div className="text-[11px] m-muted mt-0.5">macOS / Windows 远端 JSON 配置</div>
+                        <div className="text-[11px] m-muted mt-0.5">{tr('macOS / Windows 远端 JSON 配置', 'Remote JSON configuration for macOS and Windows')}</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
                     </a>}
@@ -793,19 +796,19 @@ const UserPortalInner: React.FC = () => {
                     {canExport(availability, qrFormat) && <QrCodeBox
                       value={links.qr[qrFormat]}
                       size={168}
-                      label={`本地离线生成 · ${qrFormat.toUpperCase()}`}
+                      label={tr('本地离线生成 · {0}', 'Generated offline · {0}', qrFormat.toUpperCase())}
                       downloadName={`sub-${profile.username}-${qrFormat}`}
                     />}
                     <div className="space-y-3 flex-1 min-w-0">
-                      <div className="font-bold text-sm">本地生成二维码</div>
+                      <div className="font-bold text-sm">{tr('本地生成二维码', 'Generate QR code locally')}</div>
                       <div className="m-muted leading-relaxed">
-                        二维码完全在您的设备本地通过 SVG 生成，不经过任何外部服务器。请切换与手机客户端匹配的订阅格式后直接扫码导入：
+                        {tr('二维码完全在您的设备本地通过 SVG 生成，不经过任何外部服务器。请切换与手机客户端匹配的订阅格式后直接扫码导入：', 'Your device creates the SVG QR code offline. No external server is involved. Choose the format for your mobile client and scan to import.')}
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         {(
                           [
-                            ['auto', '通用自动识别'],
-                            ['base64', 'Shadowrocket 扫码'],
+                            ['auto', tr('通用自动识别', 'Auto-detect client')],
+                            ['base64', tr('Shadowrocket 扫码', 'Scan with Shadowrocket')],
                             ['clash', 'Clash / Stash'],
                             ['singbox', 'sing-box'],
                             ['surge', 'Surge'],
@@ -832,7 +835,7 @@ const UserPortalInner: React.FC = () => {
 
             <div className="m-card p-5 space-y-4 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-bold">专属订阅链接（自动识别客户端）</span>
+                <span className="text-sm font-bold">{tr('专属订阅链接（自动识别客户端）', 'Personal subscription link (auto-detect client)')}</span>
                 {Boolean(profile.portal_access & portal.reset) && (<button
                   type="button"
                   data-reset-token-btn="true"
@@ -841,7 +844,7 @@ const UserPortalInner: React.FC = () => {
                   className="px-3 py-1.5 rounded-full border m-border flex items-center gap-1.5 cursor-pointer font-medium disabled:opacity-50"
                   style={{ color: 'var(--m-danger)' }}
                 >
-                  <RefreshCw size={13} /> 重置泄露链接
+                  <RefreshCw size={13} /> {tr('重置泄露链接', 'Reset exposed link')}
                 </button>)}
               </div>
 
@@ -855,17 +858,17 @@ const UserPortalInner: React.FC = () => {
                       className="px-4 py-2 rounded-full m-cocoa font-semibold flex items-center gap-1.5 cursor-pointer"
                     >
                       {copiedFmt === 'auto' ? <Check size={13} /> : <Copy size={13} />}
-                      <span>{copiedFmt === 'auto' ? '已复制' : '复制通用订阅'}</span>
+                      <span>{copiedFmt === 'auto' ? tr('已复制', 'Copied') : tr('复制通用订阅', 'Copy universal link')}</span>
                     </button>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="m-muted">指定格式复制：</span>
+                    <span className="m-muted">{tr('指定格式复制：', 'Copy in a specific format')}</span>
                     {([
                       ['clash', 'Clash / Mihomo'],
-                      ['surge', 'Surge 托管配置'],
+                      ['surge', tr('Surge 托管配置', 'Surge managed profile')],
                       ['singbox', 'sing-box JSON'],
-                      ['base64', 'Shadowrocket / 通用 Base64'],
+                      ['base64', tr('Shadowrocket / 通用 Base64', 'Shadowrocket / standard Base64')],
                     ] as const).map(([key, label]) => (
                       <button
                         key={key}
@@ -874,25 +877,25 @@ const UserPortalInner: React.FC = () => {
                         onClick={() => copyLink(key)}
                         className="px-3 py-1 rounded-full m-subtle cursor-pointer hover:opacity-80"
                       >
-                        {copiedFmt === key ? '已复制' : label}
+                        {copiedFmt === key ? tr('已复制', 'Copied') : label}
                       </button>
                     ))}
                   </div>
                 </>
               ) : (
-                <p className="m-muted">当前没有可复制或导入的订阅。</p>
+                <p className="m-muted">{tr('当前没有可复制或导入的订阅。', 'No subscription available to copy or import.')}</p>
               )}
 
               {Boolean(profile.portal_access & portal.template) && (
               <div className="pt-3 border-t m-border flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
-                  <span className="m-muted shrink-0">我的分流模板：</span>
+                  <span className="m-muted shrink-0">{tr('我的分流模板：', 'My routing template')}</span>
                   <SkinSelect
                     value={profile.preferred_template_id}
                     disabled={portalActionsLocked}
                     onChange={(v) => onSwitchTemplate(Number(v))}
                     options={[
-                      { value: 0, label: '跟随套餐默认' },
+                      { value: 0, label: tr('跟随套餐默认', 'Use plan default') },
                       ...profile.available_templates.map((t) => ({
                         value: t.id,
                         label: `${t.name} (${t.client_family})`,
@@ -902,7 +905,7 @@ const UserPortalInner: React.FC = () => {
                     testId="user-template"
                   />
                 </div>
-                <span className="m-muted">切换后在客户端刷新订阅即自动套用新分组</span>
+                <span className="m-muted">{tr('切换后在客户端刷新订阅即自动套用新分组', 'Refresh your subscription in the client to apply the new groups.')}</span>
               </div>
               )}
             </div>
@@ -910,17 +913,17 @@ const UserPortalInner: React.FC = () => {
             <div className="m-card p-5 space-y-2.5 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm font-bold flex items-center gap-1.5">
-                  <ShieldCheck size={15} /> 安全防泄露使用建议（校园网 / 公共 Wi-Fi 必看）
+                  <ShieldCheck size={15} /> {tr('安全防泄露使用建议（校园网 / 公共 Wi-Fi 必看）', 'Privacy tips for campus networks and public Wi-Fi')}
                 </span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">完整订阅含分流规则（加密 DNS 随面板加固开关下发）</span>
+                <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">{tr('完整订阅含分流规则（加密 DNS 随面板加固开关下发）', 'Full subscriptions include routing rules. Encrypted DNS depends on the panel\'s security settings.')}</span>
               </div>
               <div className="m-muted leading-relaxed space-y-1.5">
-                <p>1. <strong>建议开启客户端 TUN（虚拟网卡）模式</strong>：Mihomo 订阅默认不强行改写整机路由（<code>tun.enable: false</code>），sing-box 订阅由客户端宿主提供入站；仅用“系统代理”时，命令行、部分桌面软件、UDP 与系统 DNS 可能绕过代理。</p>
-                <p>2. <strong>区分客户端格式</strong>：Shadowrocket / v2rayNG 等纯节点导入（Base64）只含节点列表，不含本面板的分流规则与 DNS 策略，请在对应客户端内开启本地分流规则。</p>
-                <p>3. <strong>禁止开启“允许局域网连接”</strong>：保持仅本机回环监听，避免同网段设备扫描到本地代理端口；请勿在校园网内直连运行 BT/P2P 下载。</p>
+                <p>1. <strong>{tr('建议开启客户端 TUN（虚拟网卡）模式', 'Enable TUN mode in your client')}</strong>{tr('：Mihomo 订阅默认不强行改写整机路由（', '. Mihomo leaves system routing unchanged by default (')}<code>tun.enable: false</code>{tr('），sing-box 订阅由客户端宿主提供入站；仅用“系统代理”时，命令行、部分桌面软件、UDP 与系统 DNS 可能绕过代理。', '). For sing-box, the client handles inbound connections. With system proxy alone, command-line tools, some desktop apps, UDP traffic and system DNS may bypass the proxy.')}</p>
+                <p>2. <strong>{tr('区分客户端格式', 'Check your client format')}</strong>{tr('：Shadowrocket / v2rayNG 等纯节点导入（Base64）只含节点列表，不含本面板的分流规则与 DNS 策略，请在对应客户端内开启本地分流规则。', '. Base64 subscriptions for Shadowrocket, v2rayNG and similar clients include only the node list. Enable routing and DNS rules in your client.')}</p>
+                <p>3. <strong>{tr('禁止开启“允许局域网连接”', 'Keep “Allow LAN connections” off')}</strong>{tr('：保持仅本机回环监听，避免同网段设备扫描到本地代理端口；请勿在校园网内直连运行 BT/P2P 下载。', '. Listen only on localhost to keep the proxy port private. Avoid direct BitTorrent or P2P downloads on campus networks.')}</p>
                 {profile.sub_url.startsWith('http://') && (
                   <p className="p-2.5 rounded-xl m-amber-pill">
-                    提示：当前订阅链接为明文 <code>http://</code>，校园网/公共网络环境下建议请管理员为面板开启 HTTPS 后再更新订阅。
+                    {tr('提示：当前订阅链接为明文', 'Your subscription link uses unencrypted')} <code>http://</code>{tr('，校园网/公共网络环境下建议请管理员为面板开启 HTTPS 后再更新订阅。', '. On campus or public networks, ask your admin to enable HTTPS before refreshing your subscription.')}
                   </p>
                 )}
               </div>
@@ -935,14 +938,14 @@ const UserPortalInner: React.FC = () => {
         onClose={() => {
           if (!portalActionsLocked) setPwdModalOpen(false)
         }}
-        title="修改门户登录密码"
-        subtitle="密码修改后立即生效，不会影响已发放的代理节点与订阅链接"
+        title={tr('修改门户登录密码', 'Change user portal password')}
+        subtitle={tr('密码修改后立即生效，不会影响已发放的代理节点与订阅链接', 'Your new password takes effect immediately. Existing nodes and subscription links stay the same.')}
         maxWidthClass="max-w-md"
         dataAttr="user-change-password"
       >
         <form onSubmit={onSubmitPasswordChange} className="space-y-3.5 text-xs">
           <div>
-            <label className="block m-muted mb-1">当前密码</label>
+            <label className="block m-muted mb-1">{tr('当前密码', 'Current password')}</label>
             <input
               type="password"
               data-user-cur-pwd="true"
@@ -950,11 +953,11 @@ const UserPortalInner: React.FC = () => {
               className="m-input w-full"
               value={curPwd}
               onChange={(e) => setCurPwd(e.target.value)}
-              placeholder="输入当前登录密码"
+              placeholder={tr('输入当前登录密码', 'Enter your current password')}
             />
           </div>
           <div>
-            <label className="block m-muted mb-1">新密码 (至少 4 位)</label>
+            <label className="block m-muted mb-1">{tr('新密码 (至少 4 位)', 'New password (at least 4 characters)')}</label>
             <input
               type="password"
               data-user-new-pwd="true"
@@ -963,11 +966,11 @@ const UserPortalInner: React.FC = () => {
               className="m-input w-full"
               value={newPwd}
               onChange={(e) => setNewPwd(e.target.value)}
-              placeholder="输入新密码"
+              placeholder={tr('输入新密码', 'Enter new password')}
             />
           </div>
           <div>
-            <label className="block m-muted mb-1">确认新密码</label>
+            <label className="block m-muted mb-1">{tr('确认新密码', 'Confirm new password')}</label>
             <input
               type="password"
               data-user-confirm-pwd="true"
@@ -976,7 +979,7 @@ const UserPortalInner: React.FC = () => {
               className="m-input w-full"
               value={confirmPwd}
               onChange={(e) => setConfirmPwd(e.target.value)}
-              placeholder="再次输入新密码"
+              placeholder={tr('再次输入新密码', 'Re-enter the new password')}
             />
           </div>
           <div className="flex justify-end gap-2 pt-2">
@@ -986,7 +989,7 @@ const UserPortalInner: React.FC = () => {
               onClick={() => setPwdModalOpen(false)}
               className="px-4 py-2 rounded-xl m-subtle cursor-pointer disabled:opacity-50"
             >
-              取消
+              {tr('取消', 'Cancel')}
             </button>
             <button
               type="submit"
@@ -994,7 +997,7 @@ const UserPortalInner: React.FC = () => {
               disabled={portalActionsLocked}
               className="px-5 py-2 rounded-xl m-cocoa font-semibold cursor-pointer disabled:opacity-50"
             >
-              {changingPwd ? '提交中...' : '保存新密码'}
+              {changingPwd ? tr('提交中...', 'Saving…') : tr('保存新密码', 'Save new password')}
             </button>
           </div>
         </form>

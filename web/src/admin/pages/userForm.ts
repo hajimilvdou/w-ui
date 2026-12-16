@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import { apiFetch } from '../../shared/format.ts'
 import type { PlanModel } from '../types'
 
@@ -21,15 +22,15 @@ interface CreateReply {
 
 /** 空白或 0 跟随套餐，明确选择永久和指定天数时不依赖默认值。 */
 export function enrollmentExpiry(plan: EnrollmentPlan | undefined, raw: string, permanent: boolean) {
-  if (!plan || !Number.isSafeInteger(plan.ID) || plan.ID <= 0) throw new Error('请选择当前可用的套餐')
+  if (!plan || !Number.isSafeInteger(plan.ID) || plan.ID <= 0) throw new Error(tr('请选择当前可用的套餐', 'Select an available plan'))
   const text = raw.trim()
   const days = permanent || !text ? 0 : Number(text)
   if (!permanent && (!/^\d*$/.test(text) || !Number.isSafeInteger(days))) {
-    throw new Error('初始有效期请填写非负整数天数')
+    throw new Error(tr('初始有效期请填写非负整数天数', 'Enter a whole number of days, zero or greater'))
   }
   const inherit = !permanent && days === 0
   if (inherit && (!Number.isSafeInteger(plan.DefaultExpireDays) || plan.DefaultExpireDays < 0)) {
-    throw new Error('套餐默认有效期无效，请刷新核对')
+    throw new Error(tr('套餐默认有效期无效，请刷新核对', 'Invalid default plan duration. Refresh to check.'))
   }
   return {
     plan_id: plan.ID,
@@ -42,8 +43,8 @@ export function enrollmentExpiry(plan: EnrollmentPlan | undefined, raw: string, 
 /** 两个表单共用长度限制，留空的具体含义由开户或编辑操作决定。 */
 export function userPassword(input: string) {
   const value = input.trim()
-  if (value && value.length < 4) throw new Error('密码至少需要 4 位字符')
-  if (new TextEncoder().encode(value).length > 72) throw new Error('密码长度不能超过 72 字节')
+  if (value && value.length < 4) throw new Error(tr('密码至少需要 4 位字符', 'Password must be at least 4 characters'))
+  if (new TextEncoder().encode(value).length > 72) throw new Error(tr('密码长度不能超过 72 字节', 'Password cannot exceed 72 bytes'))
   return value
 }
 
@@ -53,7 +54,7 @@ export async function createUser(
   expiry: ReturnType<typeof enrollmentExpiry>,
 ): Promise<CreatedUserInfo> {
   const username = draft.username.trim()
-  if (!username) throw new Error('请填写用户名')
+  if (!username) throw new Error(tr('请填写用户名', 'Enter a username'))
   const reply = await apiFetch<CreateReply>('./api/users', {
     method: 'POST',
     body: JSON.stringify({
@@ -66,7 +67,7 @@ export async function createUser(
       (u.ExpireAt !== null && (typeof u.ExpireAt !== 'string' || !Number.isFinite(Date.parse(u.ExpireAt)))) ||
       typeof reply.initial_password !== 'string' || !reply.initial_password.trim() ||
       typeof reply.sub_url !== 'string' || !reply.sub_url.trim()) {
-    throw new Error('开户回执不完整，请先核对用户列表，避免重复创建')
+    throw new Error(tr('开户回执不完整，请先核对用户列表，避免重复创建', 'Incomplete response. Check the user list before creating the account again.'))
   }
   return {
     id: u.ID,
@@ -83,6 +84,6 @@ export async function saveUserEdit(id: number, patch: Record<string, unknown>) {
   const body = JSON.stringify(patch)
   if (body === '{}') return false
   const reply = await apiFetch<{ ok: boolean }>(`./api/users/${id}`, { method: 'PUT', body })
-  if (reply?.ok !== true) throw new Error('未收到用户保存确认，请刷新核对')
+  if (reply?.ok !== true) throw new Error(tr('未收到用户保存确认，请刷新核对', 'Save not confirmed. Refresh to check.'))
   return true
 }

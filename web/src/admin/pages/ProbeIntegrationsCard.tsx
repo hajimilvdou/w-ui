@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import React, { useEffect, useMemo, useState } from 'react'
 import { Check, Code2, Copy, Download, ExternalLink, Smartphone, Sparkles } from 'lucide-react'
 import { apiFetch, copyToClipboard, downloadBlob } from '@shared/format'
@@ -144,18 +145,18 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
     if (!text) return
     const ok = await copyToClipboard(text)
     if (!ok) {
-      notify('复制失败，请手动选中复制', 'err')
+      notify(tr('复制失败，请手动选中复制', 'Copy failed. Select the text and copy it manually.'), 'err')
       return
     }
     setCopiedKey(key)
-    notify(`已复制 ${label}`)
+    notify(tr('已复制 {0}', 'Copied {0}', label))
     window.setTimeout(() => setCopiedKey(''), 1800)
   }
 
   const downloadScriptable = () => {
     const ok = downloadBlob(scriptableCode, 'server-monitor-widget.js', 'application/javascript;charset=utf-8')
-    if (!ok) return notify('无法下载小组件脚本，请重试', 'err')
-    notify('已发起 iOS Scriptable 小组件脚本下载')
+    if (!ok) return notify(tr('无法下载小组件脚本，请重试', 'Couldn\'t download the widget script. Try again.'), 'err')
+    notify(tr('已发起 iOS Scriptable 小组件脚本下载', 'iOS Scriptable widget download started'))
   }
 
   return (
@@ -164,14 +165,14 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
         <div>
           <div className="text-sm font-bold flex items-center gap-2">
             <Sparkles className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
-            <span>状态徽章 SVG、脱敏摘要 API、PWA 移动端 &amp; iOS 桌面小组件</span>
+            <span>{tr('状态徽章 SVG、脱敏摘要 API、PWA 移动端 & iOS 桌面小组件', 'SVG status badges, public summary API, mobile web app and iOS widget')}</span>
           </div>
           <div className="text-xs m-muted mt-0.5">
-            所有公开端点严格脱敏（绝不暴露服务器 IP、代理端口或内部备注），可直接嵌入个人博客、GitHub README 或手机桌面小组件。
+            {tr('所有公开端点严格脱敏（绝不暴露服务器 IP、代理端口或内部备注），可直接嵌入个人博客、GitHub README 或手机桌面小组件。', 'Public endpoints omit server IPs, proxy ports and internal notes. Embed them on a blog, in a GitHub README or in a phone widget.')}
           </div>
           {hasPassword && (
             <div className="text-[11px] mt-1.5" style={{ color: 'var(--m-amber)' }}>
-              提示：当前探针已启用访问口令，未携带口令 Cookie 的外部调用（如 GitHub README 徽章或 Scriptable 小组件）将无法直接拉取脱敏数据。
+              {tr('提示：当前探针已启用访问口令，未携带口令 Cookie 的外部调用（如 GitHub README 徽章或 Scriptable 小组件）将无法直接拉取脱敏数据。', 'The status page requires a passcode. External clients without its session cookie, including GitHub badges and Scriptable widgets, can\'t fetch the public data.')}
             </div>
           )}
         </div>
@@ -182,7 +183,7 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-subtle border m-border text-xs font-medium hover:opacity-85"
         >
           <ExternalLink className="w-3.5 h-3.5" />
-          <span>打开公共探针</span>
+          <span>{tr('打开公共探针', 'Open public status page')}</span>
         </a>
       </div>
 
@@ -191,7 +192,7 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="font-semibold text-xs flex items-center gap-1.5">
             <Code2 className="w-3.5 h-3.5" style={{ color: 'var(--m-cocoa)' }} />
-            <span>实时 SVG 状态徽章（支持 README / 博客挂载）</span>
+            <span>{tr('实时 SVG 状态徽章（支持 README / 博客挂载）', 'Live SVG status badge for READMEs and blogs')}</span>
           </div>
           {nodes.length > 0 && (
             <SkinSelect
@@ -205,7 +206,7 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl m-card border m-border">
-          <span className="text-[11px] m-muted">实时预览：</span>
+          <span className="text-[11px] m-muted">{tr('实时预览：', 'Live preview:')}</span>
           {selectedNode ? (
             <>
               <img
@@ -217,7 +218,7 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
               <code className="text-[11px] font-mono m-muted truncate ml-auto">{badgeFullURL}</code>
             </>
           ) : (
-            <span className="text-[11px] m-muted">暂无公开可见的服务器节点，请在「服务器管理」中添加并开启探针可见后自动生成徽章</span>
+            <span className="text-[11px] m-muted">{tr('暂无公开可见的服务器节点，请在「服务器管理」中添加并开启探针可见后自动生成徽章', 'No public servers yet. Enable status page visibility under Servers to generate badges.')}</span>
           )}
         </div>
 
@@ -225,29 +226,29 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
           <button
             type="button"
             disabled={!selectedNode}
-            onClick={() => copyVal('badge-url', badgeFullURL, 'SVG 徽章链接')}
+            onClick={() => copyVal('badge-url', badgeFullURL, tr('SVG 徽章链接', 'SVG badge URL'))}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-card border m-border text-xs cursor-pointer hover:opacity-85 disabled:opacity-45"
           >
             {copiedKey === 'badge-url' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>复制 SVG 链接</span>
+            <span>{tr('复制 SVG 链接', 'Copy SVG URL')}</span>
           </button>
           <button
             type="button"
             disabled={!selectedNode}
-            onClick={() => copyVal('badge-md', mdSnippet, 'Markdown 代码')}
+            onClick={() => copyVal('badge-md', mdSnippet, tr('Markdown 代码', 'Markdown code'))}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-card border m-border text-xs cursor-pointer hover:opacity-85 disabled:opacity-45"
           >
             {copiedKey === 'badge-md' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>复制 Markdown</span>
+            <span>{tr('复制 Markdown', 'Copy Markdown')}</span>
           </button>
           <button
             type="button"
             disabled={!selectedNode}
-            onClick={() => copyVal('badge-html', htmlSnippet, 'HTML 代码')}
+            onClick={() => copyVal('badge-html', htmlSnippet, tr('HTML 代码', 'HTML code'))}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-card border m-border text-xs cursor-pointer hover:opacity-85 disabled:opacity-45"
           >
             {copiedKey === 'badge-html' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>复制 HTML</span>
+            <span>{tr('复制 HTML', 'Copy HTML')}</span>
           </button>
         </div>
       </div>
@@ -255,32 +256,32 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
       {/* 2. Summary JSON API + PWA Manifest + iOS Scriptable Generator */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
         <div className="p-4 rounded-2xl m-subtle border m-border space-y-2.5">
-          <div className="font-semibold text-xs">脱敏摘要 API &amp; PWA 移动应用清单</div>
+          <div className="font-semibold text-xs">{tr('脱敏摘要 API & PWA 移动应用清单', 'Public summary API and web app manifest')}</div>
           <div className="space-y-2 text-[11px]">
             <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl m-card border m-border">
               <div className="min-w-0">
-                <div className="m-muted text-[10px]">轻量摘要 JSON (适配 Raycast / 第三方监控)</div>
+                <div className="m-muted text-[10px]">{tr('轻量摘要 JSON (适配 Raycast / 第三方监控)', 'Compact JSON summary for Raycast and external monitoring')}</div>
                 <div className="font-mono truncate">{summaryFullURL}</div>
               </div>
               <button
                 type="button"
-                onClick={() => copyVal('summary-url', summaryFullURL, '摘要 API 地址')}
+                onClick={() => copyVal('summary-url', summaryFullURL, tr('摘要 API 地址', 'Summary API URL'))}
                 className="p-1.5 rounded-lg m-subtle cursor-pointer shrink-0"
-                title="复制链接"
+                title={tr('复制链接', 'Copy link')}
               >
                 {copiedKey === 'summary-url' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
             </div>
             <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl m-card border m-border">
               <div className="min-w-0">
-                <div className="m-muted text-[10px]">PWA Web App Manifest (手机浏览器可添加到主屏幕)</div>
+                <div className="m-muted text-[10px]">{tr('PWA Web App Manifest (手机浏览器可添加到主屏幕)', 'PWA manifest (add to your home screen from a mobile browser)')}</div>
                 <div className="font-mono truncate">{manifestFullURL}</div>
               </div>
               <button
                 type="button"
-                onClick={() => copyVal('manifest-url', manifestFullURL, 'PWA 清单地址')}
+                onClick={() => copyVal('manifest-url', manifestFullURL, tr('PWA 清单地址', 'PWA manifest URL'))}
                 className="p-1.5 rounded-lg m-subtle cursor-pointer shrink-0"
-                title="复制链接"
+                title={tr('复制链接', 'Copy link')}
               >
                 {copiedKey === 'manifest-url' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
@@ -292,21 +293,21 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
           <div className="space-y-1">
             <div className="font-semibold text-xs flex items-center gap-1.5">
               <Smartphone className="w-3.5 h-3.5" style={{ color: 'var(--m-rose)' }} />
-              <span>iOS Scriptable 桌面小组件一键生成</span>
+              <span>{tr('iOS Scriptable 桌面小组件一键生成', 'Create an iOS Scriptable widget')}</span>
             </div>
             <div className="text-[11px] m-muted leading-relaxed">
-              已自动填入当前探针脱敏摘要接口，在 iPhone 安装免费 App「Scriptable」后新建脚本粘贴即可在主屏幕实时查看节点在线率、带宽与负载。
+              {tr('已自动填入当前探针脱敏摘要接口，在 iPhone 安装免费 App「Scriptable」后新建脚本粘贴即可在主屏幕实时查看节点在线率、带宽与负载。', 'The public summary URL is already included. Install the free Scriptable app on your iPhone, create a script and paste this code to see server availability, bandwidth and load on your home screen.')}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               data-copy-scriptable="true"
-              onClick={() => copyVal('scriptable', scriptableCode, 'iOS Scriptable 脚本')}
+              onClick={() => copyVal('scriptable', scriptableCode, tr('iOS Scriptable 脚本', 'iOS Scriptable script'))}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
             >
               {copiedKey === 'scriptable' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>复制 Scriptable 脚本</span>
+              <span>{tr('复制 Scriptable 脚本', 'Copy Scriptable code')}</span>
             </button>
             <button
               type="button"
@@ -314,14 +315,14 @@ export const ProbeIntegrationsCard: React.FC<ProbeIntegrationsCardProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-card border m-border text-xs cursor-pointer hover:opacity-85"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>下载 .js</span>
+              <span>{tr('下载 .js', 'Download .js')}</span>
             </button>
             <button
               type="button"
               onClick={() => setShowScript((v) => !v)}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl m-card border m-border text-xs cursor-pointer hover:opacity-85 ml-auto"
             >
-              <span>{showScript ? '收起代码' : '预览脚本'}</span>
+              <span>{showScript ? tr('收起代码', 'Hide code') : tr('预览脚本', 'Preview script')}</span>
             </button>
           </div>
         </div>

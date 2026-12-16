@@ -7,6 +7,7 @@ import (
 
 // AdminUser stores panel administrator credentials.
 type AdminUser struct {
+	Access map[string]string `gorm:"serializer:json" json:"-"`
 	// --- 首次初始化的主管理员使用全局会话版本。普通管理员从 1 起，独立撤销 ---
 	OperatorRevision int64     `gorm:"not null;default:0" json:"-"`
 	TOTPSecret       []byte    `json:"-"`
@@ -17,6 +18,16 @@ type AdminUser struct {
 	PasswordHash     string    `gorm:"size:255;not null" json:"-"`
 	CreatedAt        time.Time `gorm:"autoCreateTime"`
 	UpdatedAt        time.Time `gorm:"autoUpdateTime"`
+}
+
+// APIKey 只保存随机密钥的摘要。权限与管理员登录会话互相独立。
+type APIKey struct {
+	ID        uint       `gorm:"primaryKey" json:"id"`
+	Name      string     `gorm:"not null;size:64" json:"name"`
+	Digest    string     `gorm:"not null;uniqueIndex" json:"-"`
+	Scopes    []string   `gorm:"serializer:json;not null" json:"scopes"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at"`
 }
 
 // SystemSetting is a KV table for hot-reloadable gateway, probe privacy, and FX rate settings.

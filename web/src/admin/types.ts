@@ -1,5 +1,6 @@
 export interface AdminAuthStatus {
   owner?: boolean
+  access?: import('./permissions').Access | null
   initialized: boolean
   authed: boolean
   username: string

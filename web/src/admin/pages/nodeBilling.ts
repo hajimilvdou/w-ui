@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import type { NodeSummary } from '../types'
 import { BYTES_PER_GB, toBaseUnit } from './planLimits.ts'
 
@@ -96,7 +97,7 @@ export function billingNumber(text: string, label: string) {
   const value = Number(raw)
   const decimal = /^(\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.exec(raw)
   if (!decimal || !Number.isFinite(value) || (value === 0 && /[1-9]/.test(decimal[1]))) {
-    throw new Error(`${label}无效，请填写 0 或正数`)
+    throw new Error(tr('{0}无效，请填写 0 或正数', 'Invalid {0}. Enter zero or a positive number.', label))
   }
   return value
 }
@@ -117,19 +118,19 @@ export function editedRates(previous: Record<string, number>, inputs: Record<str
 export function nodeBillingFields(d: NodeDraft, initial?: NodeDraft): Partial<NodeSummary> {
   const fields: Partial<NodeSummary> = {}
   if (d.quotaValue !== initial?.quotaValue || d.quotaUnit !== initial?.quotaUnit) {
-    fields.monthly_quota_bytes = toBaseUnit(d.quotaValue, d.quotaUnit === 'TB' ? BYTES_PER_TB : BYTES_PER_GB, '月流量额度')
+    fields.monthly_quota_bytes = toBaseUnit(d.quotaValue, d.quotaUnit === 'TB' ? BYTES_PER_TB : BYTES_PER_GB, tr('月流量额度', 'Monthly data allowance'))
   }
-  if (d.offsetRxGB !== initial?.offsetRxGB) fields.traffic_offset_rx = toBaseUnit(d.offsetRxGB, BYTES_PER_GB, '下行校正', true)
-  if (d.offsetTxGB !== initial?.offsetTxGB) fields.traffic_offset_tx = toBaseUnit(d.offsetTxGB, BYTES_PER_GB, '上行校正', true)
+  if (d.offsetRxGB !== initial?.offsetRxGB) fields.traffic_offset_rx = toBaseUnit(d.offsetRxGB, BYTES_PER_GB, tr('下行校正', 'Download adjustment'), true)
+  if (d.offsetTxGB !== initial?.offsetTxGB) fields.traffic_offset_tx = toBaseUnit(d.offsetTxGB, BYTES_PER_GB, tr('上行校正', 'Upload adjustment'), true)
   if (d.resetDay !== initial?.resetDay) {
     const day = Number(d.resetDay)
-    if (!Number.isInteger(day) || day < 1 || day > 28) throw new Error('流量重置日请填写 1 到 28 之间的整数')
+    if (!Number.isInteger(day) || day < 1 || day > 28) throw new Error(tr('流量重置日请填写 1 到 28 之间的整数', 'Enter a whole number from 1 to 28 for the reset day.'))
     fields.quota_reset_day = day
   }
   if (d.calcMode !== initial?.calcMode) fields.traffic_calc_mode = d.calcMode
   if (d.nic.trim() !== initial?.nic.trim()) fields.nic_interface = d.nic.trim()
   if (d.currency !== initial?.currency) fields.billing_currency = d.currency
-  if (d.amount !== initial?.amount) fields.billing_amount = billingNumber(d.amount, '价格')
+  if (d.amount !== initial?.amount) fields.billing_amount = billingNumber(d.amount, tr('价格', 'Price'))
   if (d.cycle !== initial?.cycle) fields.billing_cycle = d.cycle
   if (d.cycle === 'onetime') {
     if (d.cycle !== initial?.cycle) {
@@ -141,7 +142,7 @@ export function nodeBillingFields(d: NodeDraft, initial?: NodeDraft): Partial<No
     if (d.expireDate !== initial?.expireDate) {
       const date = d.expireDate ? new Date(d.expireDate + 'T00:00:00Z') : null
       if (date && (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== d.expireDate)) {
-        throw new Error('到期日期格式无效，请重新选择')
+        throw new Error(tr('到期日期格式无效，请重新选择', 'Invalid expiry date. Select it again.'))
       }
       fields.billing_expire_at = date?.toISOString() ?? null
     }

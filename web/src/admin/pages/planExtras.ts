@@ -1,18 +1,19 @@
+import { tr } from '../../shared/language.ts'
 import type { PlanModel } from '../types'
 import { PlanInputError } from './planLimits.ts'
 
 export const throttleInputs = [
-  { key: 'threshold_mbps', label: '阈值 (Mbps)', min: 1, integer: false },
-  { key: 'duration_sec', label: '持续秒数', min: 5, integer: true },
-  { key: 'limit_mbps', label: '降速至 (Mbps)', min: 1, integer: false },
-  { key: 'penalty_min', label: '降速分钟数', min: 1, integer: true },
+  { key: 'threshold_mbps', label: tr('阈值 (Mbps)', 'Threshold (Mbps)'), min: 1, integer: false },
+  { key: 'duration_sec', label: tr('持续秒数', 'Duration (seconds)'), min: 5, integer: true },
+  { key: 'limit_mbps', label: tr('降速至 (Mbps)', 'Reduce speed to (Mbps)'), min: 1, integer: false },
+  { key: 'penalty_min', label: tr('降速分钟数', 'Throttle duration (minutes)'), min: 1, integer: true },
 ] as const
 
 export const forwardInputs = [
-  { key: 'max_rules', label: '规则数 (0=不开放)', min: 0, integer: true },
-  { key: 'max_entry_ports', label: '入口端口数 (0=不限)', min: 0, integer: true },
-  { key: 'speed_limit_mbps', label: '转发限速 Mbps (0=不限)', min: 0, integer: false },
-  { key: 'max_conns', label: '转发连接数 (0=不限)', min: 0, integer: true },
+  { key: 'max_rules', label: tr('规则数 (0=不开放)', 'Rules (0 = disabled)'), min: 0, integer: true },
+  { key: 'max_entry_ports', label: tr('入口端口数 (0=不限)', 'Entry ports (0 = unlimited)'), min: 0, integer: true },
+  { key: 'speed_limit_mbps', label: tr('转发限速 Mbps (0=不限)', 'Forwarding speed in Mbps (0 = unlimited)'), min: 0, integer: false },
+  { key: 'max_conns', label: tr('转发连接数 (0=不限)', 'Forwarding connections (0 = unlimited)'), min: 0, integer: true },
 ] as const
 
 type Input = (typeof throttleInputs | typeof forwardInputs)[number]
@@ -37,7 +38,7 @@ function validNumber(field: Input, value: unknown): value is number {
 }
 
 function readNumbers<K extends Input['key']>(row: unknown, fields: readonly (Input & { key: K })[], optional: boolean) {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('配置格式无效')
+  if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error(tr('配置格式无效', 'Invalid configuration format'))
   const data = row as Record<string, unknown>
   const result: Record<string, unknown> = { ...data }
   for (const field of fields) {
@@ -86,9 +87,9 @@ function writeNumbers(row: Rule | Quota, fields: readonly Input[], index?: numbe
     const text = String(result[field.key])
     const value = Number(text)
     if (!text.trim() || !validNumber(field, value) || (value === 0 && !/^0+(\.0*)?$/.test(text))) {
-      const prefix = index === undefined ? '' : `第 ${index + 1} 条规则的`
+      const prefix = index === undefined ? '' : tr('第 {0} 条规则的', 'Rule {0} ·', index + 1)
       throw new PlanInputError(index === undefined ? 'forward' : 'limits',
-        `${prefix}${field.label}请填写不小于 ${field.min} 的${field.integer ? '整数' : '数值'}`)
+        tr('{0}{1}请填写不小于 {2} 的{3}', '{0}{1}: enter a value of at least {2} ({3})', prefix, field.label, field.min, field.integer ? tr('整数', 'whole number') : tr('数值', 'number')))
     }
     result[field.key] = value
   }

@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 export interface ReleaseCheck {
   current_version: string
   latest_version: string
@@ -15,10 +16,10 @@ export interface ReleaseCheck {
 // --- 检查结果与手动直链分开。只有明确的新版本才允许一键替换主控 ---
 export function releaseLabel(release: ReleaseCheck): string {
   switch (release.version_status) {
-    case 'newer': return '发现新版本'
-    case 'same': return '与主控版本一致'
-    case 'older': return '低于当前主控版本'
-    default: return '版本号无法比较，请手动确认'
+    case 'newer': return tr('发现新版本', 'Update available')
+    case 'same': return tr('与主控版本一致', 'Matches controller version')
+    case 'older': return tr('低于当前主控版本', 'Older than controller version')
+    default: return tr('版本号无法比较，请手动确认', 'Could not compare versions. Check manually.')
   }
 }
 

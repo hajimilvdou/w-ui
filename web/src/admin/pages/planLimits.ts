@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 export const BYTES_PER_GB = 1024 ** 3
 export const KBPS_PER_MBPS = 1000
 
@@ -32,7 +33,7 @@ export function planCountFields(draft: PlanCountDraft, initial?: PlanCountDraft)
     if (draft[field] === initial?.[field]) return undefined
     const value = planCount(draft[field])
     if (value === null) {
-      throw new PlanInputError(field === 'expireDays' ? 'cycle' : 'limits', `${label}请填写 0 或正整数`)
+      throw new PlanInputError(field === 'expireDays' ? 'cycle' : 'limits', tr('{0}请填写 0 或正整数', '{0}: enter zero or a positive integer', label))
     }
     return value === Number(initial?.[field]) ? undefined : value
   }
@@ -41,14 +42,14 @@ export function planCountFields(draft: PlanCountDraft, initial?: PlanCountDraft)
   if (draft.monthlyResetEnabled && draft.resetMode === 'fixed_day' &&
       (draft.resetDay !== initial?.resetDay || !initial?.monthlyResetEnabled || initial.resetMode !== 'fixed_day')) {
     const day = planCount(draft.resetDay)
-    if (day === null || day < 1 || day > 31) throw new PlanInputError('cycle', '每月重置日请填写 1 到 31 的整数')
+    if (day === null || day < 1 || day > 31) throw new PlanInputError('cycle', tr('每月重置日请填写 1 到 31 的整数', 'Enter a whole number from 1 to 31 for the monthly reset day'))
     if (day !== Number(initial?.resetDay)) resetDay = day
   }
   return {
     ResetDay: resetDay,
-    DefaultExpireDays: limit('expireDays', '默认有效期'),
-    MaxConnections: limit('maxConns', '连接数限制'),
-    MaxOnlineIPs: limit('maxIPs', '同时在线 IP 数'),
+    DefaultExpireDays: limit('expireDays', tr('默认有效期', 'Default validity')),
+    MaxConnections: limit('maxConns', tr('连接数限制', 'Connection limit')),
+    MaxOnlineIPs: limit('maxIPs', tr('同时在线 IP 数', 'Concurrent IPs')),
   }
 }
 
@@ -65,7 +66,7 @@ export function toBaseUnit(text: string, scale: number, label: string, signed = 
   const value = Number(text)
   const units = Math.sign(value) * Math.round(Math.abs(value) * scale)
   if (!text.trim() || (!signed && value < 0) || !Number.isSafeInteger(units) || (units === 0 && !/^0+(\.0*)?$/.test(text))) {
-    throw new Error(`${label}无效，请填写 0 或可换算为${signed ? '非零' : '正'}整数的数值`)
+    throw new Error(tr('{0}无效，请填写 0 或可换算为{1}整数的数值', 'Invalid {0}. Enter 0 or a value that converts to a {1} integer.', label, signed ? tr('非零', 'nonzero') : tr('正', 'positive')))
   }
   return units
 }
@@ -74,9 +75,9 @@ export function toBaseUnit(text: string, scale: number, label: string, signed = 
 export function planLimitFields(draft: ReturnType<typeof planLimitDraft>, initial?: ReturnType<typeof planLimitDraft>) {
   return {
     TrafficLimitBytes: draft.quotaGB === initial?.quotaGB
-      ? undefined : toBaseUnit(draft.quotaGB, BYTES_PER_GB, '流量额度'),
+      ? undefined : toBaseUnit(draft.quotaGB, BYTES_PER_GB, tr('流量额度', 'Data allowance')),
     SpeedLimitKbps: draft.speedMbps === initial?.speedMbps
-      ? undefined : toBaseUnit(draft.speedMbps, KBPS_PER_MBPS, '限速'),
+      ? undefined : toBaseUnit(draft.speedMbps, KBPS_PER_MBPS, tr('限速', 'Speed limit')),
   }
 }
 
@@ -87,8 +88,8 @@ export function userLimitFields(draft: ReturnType<typeof planLimitDraft>, initia
     return text === '' ? null : toBaseUnit(text, scale, label)
   }
   return {
-    traffic_limit_override: override(draft.quotaGB, initial.quotaGB, BYTES_PER_GB, '流量额度'),
-    speed_limit_override: override(draft.speedMbps, initial.speedMbps, KBPS_PER_MBPS, '限速'),
+    traffic_limit_override: override(draft.quotaGB, initial.quotaGB, BYTES_PER_GB, tr('流量额度', 'Data allowance')),
+    speed_limit_override: override(draft.speedMbps, initial.speedMbps, KBPS_PER_MBPS, tr('限速', 'Speed limit')),
   }
 }
 

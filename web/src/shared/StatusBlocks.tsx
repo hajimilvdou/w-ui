@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Pin, X } from 'lucide-react'
@@ -125,10 +126,10 @@ function formatRelativeAge(unixSec: number, lang: 'zh' | 'en' = 'zh'): string {
     if (diff < 3600) return `${Math.floor(diff / 60)}m ago`
     return `${Math.floor(diff / 3600)}h ago`
   }
-  if (diff < 10) return '刚刚'
-  if (diff < 60) return `${diff} 秒前`
-  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
-  return `${Math.floor(diff / 3600)} 小时前`
+  if (diff < 10) return tr('刚刚', 'Just now')
+  if (diff < 60) return tr('{0} 秒前', '{0} seconds ago', diff)
+  if (diff < 3600) return tr('{0} 分钟前', '{0} minutes ago', Math.floor(diff / 60))
+  return tr('{0} 小时前', '{0} hours ago', Math.floor(diff / 3600))
 }
 
 // Track pinned key locally only when a bar contains the pinned key (zero re-renders on hover!)
@@ -403,11 +404,11 @@ export const SegBar: React.FC<SegBarProps> = React.memo(
                 : 'Free'
             : remainingMode
               ? isFilled
-                ? '剩余可用'
-                : '已消耗'
+                ? tr('剩余可用', 'Available')
+                : tr('已消耗', 'Used')
               : isFilled
-                ? '已占用'
-                : '空闲余量'
+                ? tr('已占用', 'In use')
+                : tr('空闲余量', 'Free')
         return {
           title: label,
           badge: slotStatus,
@@ -415,7 +416,7 @@ export const SegBar: React.FC<SegBarProps> = React.memo(
           value: valueText,
           valueColor: color,
           detail: detailText,
-          metaLeft: lang === 'en' ? `Slot #${idx + 1} / ${count}` : `刻度格 #${idx + 1} / ${count}`,
+          metaLeft: lang === 'en' ? `Slot #${idx + 1} / ${count}` : tr('刻度格 #{0} / {1}', 'Segment #{0} / {1}', idx + 1, count),
           metaRight: `${startPct}%–${endPct}%`,
           swatchColor: isFilled ? color : 'var(--p-empty, var(--m-subtle-2))',
         }
@@ -450,7 +451,7 @@ export const SegBar: React.FC<SegBarProps> = React.memo(
               key={i}
               role="button"
               tabIndex={0}
-              aria-label={lang === 'en' ? `${label} ${valueText} slot ${i + 1}` : `${label} ${valueText} 第 ${i + 1} 格`}
+              aria-label={lang === 'en' ? `${label} ${valueText} slot ${i + 1}` : tr('{0} {1} 第 {2} 格', '{0} {1} · Segment {2}', label, valueText, i + 1)}
               className="status-cell"
               data-status-cell="seg"
               data-status-interactive="true"
@@ -510,21 +511,21 @@ function classifyLatency(
   level: 'empty' | 'danger' | 'hot' | 'warn' | 'ok'
 } {
   if (v === -2 || !Number.isFinite(v)) {
-    return { color: 'var(--p-empty, var(--m-subtle-2))', badge: lang === 'en' ? 'No Data' : '暂无采样', level: 'empty' }
+    return { color: 'var(--p-empty, var(--m-subtle-2))', badge: lang === 'en' ? 'No Data' : tr('暂无采样', 'No samples yet'), level: 'empty' }
   }
   if (v < 0) {
-    return { color: 'var(--p-danger, var(--m-danger))', badge: lang === 'en' ? 'Timeout' : '超时丢包', level: 'danger' }
+    return { color: 'var(--p-danger, var(--m-danger))', badge: lang === 'en' ? 'Timeout' : tr('超时丢包', 'Timeout or packet loss'), level: 'danger' }
   }
   if (v >= 260) {
-    return { color: 'var(--p-hot, var(--m-rose))', badge: lang === 'en' ? 'High' : '拥堵偏高', level: 'hot' }
+    return { color: 'var(--p-hot, var(--m-rose))', badge: lang === 'en' ? 'High' : tr('拥堵偏高', 'High congestion'), level: 'hot' }
   }
   if (v >= 150) {
-    return { color: 'var(--p-warn, var(--m-amber))', badge: lang === 'en' ? 'Elevated' : '轻微波动', level: 'warn' }
+    return { color: 'var(--p-warn, var(--m-amber))', badge: lang === 'en' ? 'Elevated' : tr('轻微波动', 'Slight fluctuation'), level: 'warn' }
   }
   if (v < 90) {
-    return { color: 'var(--p-ok, var(--m-teal))', badge: lang === 'en' ? 'Excellent' : '极佳低延迟', level: 'ok' }
+    return { color: 'var(--p-ok, var(--m-teal))', badge: lang === 'en' ? 'Excellent' : tr('极佳低延迟', 'Very low latency'), level: 'ok' }
   }
-  return { color: 'var(--p-ok, var(--m-teal))', badge: lang === 'en' ? 'Good' : '稳定良好', level: 'ok' }
+  return { color: 'var(--p-ok, var(--m-teal))', badge: lang === 'en' ? 'Good' : tr('稳定良好', 'Stable'), level: 'ok' }
 }
 
 function arraysEqualNum(a?: number[], b?: number[]): boolean {
@@ -578,20 +579,20 @@ export const LatencyBars: React.FC<LatencyBarsProps> = React.memo(
           v === -2
             ? lang === 'en'
               ? 'Awaiting sample'
-              : '等待采样数据'
+              : tr('等待采样数据', 'Waiting for samples')
             : v < 0
               ? lang === 'en'
                 ? 'Timeout / Loss (-1)'
-                : '超时 / 丢包 (-1)'
+                : tr('超时 / 丢包 (-1)', 'Timeout / packet loss (-1)')
               : `${v.toFixed(1)} ms`
         const timeDetail =
           ts > 0
             ? lang === 'en'
               ? `Sampled ${formatClock(ts)} (${formatRelativeAge(ts, 'en')})`
-              : `检测时间 ${formatClock(ts)} (${formatRelativeAge(ts, 'zh')})`
+              : tr('检测时间 {0} ({1})', 'Checked {0} ({1})', formatClock(ts), formatRelativeAge(ts, 'zh'))
             : lang === 'en'
               ? 'No probe sample in this slot yet'
-              : '该时间窗口尚未产生探针采样'
+              : tr('该时间窗口尚未产生探针采样', 'No probe samples for this time range')
 
         return {
           title: name,
@@ -600,8 +601,8 @@ export const LatencyBars: React.FC<LatencyBarsProps> = React.memo(
           value: valText,
           valueColor: cls.level === 'empty' ? 'var(--p-muted, var(--m-muted))' : cls.color,
           detail: timeDetail,
-          metaLeft: lang === 'en' ? `Sample #${idx + 1} / ${slots}` : `采样点 #${idx + 1} / ${slots}`,
-          metaRight: lang === 'en' ? `Loss ${lossRate.toFixed(1)}%` : `丢包率 ${lossRate.toFixed(1)}%`,
+          metaLeft: lang === 'en' ? `Sample #${idx + 1} / ${slots}` : tr('采样点 #{0} / {1}', 'Sample #{0} / {1}', idx + 1, slots),
+          metaRight: lang === 'en' ? `Loss ${lossRate.toFixed(1)}%` : tr('丢包率 {0}%', 'Packet loss {0}%', lossRate.toFixed(1)),
           swatchColor: cls.color,
         }
       },
@@ -649,7 +650,7 @@ export const LatencyBars: React.FC<LatencyBarsProps> = React.memo(
               aria-label={
                 lang === 'en'
                   ? `${name} sample ${idx + 1}: ${v === -2 ? 'no data' : v < 0 ? 'timeout' : `${v.toFixed(1)} ms`}`
-                  : `${name} 采样 ${idx + 1}: ${v === -2 ? '无数据' : v < 0 ? '丢包' : `${v.toFixed(1)} ms`}`
+                  : tr('{0} 采样 {1}: {2}', '{0} sample {1}: {2}', name, idx + 1, v === -2 ? tr('无数据', 'No data') : v < 0 ? tr('丢包', 'Packet loss') : `${v.toFixed(1)} ms`)
               }
               className="status-cell"
               data-status-cell="latency"

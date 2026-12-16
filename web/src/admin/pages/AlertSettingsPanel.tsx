@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import React, { useEffect, useState } from 'react'
 import {
   Activity,
@@ -86,11 +87,11 @@ type ChannelKey = 'telegram' | 'webhook' | 'smtp' | 'bark' | 'wecom' | 'feishu' 
 const CHANNEL_TABS: { id: ChannelKey; label: string; icon: React.ReactNode }[] = [
   { id: 'telegram', label: 'Telegram', icon: <Send className="w-3.5 h-3.5" /> },
   { id: 'webhook', label: 'Webhook', icon: <Webhook className="w-3.5 h-3.5" /> },
-  { id: 'smtp', label: 'SMTP 邮件', icon: <Mail className="w-3.5 h-3.5" /> },
+  { id: 'smtp', label: tr('SMTP 邮件', 'SMTP email'), icon: <Mail className="w-3.5 h-3.5" /> },
   { id: 'bark', label: 'Bark', icon: <Smartphone className="w-3.5 h-3.5" /> },
-  { id: 'wecom', label: '企业微信', icon: <MessageSquare className="w-3.5 h-3.5" /> },
-  { id: 'feishu', label: '飞书', icon: <MessageSquare className="w-3.5 h-3.5" /> },
-  { id: 'dingtalk', label: '钉钉', icon: <MessageSquare className="w-3.5 h-3.5" /> },
+  { id: 'wecom', label: tr('企业微信', 'WeCom'), icon: <MessageSquare className="w-3.5 h-3.5" /> },
+  { id: 'feishu', label: tr('飞书', 'Feishu'), icon: <MessageSquare className="w-3.5 h-3.5" /> },
+  { id: 'dingtalk', label: tr('钉钉', 'DingTalk'), icon: <MessageSquare className="w-3.5 h-3.5" /> },
 ]
 
 export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) => {
@@ -118,13 +119,13 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
         setExpiryInput((c.rules.expiry_warn_days || [7, 3, 1]).join(','))
         setSubExpiryInput((c.rules.sub_expiry_warn_days || [7, 3, 1]).join(','))
       } else if ((cfgRes.reason as any)?.name !== 'AbortError') {
-        notify((cfgRes.reason as any)?.message || '读取告警配置失败', 'err')
+        notify((cfgRes.reason as any)?.message || tr('读取告警配置失败', 'Could not read alert settings'), 'err')
       }
       if (evRes.status === 'fulfilled') {
         setEvents(evRes.value || [])
       } else if ((evRes.reason as any)?.name !== 'AbortError') {
         // 读取历史记录失败时保留界面已有列表，不伪装为空列表。
-        notify((evRes.reason as any)?.message || '读取告警记录失败', 'err')
+        notify((evRes.reason as any)?.message || tr('读取告警记录失败', 'Could not read alert history'), 'err')
       }
     } finally {
       setLoading(false)
@@ -152,7 +153,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
       await apiFetch('./api/alerts/events', { method: 'DELETE' })
       setEvents([])
       writeSwrCache('./api/alerts/events?limit=80', [])
-      notify('告警历史日志已清空')
+      notify(tr('告警历史日志已清空', 'Alert history cleared'))
     } catch (err: any) {
       notify(err.message, 'err')
     }
@@ -190,7 +191,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
         setCfg(res.config)
         writeSwrCache('./api/alerts/config', res.config)
       }
-      notify('告警规则与通知渠道已保存并立即生效')
+      notify(tr('告警规则与通知渠道已保存并立即生效', 'Alert rules and notification channels saved and active'))
     } catch (err: any) {
       notify(err.message, 'err')
     } finally {
@@ -211,9 +212,9 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
       const okCnt = list.filter((r) => r.ok).length
       const failList = list.filter((r) => !r.ok)
       if (failList.length === 0) {
-        notify(`测试通知发送成功 (${okCnt} 个渠道)`)
+        notify(tr('测试通知发送成功 ({0} 个渠道)', 'Test notification sent to {0} channels', okCnt))
       } else {
-        notify(`部分渠道失败: ${failList.map((f) => `${f.channel}: ${f.error}`).join('; ')}`, 'err')
+        notify(tr('部分渠道失败: {0}', 'Some channels failed: {0}', failList.map((f) => `${f.channel}: ${f.error}`).join('; ')), 'err')
       }
       loadEvents()
     } catch (err: any) {
@@ -229,13 +230,13 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
     }
     return (
       <div className="m-card p-10 text-center text-xs m-muted min-h-[540px] flex flex-col items-center justify-center gap-3">
-        <div>加载告警配置失败，请重试</div>
+        <div>{tr('加载告警配置失败，请重试', 'Could not load alert settings. Try again.')}</div>
         <button
           type="button"
           onClick={loadAll}
           className="px-4 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
         >
-          重新加载
+          {tr('重新加载', 'Reload')}
         </button>
       </div>
     )
@@ -266,10 +267,10 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
         <div className="space-y-1">
           <div className="text-base font-bold flex items-center gap-2">
             <Bell className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
-            <span>多渠道探针主动告警引擎</span>
+            <span>{tr('多渠道探针主动告警引擎', 'Monitoring alerts')}</span>
           </div>
           <div className="text-xs m-muted">
-            每 15 秒自动巡检全部纳管服务器：离线/恢复、CPU/内存/硬盘/负载过载、月流量配额预警与 VPS 到期续费提醒（内置冷却防抖防刷屏）。
+            {tr('每 15 秒自动巡检全部纳管服务器：离线/恢复、CPU/内存/硬盘/负载过载、月流量配额预警与 VPS 到期续费提醒（内置冷却防抖防刷屏）。', 'Every 15 seconds, checks servers for downtime, recovery, high CPU, memory, disk or load, monthly traffic limits and upcoming renewals. Cooldowns limit repeat alerts.')}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -280,7 +281,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               checked={cfg.enabled}
               onChange={(e) => setCfg({ ...cfg, enabled: e.target.checked })}
             />
-            <span>{cfg.enabled ? '告警引擎已启用' : '启用告警引擎'}</span>
+            <span>{cfg.enabled ? tr('告警引擎已启用', 'Alerts enabled') : tr('启用告警引擎', 'Enable alerts')}</span>
           </label>
           <button
             type="button"
@@ -289,7 +290,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl m-subtle border m-border font-medium cursor-pointer hover:opacity-85"
           >
             {testing === 'all' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-            <span>测试全部已启用渠道</span>
+            <span>{tr('测试全部已启用渠道', 'Test all enabled channels')}</span>
           </button>
           <button
             type="button"
@@ -299,7 +300,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl m-cocoa font-medium cursor-pointer"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-            <span>保存告警配置</span>
+            <span>{tr('保存告警配置', 'Save alert settings')}</span>
           </button>
         </div>
       </div>
@@ -311,7 +312,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
           <div className="flex items-center justify-between">
             <div className="font-bold flex items-center gap-2">
               <WifiOff className="w-4 h-4" style={{ color: 'var(--m-danger)' }} />
-              <span>节点离线与恢复通知</span>
+              <span>{tr('节点离线与恢复通知', 'Node downtime and recovery alerts')}</span>
             </div>
             <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
               <input
@@ -319,12 +320,12 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                 checked={cfg.rules.offline_enabled}
                 onChange={(e) => setRule('offline_enabled', e.target.checked)}
               />
-              <span>开启</span>
+              <span>{tr('开启', 'Enable')}</span>
             </label>
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs m-muted mb-1">离线判定宽限 (秒)</label>
+              <label className="block text-xs m-muted mb-1">{tr('离线判定宽限 (秒)', 'Offline grace period (seconds)')}</label>
               <input
                 type="number"
                 min={15}
@@ -339,7 +340,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                 checked={cfg.rules.notify_recovery}
                 onChange={(e) => setRule('notify_recovery', e.target.checked)}
               />
-              <span>节点重新上线时推送恢复通知</span>
+              <span>{tr('节点重新上线时推送恢复通知', 'Notify when a node comes back online')}</span>
             </label>
           </div>
         </div>
@@ -349,7 +350,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
           <div className="flex items-center justify-between">
             <div className="font-bold flex items-center gap-2">
               <Gauge className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />
-              <span>资源过载持续阈值告警</span>
+              <span>{tr('资源过载持续阈值告警', 'Sustained high resource usage')}</span>
             </div>
             <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
               <input
@@ -357,7 +358,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                 checked={cfg.rules.resource_enabled}
                 onChange={(e) => setRule('resource_enabled', e.target.checked)}
               />
-              <span>开启</span>
+              <span>{tr('开启', 'Enable')}</span>
             </label>
           </div>
           <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
@@ -371,7 +372,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               />
             </div>
             <div>
-              <label className="block text-[11px] m-muted mb-1">内存 %</label>
+              <label className="block text-[11px] m-muted mb-1">{tr('内存 %', 'Memory %')}</label>
               <input
                 type="number"
                 className="m-input w-full font-mono"
@@ -380,7 +381,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               />
             </div>
             <div>
-              <label className="block text-[11px] m-muted mb-1">硬盘 %</label>
+              <label className="block text-[11px] m-muted mb-1">{tr('硬盘 %', 'Disk %')}</label>
               <input
                 type="number"
                 className="m-input w-full font-mono"
@@ -389,7 +390,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               />
             </div>
             <div>
-              <label className="block text-[11px] m-muted mb-1">Load1 (0关)</label>
+              <label className="block text-[11px] m-muted mb-1">{tr('Load1 (0关)', '1-minute load (0 = off)')}</label>
               <input
                 type="number"
                 step="0.5"
@@ -399,7 +400,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               />
             </div>
             <div>
-              <label className="block text-[11px] m-muted mb-1">持续 (秒)</label>
+              <label className="block text-[11px] m-muted mb-1">{tr('持续 (秒)', 'Duration (seconds)')}</label>
               <input
                 type="number"
                 className="m-input w-full font-mono"
@@ -408,7 +409,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               />
             </div>
             <div>
-              <label className="block text-[11px] m-muted mb-1">冷却 (分)</label>
+              <label className="block text-[11px] m-muted mb-1">{tr('冷却 (分)', 'Cooldown (minutes)')}</label>
               <input
                 type="number"
                 className="m-input w-full font-mono"
@@ -424,7 +425,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
           <div className="flex items-center justify-between">
             <div className="font-bold flex items-center gap-2">
               <Activity className="w-4 h-4" style={{ color: 'var(--m-blue)' }} />
-              <span>VPS 月流量配额预警</span>
+              <span>{tr('VPS 月流量配额预警', 'Monthly VPS traffic quota alerts')}</span>
             </div>
             <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
               <input
@@ -432,12 +433,12 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                 checked={cfg.rules.traffic_enabled}
                 onChange={(e) => setRule('traffic_enabled', e.target.checked)}
               />
-              <span>开启</span>
+              <span>{tr('开启', 'Enable')}</span>
             </label>
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs m-muted mb-1">提醒阈值 (%)</label>
+              <label className="block text-xs m-muted mb-1">{tr('提醒阈值 (%)', 'Warning threshold (%)')}</label>
               <input
                 type="number"
                 className="m-input w-full font-mono"
@@ -446,7 +447,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               />
             </div>
             <div>
-              <label className="block text-xs m-muted mb-1">紧急阈值 (%)</label>
+              <label className="block text-xs m-muted mb-1">{tr('紧急阈值 (%)', 'Critical threshold (%)')}</label>
               <input
                 type="number"
                 className="m-input w-full font-mono"
@@ -462,7 +463,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
           <div className="flex items-center justify-between">
             <div className="font-bold flex items-center gap-2">
               <CalendarClock className="w-4 h-4" style={{ color: 'var(--m-violet)' }} />
-              <span>VPS 续费到期倒计时提醒</span>
+              <span>{tr('VPS 续费到期倒计时提醒', 'VPS renewal reminders')}</span>
             </div>
             <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
               <input
@@ -470,11 +471,11 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                 checked={cfg.rules.expiry_enabled}
                 onChange={(e) => setRule('expiry_enabled', e.target.checked)}
               />
-              <span>开启</span>
+              <span>{tr('开启', 'Enable')}</span>
             </label>
           </div>
           <div>
-            <label className="block text-xs m-muted mb-1">提前提醒天数（英文逗号分隔，如 7,3,1）</label>
+            <label className="block text-xs m-muted mb-1">{tr('提前提醒天数（英文逗号分隔，如 7,3,1）', 'Days in advance (comma-separated, e.g. 7,3,1)')}</label>
             <input
               className="m-input w-full font-mono"
               value={expiryInput}
@@ -490,10 +491,10 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
             <div>
               <div className="font-bold flex items-center gap-2">
                 <Users className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
-                <span>好友订阅到期与流量配额通知告警</span>
+                <span>{tr('好友订阅到期与流量配额通知告警', 'Subscription expiry and traffic quota alerts')}</span>
               </div>
               <div className="text-xs m-muted mt-0.5">
-                当好友用户订阅临近到期或套餐流量消耗达到阈值时，主动向下方已启用渠道推送提醒，并在好友自助门户顶部同步展示醒目提示条。
+                {tr('当好友用户订阅临近到期或套餐流量消耗达到阈值时，主动向下方已启用渠道推送提醒，并在好友自助门户顶部同步展示醒目提示条。', 'When a subscription nears expiry or reaches its traffic threshold, send alerts to enabled channels and show a banner in the user portal.')}
               </div>
             </div>
             <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer font-medium">
@@ -503,12 +504,12 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                 checked={cfg.rules.sub_alerts_enabled !== false}
                 onChange={(e) => setRule('sub_alerts_enabled', e.target.checked)}
               />
-              <span>开启订阅告警</span>
+              <span>{tr('开启订阅告警', 'Enable subscription alerts')}</span>
             </label>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="block text-xs m-muted mb-1">订阅到期提前提醒天数 (逗号分隔)</label>
+              <label className="block text-xs m-muted mb-1">{tr('订阅到期提前提醒天数 (逗号分隔)', 'Days before subscription expiry (comma-separated)')}</label>
               <input
                 className="m-input w-full font-mono"
                 data-sub-expiry-days="true"
@@ -518,7 +519,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               />
             </div>
             <div>
-              <label className="block text-xs m-muted mb-1">好友配额预警阈值 (%)</label>
+              <label className="block text-xs m-muted mb-1">{tr('好友配额预警阈值 (%)', 'User quota warning (%)')}</label>
               <input
                 type="number"
                 min={1}
@@ -530,7 +531,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               />
             </div>
             <div>
-              <label className="block text-xs m-muted mb-1">好友配额告急阈值 (%)</label>
+              <label className="block text-xs m-muted mb-1">{tr('好友配额告急阈值 (%)', 'User quota critical level (%)')}</label>
               <input
                 type="number"
                 min={1}
@@ -548,7 +549,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
       {/* 7 Notification Channels Configurator */}
       <div className="m-card p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-sm font-bold">通知渠道配置（支持 7 大渠道同时推送）</div>
+          <div className="text-sm font-bold">{tr('通知渠道配置（支持 7 大渠道同时推送）', 'Notification channels (up to 7 at once)')}</div>
           <div className="flex flex-wrap gap-1.5">
             {CHANNEL_TABS.map((ch) => {
               const isAct = activeChannel === ch.id
@@ -585,7 +586,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                     checked={cfg.channels.telegram.enabled}
                     onChange={(e) => setChannel('telegram', { enabled: e.target.checked })}
                   />
-                  <span>启用 Telegram Bot 通知</span>
+                  <span>{tr('启用 Telegram Bot 通知', 'Enable Telegram Bot notifications')}</span>
                 </label>
                 <button
                   type="button"
@@ -594,7 +595,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
                 >
                   <Send className="w-3 h-3" />
-                  <span>测试 Telegram</span>
+                  <span>{tr('测试 Telegram', 'Test Telegram')}</span>
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -618,7 +619,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">API 地址（可填反代）</label>
+                  <label className="block text-xs m-muted mb-1">{tr('API 地址（可填反代）', 'API URL (can use a reverse proxy)')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.telegram.api_base}
@@ -639,7 +640,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                     checked={cfg.channels.webhook.enabled}
                     onChange={(e) => setChannel('webhook', { enabled: e.target.checked })}
                   />
-                  <span>启用自定义 Webhook</span>
+                  <span>{tr('启用自定义 Webhook', 'Enable custom webhook')}</span>
                 </label>
                 <button
                   type="button"
@@ -648,7 +649,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
                 >
                   <Send className="w-3 h-3" />
-                  <span>测试 Webhook</span>
+                  <span>{tr('测试 Webhook', 'Test webhook')}</span>
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
@@ -662,7 +663,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">请求方法</label>
+                  <label className="block text-xs m-muted mb-1">{tr('请求方法', 'Request method')}</label>
                   <SkinSelect
                     value={cfg.channels.webhook.method || 'POST'}
                     onChange={(v) => setChannel('webhook', { method: v })}
@@ -677,7 +678,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs m-muted mb-1">自定义 Header (JSON，可选)</label>
+                  <label className="block text-xs m-muted mb-1">{tr('自定义 Header (JSON，可选)', 'Custom headers (JSON, optional)')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.webhook.headers_json}
@@ -686,7 +687,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">Body 模板（留空用默认 JSON；支持 &#123;&#123;title&#125;&#125; &#123;&#123;message&#125;&#125; &#123;&#123;node&#125;&#125; &#123;&#123;value&#125;&#125;）</label>
+                  <label className="block text-xs m-muted mb-1">{tr('Body 模板（留空用默认 JSON；支持 &#123;&#123;title&#125;&#125; &#123;&#123;message&#125;&#125; &#123;&#123;node&#125;&#125; &#123;&#123;value&#125;&#125;）', 'Body template (blank for default JSON). Supports {{title}}, {{message}}, {{node}} and {{value}}.')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.webhook.body_template}
@@ -707,7 +708,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                     checked={cfg.channels.smtp.enabled}
                     onChange={(e) => setChannel('smtp', { enabled: e.target.checked })}
                   />
-                  <span>启用 SMTP 邮件通知</span>
+                  <span>{tr('启用 SMTP 邮件通知', 'Enable SMTP email')}</span>
                 </label>
                 <button
                   type="button"
@@ -716,12 +717,12 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
                 >
                   <Send className="w-3 h-3" />
-                  <span>测试邮件</span>
+                  <span>{tr('测试邮件', 'Send test email')}</span>
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs m-muted mb-1">SMTP 服务器</label>
+                  <label className="block text-xs m-muted mb-1">{tr('SMTP 服务器', 'SMTP server')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.smtp.host}
@@ -730,7 +731,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">端口 (465 SSL / 587 STARTTLS)</label>
+                  <label className="block text-xs m-muted mb-1">{tr('端口 (465 SSL / 587 STARTTLS)', 'Port (465 SSL / 587 STARTTLS)')}</label>
                   <input
                     type="number"
                     className="m-input w-full font-mono"
@@ -744,10 +745,10 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                     checked={cfg.channels.smtp.use_tls}
                     onChange={(e) => setChannel('smtp', { use_tls: e.target.checked })}
                   />
-                  <span>使用 SSL/TLS 加密连接</span>
+                  <span>{tr('使用 SSL/TLS 加密连接', 'Use SSL/TLS encryption')}</span>
                 </label>
                 <div>
-                  <label className="block text-xs m-muted mb-1">发件账号 / 用户名</label>
+                  <label className="block text-xs m-muted mb-1">{tr('发件账号 / 用户名', 'Sender account / username')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.smtp.username}
@@ -756,7 +757,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">授权码 / 密码</label>
+                  <label className="block text-xs m-muted mb-1">{tr('授权码 / 密码', 'App password / password')}</label>
                   <input
                     type="password"
                     className="m-input w-full font-mono"
@@ -765,7 +766,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">发件人地址 From（选填，默认同账号）</label>
+                  <label className="block text-xs m-muted mb-1">{tr('发件人地址 From（选填，默认同账号）', 'From address (defaults to sender account)')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.smtp.from || ''}
@@ -774,7 +775,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div className="sm:col-span-3">
-                  <label className="block text-xs m-muted mb-1">收件人邮箱（多个用逗号分隔）</label>
+                  <label className="block text-xs m-muted mb-1">{tr('收件人邮箱（多个用逗号分隔）', 'Recipients (comma-separated)')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.smtp.to}
@@ -795,7 +796,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                     checked={cfg.channels.bark.enabled}
                     onChange={(e) => setChannel('bark', { enabled: e.target.checked })}
                   />
-                  <span>启用 Bark (iOS 强提醒)</span>
+                  <span>{tr('启用 Bark (iOS 强提醒)', 'Enable Bark (iOS alerts)')}</span>
                 </label>
                 <button
                   type="button"
@@ -804,12 +805,12 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
                 >
                   <Send className="w-3 h-3" />
-                  <span>测试 Bark</span>
+                  <span>{tr('测试 Bark', 'Test Bark')}</span>
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs m-muted mb-1">Bark 服务地址</label>
+                  <label className="block text-xs m-muted mb-1">{tr('Bark 服务地址', 'Bark server URL')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.bark.server_url}
@@ -826,7 +827,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">提示音（可选）</label>
+                  <label className="block text-xs m-muted mb-1">{tr('提示音（可选）', 'Sound (optional)')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.bark.sound}
@@ -847,7 +848,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                     checked={cfg.channels.wecom.enabled}
                     onChange={(e) => setChannel('wecom', { enabled: e.target.checked })}
                   />
-                  <span>启用企业微信群机器人</span>
+                  <span>{tr('启用企业微信群机器人', 'Enable WeCom group bot')}</span>
                 </label>
                 <button
                   type="button"
@@ -856,11 +857,11 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
                 >
                   <Send className="w-3 h-3" />
-                  <span>测试企业微信</span>
+                  <span>{tr('测试企业微信', 'Test WeCom')}</span>
                 </button>
               </div>
               <div>
-                <label className="block text-xs m-muted mb-1">群机器人 Webhook URL</label>
+                <label className="block text-xs m-muted mb-1">{tr('群机器人 Webhook URL', 'Group bot webhook URL')}</label>
                 <input
                   className="m-input w-full font-mono"
                   value={cfg.channels.wecom.webhook_url}
@@ -880,7 +881,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                     checked={cfg.channels.feishu.enabled}
                     onChange={(e) => setChannel('feishu', { enabled: e.target.checked })}
                   />
-                  <span>启用飞书自定义机器人</span>
+                  <span>{tr('启用飞书自定义机器人', 'Enable Feishu custom bot')}</span>
                 </label>
                 <button
                   type="button"
@@ -889,7 +890,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
                 >
                   <Send className="w-3 h-3" />
-                  <span>测试飞书</span>
+                  <span>{tr('测试飞书', 'Test Feishu')}</span>
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -903,7 +904,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">签名密钥 Secret（可选）</label>
+                  <label className="block text-xs m-muted mb-1">{tr('签名密钥 Secret（可选）', 'Signing secret (optional)')}</label>
                   <input
                     type="password"
                     className="m-input w-full font-mono"
@@ -924,7 +925,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                     checked={cfg.channels.dingtalk.enabled}
                     onChange={(e) => setChannel('dingtalk', { enabled: e.target.checked })}
                   />
-                  <span>启用钉钉群机器人</span>
+                  <span>{tr('启用钉钉群机器人', 'Enable DingTalk group bot')}</span>
                 </label>
                 <button
                   type="button"
@@ -933,7 +934,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-cocoa text-xs font-medium cursor-pointer"
                 >
                   <Send className="w-3 h-3" />
-                  <span>测试钉钉</span>
+                  <span>{tr('测试钉钉', 'Test DingTalk')}</span>
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -947,7 +948,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">加签密钥 SEC...（可选）</label>
+                  <label className="block text-xs m-muted mb-1">{tr('加签密钥 SEC...（可选）', 'Signing key SEC… (optional)')}</label>
                   <input
                     type="password"
                     className="m-input w-full font-mono"
@@ -964,7 +965,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
       {/* Alert Delivery History Table */}
       <div className="m-card p-6 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <div className="text-sm font-bold">最近告警推送记录 ({events.length})</div>
+          <div className="text-sm font-bold">{tr('最近告警推送记录 (', 'Recent alert deliveries (')}{events.length})</div>
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -972,7 +973,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
               className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl m-subtle text-xs cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingEvents ? 'animate-spin' : ''}`} />
-              <span>刷新</span>
+              <span>{tr('刷新', 'Refresh')}</span>
             </button>
             {events.length > 0 && (
               <button
@@ -981,24 +982,24 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs text-red-500 hover:bg-red-500/10 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>清空记录</span>
+                <span>{tr('清空记录', 'Clear history')}</span>
               </button>
             )}
           </div>
         </div>
 
         {events.length === 0 ? (
-          <div className="py-8 text-center text-xs m-muted rounded-xl m-subtle">暂无告警记录</div>
+          <div className="py-8 text-center text-xs m-muted rounded-xl m-subtle">{tr('暂无告警记录', 'No alerts yet')}</div>
         ) : (
           <div className="overflow-x-auto max-h-[300px] overflow-y-auto">
             <table className="w-full text-xs text-left">
               <thead>
                 <tr className="m-muted border-b m-border">
-                  <th className="py-2 pr-3">时间</th>
-                  <th className="py-2 pr-3">节点</th>
-                  <th className="py-2 pr-3">类型 / 渠道</th>
-                  <th className="py-2 pr-3">标题与内容</th>
-                  <th className="py-2 text-right">状态</th>
+                  <th className="py-2 pr-3">{tr('时间', 'Time')}</th>
+                  <th className="py-2 pr-3">{tr('节点', 'Nodes')}</th>
+                  <th className="py-2 pr-3">{tr('类型 / 渠道', 'Type / channel')}</th>
+                  <th className="py-2 pr-3">{tr('标题与内容', 'Title and message')}</th>
+                  <th className="py-2 text-right">{tr('状态', 'Status')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y m-border">
@@ -1024,12 +1025,12 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                       {ev.Status === 'sent' ? (
                         <span className="inline-flex items-center gap-1 font-semibold" style={{ color: 'var(--m-teal)' }}>
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          成功
+                          {tr('成功', 'succeeded')}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 font-semibold text-red-500">
                           <XCircle className="w-3.5 h-3.5" />
-                          失败
+                          {tr('失败', 'failed')}
                         </span>
                       )}
                     </td>

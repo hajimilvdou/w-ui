@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import type { ChainRouteModel, PlanModel } from '../types'
 import { billingNumber } from './nodeBilling.ts'
 import { planCount, PlanInputError } from './planLimits.ts'
@@ -41,16 +42,16 @@ export class NodeInputError extends PlanInputError {
   readonly key: string
 
   constructor(key: string, message: string) {
-    super('nodes', `${key} 的${message}`)
+    super('nodes', tr('{0} 的{1}', '{0} · {1}', key, message))
     this.key = key
   }
 }
 
 export const nodeNumberFields = [
-  ['multiplier', '倍率'],
-  ['speed_mbps', '限速 Mbps'],
-  ['max_conns', '连接数'],
-  ['quota_gb', '节点流量 (GB)'],
+  ['multiplier', tr('倍率', 'Multiplier')],
+  ['speed_mbps', tr('限速 Mbps', 'Speed limit (Mbps)')],
+  ['max_conns', tr('连接数', 'Connections')],
+  ['quota_gb', tr('节点流量 (GB)', 'Node data (GB)')],
 ] as const
 
 // --- 输入时保留小数和未完成的文本，保存时才解析。空白倍率恢复继承，显式零免费 ---
@@ -64,10 +65,10 @@ function nodeItemFields(key: string, source: NodeOverrideDraft) {
     } else if (raw.trim()) {
       try {
         const value = field === 'max_conns' ? planCount(raw.trim()) : billingNumber(raw, label)
-        if (value === null) throw new Error('连接数请填写 0 或正整数')
+        if (value === null) throw new Error(tr('连接数请填写 0 或正整数', 'Enter zero or a positive integer for connections'))
         item[field] = value
       } catch (err) {
-        throw new NodeInputError(key, err instanceof Error ? err.message : `${label}无效`)
+        throw new NodeInputError(key, err instanceof Error ? err.message : tr('{0}无效', 'Invalid {0}', label))
       }
     }
   }
@@ -124,7 +125,7 @@ export function planPolicyView(plan: PlanModel | null) {
       badOverrides = true
     }
   }
-  const issue = badTags && badOverrides ? '节点标签和选择规则' : badTags ? '节点标签' : badOverrides ? '节点选择规则' : ''
+  const issue = badTags && badOverrides ? tr('节点标签和选择规则', 'Node tags and selection rules') : badTags ? tr('节点标签', 'Node tags') : badOverrides ? tr('节点选择规则', 'Node selection rules') : ''
   const replaceSelection = Boolean(issue && !explicitSelection(original))
   const overrides = replaceSelection
     ? { explicit_selection: true, selected_keys: [], items: original.items }
@@ -182,7 +183,7 @@ function inspectSelection(selection: ReadonlySet<string> | NodeIndex, byKey: Nod
 /** 编辑器区分目录缺失和缺少前置，避免清理失效引用时误删仍在目录中的节点。 */
 export function planNodeSelection(selection: ReadonlySet<string>, byKey: NodeIndex) {
   const result = inspectSelection(selection, byKey)
-  if (!result) throw new Error('套餐目录中的前置节点关系异常')
+  if (!result) throw new Error(tr('套餐目录中的前置节点关系异常', 'Invalid prerequisite node links in the plan catalog'))
   return result
 }
 
@@ -215,7 +216,7 @@ export function nodeSelectionChange(initial: NodeChoice, draft: NodeChoice, inde
   for (const key of draft.selectedKeys) {
     if (!previous.has(key) && index.get(key)?.hidden_landing) revealed++
   }
-  const warning = revealed ? `有 ${revealed} 个隐藏落地节点将作为独立节点下发。` : ''
+  const warning = revealed ? tr('有 {0} 个隐藏落地节点将作为独立节点下发。', '{0} hidden exit nodes will be delivered separately.', revealed) : ''
   return { switching, warning }
 }
 
@@ -225,7 +226,7 @@ export function nodeEditHeaders(plan: PlanModel | null, fields: Record<string, u
     return undefined
   }
   const version = plan.NodePolicyVersion ?? plan.NodeRepairVersion
-  if (!version || !/^[a-f0-9]{64}$/.test(version)) throw new Error('缺少有效的节点配置版本，请重新加载套餐')
+  if (!version || !/^[a-f0-9]{64}$/.test(version)) throw new Error(tr('缺少有效的节点配置版本，请重新加载套餐', 'Missing valid node configuration version. Reload plans.'))
   return { 'If-Match': JSON.stringify(version) }
 }
 
@@ -244,7 +245,7 @@ export function planNodeFields(draft: ReturnType<typeof planNodeDraft>): NodeOve
 /** 普通编辑不触碰故障字段。确认修复时只补齐必须替换的字段。 */
 export function nodeRepairFields(plan: PlanModel, draft: ReturnType<typeof planNodeDraft>, repairing: boolean) {
   if (!repairing) return {}
-  if (!plan.NodeRepairVersion) throw new Error('缺少修复版本，请重新加载套餐')
+  if (!plan.NodeRepairVersion) throw new Error(tr('缺少修复版本，请重新加载套餐', 'Missing repair version. Reload plans.'))
   const { replaceSelection } = planPolicyView(plan)
   return {
     ...(plan.InvalidNodeTags ? { NodeTagsJSON: '[]' } : {}),

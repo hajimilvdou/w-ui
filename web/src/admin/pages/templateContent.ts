@@ -1,3 +1,4 @@
+import { tr } from '../../shared/language.ts'
 import type { CustomRuleProvider, GroupSpec, SubTemplateModel } from '../types'
 
 function parseList<T>(raw: string, valid: (row: T) => boolean): T[] | null {
@@ -55,11 +56,11 @@ export function renameGroup(content: GroupContent, index: number, input: string,
   const name = input.trim()
   const label = groupLabel(name, family)
   const taken = (value: string) => groups.some((group, i) => i !== index && groupLabel(group.name, family) === value)
-  if (!label || /^(DIRECT|REJECT)$/i.test(label)) return { error: '策略组名称不能为空或使用内置策略名' }
-  if (taken(label)) return { error: '策略组名称重复，请换一个名称' }
+  if (!label || /^(DIRECT|REJECT)$/i.test(label)) return { error: tr('策略组名称不能为空或使用内置策略名', 'Enter a group name that is not a built-in policy name.') }
+  if (taken(label)) return { error: tr('策略组名称重复，请换一个名称', 'This group name is already in use. Choose another.') }
   const original = groupLabel(groups[index].name, family)
   if (taken(original) || /^(DIRECT|REJECT)$/i.test(original)) {
-    return { error: '原策略组名称有歧义，请在列表 JSON 中修复引用' }
+    return { error: tr('原策略组名称有歧义，请在列表 JSON 中修复引用', 'The original group name is ambiguous. Fix the references in the list JSON.') }
   }
   const { matches } = groupReferences(content, index, family)
   return {
@@ -131,7 +132,7 @@ export function schedulePreview(
       const result = await load(signal)
       if (!signal.aborted) show(result)
     } catch (err) {
-      if (!signal.aborted) fail(err instanceof Error ? err.message : '预览失败，请重试')
+      if (!signal.aborted) fail(err instanceof Error ? err.message : tr('预览失败，请重试', 'Preview failed. Try again.'))
     }
   }, delay)
   return () => {

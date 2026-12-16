@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -146,7 +147,7 @@ export const DroolBrutalSimple: React.FC<{
       signal,
       body: JSON.stringify({ action, payload }),
     })
-    if (res?.ok === false) throw new Error(res.error || '执行失败')
+    if (res?.ok === false) throw new Error(res.error || tr('执行失败', 'Action failed'))
     return parseOut(res?.output)
   }
 
@@ -178,7 +179,7 @@ export const DroolBrutalSimple: React.FC<{
       const bst = bstRes.status === 'fulfilled' ? bstRes.value : null
       setBrutalStatus(bst)
       if (bstRes.status === 'rejected') {
-        setDetectErr((bstRes.reason as any)?.message || '读取主机加速引擎状态失败，请点击重试')
+        setDetectErr((bstRes.reason as any)?.message || tr('读取主机加速引擎状态失败，请点击重试', 'Couldn\'t read the server’s acceleration engine status. Retry.'))
       } else {
         setDetectErr('')
       }
@@ -205,7 +206,7 @@ export const DroolBrutalSimple: React.FC<{
         setSelectedIds(currentlyOn.length > 0 ? currentlyOn : enabledMine.map((inb) => inb.ID))
       } else {
         setInboundsLoaded(false)
-        setInboundsErr((stateRes.reason as any)?.message || '读取节点加速状态与入站列表失败，请点击重试')
+        setInboundsErr((stateRes.reason as any)?.message || tr('读取节点加速状态与入站列表失败，请点击重试', 'Couldn\'t load acceleration status and inbound list. Retry.'))
       }
     } finally {
       if (mountedRef.current && refreshGuardRef.current.isCurrent(reqId) && activeNodeIdRef.current === nid) {
@@ -254,7 +255,7 @@ export const DroolBrutalSimple: React.FC<{
     const latestMaster = masterCfgRef.current
     // C01: 主机状态与主控配置都缺失时严禁整份覆盖，避免清空已有 custom_ports 或单人限速
     if (!latestStatus && !latestMaster) {
-      throw new Error('主机配置尚未加载完成，请点击重试后再保存，避免覆盖已有设置')
+      throw new Error(tr('主机配置尚未加载完成，请点击重试后再保存，避免覆盖已有设置', 'Server settings haven’t loaded. Retry before saving to avoid overwriting existing settings.'))
     }
     const baseCfg = latestMaster || latestStatus?.config || ({} as Partial<NodeBrutalConfig>)
     const latestRate = resolveServerRateState(latestStatus, latestMaster)
@@ -345,13 +346,13 @@ export const DroolBrutalSimple: React.FC<{
               if (mountedRef.current) {
                 notify(
                   intent.targetIds.length > 0
-                    ? `S13 加速引擎已装好，已为 ${intent.targetIds.length} 个 TCP 节点提交加速配置（正在同步）`
-                    : 'S13 加速引擎已装好，本机配置已保存（建好 TCP 节点即可一键开启）',
+                    ? tr('S13 加速引擎已装好，已为 {0} 个 TCP 节点提交加速配置（正在同步）', 'S13 installed. Acceleration settings are syncing to {0} TCP nodes.', intent.targetIds.length)
+                    : tr('S13 加速引擎已装好，本机配置已保存（建好 TCP 节点即可一键开启）', 'S13 installed and local settings saved. Create a TCP node to enable acceleration.'),
                 )
               }
             } catch (err: any) {
               if (mountedRef.current) {
-                notify('加速引擎已装好，但保存配置失败：' + (err?.message || '请重试'), 'err')
+                notify(tr('加速引擎已装好，但保存配置失败：', 'Engine installed, but settings could not be saved:') + (err?.message || tr('请重试', 'Please retry')), 'err')
               }
             } finally {
               if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
@@ -359,11 +360,11 @@ export const DroolBrutalSimple: React.FC<{
               }
             }
           } else {
-            notify('加速引擎后台任务已完成')
+            notify(tr('加速引擎后台任务已完成', 'Acceleration task completed'))
           }
         } else if (next.status === 'error') {
           localIntentRef.current = null
-          notify('安装失败：' + (next.error || '请查看下方日志'), 'err')
+          notify(tr('安装失败：', 'Installation failed:') + (next.error || tr('请查看下方日志', 'See the log below')), 'err')
         }
         if (!mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
         await refresh(targetNodeId)
@@ -394,11 +395,11 @@ export const DroolBrutalSimple: React.FC<{
   const handleApply = async () => {
     if (!selectedNode) return
     if (!inboundsLoaded) {
-      notify(inboundsErr || '节点列表还没加载完成，请先刷新重试', 'err')
+      notify(inboundsErr || tr('节点列表还没加载完成，请先刷新重试', 'The node list is still loading. Refresh and try again.'), 'err')
       return
     }
     if (!brutalStatus) {
-      notify(detectErr || '主机状态尚未检测成功，请先点击重试，避免覆盖已有配置', 'err')
+      notify(detectErr || tr('主机状态尚未检测成功，请先点击重试，避免覆盖已有配置', 'Server status unavailable. Retry before changing the configuration.'), 'err')
       return
     }
     const targetNodeId = selectedNode.id
@@ -413,12 +414,12 @@ export const DroolBrutalSimple: React.FC<{
     if (!turningOffOnly) {
       const invalid = invalidPortRateMessage(effectiveDesiredCfg, buildBrutalOverrides(inboundsSnapshot, targetIds))
       if (invalid) {
-        notify(invalid + '，请在专业面板修改。', 'err')
+        notify(invalid + tr('，请在专业面板修改。', '. Edit it in the full panel.'), 'err')
         return
       }
       if (!rateState.configured || editingRate) {
         if (parsedRate === null) {
-          notify(`请先填写这台服务器的共享 Brutal 目标带宽（${MIN_BRUTAL_RATE_MBPS}~20000 Mbps），或先在「服务器调优」测速后一键采用`, 'err')
+          notify(tr('请先填写这台服务器的共享 Brutal 目标带宽（{0}~20000 Mbps），或先在「服务器调优」测速后一键采用', 'Enter this server’s shared Brutal bandwidth target ({0}–20000 Mbps), or use the speed test result from Server tuning', MIN_BRUTAL_RATE_MBPS), 'err')
           return
         }
         confirmedRate = parsedRate
@@ -443,7 +444,7 @@ export const DroolBrutalSimple: React.FC<{
           if (resp?.config) setMasterCfg(resp.config)
           if (typeof resp?.config_version === 'number') setMasterVersion(resp.config_version)
         }
-        notify(`已保存关闭「${selectedNode.name}」所有订阅 TCP 节点的加速，正在同步`)
+        notify(tr('已保存关闭「{0}」所有订阅 TCP 节点的加速，正在同步', 'Acceleration turned off for all subscription TCP nodes on “{0}”. Syncing…', selectedNode.name))
         if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
           await refresh(targetNodeId)
           if (mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
@@ -458,7 +459,7 @@ export const DroolBrutalSimple: React.FC<{
         if (!mountedRef.current || activeNodeIdRef.current !== targetNodeId) return
         if (st.status === 'done') {
           await applySelectionToBackend(targetNodeId, targetIds, extreme, firstPkt, confirmedRate, inboundsSnapshot, frozenVersion)
-          notify('加速配置已保存，正在同步到服务器')
+          notify(tr('加速配置已保存，正在同步到服务器', 'Acceleration settings saved. Syncing to server…'))
           if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
             await refresh(targetNodeId)
             if (mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
@@ -482,19 +483,19 @@ export const DroolBrutalSimple: React.FC<{
           localIntentRef.current = null
         }
         setBrutalTask(st)
-        notify('正在后台安装 S13 自适应 TCP Brutal v2 引擎（约 15~45 秒），完成后会自动保存配置...')
+        notify(tr('正在后台安装 S13 自适应 TCP Brutal v2 引擎（约 15~45 秒），完成后会自动保存配置...', 'Installing S13 adaptive TCP Brutal v2 in the background (about 15–45 seconds). Settings will be saved automatically…'))
         return
       }
 
       await applySelectionToBackend(targetNodeId, targetIds, extreme, firstPkt, confirmedRate, inboundsSnapshot, frozenVersion)
       if (tcpInbounds.length === 0) {
-        notify(`已保存「${selectedNode.name}」的本机加速设置，后续新建 TCP 节点即可直接开启`)
+        notify(tr('已保存「{0}」的本机加速设置，后续新建 TCP 节点即可直接开启', 'Settings saved for “{0}”. You can now enable acceleration for new TCP nodes.', selectedNode.name))
       } else if (targetIds.length > 0) {
         notify(
-          `已保存「${selectedNode.name}」的 ${targetIds.length} 个 TCP 节点加速配置，正在同步到节点${firstPkt ? '（已勾选首包双发）' : ''}`,
+          tr('已保存「{0}」的 {1} 个 TCP 节点加速配置，正在同步到节点{2}', 'Acceleration settings saved for {1} TCP nodes on “{0}”. Syncing to nodes{2}', selectedNode.name, targetIds.length, firstPkt ? tr('（已勾选首包双发）', '(First-packet duplication selected)') : ''),
         )
       } else {
-        notify(`已保存关闭「${selectedNode.name}」所有 TCP 节点的加速，正在同步`)
+        notify(tr('已保存关闭「{0}」所有 TCP 节点的加速，正在同步', 'Acceleration turned off for all TCP nodes on “{0}”. Syncing…', selectedNode.name))
       }
       if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
         await refresh(targetNodeId)
@@ -502,7 +503,7 @@ export const DroolBrutalSimple: React.FC<{
       }
     } catch (err: any) {
       localIntentRef.current = null
-      notify('保存加速配置失败：' + err.message, 'err')
+      notify(tr('保存加速配置失败：', 'Couldn\'t save acceleration settings:') + err.message, 'err')
     } finally {
       if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
         setBusy('')
@@ -529,13 +530,13 @@ export const DroolBrutalSimple: React.FC<{
         if (resp?.config) setMasterCfg(resp.config)
         if (typeof resp?.config_version === 'number') setMasterVersion(resp.config_version)
       }
-      notify(`已保存关闭「${selectedNode.name}」所有订阅节点的加速与内置首包双发，正在同步`)
+      notify(tr('已保存关闭「{0}」所有订阅节点的加速与内置首包双发，正在同步', 'Acceleration and built-in first-packet duplication turned off for all subscription nodes on “{0}”. Syncing…', selectedNode.name))
       if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
         await refresh(targetNodeId)
         if (mountedRef.current && activeNodeIdRef.current === targetNodeId) onUpdated()
       }
     } catch (err: any) {
-      notify('关闭失败：' + err.message, 'err')
+      notify(tr('关闭失败：', 'Could not disable:') + err.message, 'err')
     } finally {
       if (mountedRef.current && activeNodeIdRef.current === targetNodeId) {
         setBusy('')
@@ -544,22 +545,22 @@ export const DroolBrutalSimple: React.FC<{
   }
 
   const primaryActionLabel = useMemo(() => {
-    if (isInstalling) return `安装引擎中 (${brutalTask?.progress_pct || 0}%)...`
+    if (isInstalling) return tr('安装引擎中 ({0}%)...', 'Installing engine ({0}%)…', brutalTask?.progress_pct || 0)
     if (!engineLoaded) {
       return selectedIds.length > 0
-        ? `一键安装并加速 ${selectedIds.length} 个节点`
-        : '一键预装 S13 加速引擎'
+        ? tr('一键安装并加速 {0} 个节点', 'Install and accelerate {0} nodes', selectedIds.length)
+        : tr('一键预装 S13 加速引擎', 'Preinstall S13')
     }
     if (needProfileSwitch) {
       return tcpInbounds.length === 0
-        ? `切换为${brutalExtreme ? '激进版' : '稳妥版'}并重装`
-        : `切换为${brutalExtreme ? '激进版' : '稳妥版'}并应用`
+        ? tr('切换为{0}并重装', 'Switch to {0} and reinstall', brutalExtreme ? tr('激进版', 'Aggressive') : tr('稳妥版', 'Standard'))
+        : tr('切换为{0}并应用', 'Switch to {0} and apply', brutalExtreme ? tr('激进版', 'Aggressive') : tr('稳妥版', 'Standard'))
     }
     if (tcpInbounds.length === 0) {
-      return !rateState.configured || editingRate || firstPktChanged ? '保存本机带宽与加速设置' : '保存本机默认加速配置'
+      return !rateState.configured || editingRate || firstPktChanged ? tr('保存本机带宽与加速设置', 'Save server bandwidth and acceleration settings') : tr('保存本机默认加速配置', 'Save default acceleration settings')
     }
-    if (selectedIds.length > 0) return `一键应用节点加速 (${selectedIds.length}/${tcpInbounds.length})`
-    return activeBrutalIds.length > 0 ? '关闭本机全部节点加速' : '请先勾选要加速的节点'
+    if (selectedIds.length > 0) return tr('一键应用节点加速 ({0}/{1})', 'Apply acceleration ({0}/{1})', selectedIds.length, tcpInbounds.length)
+    return activeBrutalIds.length > 0 ? tr('关闭本机全部节点加速', 'Turn off acceleration for all nodes on this server') : tr('请先勾选要加速的节点', 'Select the nodes to accelerate first')
   }, [
     isInstalling,
     brutalTask?.progress_pct,
@@ -592,13 +593,13 @@ export const DroolBrutalSimple: React.FC<{
           <div className="flex items-center gap-2">
             <Network className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
             <span className="text-sm font-bold">
-              {embedded ? `选择本机要加速的 TCP 节点（${selectedNode.name}）` : '第二步：勾选要加速的 TCP 节点'}
+              {embedded ? tr('选择本机要加速的 TCP 节点（{0}）', 'Select TCP nodes to accelerate on this server ({0})', selectedNode.name) : tr('第二步：勾选要加速的 TCP 节点', 'Step 2: Choose TCP nodes to accelerate')}
             </span>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             {loading && (
               <span className="text-xs m-muted inline-flex items-center gap-1">
-                <Loader2 className="w-3.5 h-3.5 animate-spin" /> 检测中...
+                <Loader2 className="w-3.5 h-3.5 animate-spin" /> {tr('检测中...', 'Checking…')}
               </span>
             )}
             {tcpInbounds.length > 0 && !unsupported && (
@@ -609,7 +610,7 @@ export const DroolBrutalSimple: React.FC<{
                   onClick={() => setSelectedIds(tcpInbounds.map((i) => i.ID))}
                   className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-medium cursor-pointer"
                 >
-                  全选 ({tcpInbounds.length})
+                  {tr('全选 (', 'Select all (')}{tcpInbounds.length})
                 </button>
                 <button
                   type="button"
@@ -617,7 +618,7 @@ export const DroolBrutalSimple: React.FC<{
                   onClick={() => setSelectedIds([])}
                   className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-medium cursor-pointer"
                 >
-                  清空
+                  {tr('清空', 'Clear')}
                 </button>
               </>
             )}
@@ -632,12 +633,12 @@ export const DroolBrutalSimple: React.FC<{
               onClick={() => refresh(selectedNode.id)}
               className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold cursor-pointer shrink-0"
             >
-              重试
+              {tr('重试', 'Retry')}
             </button>
           </div>
         ) : tcpInbounds.length === 0 ? (
           <div className="p-3.5 rounded-xl m-card border m-border text-xs m-muted leading-relaxed">
-            这台服务器目前还没有 TCP 节点（VLESS / AnyTLS / Trojan / VMess / SS 等）。你可以先在下方装好加速引擎、设好本机带宽，以后新建 TCP 节点时在「节点管理」点一下就能秒开。
+            {tr('这台服务器目前还没有 TCP 节点（VLESS / AnyTLS / Trojan / VMess / SS 等）。你可以先在下方装好加速引擎、设好本机带宽，以后新建 TCP 节点时在「节点管理」点一下就能秒开。', 'No TCP nodes (VLESS, AnyTLS, Trojan, VMess, SS, etc.) on this server yet. Install the engine and set bandwidth below, then enable acceleration under Nodes when you add a TCP node.')}
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
@@ -667,15 +668,15 @@ export const DroolBrutalSimple: React.FC<{
                       <span className="text-xs font-bold truncate">{inb.Name}</span>
                     </div>
                     {!inb.Enabled ? (
-                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-subtle m-muted shrink-0">节点已停用</span>
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-subtle m-muted shrink-0">{tr('节点已停用', 'Node disabled')}</span>
                     ) : unsupported ? (
-                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-subtle m-muted shrink-0">不可用</span>
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-subtle m-muted shrink-0">{tr('不可用', 'Unavailable')}</span>
                     ) : liveOn ? (
-                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-rose-pill font-semibold shrink-0">加速中</span>
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-rose-pill font-semibold shrink-0">{tr('加速中', 'Accelerating')}</span>
                     ) : checked ? (
-                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-teal-pill font-semibold shrink-0">待开启</span>
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-teal-pill font-semibold shrink-0">{tr('待开启', 'Not enabled yet')}</span>
                     ) : (
-                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-subtle m-muted shrink-0">未开启</span>
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] m-subtle m-muted shrink-0">{tr('未开启', 'Off')}</span>
                     )}
                   </div>
                   <div className="flex items-center justify-between gap-2 mt-1.5 text-[10.5px] m-muted font-mono">
@@ -690,7 +691,7 @@ export const DroolBrutalSimple: React.FC<{
 
         {hy2Count > 0 && (
           <div className="text-[11px] m-muted">
-            已自动跳过 {hy2Count} 个 Hysteria2 节点（它本身就自带高速抗丢包协议，不用套 TCP 加速）。
+            {tr('已自动跳过', 'Automatically skipped')} {hy2Count} {tr('个 Hysteria2 节点（它本身就自带高速抗丢包协议，不用套 TCP 加速）。', 'Hysteria2 nodes. Their protocol handles packet loss without TCP acceleration.')}
           </div>
         )}
       </div>
@@ -701,12 +702,12 @@ export const DroolBrutalSimple: React.FC<{
           <div className="p-4 rounded-2xl m-rose-pill text-xs flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <div className="space-y-1">
-              <div className="font-bold">这台服务器暂不支持安装内核加速</div>
-              <div>{brutalStatus?.brutal_unsupported_reason || '需要独立内核的 Linux VPS（非容器）且内核版本 ≥ 5.10。'}</div>
+              <div className="font-bold">{tr('这台服务器暂不支持安装内核加速', 'This server does not support kernel acceleration')}</div>
+              <div>{brutalStatus?.brutal_unsupported_reason || tr('需要独立内核的 Linux VPS（非容器）且内核版本 ≥ 5.10。', 'Requires a Linux VPS with a dedicated kernel ≥ 5.10, outside a container.')}</div>
             </div>
           </div>
           <div className="pt-2 border-t m-border flex items-center justify-between gap-3 flex-wrap text-xs">
-            <span className="m-muted">可先用「服务器调优 (BBR)」优化，或换用支持自定义内核的服务器。</span>
+            <span className="m-muted">{tr('可先用「服务器调优 (BBR)」优化，或换用支持自定义内核的服务器。', 'Try Server tuning (BBR) first, or use a server with custom kernel support.')}</span>
             <button
               type="button"
               data-drool-open-pro-brutal="true"
@@ -714,7 +715,7 @@ export const DroolBrutalSimple: React.FC<{
               className="px-3 py-1.5 rounded-xl m-subtle m-muted hover:opacity-100 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
             >
               <Sliders className="w-3.5 h-3.5" />
-              专业面板（查看详情）
+              {tr('专业面板（查看详情）', 'Full panel (details)')}
             </button>
           </div>
         </div>
@@ -724,12 +725,12 @@ export const DroolBrutalSimple: React.FC<{
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
-                <span className="text-sm font-bold">第三步：确认本机带宽与加速力度（S13 自适应引擎）</span>
+                <span className="text-sm font-bold">{tr('第三步：确认本机带宽与加速力度（S13 自适应引擎）', 'Step 3: Confirm bandwidth and acceleration level (adaptive S13)')}</span>
               </div>
               <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${engineLoaded ? 'm-teal-pill' : 'm-rose-pill'}`}>
                 {engineLoaded
-                  ? `S13 Brutal 已就绪（${brutalStatus?.brutal_profile === 'extreme' ? '激进版' : '稳妥版'}）`
-                  : '首次启用将自动安装 S13 Brutal 引擎'}
+                  ? tr('S13 Brutal 已就绪（{0}）', 'S13 Brutal ready ({0})', brutalStatus?.brutal_profile === 'extreme' ? tr('激进版', 'Aggressive') : tr('稳妥版', 'Standard'))
+                  : tr('首次启用将自动安装 S13 Brutal 引擎', 'S13 Brutal installs automatically on first use')}
               </span>
             </div>
           )}
@@ -742,7 +743,7 @@ export const DroolBrutalSimple: React.FC<{
                 onClick={() => refresh(selectedNode.id)}
                 className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-semibold cursor-pointer shrink-0"
               >
-                重试
+                {tr('重试', 'Retry')}
               </button>
             </div>
           )}
@@ -752,8 +753,8 @@ export const DroolBrutalSimple: React.FC<{
               <Loader2 className="w-3 h-3 animate-spin" />
               <span>
                 {appliedVersion > 0
-                  ? `最新配置 v${masterVersion} 正在同步至节点（节点当前已应用 v${appliedVersion}）`
-                  : `最新配置 v${masterVersion} 正在同步至节点（等待节点首次回执）`}
+                  ? tr('最新配置 v{0} 正在同步至节点（节点当前已应用 v{1}）', 'Syncing configuration v{0} to the node (currently on v{1})', masterVersion, appliedVersion)
+                  : tr('最新配置 v{0} 正在同步至节点（等待节点首次回执）', 'Syncing configuration v{0} to the node (awaiting initial confirmation)', masterVersion)}
               </span>
             </div>
           )}
@@ -769,8 +770,8 @@ export const DroolBrutalSimple: React.FC<{
                 <div className="flex items-center gap-2 min-w-0">
                   <Gauge className="w-4 h-4 shrink-0" style={{ color: 'var(--m-teal)' }} />
                   <div className="text-xs">
-                    <span className="font-bold">共享 Brutal 目标带宽已设：{rateState.configuredMbps} Mbps</span>
-                    <span className="m-muted ml-2">本机共享 Brutal 节点自动共用，无需二次设置</span>
+                    <span className="font-bold">{tr('共享 Brutal 目标带宽已设：', 'Shared Brutal bandwidth target:')}{rateState.configuredMbps} Mbps</span>
+                    <span className="m-muted ml-2">{tr('本机共享 Brutal 节点自动共用，无需二次设置', 'All shared Brutal nodes on this server use this setting automatically')}</span>
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -784,7 +785,7 @@ export const DroolBrutalSimple: React.FC<{
                       }}
                       className="px-2.5 py-1 rounded-lg m-teal-pill text-[11px] font-semibold cursor-pointer"
                     >
-                      改用测速值 ({rateState.suggestedMbps} Mbps)
+                      {tr('改用测速值 (', 'Use speed test result (')}{rateState.suggestedMbps} Mbps)
                     </button>
                   )}
                   <button
@@ -796,7 +797,7 @@ export const DroolBrutalSimple: React.FC<{
                     }}
                     className="px-2.5 py-1 rounded-lg tcpfit-tab-btn text-[11px] font-medium cursor-pointer"
                   >
-                    修改
+                    {tr('修改', 'Edit')}
                   </button>
                 </div>
               </div>
@@ -807,10 +808,10 @@ export const DroolBrutalSimple: React.FC<{
                     <Gauge className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />
                     <span className="text-xs font-bold">
                       {rateState.configured
-                        ? `修改「${selectedNode.name}」的共享 Brutal 目标带宽（Mbps）`
+                        ? tr('修改「{0}」的共享 Brutal 目标带宽（Mbps）', 'Edit shared Brutal bandwidth target for “{0}” (Mbps)', selectedNode.name)
                         : rateState.suggestedMbps >= MIN_BRUTAL_RATE_MBPS
-                          ? `首次确认「${selectedNode.name}」共享 Brutal 目标带宽（已自动带出测速值）`
-                          : `首次使用请填写「${selectedNode.name}」的共享 Brutal 目标带宽（Mbps）`}
+                          ? tr('首次确认「{0}」共享 Brutal 目标带宽（已自动带出测速值）', 'Confirm the shared Brutal bandwidth target for “{0}” (filled from speed test)', selectedNode.name)
+                          : tr('首次使用请填写「{0}」的共享 Brutal 目标带宽（Mbps）', 'Set the shared Brutal bandwidth target for “{0}” (Mbps)', selectedNode.name)}
                     </span>
                   </div>
                   {rateState.configured && (
@@ -822,16 +823,16 @@ export const DroolBrutalSimple: React.FC<{
                       }}
                       className="text-[11px] m-muted hover:underline cursor-pointer"
                     >
-                      取消修改
+                      {tr('取消修改', 'Cancel changes')}
                     </button>
                   )}
                 </div>
 
                 <p className="text-[11px] m-muted leading-relaxed m-0">
-                  每台服务器的真实带宽都不一样（支持 {MIN_BRUTAL_RATE_MBPS}~20000 Mbps）。填好一次后本机共享 Brutal 节点以后都自动共用，不用反复设置。
+                  {tr('每台服务器的真实带宽都不一样（支持', 'Set bandwidth for this server (')} {MIN_BRUTAL_RATE_MBPS}{tr('~20000 Mbps）。填好一次后本机共享 Brutal 节点以后都自动共用，不用反复设置。', '–20000 Mbps). All shared Brutal nodes on this server use this value automatically.')}
                   {rateState.suggestedMbps >= MIN_BRUTAL_RATE_MBPS
-                    ? ` 这台机器测过速，实测为 ${rateState.suggestedMbps} Mbps，可直接采用或按需微调。`
-                    : ' 不确定这台机器有多大带宽？可先点「服务器调优」测一次速，测完这里会自动带出实测速度。'}
+                    ? tr(' 这台机器测过速，实测为 {0} Mbps，可直接采用或按需微调。', ' This server measured {0} Mbps. Use the result as is or adjust it.', rateState.suggestedMbps)
+                    : tr(' 不确定这台机器有多大带宽？可先点「服务器调优」测一次速，测完这里会自动带出实测速度。', ' Unsure of this server’s bandwidth? Run a speed test in Server tuning to fill in the result here.')}
                 </p>
 
                 <div className="flex items-center gap-2 flex-wrap">
@@ -844,7 +845,7 @@ export const DroolBrutalSimple: React.FC<{
                       value={rateInput}
                       disabled={isInstalling || !!busy}
                       onChange={(e) => setRateInput(e.target.value)}
-                      placeholder="请输入带宽，如 500"
+                      placeholder={tr('请输入带宽，如 500', 'Enter bandwidth, e.g. 500')}
                       className="w-full px-3 py-2 pr-14 rounded-xl text-xs font-mono m-input"
                     />
                     <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] m-muted">Mbps</span>
@@ -857,13 +858,13 @@ export const DroolBrutalSimple: React.FC<{
                       onClick={() => setRateInput(String(rateState.suggestedMbps))}
                       className="px-3 py-2 rounded-xl m-teal-pill text-[11px] font-bold cursor-pointer"
                     >
-                      采用测速值 {rateState.suggestedMbps} Mbps
+                      {tr('采用测速值', 'Use measured speed')} {rateState.suggestedMbps} Mbps
                     </button>
                   )}
                 </div>
 
                 <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                  <span className="m-muted">常见带宽：</span>
+                  <span className="m-muted">{tr('常见带宽：', 'Common speeds:')}</span>
                   {QUICK_RATE_PRESETS.map((preset) => (
                     <button
                       key={preset}
@@ -898,22 +899,22 @@ export const DroolBrutalSimple: React.FC<{
                   <div className="w-9 h-9 rounded-2xl m-teal-pill flex items-center justify-center">
                     <Zap className="w-4 h-4" />
                   </div>
-                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] m-teal-pill font-semibold">日常首选</span>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] m-teal-pill font-semibold">{tr('日常首选', 'Everyday use')}</span>
                 </div>
                 <div>
                   <div className="text-sm font-bold flex items-center gap-1.5">
-                    <span>稳妥版（推荐）</span>
+                    <span>{tr('稳妥版（推荐）', 'Standard (recommended)')}</span>
                     {!brutalExtreme && <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
                   </div>
                   <p className="text-xs m-muted leading-relaxed mt-1 mb-0">
-                    晚高峰丢包也能稳住网速，看高清视频、下大文件都好用；多人共用自动分带宽，线路真堵死会自动收力防断网。
+                    {tr('晚高峰丢包也能稳住网速，看高清视频、下大文件都好用；多人共用自动分带宽，线路真堵死会自动收力防断网。', 'For HD video and large downloads during peak hours. Shares bandwidth among users and eases off during severe congestion.')}
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap gap-1.5 text-[10px]">
-                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">多人公平分流</span>
-                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">堵死自动保护</span>
-                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">订阅零改动</span>
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('多人公平分流', 'Fair bandwidth sharing')}</span>
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('堵死自动保护', 'Congestion protection')}</span>
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('订阅零改动', 'No subscription changes')}</span>
               </div>
             </button>
 
@@ -931,21 +932,21 @@ export const DroolBrutalSimple: React.FC<{
                   <div className="w-9 h-9 rounded-2xl m-rose-pill flex items-center justify-center">
                     <Flame className="w-4 h-4" />
                   </div>
-                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] m-rose-pill font-semibold">专治烂线</span>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10.5px] m-rose-pill font-semibold">{tr('专治烂线', 'Poor connections')}</span>
                 </div>
                 <div>
                   <div className="text-sm font-bold flex items-center gap-1.5">
-                    <span>激进版（高丢包专用）</span>
+                    <span>{tr('激进版（高丢包专用）', 'Aggressive (high loss only)')}</span>
                     {brutalExtreme && <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
                   </div>
                   <p className="text-xs m-muted leading-relaxed mt-1 mb-0">
-                    发包更猛、更强硬地抢占通道，适合晚高峰丢包很严重的超售线路；普通线路选左侧「稳妥版」就够了。
+                    {tr('发包更猛、更强硬地抢占通道，适合晚高峰丢包很严重的超售线路；普通线路选左侧「稳妥版」就够了。', 'Sends more aggressively on heavily oversubscribed links with severe peak-hour losses. Choose Standard for normal connections.')}
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap gap-1.5 text-[10px]">
-                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">高丢包强硬补发</span>
-                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">仍带防断网保护</span>
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('高丢包强硬补发', 'More retransmissions under heavy loss')}</span>
+                <span className="px-2 py-0.5 rounded-lg tcpfit-tab-btn">{tr('仍带防断网保护', 'Congestion protection included')}</span>
               </div>
             </button>
           </div>
@@ -961,26 +962,26 @@ export const DroolBrutalSimple: React.FC<{
             />
             <div className="space-y-1 min-w-0 flex-1">
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-bold">叠加「首包双发秒开」（可选 · 内置预算受控 TC eBPF）</span>
+                <span className="text-xs font-bold">{tr('叠加「首包双发秒开」（可选 · 内置预算受控 TC eBPF）', 'Add first-packet duplication (optional, built-in TC eBPF with a traffic budget)')}</span>
                 {isLegacyAgent ? (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill font-semibold">需升级节点 Agent 支持</span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill font-semibold">{tr('需升级节点 Agent 支持', 'Update the node Agent to use this feature')}</span>
                 ) : brutalStatus?.first_packet_active ? (
                   <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${brutalStatus.first_packet_degraded ? 'm-amber-pill' : 'm-teal-pill'}`}>
-                    {brutalStatus.first_packet_degraded ? '规则同步异常' : '已挂载'} · 本次已双发 {brutalStatus.first_packet_cloned_pkts || 0} 包
+                    {brutalStatus.first_packet_degraded ? tr('规则同步异常', 'Rule sync error') : tr('已挂载', 'Attached')} {tr('· 本次已双发', '· Duplicated so far')} {brutalStatus.first_packet_cloned_pkts || 0} {tr('包', 'packets')}
                   </span>
                 ) : (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] m-subtle m-muted">{firstPacketBoost ? '已勾选，尚未挂载' : '默认关闭'}</span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] m-subtle m-muted">{firstPacketBoost ? tr('已勾选，尚未挂载', 'Selected, not yet attached') : tr('默认关闭', 'Off by default')}</span>
                 )}
               </div>
               <p className="text-[11px] m-muted leading-relaxed m-0">
-                仅对已接管端口的握手与前 16 KiB 数据尝试双发，目标间隔 10 ms。节点按共享池与独立端口合计带宽的 5% 统一分配副本预算。拥堵保护时暂停数据副本，低丢包线路建议保持关闭。从 Skyline 升级时，请先确认外部双发已停用。
+                {tr('仅对已接管端口的握手与前 16 KiB 数据尝试双发，目标间隔 10 ms。节点按共享池与独立端口合计带宽的 5% 统一分配副本预算。拥堵保护时暂停数据副本，低丢包线路建议保持关闭。从 Skyline 升级时，请先确认外部双发已停用。', 'On managed ports, duplicates handshakes and up to the first 16 KiB at a target delay of 10 ms. The budget is 5% of shared and dedicated bandwidth combined. Data duplication pauses during congestion protection. Leave off on low-loss links. When upgrading from Skyline, turn off external duplication first.')}
               </p>
               {brutalRuntimeNotes(brutalStatus).map(note => (
                 <div key={note} className="text-[11px]" style={{ color: 'var(--m-amber)' }}>{note}</div>
               ))}
               {brutalStatus?.first_packet_error && (
                 <div className="text-[11px]" style={{ color: 'var(--m-rose)' }}>
-                  首包双发提示（不影响 Brutal 正常运行）：{brutalStatus.first_packet_error}
+                  {tr('首包双发提示（不影响 Brutal 正常运行）：', 'First-packet duplication notice (Brutal still works):')}{brutalStatus.first_packet_error}
                 </div>
               )}
             </div>
@@ -992,7 +993,7 @@ export const DroolBrutalSimple: React.FC<{
               <div className="flex items-center justify-between text-xs">
                 <span className="font-bold inline-flex items-center gap-2">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: 'var(--m-rose)' }} />
-                  {brutalTask.stage || '正在后台安装加速引擎...'}
+                  {brutalTask.stage || tr('正在后台安装加速引擎...', 'Installing acceleration engine in the background…')}
                 </span>
                 <span className="font-mono text-[11px] m-muted">{brutalTask.progress_pct || 0}%</span>
               </div>
@@ -1015,9 +1016,9 @@ export const DroolBrutalSimple: React.FC<{
             <div className="p-3.5 rounded-2xl m-rose-pill text-xs space-y-1.5">
               <div className="font-bold flex items-center gap-1.5">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span>上次安装未成功（系统已自动清理残留）</span>
+                <span>{tr('上次安装未成功（系统已自动清理残留）', 'Previous installation failed. Leftover files were removed.')}</span>
               </div>
-              <div className="text-[11px] break-all opacity-90">{brutalTask.error || '请打开专业面板查看完整日志'}</div>
+              <div className="text-[11px] break-all opacity-90">{brutalTask.error || tr('请打开专业面板查看完整日志', 'Open the full panel for complete logs')}</div>
             </div>
           )}
 
@@ -1030,7 +1031,7 @@ export const DroolBrutalSimple: React.FC<{
                 onClick={handleDisableAll}
                 className="px-4 py-2 rounded-xl tcpfit-tab-btn text-xs font-semibold cursor-pointer disabled:opacity-50"
               >
-                {busy === 'off' ? '关闭中...' : '全部关闭加速'}
+                {busy === 'off' ? tr('关闭中...', 'Turning off…') : tr('全部关闭加速', 'Turn off all acceleration')}
               </button>
             )}
             <button
@@ -1053,7 +1054,7 @@ export const DroolBrutalSimple: React.FC<{
           <div className="pt-3 border-t m-border flex items-center justify-between gap-3 flex-wrap text-xs">
             <div className="flex items-center gap-2 m-muted">
               <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: 'var(--m-teal)' }} />
-              <span>只给勾选的 TCP 节点加速，手机/电脑订阅不用重新导入，随时可以关掉。</span>
+              <span>{tr('只给勾选的 TCP 节点加速，手机/电脑订阅不用重新导入，随时可以关掉。', 'Only selected TCP nodes are accelerated. No need to reimport subscriptions on phones or computers. Turn it off at any time.')}</span>
             </div>
             <button
               type="button"
@@ -1062,7 +1063,7 @@ export const DroolBrutalSimple: React.FC<{
               className="px-3 py-1.5 rounded-xl m-subtle m-muted hover:opacity-100 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
             >
               <Sliders className="w-3.5 h-3.5" />
-              专业面板（详细设置）
+              {tr('专业面板（详细设置）', 'Full panel (advanced settings)')}
             </button>
           </div>
         </div>
@@ -1074,9 +1075,9 @@ export const DroolBrutalSimple: React.FC<{
     return (
       <div data-drool-brutal-simple="true">
         {fixedNode?.monitor_only ? (
-          <div className="p-4 rounded-xl m-subtle text-xs m-muted">当前服务器为纯监控探针节点，不支持代理节点加速。</div>
+          <div className="p-4 rounded-xl m-subtle text-xs m-muted">{tr('当前服务器为纯监控探针节点，不支持代理节点加速。', 'This server is for monitoring only and cannot accelerate proxy nodes.')}</div>
         ) : !selectedNode || !selectedNode.online ? (
-          <div className="p-4 rounded-xl m-subtle text-xs m-muted">这台服务器目前离线，暂时无法设置节点加速。</div>
+          <div className="p-4 rounded-xl m-subtle text-xs m-muted">{tr('这台服务器目前离线，暂时无法设置节点加速。', 'Server offline. Acceleration settings are unavailable.')}</div>
         ) : (
           coreContent
         )}
@@ -1091,7 +1092,7 @@ export const DroolBrutalSimple: React.FC<{
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <Server className="w-4 h-4" style={{ color: 'var(--m-cocoa)' }} />
-            <span className="text-sm font-bold">第一步：选择要加速的服务器</span>
+            <span className="text-sm font-bold">{tr('第一步：选择要加速的服务器', 'Step 1: Select a server to accelerate')}</span>
           </div>
           {selectedNode && brutalStatus && (
             <span
@@ -1104,19 +1105,19 @@ export const DroolBrutalSimple: React.FC<{
               }`}
             >
               {unsupported
-                ? '环境暂不支持'
+                ? tr('环境暂不支持', 'Unsupported environment')
                 : engineLoaded
                   ? activeBrutalIds.length > 0
-                    ? `加速中 · ${activeBrutalIds.length}/${enabledTcpInbounds.length} 个已启用节点`
-                    : `引擎已就绪 · 0/${enabledTcpInbounds.length} 个已启用节点`
-                  : `尚未安装引擎 · 共 ${enabledTcpInbounds.length} 个可用 TCP 节点`}
+                    ? tr('加速中 · {0}/{1} 个已启用节点', 'Accelerating · {0}/{1} nodes enabled', activeBrutalIds.length, enabledTcpInbounds.length)
+                    : tr('引擎已就绪 · 0/{0} 个已启用节点', 'Engine ready · 0/{0} nodes enabled', enabledTcpInbounds.length)
+                  : tr('尚未安装引擎 · 共 {0} 个可用 TCP 节点', 'Engine not installed · {0} available TCP nodes', enabledTcpInbounds.length)}
             </span>
           )}
         </div>
 
         {proxyNodes.length === 0 ? (
           <div className="p-4 rounded-xl m-subtle text-xs flex flex-wrap items-center justify-between gap-3">
-            <span className="m-muted">还没有在线服务器，可一键启用本机节点或先接入一台 VPS。</span>
+            <span className="m-muted">{tr('还没有在线服务器，可一键启用本机节点或先接入一台 VPS。', 'No servers online. Enable the local node or connect a VPS.')}</span>
             {onEnableLocal && (
               <button
                 type="button"
@@ -1125,7 +1126,7 @@ export const DroolBrutalSimple: React.FC<{
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl m-cocoa font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
               >
                 {enablingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
-                {enablingLocal ? '正在启用本机...' : '一键启用本机节点'}
+                {enablingLocal ? tr('正在启用本机...', 'Enabling local node…') : tr('一键启用本机节点', 'Enable local node')}
               </button>
             )}
           </div>
@@ -1156,8 +1157,8 @@ export const DroolBrutalSimple: React.FC<{
                     {active && <Check className="w-4 h-4 shrink-0" style={{ color: 'var(--m-rose)' }} />}
                   </div>
                   <div className="flex items-center justify-between gap-2 text-[11px] font-mono m-muted mt-1">
-                    <span className="truncate">{n.public_ipv4 || n.public_host || (n.online ? '已在线' : '离线')}</span>
-                    <span className="shrink-0">{n.inbound_count} 入站</span>
+                    <span className="truncate">{n.public_ipv4 || n.public_host || (n.online ? tr('已在线', 'Online') : tr('离线', 'Offline'))}</span>
+                    <span className="shrink-0">{n.inbound_count} {tr('入站', 'Inbound')}</span>
                   </div>
                 </button>
               )

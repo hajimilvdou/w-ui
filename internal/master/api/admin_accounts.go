@@ -60,13 +60,14 @@ func registerAdminAccounts(pr chi.Router, deps AdminDeps) {
 	owner := pr.With(requireOwner)
 	owner.Get("/api/admins", func(w http.ResponseWriter, r *http.Request) {
 		var rows []struct {
-			ID       uint   `json:"id"`
-			Username string `json:"username"`
-			Owner    bool   `json:"owner"`
-			OTP      bool   `json:"otp"`
+			Access   map[string]string `gorm:"serializer:json" json:"access"`
+			ID       uint              `json:"id"`
+			Username string            `json:"username"`
+			Owner    bool              `json:"owner"`
+			OTP      bool              `json:"otp"`
 		}
 		err := st.ReadDB().WithContext(r.Context()).Model(&store.AdminUser{}).
-			Select("id, username, operator_revision = 0 AS owner, totp_secret IS NOT NULL AS otp").Order("id").Scan(&rows).Error
+			Select("id, username, access, operator_revision = 0 AS owner, totp_secret IS NOT NULL AS otp").Order("id").Scan(&rows).Error
 		if err != nil {
 			writeErr(w, 500, "读取管理员失败")
 			return
@@ -75,11 +76,16 @@ func registerAdminAccounts(pr chi.Router, deps AdminDeps) {
 	})
 	owner.Post("/api/admins", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
+			Access   map[string]string `json:"access"`
+			Username string            `json:"username"`
+			Password string            `json:"password"`
 		}
 		if err := readJSON(r, &req); err != nil {
 			writeErr(w, 400, "管理员信息无效")
+			return
+		}
+		if !validAccess(req.Access) {
+			writeErr(w, 400, "管理员权限无效")
 			return
 		}
 		username := strings.TrimSpace(req.Username)
@@ -92,7 +98,7 @@ func registerAdminAccounts(pr chi.Router, deps AdminDeps) {
 			writeErr(w, 500, "密码加密失败")
 			return
 		}
-		adm := store.AdminUser{Username: username, PasswordHash: hash, OperatorRevision: 1}
+		adm := store.AdminUser{Username: username, PasswordHash: hash, OperatorRevision: 1, Access: req.Access}
 		if err := st.DB().WithContext(r.Context()).Create(&adm).Error; err != nil {
 			if strings.Contains(err.Error(), "UNIQUE constraint") {
 				writeErr(w, 409, "管理员名称已存在")
@@ -105,6 +111,7 @@ func registerAdminAccounts(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, 201, map[string]any{"id": adm.ID})
 	})
 
+	owner.Put("/api/admins/{id}/access", updateAdminAccess(st))
 	manage := func(remove bool) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			id := parseID(chi.URLParam(r, "id"))

@@ -216,7 +216,11 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	})
 	pr.Get("/api/templates", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.SubTemplate
-		if err := st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error; err != nil {
+		db := st.ReadDB().WithContext(r.Context())
+		if viewOnly(r, "templates") {
+			db = db.Select("id,name,client_family,user_visible,is_builtin")
+		}
+		if err := db.Order("id asc").Find(&list).Error; err != nil {
 			writeErr(w, http.StatusInternalServerError, "读取模板列表失败")
 			return
 		}

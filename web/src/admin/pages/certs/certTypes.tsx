@@ -1,3 +1,4 @@
+import { tr } from '../../../shared/language.ts'
 import React from 'react'
 
 export type CertTab = 'certs' | 'dns' | 'domain_access'
@@ -58,20 +59,20 @@ export const DNS_PROVIDER_META: Record<
 > = {
   cloudflare: {
     label: 'Cloudflare',
-    badge: '最推荐',
+    badge: tr('最推荐', 'Recommended'),
     fields: [
       {
         key: 'api_token',
         label: 'API Token',
-        placeholder: '请输入 Cloudflare Zone:DNS:Edit API Token',
+        placeholder: tr('请输入 Cloudflare Zone:DNS:Edit API Token', 'Enter a Cloudflare API token with Zone:DNS:Edit permission'),
         envHint: 'CF_DNS_API_TOKEN',
         secret: true,
       },
     ],
   },
   alidns: {
-    label: '阿里云 DNS',
-    badge: '国内常用',
+    label: tr('阿里云 DNS', 'Alibaba Cloud DNS'),
+    badge: tr('国内常用', 'Popular in China'),
     fields: [
       {
         key: 'access_key_id',
@@ -82,14 +83,14 @@ export const DNS_PROVIDER_META: Record<
       {
         key: 'access_key_secret',
         label: 'AccessKey Secret',
-        placeholder: '请输入 AccessKey Secret',
+        placeholder: tr('请输入 AccessKey Secret', 'Enter AccessKey Secret'),
         envHint: 'ALICLOUD_SECRET_KEY',
         secret: true,
       },
     ],
   },
   tencentcloud: {
-    label: '腾讯云 DNS',
+    label: tr('腾讯云 DNS', 'Tencent Cloud DNS'),
     badge: 'API 3.0',
     fields: [
       {
@@ -101,7 +102,7 @@ export const DNS_PROVIDER_META: Record<
       {
         key: 'secret_key',
         label: 'SecretKey',
-        placeholder: '请输入 SecretKey',
+        placeholder: tr('请输入 SecretKey', 'Enter SecretKey'),
         envHint: 'TENCENTCLOUD_SECRET_KEY',
         secret: true,
       },
@@ -109,18 +110,18 @@ export const DNS_PROVIDER_META: Record<
   },
   dnspod: {
     label: 'DNSPod',
-    badge: '传统 Token',
+    badge: tr('传统 Token', 'Legacy token'),
     fields: [
       {
         key: 'token_id',
         label: 'API Token ID',
-        placeholder: '纯数字 ID，如 123456',
+        placeholder: tr('纯数字 ID，如 123456', 'Numeric ID, e.g. 123456'),
         envHint: 'DNSPOD_API_ID',
       },
       {
         key: 'token_key',
         label: 'API Token Key',
-        placeholder: '32 位 Token 密钥',
+        placeholder: tr('32 位 Token 密钥', '32-character token'),
         envHint: 'DNSPOD_API_TOKEN',
         secret: true,
       },
@@ -128,12 +129,12 @@ export const DNS_PROVIDER_META: Record<
   },
   namesilo: {
     label: 'NameSilo',
-    badge: '国际',
+    badge: tr('国际', 'Global'),
     fields: [
       {
         key: 'api_key',
         label: 'API Key',
-        placeholder: '请输入 NameSilo API Key',
+        placeholder: tr('请输入 NameSilo API Key', 'Enter NameSilo API key'),
         envHint: 'NAMESILO_API_KEY',
         secret: true,
       },
@@ -141,18 +142,18 @@ export const DNS_PROVIDER_META: Record<
   },
   godaddy: {
     label: 'GoDaddy',
-    badge: '国际',
+    badge: tr('国际', 'Global'),
     fields: [
       {
         key: 'api_key',
         label: 'API Key',
-        placeholder: '请输入 GoDaddy Production API Key',
+        placeholder: tr('请输入 GoDaddy Production API Key', 'Enter GoDaddy production API key'),
         envHint: 'GODADDY_API_KEY',
       },
       {
         key: 'api_secret',
         label: 'API Secret',
-        placeholder: '请输入 GoDaddy API Secret',
+        placeholder: tr('请输入 GoDaddy API Secret', 'Enter GoDaddy API secret'),
         envHint: 'GODADDY_API_SECRET',
         secret: true,
       },
@@ -167,15 +168,15 @@ export const DNS_PROVIDER_OPTIONS = (Object.keys(DNS_PROVIDER_META) as DNSProvid
 }))
 
 export const CA_OPTIONS = [
-  { value: 'letsencrypt', label: "Let's Encrypt", description: '免费正规信任链，90 天自动续期（推荐）' },
-  { value: 'zerossl', label: 'ZeroSSL', description: '免费正规 CA，兼容性极佳' },
+  { value: 'letsencrypt', label: "Let's Encrypt", description: tr('免费正规信任链，90 天自动续期（推荐）', 'Free trusted certificates with automatic 90-day renewal (recommended)') },
+  { value: 'zerossl', label: 'ZeroSSL', description: tr('免费正规 CA，兼容性极佳', 'Free trusted CA with broad compatibility') },
   { value: 'google', label: 'Google Trust Services', description: 'Google Public CA' },
-  { value: 'letsencrypt_staging', label: "Let's Encrypt Staging (测试)", description: '无频率限制，仅用于演练测试' },
+  { value: 'letsencrypt_staging', label: tr('Let\'s Encrypt Staging (测试)', 'Let\'s Encrypt Staging (test)'), description: tr('无频率限制，仅用于演练测试', 'For testing only, no rate limits') },
 ]
 
 export const CHALLENGE_OPTIONS = [
-  { value: 'dns01', label: 'DNS-01 (支持通配符证书)', description: '免开 80 端口，支持 *.example.com 泛域名' },
-  { value: 'http01', label: 'HTTP-01 (单域名直签)', description: '需开放本机 80 端口且域名直连解析到本机' },
+  { value: 'dns01', label: tr('DNS-01 (支持通配符证书)', 'DNS-01 (supports wildcard certificates)'), description: tr('免开 80 端口，支持 *.example.com 泛域名', 'Supports *.example.com without opening port 80') },
+  { value: 'http01', label: tr('HTTP-01 (单域名直签)', 'HTTP-01 (single domain)'), description: tr('需开放本机 80 端口且域名直连解析到本机', 'Open port 80 and point the domain directly to this server') },
 ]
 
 export const ToggleSwitch: React.FC<{

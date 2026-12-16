@@ -1,0 +1,836 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "W-UI 开放 API",
+    "version": "1.0.0",
+    "description": "适用于 W-UI v2.4.0。请将服务地址改为主管理员在「用户 → API 密钥」复制的地址，去掉最后一个斜杠。每个操作的 x-scope 是独立权限。"
+  },
+  "servers": [
+    {
+      "url": "https://panel.example.com/{adminPath}/api/v1",
+      "variables": {
+        "adminPath": {
+          "default": "replace-with-admin-path"
+        }
+      }
+    }
+  ],
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "paths": {
+    "/plans": {
+      "get": {
+        "summary": "获取套餐",
+        "operationId": "plans",
+        "x-scope": "plans.read",
+        "description": "需要 plans.read 权限",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Plan"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/users": {
+      "get": {
+        "summary": "按用户编号升序查询",
+        "operationId": "users",
+        "x-scope": "users.read",
+        "description": "需要 users.read 权限",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "description": "上一页最后一个 ID",
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1,
+              "description": "每页数量",
+              "maximum": 200,
+              "default": 100
+            }
+          },
+          {
+            "name": "username",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "description": "完整用户名"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/User"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      },
+      "post": {
+        "summary": "开通用户",
+        "operationId": "createUser",
+        "x-scope": "users.create",
+        "description": "需要 users.create 权限",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Created"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/users/{id}": {
+      "get": {
+        "summary": "查询用户",
+        "operationId": "getUser",
+        "x-scope": "users.read",
+        "description": "需要 users.read 权限",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1,
+              "description": "编号"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/users/{id}/renew": {
+      "post": {
+        "summary": "延长有效期，停用状态不变",
+        "operationId": "renew",
+        "x-scope": "users.renew",
+        "description": "需要 users.renew 权限",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1,
+              "description": "编号"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenewInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Renewed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/users/{id}/enabled": {
+      "put": {
+        "summary": "启用或停用用户",
+        "operationId": "setEnabled",
+        "x-scope": "users.status",
+        "description": "需要 users.status 权限",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1,
+              "description": "编号"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Status"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/servers": {
+      "get": {
+        "summary": "查询服务器状态",
+        "operationId": "servers",
+        "x-scope": "servers.read",
+        "description": "需要 servers.read 权限",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Server"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/traffic": {
+      "get": {
+        "summary": "查询服务器本周期流量",
+        "operationId": "traffic",
+        "x-scope": "traffic.read",
+        "description": "需要 traffic.read 权限",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Traffic"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "主管理员签发的 API 密钥"
+      }
+    },
+    "schemas": {
+      "Plan": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "default_expire_days",
+          "traffic_limit_bytes",
+          "speed_limit_kbps",
+          "max_connections",
+          "max_online_ips"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "编号"
+          },
+          "name": {
+            "type": "string",
+            "description": "显示名称"
+          },
+          "default_expire_days": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "默认天数，0 表示长期"
+          },
+          "traffic_limit_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "流量额，0 表示不限"
+          },
+          "speed_limit_kbps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "配置限速，单位 Kbps，0 表示不限"
+          },
+          "max_connections": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "连接数限制，0 表示不限"
+          },
+          "max_online_ips": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "在线 IP 上限，0 表示不限"
+          }
+        }
+      },
+      "User": {
+        "type": "object",
+        "required": [
+          "id",
+          "username",
+          "plan_id",
+          "plan_name",
+          "enabled",
+          "expire_at",
+          "traffic_used_bytes",
+          "traffic_limit_bytes",
+          "speed_limit_kbps"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "编号"
+          },
+          "username": {
+            "type": "string",
+            "description": "用户名",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "plan_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "套餐编号"
+          },
+          "plan_name": {
+            "type": "string",
+            "description": "显示名称"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "账号开关"
+          },
+          "expire_at": {
+            "type": "string",
+            "description": "到期时间，null 表示长期",
+            "format": "date-time",
+            "nullable": true
+          },
+          "traffic_used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "已计费字节"
+          },
+          "traffic_limit_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "流量额，0 表示不限"
+          },
+          "speed_limit_kbps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "配置限速，单位 Kbps，0 表示不限"
+          }
+        }
+      },
+      "UserInput": {
+        "type": "object",
+        "required": [
+          "username",
+          "password",
+          "plan_id"
+        ],
+        "properties": {
+          "username": {
+            "type": "string",
+            "description": "用户名",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "password": {
+            "type": "string",
+            "description": "6 至 72 个 UTF-8 字节",
+            "format": "password",
+            "writeOnly": true,
+            "minLength": 6,
+            "maxLength": 72
+          },
+          "plan_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "套餐编号"
+          },
+          "expire_days": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "传 0 或省略使用套餐默认天数"
+          }
+        }
+      },
+      "Created": {
+        "type": "object",
+        "required": [
+          "id",
+          "expire_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "编号"
+          },
+          "expire_at": {
+            "type": "string",
+            "description": "到期时间，null 表示长期",
+            "format": "date-time",
+            "nullable": true
+          }
+        }
+      },
+      "RenewInput": {
+        "type": "object",
+        "required": [
+          "days",
+          "expected_expire_at"
+        ],
+        "properties": {
+          "days": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "续期天数"
+          },
+          "expected_expire_at": {
+            "type": "string",
+            "description": "原样传回查询时的到期时间",
+            "format": "date-time",
+            "nullable": false
+          }
+        }
+      },
+      "Renewed": {
+        "type": "object",
+        "required": [
+          "expire_at"
+        ],
+        "properties": {
+          "expire_at": {
+            "type": "string",
+            "description": "延长后的到期时间",
+            "format": "date-time",
+            "nullable": false
+          }
+        }
+      },
+      "Status": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "账号开关"
+          }
+        }
+      },
+      "Server": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "region_code",
+          "last_seen_at",
+          "online"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "编号"
+          },
+          "name": {
+            "type": "string",
+            "description": "显示名称"
+          },
+          "region_code": {
+            "type": "string",
+            "description": "地区代码"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "description": "最近上报时间",
+            "format": "date-time",
+            "nullable": true
+          },
+          "online": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Traffic": {
+        "type": "object",
+        "required": [
+          "server_id",
+          "cycle_start",
+          "used_bytes",
+          "quota_bytes",
+          "rx_bytes",
+          "tx_bytes",
+          "mode"
+        ],
+        "properties": {
+          "server_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "编号"
+          },
+          "cycle_start": {
+            "type": "string",
+            "description": "周期首日",
+            "format": "date"
+          },
+          "used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "本周期已计费字节"
+          },
+          "quota_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "流量额，0 表示不限"
+          },
+          "rx_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "接收字节"
+          },
+          "tx_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "发送字节"
+          },
+          "mode": {
+            "type": "string",
+            "description": "计费方式",
+            "enum": [
+              "both",
+              "up_only",
+              "down_only",
+              "max"
+            ]
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "错误说明"
+          }
+        }
+      }
+    },
+    "responses": {
+      "Error400": {
+        "description": "请求无效",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Error401": {
+        "description": "密钥无效或已过期",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Error403": {
+        "description": "权限不足",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Error404": {
+        "description": "用户不存在",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Error409": {
+        "description": "用户名重复、长期账号或到期时间已变化",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Error500": {
+        "description": "内部错误",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Error503": {
+        "description": "密钥查询失败",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    }
+  }
+}

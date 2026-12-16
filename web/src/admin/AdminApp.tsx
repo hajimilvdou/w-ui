@@ -1,4 +1,8 @@
-import { OwnerContext } from './adminRole'
+import { tr } from '../shared/language.ts'
+import { LanguageButton } from '@shared/LanguageButton'
+import { canVisit, fullAccess, hasFullBusiness, readOnlyPage } from './permissions'
+import { ReadOnlyPage } from './pages/ReadOnlyPage'
+import { AccessContext, OwnerContext } from './adminRole'
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
@@ -83,7 +87,7 @@ function preloadChunkOnly(target: NavID | 'drool') {
   })
 }
 
-function preloadRoute(target: NavID | 'drool') {
+function preloadFullRoute(target: NavID | 'drool') {
   preloadChunkOnly(target)
   const apis = NAV_PREFETCH_APIS[target]
   if (apis && apis.length > 0) {
@@ -156,9 +160,16 @@ export const AdminApp: React.FC = () => {
   const [dark, setDark] = useState<boolean>(initialPref.night)
   const [skinCustomized, setSkinCustomized] = useState<boolean>(initialPref.customized)
   const [auth, setAuth] = useState<AdminAuthStatus | null>(null)
-  const [nav, setNav] = useState<NavID>(initialRoute.nav)
+  const [requestedNav, setNav] = useState<NavID>(initialRoute.nav)
   const [settingsTab, setSettingsTab] = useState<SettingsSubTab>(initialRoute.settingsTab)
-  const [droolMode, setDroolMode] = useState(initialRoute.drool)
+  const [wizardRequested, setDroolMode] = useState(initialRoute.drool)
+  const access = auth?.access ?? fullAccess
+  const full = hasFullBusiness(access)
+  const droolMode = full && wizardRequested
+  const preloadRoute = full ? preloadFullRoute : preloadChunkOnly
+  const visible = (id: NavID) => canVisit(id, !!auth?.owner, access)
+  const nav = visible(requestedNav) ? requestedNav : NAV_ITEMS.find(item => visible(item.id))!.id
+  const readOnly = readOnlyPage(nav, access)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [inboundCount, setInboundCount] = useState<number | null>(null)
   const [bannerDismissed, setBannerDismissed] = useState(false)
@@ -198,7 +209,7 @@ export const AdminApp: React.FC = () => {
 
   // U4: Global Ctrl+K / Cmd+K shortcut for Command Palette
   useEffect(() => {
-    if (!auth?.authed) return
+    if (!auth?.authed || !full) return
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
@@ -207,14 +218,14 @@ export const AdminApp: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [auth?.authed])
+  }, [auth?.authed, full])
 
   useEffect(() => {
     const onUnauthorized = () => {
       setDroolMode(false)
       setPaletteOpen(false)
       setAuth((prev) => (prev && prev.authed ? { ...prev, authed: false, username: '' } : prev))
-      setAuthErr('登录会话已失效，请重新登录')
+      setAuthErr(tr('登录会话已失效，请重新登录', 'Session expired. Sign in again.'))
     }
     window.addEventListener('wui:unauthorized', onUnauthorized)
     return () => window.removeEventListener('wui:unauthorized', onUnauthorized)
@@ -283,7 +294,7 @@ export const AdminApp: React.FC = () => {
     if (target.settingsTab && VALID_SETTINGS_TABS.has(target.settingsTab as SettingsSubTab)) {
       setSettingsTab(target.settingsTab as SettingsSubTab)
     }
-  }, [])
+  }, [preloadRoute])
 
   const checkAuth = async () => {
     try {
@@ -312,7 +323,7 @@ export const AdminApp: React.FC = () => {
   }, [])
 
   useEffect(() => {
-    if (!auth?.authed) return
+    if (!auth?.authed || !full) return
     refreshInboundCount()
     // Silently warm all remaining lazy JS page chunks after initial screen mounts
     // so the very first click on any nav tab transitions immediately with zero chunk-fetch stall.
@@ -341,7 +352,7 @@ export const AdminApp: React.FC = () => {
       cancelled = true
       window.clearTimeout(tid)
     }
-  }, [auth?.authed, refreshInboundCount])
+  }, [auth?.authed, full, refreshInboundCount])
 
   const submitAuth = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -361,10 +372,10 @@ export const AdminApp: React.FC = () => {
       clearSwrCache()
       setOtp(null)
       if (!auth.initialized) setDroolMode(true)
-      setAuth({ initialized: true, authed: true, username: res.username || username, owner: res.owner })
+      setAuth({ initialized: true, authed: true, username: res.username || username, owner: res.owner, access: res.access })
       setPassword('')
     } catch (err: any) {
-      setAuthErr(err.message || '认证失败')
+      setAuthErr(err.message || tr('认证失败', 'Authentication failed'))
     } finally {
       setSubmitting(false)
     }
@@ -387,7 +398,7 @@ export const AdminApp: React.FC = () => {
         data-panel-theme={skin}
         data-night={dark ? 'true' : 'false'}
       >
-        <div className="text-xs m-muted">正在加载 W-UI 控制台...</div>
+        <div className="text-xs m-muted">{tr('正在加载 W-UI 控制台...', 'Loading W-UI…')}</div>
       </div>
     )
   }
@@ -407,11 +418,12 @@ export const AdminApp: React.FC = () => {
               <div>
                 <div className="text-base font-bold tracking-tight">W-UI</div>
                 <div className="text-[11px] m-muted">
-                  {auth.initialized ? '管理员安全登录' : '首次启动初始化管理员账号'}
+                  {auth.initialized ? tr('管理员安全登录', 'Administrator sign-in') : tr('首次启动初始化管理员账号', 'Set up your administrator account')}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-1.5">
+              <LanguageButton />
               <SkinPicker
                 theme={skin}
                 night={dark}
@@ -424,7 +436,7 @@ export const AdminApp: React.FC = () => {
                 onClick={handleToggleNight}
                 data-night-toggle="true"
                 className="p-2 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer"
-                title="切换浅色/深色模式"
+                title={tr('切换浅色/深色模式', 'Toggle light/dark mode')}
               >
                 {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
@@ -433,7 +445,7 @@ export const AdminApp: React.FC = () => {
 
           <form onSubmit={submitAuth} className="space-y-3.5 text-xs">
             <div>
-              <label className="block m-muted mb-1">管理员用户名</label>
+              <label className="block m-muted mb-1">{tr('管理员用户名', 'Admin username')}</label>
               <input
                 className="m-input w-full"
                 value={username}
@@ -444,7 +456,7 @@ export const AdminApp: React.FC = () => {
             </div>
             <div>
               <label className="block m-muted mb-1">
-                {auth.initialized ? '密码' : '设置登录密码 (至少 6 位)'}
+                {auth.initialized ? tr('密码', 'Password') : tr('设置登录密码 (至少 6 位)', 'Choose a password (at least 6 characters)')}
               </label>
               <input
                 type="password"
@@ -457,9 +469,9 @@ export const AdminApp: React.FC = () => {
             </div>
             {otp !== null && (
               <label className="block">
-                <span className="block m-muted mb-1">验证器动态码或一次性恢复码</span>
+                <span className="block m-muted mb-1">{tr('验证器动态码或一次性恢复码', 'Authenticator code or one-time recovery code')}</span>
                 <input autoFocus autoComplete="one-time-code" className="m-input w-full font-mono" required
-                  placeholder="6 位动态码或 16 位恢复码" maxLength={16} value={otp} onChange={e => setOtp(e.target.value)} />
+                  placeholder={tr('6 位动态码或 16 位恢复码', '6-digit code or 16-character recovery code')} maxLength={16} value={otp} onChange={e => setOtp(e.target.value)} />
               </label>
             )}
             {authErr && <div className="text-red-500 text-xs">{authErr}</div>}
@@ -468,7 +480,7 @@ export const AdminApp: React.FC = () => {
               disabled={submitting}
               className="w-full py-2.5 rounded-xl m-cocoa font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
             >
-              {submitting ? '请稍候...' : auth.initialized ? '登录控制台' : '创建主管理员，选择开通方式'}
+              {submitting ? tr('请稍候...', 'Please wait…') : auth.initialized ? tr('登录控制台', 'Sign in') : tr('创建主管理员，选择开通方式', 'Create owner account and choose setup')}
             </button>
           </form>
         </div>
@@ -479,6 +491,7 @@ export const AdminApp: React.FC = () => {
   return (
     <ConfirmProvider>
       <OwnerContext value={!!auth.owner}>
+      <AccessContext value={access}>
       <div
         className={`${themeClass} m-app pb-10`}
         data-panel-theme={skin}
@@ -499,14 +512,14 @@ export const AdminApp: React.FC = () => {
                   setDroolMode(false)
                   setNav('traffic')
                 }}
-                aria-label="W-UI 首页"
+                aria-label={tr('W-UI 首页', 'W-UI home')}
                 className="flex items-center gap-1.5 cursor-pointer"
               >
                 <SmilingCatLogo size={30} />
                 <span className="hidden min-[400px]:inline text-[17px] font-bold tracking-tight">W-UI</span>
               </button>
 
-              <button
+              {full && <button
                 type="button"
                 onMouseEnter={() => preloadRoute('drool')}
                 onFocus={() => preloadRoute('drool')}
@@ -517,17 +530,17 @@ export const AdminApp: React.FC = () => {
                     ? 'skin-btn-rose border-transparent'
                     : 'm-rose-pill border-transparent hover:opacity-90'
                 }`}
-                title={droolMode ? '返回管理页面' : '跟随向导创建订阅'}
+                title={droolMode ? tr('返回管理页面', 'Back to the admin panel') : tr('跟随向导创建订阅', 'Create a subscription with the setup guide')}
               >
                 <span className="hidden min-[380px]:inline-flex"><DroolCatIcon size={19} /></span>
-                <span>{droolMode ? '返回管理' : '快速开通'}</span>
-              </button>
+                <span>{droolMode ? tr('返回管理', 'Back to panel') : tr('快速开通', 'Quick setup')}</span>
+              </button>}
             </div>
 
             {/* Center Nav Pills */}
             <nav
               ref={navRef}
-              aria-label="管理页面"
+              aria-label={tr('管理页面', 'Admin panel')}
               className={`relative order-last basis-full 2xl:order-none 2xl:basis-auto min-w-0 flex items-center justify-between gap-1 overflow-x-auto no-scrollbar py-0.5 ${
                 skin === 'liquid-latte' && !droolMode && gooeyRect.width > 0 ? 'skin-nav-has-gooey' : ''
               }`}
@@ -544,13 +557,13 @@ export const AdminApp: React.FC = () => {
                   />
                 </div>
               )}
-              {NAV_GROUPS.map(group => (
+              {NAV_GROUPS.filter(group => group.items.some(item => visible(item.id))).map(group => (
                 <div role="group" key={group.label} aria-label={group.label}
                   className="shrink-0 border-l first-of-type:border-l-0 m-border px-1">
                   <div className="h-5 text-center text-xs m-muted" aria-hidden="true">{group.label}</div>
                   <div className="flex items-center gap-0.5">
                     {group.items.map((item) => {
-                      if (!auth.owner && item.id === 'certs') return null
+                      if (!visible(item.id)) return null
                       const active = !droolMode && nav === item.id
                       return (
                         <button
@@ -570,7 +583,7 @@ export const AdminApp: React.FC = () => {
                           }`}
                         >
                           <item.Icon className="w-4 h-4" aria-hidden="true" />
-                          {item.id === 'settings' && !auth.owner ? '账号安全' : item.label}
+                          {item.id === 'settings' && !auth.owner ? tr('账号安全', 'Account security') : item.label}
                         </button>
                       )
                     })}
@@ -581,16 +594,17 @@ export const AdminApp: React.FC = () => {
 
             {/* Right Quick Search (Ctrl+K) + Skin Picker + Night Toggle + Admin Pill + Logout */}
             <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
-              <button
+              {full && <button
                 type="button"
                 data-command-palette-trigger="true"
                 onClick={() => setPaletteOpen(true)}
                 className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-2 rounded-full m-subtle m-muted hover:opacity-85 cursor-pointer text-xs font-mono"
-                title="全局快捷搜索跳转 (Ctrl+K / ⌘K)"
+                title={tr('全局快捷搜索跳转 (Ctrl+K / ⌘K)', 'Search and jump to a page (Ctrl+K / ⌘K)')}
               >
                 <Search className="w-4 h-4" />
                 <span className="hidden xl:inline">⌘K</span>
-              </button>
+              </button>}
+              <LanguageButton />
               <SkinPicker
                 theme={skin}
                 night={dark}
@@ -603,7 +617,7 @@ export const AdminApp: React.FC = () => {
                 onClick={handleToggleNight}
                 data-night-toggle="true"
                 className="p-2 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer"
-                title="切换日间 / 夜间模式"
+                title={tr('切换日间 / 夜间模式', 'Toggle light/dark mode')}
               >
                 {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
@@ -614,7 +628,7 @@ export const AdminApp: React.FC = () => {
                 type="button"
                 onClick={logout}
                 className="p-2 rounded-full m-subtle m-muted hover:text-red-500 cursor-pointer"
-                title="退出登录"
+                title={tr('退出登录', 'Sign out')}
               >
                 <LogOut className="w-4 h-4" />
               </button>
@@ -624,7 +638,7 @@ export const AdminApp: React.FC = () => {
 
         {/* Main Content Container */}
         <main className="max-w-[1560px] mx-auto px-4 sm:px-6 lg:px-8 pt-6 space-y-5">
-          {!droolMode && inboundCount === 0 && !bannerDismissed && (
+          {full && !droolMode && inboundCount === 0 && !bannerDismissed && (
             <div
               data-drool-welcome-banner="true"
               className="m-card p-4 flex flex-col sm:flex-row items-center justify-between gap-4 border"
@@ -634,10 +648,10 @@ export const AdminApp: React.FC = () => {
                 <CatgirlAvatar mood="drool" size={56} />
                 <div>
                   <div className="text-sm font-bold flex items-center gap-2">
-                    <span>开通第一条线路</span>
+                    <span>{tr('开通第一条线路', 'Set up your first route')}</span>
                   </div>
                   <div className="text-xs m-muted mt-0.5">
-                    选一台服务器，给自己生成订阅，或为亲友分别创建账号。完成后即可扫码导入。
+                    {tr('选一台服务器，给自己生成订阅，或为亲友分别创建账号。完成后即可扫码导入。', 'Choose a server to create a subscription for yourself or separate accounts for friends and family. Scan the QR code to import.')}
                   </div>
                 </div>
               </div>
@@ -648,14 +662,14 @@ export const AdminApp: React.FC = () => {
                   onClick={() => setDroolMode(true)}
                   className="skin-btn-rose px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 shadow-sm hover:opacity-90 cursor-pointer"
                 >
-                  开始开通
+                  {tr('开始开通', 'Get started')}
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
                   onClick={() => setBannerDismissed(true)}
                   className="p-1.5 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer"
-                  title="暂时收起"
+                  title={tr('暂时收起', 'Dismiss for now')}
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -679,6 +693,8 @@ export const AdminApp: React.FC = () => {
                   refreshInboundCount()
                 }}
               />
+            ) : readOnly ? (
+              <ReadOnlyPage page={readOnly} key={nav} />
             ) : (
               <>
                 {nav === 'traffic' && (
@@ -719,17 +735,18 @@ export const AdminApp: React.FC = () => {
         </main>
 
         {/* U4: Global Command Palette (Ctrl+K / Cmd+K) */}
-        <CommandPalette
+        {full && <CommandPalette
           open={paletteOpen}
           onClose={() => setPaletteOpen(false)}
           onNavigate={handleCommandNavigate}
           dark={dark}
           onToggleNight={handleToggleNight}
-        />
+        />}
 
         {/* U5: Stacked Toast Notifications with Undo Support */}
         <ToastStack items={toastItems} onDismiss={dismissToast} />
       </div>
+      </AccessContext>
       </OwnerContext>
     </ConfirmProvider>
   )

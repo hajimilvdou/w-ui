@@ -1,3 +1,4 @@
+import { tr } from './language.ts'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown } from 'lucide-react'
@@ -31,7 +32,7 @@ export const SkinSelect: React.FC<SkinSelectProps> = ({
   value,
   onChange,
   options,
-  placeholder = '请选择...',
+  placeholder = tr('请选择...', 'Select…'),
   disabled = false,
   className = '',
   menuClassName = '',
@@ -199,7 +200,7 @@ export const SkinSelect: React.FC<SkinSelectProps> = ({
             }}
           >
             {options.length === 0 ? (
-              <div className="px-3 py-2 text-xs m-muted text-center">暂无可选项</div>
+              <div className="px-3 py-2 text-xs m-muted text-center">{tr('暂无可选项', 'No options available')}</div>
             ) : (
               options.map((opt, idx) => {
                 const isSelected = String(opt.value) === strVal
