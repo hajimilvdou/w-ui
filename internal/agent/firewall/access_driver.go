@@ -13,10 +13,11 @@ import (
 
 // --- 每轮只读取一次各链的状态，不执行 shell，不改全局策略或持久化文件 ---
 type session struct {
-	manager *Manager
-	tag     string
-	cache   map[string]string
-	index   map[string]map[string]string
+	manager  *Manager
+	tag      string
+	cache    map[string]string
+	index    map[string]map[string]string
+	insertAt map[string]int
 }
 
 func (s *session) read(bin string, args ...string) (string, error) {
@@ -32,15 +33,20 @@ func (s *session) read(bin string, args ...string) (string, error) {
 	return text, nil
 }
 
+// --- nft 输出中的计数器和拒绝原因不改变匹配范围，只识别无条件或单端口拒绝。 ---
+var nftDeny = regexp.MustCompile(`^((?:meta nfproto ipv[46] )?(?:tcp|udp) dport [0-9]+ )?(?:counter(?: packets [0-9]+ bytes [0-9]+)? )?(?:drop|reject(?: with .*)?)$`)
+
 // --- 每条链只构建一次索引。查找归属优先于普通放行和拒绝规则 ---
 func (s *session) listing(key, text string) map[string]string {
 	if s.index == nil {
 		s.index = make(map[string]map[string]string)
+		s.insertAt = make(map[string]int)
 	}
 	if entries, ok := s.index[key]; ok {
 		return entries
 	}
 	entries := map[string]string{}
+	var position, terminal int
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -51,6 +57,17 @@ func (s *session) listing(key, text string) map[string]string {
 		case key == "nft":
 			if expr, id, found := strings.Cut(line, "# handle "); found {
 				line, state = strings.TrimSpace(expr), strings.TrimSpace(id)
+				position, _ = strconv.Atoi(state)
+			}
+			if match := nftDeny.FindStringSubmatch(line); match != nil {
+				if match[1] != "" {
+					entries[match[1]+"drop"] = state
+				} else if terminal == 0 {
+					terminal = position
+					if state == "owned" || position <= 0 {
+						terminal = -1
+					}
+				}
 			}
 		case strings.HasPrefix(key, "firewalld:"):
 			parts := strings.Fields(line)
@@ -59,6 +76,16 @@ func (s *session) listing(key, text string) map[string]string {
 			}
 			line = strings.Join(parts, " ")
 		default:
+			// --- 只把 INPUT 末尾无条件的默认拒绝视为链尾，保留前面所有定向限制。 ---
+			if strings.HasPrefix(line, "-A INPUT ") {
+				position++
+				if terminal == 0 && (line == "-A INPUT -j DROP" || line == "-A INPUT -j REJECT" || strings.HasPrefix(line, "-A INPUT -j REJECT --reject-with ")) {
+					terminal = position
+				}
+			}
+			if prefix, _, ok := strings.Cut(line, " --reject-with "); ok && strings.HasSuffix(prefix, " -j REJECT") {
+				entries[prefix] = state
+			}
 			line = strings.ReplaceAll(line, "\"", "")
 		}
 		if start := strings.Index(line, s.tag+"-"); start >= 0 {
@@ -67,6 +94,10 @@ func (s *session) listing(key, text string) map[string]string {
 		}
 		entries[line] = state
 	}
+	if terminal != 0 && terminal != position {
+		terminal = -1
+	}
+	s.insertAt[key] = terminal
 	s.index[key] = entries
 	return entries
 }
@@ -116,7 +147,7 @@ func (s *session) targets(env checker.EnvCheckResult, ports []Port) ([]rule, err
 		if hooks == 0 && !env.HasIPTables {
 			return nil, nil
 		}
-		if strings.Contains(rules, "table ip filter {") || hooks == 0 {
+		if hooks == 0 || strings.Contains(rules, "table ip filter {") || strings.Contains(rules, "table ip6 filter {") {
 			if !env.HasIPTables || strings.Contains(rules, "table inet filter {") {
 				return nil, errors.New("检测到混合过滤链，请检查 nftables 与 iptables")
 			}
@@ -199,6 +230,9 @@ func (s *session) lookup(r rule, forAdd bool) (string, error) {
 		}
 		prefix := fmt.Sprintf("-A %s -p %s -m %s --dport %s ", chain, r.Protocol, r.Protocol, port)
 		entries := s.listing(bin+chain, text)
+		if forAdd && (s.insertAt[bin+chain] < 0 || entries[prefix+"-j DROP"] != "" || entries[prefix+"-j REJECT"] != "") {
+			return "", fmt.Errorf("%s 存在拒绝规则，请核对规则顺序", r.Port)
+		}
 		if entries[prefix+"-m comment --comment "+s.marker(r)+" -j ACCEPT"] != "" {
 			return "owned", nil
 		}
@@ -211,7 +245,7 @@ func (s *session) lookup(r rule, forAdd bool) (string, error) {
 		if entries[prefix+"-j ACCEPT"] != "" || entries[prefix+"-m comment --comment w-ui-master -j ACCEPT"] != "" || len(entries) == 1 && entries["-P INPUT ACCEPT"] != "" {
 			return "existing", nil
 		}
-		if entries["-A "+chain+" -j DROP"] != "" || entries["-A "+chain+" -j REJECT"] != "" {
+		if r.Backend == "ufw" && (entries["-A "+chain+" -j DROP"] != "" || entries["-A "+chain+" -j REJECT"] != "") {
 			return "", fmt.Errorf("%s 存在显式拒绝规则，请手动核对", bin)
 		}
 	case "nftables":
@@ -223,6 +257,11 @@ func (s *session) lookup(r rule, forAdd bool) (string, error) {
 			return "", errors.New("nftables input 链未绑定入站钩子")
 		}
 		entries := s.listing("nft", text)
+		match := r.Protocol + " dport " + port + " "
+		family := fmt.Sprintf("meta nfproto ipv%d ", r.Family)
+		if forAdd && (s.insertAt["nft"] < 0 || entries[match+"drop"] != "" || entries[family+match+"drop"] != "") {
+			return "", fmt.Errorf("%s 存在拒绝规则，请核对规则顺序", r.Port)
+		}
 		if id := entries[s.nftRule(r)]; id != "" {
 			if _, e := strconv.ParseUint(id, 10, 64); e != nil {
 				return "", errors.New("无法识别 nftables 规则编号")
@@ -235,17 +274,35 @@ func (s *session) lookup(r rule, forAdd bool) (string, error) {
 		if !forAdd {
 			return "", nil
 		}
-		accept := r.Protocol + " dport " + port + " accept"
-		if entries[accept] != "" || entries[accept+` comment "w-ui-master"`] != "" {
+		accept := match + "accept"
+		if entries[accept] != "" || entries[family+accept] != "" || entries[accept+` comment "w-ui-master"`] != "" {
 			return "existing", nil
-		}
-		if entries["drop"] != "" || entries["reject"] != "" {
-			return "", errors.New("nftables 存在显式拒绝规则，请手动核对")
 		}
 	default:
 		return "", errors.New("未知的防火墙记录")
 	}
 	return "", nil
+}
+
+// --- 按地址族复读确认。写入超时的那一条也可能已生效，交给调用者按完整标记回收。 ---
+func (s *session) addBatch(batch []rule) ([]rule, error) {
+	clear(s.cache)
+	clear(s.index)
+	for i, r := range batch {
+		if err := s.change(r, ""); err != nil {
+			return batch[:i+1], err
+		}
+	}
+	for _, r := range batch {
+		state, err := s.lookup(r, true)
+		if err != nil {
+			return batch, err
+		}
+		if state == "" || state == "existing" {
+			return batch, fmt.Errorf("%s 放行结果未确认", r.Port)
+		}
+	}
+	return batch, nil
 }
 
 func (s *session) change(r rule, state string) error {
@@ -260,14 +317,21 @@ func (s *session) change(r rule, state string) error {
 		_, err = s.manager.runCmd("", "firewall-cmd", "--zone="+r.Zone, op+s.rich(r))
 	case "iptables", "ufw":
 		bin, chain := r.ipt()
-		op := "-A"
+		args := []string{"-w", "2"}
 		if remove {
-			op = "-D"
+			args = append(args, "-D", chain)
+		} else if pos := s.insertAt[bin+chain]; pos > 0 {
+			args = append(args, "-I", chain, strconv.Itoa(pos))
+		} else {
+			args = append(args, "-A", chain)
 		}
-		_, err = s.manager.runCmd("", bin, "-w", "2", op, chain, "-p", r.Protocol, "--dport", strconv.Itoa(r.Number), "-m", "comment", "--comment", s.marker(r), "-j", "ACCEPT")
+		args = append(args, "-p", r.Protocol, "--dport", strconv.Itoa(r.Number), "-m", "comment", "--comment", s.marker(r), "-j", "ACCEPT")
+		_, err = s.manager.runCmd("", bin, args...)
 	case "nftables":
 		if remove {
 			_, err = s.manager.runCmd("", "nft", "delete", "rule", "inet", "filter", "input", "handle", state)
+		} else if pos := s.insertAt["nft"]; pos > 0 {
+			_, err = s.manager.runCmd("", "nft", "insert", "rule", "inet", "filter", "input", "position", strconv.Itoa(pos), s.nftRule(r))
 		} else {
 			_, err = s.manager.runCmd("", "nft", "add", "rule", "inet", "filter", "input", s.nftRule(r))
 		}

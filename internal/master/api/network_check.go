@@ -73,6 +73,23 @@ func tcpReachability(ctx context.Context, ip netip.Addr, port int) string {
 	return "ipv6"
 }
 
+// --- 按实际监听的地址族核对。同一入口可以一边已有规则，另一边由面板托管。 ---
+func localPortStatus(rules map[firewall.Port]string, port int, proto string, v4, v6 bool) string {
+	a, b := rules[firewall.Port{Number: port, Protocol: proto, Family: 4}], rules[firewall.Port{Number: port, Protocol: proto, Family: 6}]
+	switch {
+	case v4 && v6 && a != "" && b == "":
+		return "ipv4_only"
+	case v4 && v6 && b != "" && a == "":
+		return "ipv6_only"
+	case v4 && a == "existing" || v6 && b == "existing":
+		return "existing"
+	case v4 && a == "managed" || v6 && b == "managed":
+		return "managed"
+	default:
+		return "unknown"
+	}
+}
+
 func networkCheck(deps AdminDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
@@ -147,9 +164,12 @@ func networkCheck(deps AdminDeps) http.HandlerFunc {
 		}
 		ip := networkPeer(node, remote)
 		// --- 同一域名只查一次。UDP 静默不代表被拦截 ---
-		managed := make(map[firewall.Port]bool, len(fw.Managed))
+		rules := make(map[firewall.Port]string, len(fw.Managed)+len(fw.Existing))
 		for _, p := range fw.Managed {
-			managed[p] = true
+			rules[p] = "managed"
+		}
+		for _, p := range fw.Existing {
+			rules[p] = "existing"
 		}
 		var work []func()
 		domains := map[string]*checker.CDNRiskResult{}
@@ -177,15 +197,13 @@ func networkCheck(deps AdminDeps) http.HandlerFunc {
 					row.Hop = in.PortHopRange
 					row.External = "udp"
 				}
-				if env.FirewallBackend == "none" {
+				switch {
+				case result.Backend == "none":
 					row.Local = "none"
-				} else if checker.IsPortAllowedByFirewall(env, row.Port, proto) {
+				case result.Auto:
+					row.Local = localPortStatus(rules, row.Port, proto, v4, v6)
+				case checker.IsPortAllowedByFirewall(env, row.Port, proto):
 					row.Local = "existing"
-				}
-				// --- 同号端口可能分属不同地址族，不能把一条 IPv4 规则当作双栈放行 ---
-				if (v4 || v6) && (!v4 || managed[firewall.Port{Number: row.Port, Protocol: proto, Family: 4}]) &&
-					(!v6 || managed[firewall.Port{Number: row.Port, Protocol: proto, Family: 6}]) {
-					row.Local = "managed"
 				}
 				result.Rows = append(result.Rows, row)
 				idx := len(result.Rows) - 1

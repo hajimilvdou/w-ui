@@ -2,10 +2,12 @@ package api
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 
+	"w-ui/internal/agent/firewall"
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
 )
@@ -35,6 +37,63 @@ func TestOfflineNetworkPolicy(t *testing.T) {
 	send("PUT", path, `{"firewall_mode":"invalid"}`, 400)
 	send("PUT", path, `{"monitor_only":true}`, 200)
 	check(4, false)
+}
+
+// --- 快速开通使用精简回执，普通创建使用完整回执。验证两者下发的端口集合和单机覆盖。 ---
+func TestOfflineNetworkCreationModes(t *testing.T) {
+	for _, path := range []string{"inbounds?summary=1", "inbounds"} {
+		t.Run(path, func(t *testing.T) {
+			st, send := offlineAdminRouter(t, func(r chi.Router, d AdminDeps) {
+				registerAdminInboundRoutes(r, d)
+				registerAdminNodeRoutes(r, d)
+			})
+			node := store.Node{Name: "offline"}
+			if err := st.DB().Create(&node).Error; err != nil {
+				t.Fatal(err)
+			}
+			send("POST", path, fmt.Sprintf(`{"NodeID":%d,"Name":"demo","Tag":"demo","Protocol":"http","ListenPort":8100,"Enabled":true}`, node.ID), 201)
+			check := func(want []firewall.Port) {
+				t.Helper()
+				cfg, err := hub.BuildNodeConfig(t.Context(), st, node.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := firewall.Desired(cfg, nil); !slices.Equal(got, want) {
+					t.Fatalf("实际端口 %v，预期 %v", got, want)
+				}
+			}
+			ports := []firewall.Port{{Number: 8100, Protocol: "tcp", Family: 4}, {Number: 8100, Protocol: "tcp", Family: 6}}
+			check(ports)
+			server := fmt.Sprintf("nodes/%d", node.ID)
+			send("PUT", server, `{"firewall_mode":"off"}`, 200)
+			check(nil)
+			send("PUT", server, `{"firewall_mode":"on"}`, 200)
+			check(ports)
+			send("PUT", server, `{"firewall_mode":""}`, 200)
+			check(ports)
+		})
+	}
+}
+
+func TestOfflineNetworkRules(t *testing.T) {
+	v4 := firewall.Port{Number: 443, Protocol: "tcp", Family: 4}
+	v6 := firewall.Port{Number: 443, Protocol: "tcp", Family: 6}
+	rules := map[firewall.Port]string{v4: "managed"}
+	check := func(proto string, ipv4, ipv6 bool, want string) {
+		t.Helper()
+		if got := localPortStatus(rules, 443, proto, ipv4, ipv6); got != want {
+			t.Fatalf("规则状态 %q，应为 %q", got, want)
+		}
+	}
+	check("tcp", true, true, "ipv4_only")
+	check("tcp", true, false, "managed")
+	check("tcp", false, true, "unknown")
+	rules[v6] = "existing"
+	check("tcp", true, true, "existing")
+	check("udp", true, true, "unknown")
+	delete(rules, v4)
+	check("tcp", true, true, "ipv6_only")
+	check("tcp", false, false, "unknown")
 }
 
 func TestOfflineNetworkPeer(t *testing.T) {

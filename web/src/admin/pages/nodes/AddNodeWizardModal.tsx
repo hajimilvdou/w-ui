@@ -1,5 +1,6 @@
 import { tr } from '../../../shared/language.ts'
 import { useOwner } from '@admin/adminRole'
+import { PortManagement } from './NetworkPanel'
 import { useSniCheck } from './useSniCheck'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, ArrowRight, CheckCircle2, ChevronDown, ChevronUp, Eye, EyeOff, Globe, KeyRound, Lock, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react'
@@ -53,7 +54,7 @@ export const AddNodeWizardModal: React.FC<{
   notify: ToastFn
   onClose: () => void
   onCreated: (nodeID: number, entry: number) => void
-  onNodesChanged?: () => void
+  onNodesChanged: (forceBrutalRefresh?: boolean) => Promise<void>
 }> = ({ nodes, notify, onClose, onCreated, onNodesChanged }) => {
   const defaultProxyNode = nodes.find((n) => !n.monitor_only) || nodes[0]
   const [step, setStep] = useState<1 | 2>(1)
@@ -113,7 +114,7 @@ export const AddNodeWizardModal: React.FC<{
         setName(`${res.node.name}-${protoDisplaySuffix(proto)}`)
       }
       notify(tr('已一键启用本机节点「{0}」{1}', 'Enabled local node “{0}”{1}', res.node.name, res.online ? tr('并上线就绪！', 'and ready!') : tr('，正在连接中...', ', connecting…')))
-      onNodesChanged?.()
+      await onNodesChanged(true)
     } catch (err: any) {
       if (mountedRef.current) notify(err.message || tr('启用本机节点失败', 'Could not enable local node'), 'err')
     } finally {
@@ -774,6 +775,8 @@ export const AddNodeWizardModal: React.FC<{
                     </div>
                   )}
                 </div>
+
+                {selectedServer && <PortManagement key={selectedServer.id} node={selectedServer} reload={onNodesChanged} />}
 
                 {/* AnyTLS Special Section: Built-in sing-anytls + 3-mode Cert + Padding Scheme */}
                 {proto === 'anytls' && (

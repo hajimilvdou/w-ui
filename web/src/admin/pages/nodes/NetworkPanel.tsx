@@ -2,6 +2,8 @@ import { tr } from '../../../shared/language.ts'
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, RefreshCw } from 'lucide-react'
+import { useAccess } from '../../adminRole'
+import { useConfirm } from '@shared/ConfirmDialog'
 import { Modal } from '@shared/Modal'
 import { SkinSelect } from '@shared/SkinSelect'
 import { apiFetch } from '@shared/format'
@@ -10,6 +12,55 @@ import type { NodeSummary } from '../../types'
 import { checkNetwork, networkAdvice, type NetworkReport } from './networkCheck'
 
 type Props = { node: NodeSummary; reload: () => Promise<void>; entry?: number }
+
+async function savePortMode(id: number, mode: string, reload: Props['reload']) {
+  await apiFetch(`./api/nodes/${id}`, { method: 'PUT', body: JSON.stringify({ firewall_mode: mode }) })
+  clearSwrCache(['./api/nodes'])
+  await reload()
+}
+
+/** 两种建节点流程共用服务器的实际策略，单独开启时不修改全局默认值。 */
+export function PortManagement({ node, reload }: Pick<Props, 'node' | 'reload'>) {
+  const canEdit = useAccess().servers === 'write'
+  const confirm = useConfirm()
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  if (node.monitor_only) return null
+
+  const enable = async () => {
+    if (!await confirm({
+      title: tr('为这台服务器开启自动放行？', 'Enable automatic port management?'),
+      message: tr('「{0}」现有和今后启用的对外监听端口都会由面板管理。如果只允许指定来源访问，请保留手动管理。', 'W-UI will manage ports for all current and future public listeners on “{0}”. Keep manual mode if access is limited to specific sources.', node.name),
+      confirmLabel: tr('开启自动放行', 'Enable automatic rules'),
+    })) return
+    setSaving(true)
+    setError('')
+    try {
+      await savePortMode(node.id, 'on', reload)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : tr('未能保存端口设置', 'Could not save port settings'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <div className="m-subtle rounded-xl px-3 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+    <div className="flex-1 basis-48">
+      <div className="flex items-center gap-2">
+        <strong>{node.auto_firewall ? tr('自动放行端口', 'Automatic port rules') : tr('手动管理端口', 'Manual port rules')}</strong>
+        <span className="m-muted">{node.firewall_mode ? tr('本机单独设置', 'Server override') : tr('跟随系统设置', 'System default')}</span>
+      </div>
+      <p className="m-muted mt-1">{node.auto_firewall
+        ? tr('节点启动后，Agent 会检查并按需放行服务器防火墙。云安全组需另行配置。', 'After startup, the Agent checks the server firewall and adds rules as needed. Configure cloud security groups separately.')
+        : tr('当前不会自动放行。请手动核对服务器防火墙和云安全组。', 'Automatic rules are off. Check the server firewall and cloud security group.')}</p>
+    </div>
+    {!node.auto_firewall && canEdit && <button type="button" disabled={saving} onClick={enable}
+      className="m-cocoa rounded-xl px-3 py-2 font-medium disabled:opacity-50">
+      {saving ? tr('正在保存…', 'Saving…') : tr('开启自动放行', 'Enable automatic rules')}
+    </button>}
+    {error && <p className="basis-full m-amber-pill rounded-lg p-2" role="alert">{error}</p>}
+  </div>
+}
 
 export function NetworkButton(props: Props) {
   const [container, setContainer] = useState<Element | null>(null)
@@ -23,7 +74,7 @@ export function NetworkButton(props: Props) {
   </>
 }
 
-const localText = { unknown: tr('规则未确认', 'Rules unconfirmed'), managed: tr('面板托管', 'Managed by panel'), existing: tr('检测到放行规则', 'Allow rule detected'), none: tr('未检测到防火墙', 'No firewall detected') }
+const localText = { ipv4_only: tr('仅确认 IPv4', 'IPv4 confirmed only'), ipv6_only: tr('仅确认 IPv6', 'IPv6 confirmed only'), unknown: tr('规则未确认', 'Rules unconfirmed'), managed: tr('面板托管', 'Managed by panel'), existing: tr('已有放行策略', 'Existing firewall policy allows access'), none: tr('未检测到防火墙', 'No firewall detected') }
 
 function NetworkPanel({ node, reload, entry, close }: Props & { close: () => void }) {
   const [report, setReport] = useState<NetworkReport>()
@@ -49,9 +100,7 @@ function NetworkPanel({ node, reload, entry, close }: Props & { close: () => voi
   const save = async () => {
     setSaving(true)
     try {
-      await apiFetch(`./api/nodes/${node.id}`, { method: 'PUT', body: JSON.stringify({ firewall_mode: mode }) })
-      clearSwrCache(['./api/nodes'])
-      await reload()
+      await savePortMode(node.id, mode, reload)
     } catch (err) {
       setError(err instanceof Error ? err.message : tr('未能保存端口设置', 'Couldn\'t save port settings'))
     } finally {

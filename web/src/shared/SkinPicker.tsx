@@ -72,7 +72,7 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
   const accentColor = variant === 'probe' ? 'var(--p-accent, #3b82f6)' : 'var(--m-cocoa)'
 
   return (
-    <div ref={boxRef} className={variant === 'probe' ? 'relative' : 'md:relative'}>
+    <div ref={boxRef} className={variant === 'probe' ? 'relative' : 'md:relative 2xl:min-w-[3.75rem]'}>
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -82,7 +82,7 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
         className={
           variant === 'probe'
             ? 'p-btn px-2.5 py-1.5 inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer'
-            : 'px-2.5 py-1.5 rounded-full m-subtle inline-flex items-center gap-1.5 text-xs font-medium hover:opacity-90 cursor-pointer border m-border'
+            : 'max-w-full px-2.5 py-1.5 rounded-full m-subtle inline-flex items-center gap-1.5 text-xs font-medium hover:opacity-90 cursor-pointer border m-border'
         }
         title={tr('当前皮肤: {0} ({1})', 'Current theme: {0} ({1})', current.name, current.enName)}
       >

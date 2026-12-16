@@ -1189,7 +1189,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 onClick={() => void saveSettings(['auto_firewall'])}>{tr('保存端口设置', 'Save port settings')}</button>
             </div>
             <p className="m-muted text-sm leading-relaxed">{tr('节点监听后按需放行，停用、关闭托管或卸载时回收面板创建的规则。关闭后可能影响连接。云安全组需单独配置。', 'Allow ports when nodes start listening. W-UI removes its rules when you disable nodes, turn off management or uninstall. This may interrupt connections. Configure cloud security groups separately.')}</p>
-            <p className="m-muted text-xs">{tr('可在「服务管理 → 网络诊断」为单台服务器覆盖设置。远程节点需要升级 Agent。', 'Override individual servers under Servers → Network diagnostics. Update remote Agents first.')}</p>
+            <p className="m-muted text-xs">{tr('单台服务器可在「服务器 → 网络诊断」单独设置，优先于此处。远程服务器需要同步更新 Agent。', 'Override individual servers under Servers → Network diagnostics. Update remote Agents first.')}</p>
           </section>
         <SecurityAuditPanel
           settings={settings}

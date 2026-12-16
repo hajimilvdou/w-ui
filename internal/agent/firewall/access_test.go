@@ -165,3 +165,167 @@ func TestAccessWildcard(t *testing.T) {
 		t.Fatalf("通配地址切换单栈后未按实际监听托管: %v", got)
 	}
 }
+
+// --- 双栈独立下发，无法读取或写入 IPv6 时仍保留 IPv4，修复后只补缺失的一侧。 ---
+func TestAccessDualStackPartialFailure(t *testing.T) {
+	for _, failure := range []string{"read", "write", "verify"} {
+		t.Run(failure, func(t *testing.T) {
+			fault := failure
+			lines := map[string]string{}
+			changes := map[string]int{}
+			driver := NewManagerWithExec(nil, func(_, bin string, args ...string) (string, error) {
+				broken := bin == "ip6tables"
+				switch args[2] {
+				case "-S":
+					if broken && fault == "read" {
+						return "", os.ErrNotExist
+					}
+					if broken && fault == "verify" && lines[bin] != "" {
+						fault = ""
+						return "", errors.New("模拟复读失败")
+					}
+					return "-P INPUT DROP\n" + lines[bin], nil
+				case "-A":
+					if broken && fault == "write" {
+						return "", errors.New("模拟 IPv6 写入失败")
+					}
+					changes[bin]++
+					lines[bin] = strings.Replace(strings.Join(args[2:], " "), "--dport", "-m tcp --dport", 1)
+				case "-D":
+					lines[bin] = ""
+				default:
+					t.Fatalf("意外的模拟命令 %v", args)
+				}
+				return "", nil
+			})
+			a := NewAccess(t.TempDir(), driver)
+			a.inspect = func() checker.EnvCheckResult {
+				return checker.EnvCheckResult{FirewallBackend: "ufw", HasIPTables: true, UFWActive: true}
+			}
+			want := []Port{{443, "tcp", 4}, {443, "tcp", 6}}
+			if got := a.Sync(want); got.Warning == "" || !slices.Equal(got.Managed, want[:1]) || lines["ip6tables"] != "" {
+				t.Fatalf("单侧失败应报告告警并只保留 IPv4: %+v", got)
+			}
+			fault = ""
+			if got := a.Check(); got.Warning != "" || !slices.Equal(got.Managed, want) || changes["iptables"] != 1 {
+				t.Fatalf("未按需修复: %+v", got)
+			}
+			if got := a.Sync(nil); got.Warning != "" || lines["iptables"] != "" || lines["ip6tables"] != "" {
+				t.Fatalf("清理异常: %+v", got)
+			}
+		})
+	}
+}
+
+// --- 模拟发行版默认的链尾拒绝。绝不移动已有规则，也不把端口专属拒绝当成默认策略。 ---
+func TestAccessIPTablesOrdering(t *testing.T) {
+	const before = "-P INPUT ACCEPT\n-A INPUT -s 192.0.2.1/32 -j DROP\n-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT\n"
+	for _, end := range []string{"-A INPUT -j REJECT --reject-with icmp-host-prohibited", "-A INPUT -j DROP", "-A INPUT -j REJECT"} {
+		t.Run(end, func(t *testing.T) {
+			var managed string
+			driver := NewManagerWithExec(nil, func(_, bin string, args ...string) (string, error) {
+				switch args[2] {
+				case "-S":
+					return before + managed + end + "\n", nil
+				case "-I":
+					if bin != "iptables" || args[3] != "INPUT" || args[4] != "3" || managed != "" {
+						t.Fatalf("插入位置或次数不对: %v", args)
+					}
+					managed = "-A INPUT " + strings.Replace(strings.Join(args[5:], " "), "--dport", "-m tcp --dport", 1) + "\n"
+				case "-D":
+					managed = ""
+				default:
+					t.Fatalf("不能追加到拒绝规则之后: %v", args)
+				}
+				return "", nil
+			})
+			a := NewAccess(t.TempDir(), driver)
+			a.inspect = func() checker.EnvCheckResult { return checker.EnvCheckResult{FirewallBackend: "iptables"} }
+			want := []Port{{22, "tcp", 4}, {443, "tcp", 4}}
+			for _, got := range []Report{a.Sync(want), a.Check()} {
+				if got.Warning != "" || !slices.Equal(got.Managed, want[1:]) || !slices.Equal(got.Existing, want[:1]) {
+					t.Fatalf("未区分已有放行与托管: %+v", got)
+				}
+			}
+			if got := a.Sync(nil); got.Warning != "" || managed != "" {
+				t.Fatalf("回收失败: %+v", got)
+			}
+		})
+	}
+	for _, block := range []string{
+		"-A INPUT -p tcp -m tcp --dport 443 -j REJECT --reject-with tcp-reset",
+		"-A INPUT -p tcp -m tcp --dport 443 -j DROP",
+		"-A INPUT -j DROP\n-A INPUT -p tcp -m tcp --dport 443 -j ACCEPT",
+	} {
+		driver := NewManagerWithExec(nil, func(_, bin string, args ...string) (string, error) {
+			if args[2] != "-S" {
+				t.Fatalf("不能改写定向拒绝或不明确的规则: %v", args)
+			}
+			return before + block, nil
+		})
+		a := NewAccess(t.TempDir(), driver)
+		a.inspect = func() checker.EnvCheckResult { return checker.EnvCheckResult{FirewallBackend: "iptables"} }
+		if got := a.Sync([]Port{{443, "tcp", 4}}); got.Warning == "" || len(got.Managed)+len(got.Existing) > 0 {
+			t.Fatalf("不应报告成功: %+v", got)
+		}
+	}
+}
+
+// --- iptables-nft 可能只初始化了 IPv6 过滤表。额外存在 inet 入站链时不能自动选取。 ---
+func TestAccessNftIPTablesFamily(t *testing.T) {
+	const input = " filter { chain INPUT { type filter hook input priority 0; policy drop; } }"
+	for _, family := range []string{"ip", "ip6"} {
+		rules := "table " + family + input
+		driver := NewManagerWithExec(nil, func(_, bin string, args ...string) (string, error) {
+			if bin != "nft" || strings.Join(args, " ") != "-a -n list ruleset" {
+				t.Fatalf("不应修改防火墙: %s %v", bin, args)
+			}
+			return rules, nil
+		})
+		s := session{manager: driver, cache: map[string]string{}}
+		env := checker.EnvCheckResult{FirewallBackend: "nftables", HasIPTables: true}
+		ports := []Port{{443, "tcp", 6}}
+		if got, err := s.targets(env, ports); err != nil || len(got) != 1 || got[0].Backend != "iptables" {
+			t.Fatalf("%s 应走 iptables 兼容接口: %v %v", family, got, err)
+		}
+		rules += "\ntable inet" + input
+		clear(s.cache)
+		if got, err := s.targets(env, ports); err == nil || len(got) != 0 {
+			t.Fatalf("不应接管混合入站链: %v", got)
+		}
+	}
+}
+
+func TestAccessNftChainOrder(t *testing.T) {
+	const prefix = "type filter hook input priority 0; policy drop;\ntcp dport 22 accept # handle 3\n"
+	const tail = "counter packets 7 bytes 512 reject with icmpx type port-unreachable # handle 12\n"
+	var managed string
+	driver := NewManagerWithExec(nil, func(_, bin string, args ...string) (string, error) {
+		switch strings.Join(args, " ") {
+		case "-a -n list ruleset":
+			return "table inet filter { chain input { type filter hook input priority 0; policy drop; } }", nil
+		case "-a -n list chain inet filter input":
+			return prefix + "udp dport 8443 drop # handle 9\n" + managed + tail, nil
+		case "delete rule inet filter input handle 21":
+			managed = ""
+		default:
+			if bin != "nft" || len(args) != 8 || strings.Join(args[:7], " ") != "insert rule inet filter input position 12" || !strings.Contains(args[7], "tcp dport 8443 accept") || managed != "" {
+				t.Fatalf("错误的规则或位置: %v", args)
+			}
+			managed = args[7] + " # handle 21\n"
+		}
+		return "", nil
+	})
+	a := NewAccess(t.TempDir(), driver)
+	a.inspect = func() checker.EnvCheckResult { return checker.EnvCheckResult{FirewallBackend: "nftables"} }
+	want := []Port{{8443, "tcp", 4}, {8443, "udp", 4}}
+	if got := a.Sync(want); got.Warning == "" || !slices.Equal(got.Managed, want[:1]) {
+		t.Fatalf("已有 UDP 限制不能被覆盖: %+v", got)
+	}
+	if got := a.Check(); got.Warning == "" || !slices.Equal(got.Managed, want[:1]) {
+		t.Fatalf("规则核对异常: %+v", got)
+	}
+	if got := a.Sync(nil); got.Warning != "" || managed != "" {
+		t.Fatalf("清理异常: %+v", got)
+	}
+}

@@ -501,7 +501,7 @@ export const AdminApp: React.FC = () => {
         <StatusTooltipHost />
         {/* Top Floating Pill Navigation Bar */}
         <header className="sticky top-0 z-40 pt-2 px-2 sm:pt-3 sm:px-6">
-          <div className="max-w-[1840px] mx-auto relative m-card skin-header-card px-2.5 sm:px-4 py-2.5 2xl:py-3.5 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-2 2xl:gap-3">
+          <div className="max-w-[1840px] mx-auto relative m-card skin-header-card px-2.5 sm:px-4 py-2.5 2xl:py-3.5 flex flex-wrap items-center justify-between gap-2 2xl:grid 2xl:grid-cols-[minmax(16rem,1fr)_minmax(0,max-content)_minmax(16rem,1fr)] 2xl:gap-3">
             {/* Left Brand + Prominent Drool Mode Entry Pill */}
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -537,31 +537,31 @@ export const AdminApp: React.FC = () => {
               </button>}
             </div>
 
-            {/* Center Nav Pills */}
+            {/* --- 宽屏两侧等宽，窄屏导航独占一行。自动外边距在溢出时归零，首项仍可滚到。 --- */}
             <nav
               ref={navRef}
               aria-label={tr('管理页面', 'Admin panel')}
-              className={`relative order-last basis-full 2xl:order-none 2xl:basis-auto min-w-0 flex items-center justify-between gap-1 overflow-x-auto no-scrollbar py-0.5 ${
+              className={`relative order-last basis-full 2xl:order-none min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5 ${
                 skin === 'liquid-latte' && !droolMode && gooeyRect.width > 0 ? 'skin-nav-has-gooey' : ''
               }`}
             >
               {skin === 'liquid-latte' && !droolMode && gooeyRect.width > 0 && (
-                <div className="skin-gooey-layer" style={{ top: '1.25rem' }} aria-hidden="true">
-                  <div
+                <span className="skin-gooey-layer" style={{ top: '1.25rem' }} aria-hidden="true">
+                  <span
                     className="skin-gooey-trail"
                     style={{ transform: `translateX(${gooeyRect.left}px)`, width: `${gooeyRect.width}px` }}
                   />
-                  <div
+                  <span
                     className="skin-gooey-pill"
                     style={{ transform: `translateX(${gooeyRect.left}px)`, width: `${gooeyRect.width}px` }}
                   />
-                </div>
+                </span>
               )}
               {NAV_GROUPS.filter(group => group.items.some(item => visible(item.id))).map(group => (
                 <div role="group" key={group.label} aria-label={group.label}
-                  className="shrink-0 border-l first-of-type:border-l-0 m-border px-1">
+                  className="shrink-0 first-of-type:ml-auto last-of-type:mr-auto border-l first-of-type:border-l-0 m-border px-1">
                   <div className="h-5 text-center text-xs m-muted" aria-hidden="true">{group.label}</div>
-                  <div className="flex items-center gap-0.5">
+                  <div className="flex items-center justify-center gap-0.5">
                     {group.items.map((item) => {
                       if (!visible(item.id)) return null
                       const active = !droolMode && nav === item.id
@@ -578,7 +578,7 @@ export const AdminApp: React.FC = () => {
                             setDroolMode(false)
                             setNav(item.id)
                           }}
-                          className={`relative z-10 inline-flex shrink-0 items-center gap-1.5 px-2.5 min-[1800px]:px-3.5 py-2 rounded-full text-sm min-[1800px]:text-[15px] font-semibold whitespace-nowrap transition cursor-pointer ${
+                          className={`relative z-10 inline-flex shrink-0 items-center gap-1.5 px-2.5 2xl:px-1.5 min-[1640px]:px-2.5 min-[1800px]:px-3 py-2 rounded-full text-sm min-[1800px]:text-[15px] font-semibold whitespace-nowrap transition cursor-pointer ${
                             active ? 'm-cocoa shadow-sm skin-nav-active' : 'm-muted hover:opacity-80'
                           }`}
                         >
@@ -593,7 +593,7 @@ export const AdminApp: React.FC = () => {
             </nav>
 
             {/* Right Quick Search (Ctrl+K) + Skin Picker + Night Toggle + Admin Pill + Logout */}
-            <div className="ml-auto flex items-center gap-0.5 sm:gap-1.5 shrink-0">
+            <div className="ml-auto flex items-center gap-0.5 sm:gap-1 shrink-0 2xl:max-w-full">
               {full && <button
                 type="button"
                 data-command-palette-trigger="true"
@@ -602,7 +602,7 @@ export const AdminApp: React.FC = () => {
                 title={tr('全局快捷搜索跳转 (Ctrl+K / ⌘K)', 'Search and jump to a page (Ctrl+K / ⌘K)')}
               >
                 <Search className="w-4 h-4" />
-                <span className="hidden xl:inline">⌘K</span>
+                <span className="hidden min-[1800px]:inline">⌘K</span>
               </button>}
               <LanguageButton />
               <SkinPicker
@@ -621,7 +621,7 @@ export const AdminApp: React.FC = () => {
               >
                 {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
-              <div className="hidden min-[1700px]:flex max-w-28 px-3 py-1.5 rounded-full m-rose-pill text-sm font-medium">
+              <div className="hidden min-[1800px]:flex min-w-0 max-w-20 px-2.5 py-1.5 rounded-full m-rose-pill text-sm font-medium">
                 <span className="truncate">{auth.username}</span>
               </div>
               <button

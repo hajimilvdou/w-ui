@@ -42,7 +42,7 @@ import { makeUniqueName, wizardDistribution, wizardQuota, wizardRun } from './dr
 import { createWizardUsers } from './drool/wizardUsers'
 import { saveWizardRecord, wizardTemplateID } from './drool/wizardRecords'
 import { wizardInboundStep, type WizardInbound } from './drool/wizardInbounds'
-import { NetworkButton } from './nodes/NetworkPanel'
+import { NetworkButton, PortManagement } from './nodes/NetworkPanel'
 import { checkNetwork, networkSummary } from './nodes/networkCheck'
 import { sniMessage, useSniCheck } from './nodes/useSniCheck'
 import { verifyWizardClash } from './drool/wizardVerify'
@@ -350,7 +350,7 @@ export const DroolModePage: React.FC<{
     if (!preflight?.env_checked) return tr('未收到目标节点的环境信息，端口占用情况尚未核实。', 'No environment details received from the node yet. Port availability is unverified.')
     try {
       const result = checkWizardPorts(preflight, selectedProtos, ports, hy2PortHop)
-      return selectedNode?.auto_firewall ? tr('启动后按需放行并核对全部入口。云安全组需单独配置。', 'Required entry ports are opened and checked after startup. Configure cloud security groups separately.') : result.message
+      return selectedNode?.auto_firewall ? tr('端口未被占用，启动后将核对放行结果。', 'Ports are available. Firewall rules will be checked after startup.') : result.message
     } catch (err) {
       return err instanceof Error ? err.message : tr('请核对端口设置', 'Check port settings')
     }
@@ -2060,7 +2060,8 @@ export const DroolModePage: React.FC<{
               <strong>{tr('网络与防火墙', 'Network and firewall')}</strong>
               {selectedNode && <NetworkButton node={selectedNode} reload={loadInventory} />}
             </div>
-            <p className="m-muted text-xs">{activeFirewallLabel} · {selectedNode?.auto_firewall ? tr('自动管理', 'Automatic') : tr('手动管理', 'Manual')} · {selectedProtos.map(p => transports(p).join('/').toUpperCase() + ' ' + (ports[p] || tr('未填写', 'Not set'))).join('、')}</p>
+            {selectedNode && <PortManagement key={selectedNode.id} node={selectedNode} reload={loadInventory} />}
+            <p className="m-muted text-xs">{activeFirewallLabel} · {selectedProtos.map(p => transports(p).join('/').toUpperCase() + ' ' + (ports[p] || tr('未填写', 'Not set'))).join('、')}</p>
             {selectedProtos.includes('hysteria2') && hy2PortHop.trim() && <p className="text-xs m-muted">{tr('云安全组还需核对 UDP 跳跃范围', 'Check that your cloud security group allows the UDP hopping range.')} {hy2PortHop}</p>}
             {preset !== 'cf_cdn_rescue' && (
               <button type="button" className="text-xs underline m-muted" onClick={() => {

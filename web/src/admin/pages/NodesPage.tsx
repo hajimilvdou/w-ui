@@ -2,7 +2,7 @@ import { useAccess } from '../adminRole'
 import { tr } from '../../shared/language.ts'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { NetworkButton } from './nodes/NetworkPanel'
-import { checkNetwork, networkAdvice } from './nodes/networkCheck'
+import { checkNetwork, networkSummary } from './nodes/networkCheck'
 import {
   AlertTriangle,
   ArrowRight,
@@ -180,12 +180,8 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
     try {
       const report = await checkNetwork(nodeID, undefined, [entry])
       if (!mountedRef.current) return
-      if (report.warning) return notify(report.warning, 'err')
-      if (!report.rows.length) return notify(tr('未收到该入口的状态，请重新诊断', 'No status received for this entry. Run diagnostics again.'))
-      for (const row of report.rows) {
-        const issue = row.risk || networkAdvice(row)
-        if (issue) return notify(`${row.port}/${row.protocol.toUpperCase()} · ${issue}`)
-      }
+      const result = networkSummary(report)
+      if (report.auto || !result.passed) notify(result.message, report.warning ? 'err' : undefined)
     } catch {
       if (mountedRef.current) notify(tr('配置已保存，网络状态未确认，请点击网络诊断', 'Settings saved. Run network diagnostics to confirm connectivity.'))
     }
@@ -908,9 +904,7 @@ export const NodesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           nodes={nodes}
           notify={notify}
           onClose={() => setWizardOpen(false)}
-          onNodesChanged={() => {
-            loadAll(true)
-          }}
+          onNodesChanged={loadAll}
           onCreated={(nodeID, entry) => {
             setWizardOpen(false)
             loadAll()

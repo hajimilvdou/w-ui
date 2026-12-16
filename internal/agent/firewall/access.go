@@ -33,9 +33,10 @@ type rule struct {
 
 // Report 和配置回执分开，防火墙不可写不能伪装成代理配置未应用。
 type Report struct {
-	Backend string `json:"backend"`
-	Managed []Port `json:"managed,omitempty"`
-	Warning string `json:"warning,omitempty"`
+	Backend  string `json:"backend"`
+	Managed  []Port `json:"managed,omitempty"`
+	Existing []Port `json:"existing,omitempty"`
+	Warning  string `json:"warning,omitempty"`
 }
 
 // Access 只保存成功应用的监听集合，供重载和人工复查使用。
@@ -176,7 +177,8 @@ func (a *Access) reconcile(report *Report) error {
 	}
 	tag := fmt.Sprintf("wui-port-%x", sha256.Sum256([]byte(dir)))[:19]
 	d := session{manager: a.driver, tag: tag, cache: map[string]string{}}
-	var next, keep, add, remove []rule
+	var next, keep, remove []rule
+	var batches [2][]rule
 	var issues []error
 	owned := make(map[rule]bool, len(old))
 	for _, r := range old {
@@ -189,6 +191,8 @@ func (a *Access) reconcile(report *Report) error {
 		next, err = d.targets(env, a.want)
 		if len(next) > 0 {
 			report.Backend = next[0].Backend
+		} else if err == nil {
+			report.Backend = "none"
 		}
 		if err != nil {
 			issues = append(issues, err)
@@ -213,8 +217,13 @@ func (a *Access) reconcile(report *Report) error {
 		}
 		switch state {
 		case "":
-			add = append(add, r)
-		case "existing": // 既有放行规则不接管
+			i := 0
+			if r.Family == 6 {
+				i = 1
+			}
+			batches[i] = append(batches[i], r)
+		case "existing":
+			report.Existing = append(report.Existing, r.Port)
 		default:
 			if owned[r] {
 				keep = append(keep, r)
@@ -229,43 +238,33 @@ func (a *Access) reconcile(report *Report) error {
 			remove = append(remove, r)
 		}
 	}
-	if len(add) > 0 && len(issues) == 0 {
-		pending := slices.Clone(old)
-		for _, r := range add {
+	// --- 先记录本次可能写入的规则。两种地址族分别提交，IPv6 不可用不影响 IPv4。 ---
+	pending := slices.Clone(old)
+	for _, batch := range batches {
+		for _, r := range batch {
 			if !owned[r] {
 				pending = append(pending, r)
 			}
 		}
-		if len(pending) > len(old) {
-			if err := a.persist(pending); err != nil {
-				return err
-			}
+	}
+	if len(pending) > len(old) {
+		if err := a.persist(pending); err != nil {
+			return err
 		}
-		done := 0
-		for i, r := range add {
-			done = i + 1
-			if e := d.change(r, ""); e != nil {
-				issues = append(issues, e)
-				break
-			}
+	}
+	for _, batch := range batches {
+		if len(batch) == 0 {
+			continue
 		}
-		clear(d.cache)
-		clear(d.index)
-		// --- 成功回执之外还要复读规则。并发重载或命令超时，回滚本批新增项 ---
-		for _, r := range add[:done] {
-			state, e := d.lookup(r, false)
-			if e != nil || state == "" {
-				issues = append(issues, fmt.Errorf("%s 放行结果未确认", r.Port))
-				break
-			}
+		done, err := d.addBatch(batch)
+		if err != nil {
+			issues = append(issues, err)
+			remove = append(remove, done...)
+			continue
 		}
-		if len(issues) > 0 {
-			remove = append(remove, add[:done]...)
-		} else {
-			for _, r := range add {
-				report.Managed = append(report.Managed, r.Port)
-			}
-			keep = append(keep, add...)
+		keep = append(keep, batch...)
+		for _, r := range batch {
+			report.Managed = append(report.Managed, r.Port)
 		}
 	}
 	for _, r := range remove {
@@ -278,7 +277,7 @@ func (a *Access) reconcile(report *Report) error {
 			issues = append(issues, e)
 		}
 	}
-	if !slices.Equal(keep, old) || len(remove) > 0 {
+	if !slices.Equal(keep, pending) {
 		issues = append(issues, a.persist(keep))
 	}
 	return errors.Join(issues...)
