@@ -33,10 +33,14 @@ test('逐页核对双语文案，参数和占位符数值一致', () => {
     for (const file of fs.readdirSync(dir, { recursive: true }).filter(name => /\.tsx?$/.test(name))) {
       const source = ts.createSourceFile(file, fs.readFileSync(new URL(file, dir), 'utf8'), ts.ScriptTarget.Latest)
       function visit(node) {
+        if (ts.isJsxText(node) || (ts.isJsxAttribute(node) && node.initializer && ts.isStringLiteral(node.initializer))) {
+          assert.doesNotMatch(node.getText(source), /\p{Script=Han}/u, file + ' ' + node.getText(source))
+        }
         if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'tr') {
           const [zh, en, ...values] = node.arguments
           const at = file + ' ' + zh.text
           assert.ok(ts.isStringLiteral(zh) && ts.isStringLiteral(en) && en.text.trim(), at)
+          assert.doesNotMatch(zh.text + en.text, /&(?:apos|nbsp|amp|gt|lt|quot|#\d+);/, at)
           assert.doesNotMatch(en.text, /\p{Script=Han}/u, at)
           assert.deepEqual(slots(zh.text), slots(en.text), at)
           assert.deepEqual([...new Set(slots(zh.text))], values.map((_, i) => i).sort(), at)

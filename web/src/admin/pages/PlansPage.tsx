@@ -260,7 +260,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   {issue ? (
                     <button type="button" disabled={phase !== 'ready'} onClick={() => setEditing(p)}
                       className="px-2.5 py-1 rounded-lg text-xs m-amber-pill font-medium disabled:opacity-50">
-                      {issue}{tr('异常 · 查看修复', 'Issue · Review fix')}
+                      {tr('{0}异常 · 查看修复', 'Check {0} · Review fix', issue)}
                     </button>
                   ) : (
                     <span className="px-2 py-0.5 rounded-full text-[10px] m-teal-pill font-medium">
@@ -352,7 +352,7 @@ function UnreadableExtra({ name, onReset }: { name: string; onReset: () => void 
   }
   return (
     <div role="alert" className="m-amber-pill rounded-xl p-3 text-xs">
-      {name}{tr('无法完整读取，保存其他设置会保留原配置。', 'Could not read all settings. Saving other changes will preserve the originals.')}
+      {tr('{0}无法完整读取，保存其他设置会保留原配置。', 'Could not read {0}. Saving other settings will keep the original values.', name)}
       <button type="button" className="ml-2 underline cursor-pointer" onClick={reset}>{tr('重置并编辑', 'Reset and edit')}</button>
     </div>
   )
@@ -1369,7 +1369,7 @@ const PlanEditorModal: React.FC<{
               <>
                 {issue && (
                   <div className="m-amber-pill rounded-xl p-3 mb-3 space-y-1.5 text-xs" role="alert">
-                    <div className="font-semibold">{issue}{tr('异常，当前套餐无法使用节点。', 'error. Nodes are unavailable on this plan.')}</div>
+                    <div className="font-semibold">{tr('{0}异常，当前套餐无法使用节点。', 'Check {0}. Nodes are unavailable on this plan.', issue)}</div>
                     <p>{replaceSelection ? tr('请重新选择允许使用的节点。未勾选时不授权任何节点。', 'Select which nodes to allow. Leaving all unchecked grants access to none.') : tr('修复将清空损坏的标签，保留原手选列表及节点设置。', 'Repair clears damaged tags but keeps your manually selected nodes and settings.')}</p>
                     {plan?.InvalidNodeOverrides && <p>{tr('损坏的选择规则及其中的别名、倍率等设置将被替换。', 'Invalid selection rules will be replaced, including aliases and multipliers.')}</p>}
                     {!draft.repairing && (

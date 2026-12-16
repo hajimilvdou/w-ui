@@ -163,7 +163,7 @@ export const AdminApp: React.FC = () => {
   const [requestedNav, setNav] = useState<NavID>(initialRoute.nav)
   const [settingsTab, setSettingsTab] = useState<SettingsSubTab>(initialRoute.settingsTab)
   const [wizardRequested, setDroolMode] = useState(initialRoute.drool)
-  const access = auth?.access ?? fullAccess
+  const access = auth?.owner ? fullAccess : auth?.access ?? {}
   const full = hasFullBusiness(access)
   const droolMode = full && wizardRequested
   const preloadRoute = full ? preloadFullRoute : preloadChunkOnly
@@ -411,9 +411,9 @@ export const AdminApp: React.FC = () => {
         data-night={dark ? 'true' : 'false'}
       >
         <SkinSvgFilters />
-        <div className="m-card skin-header-card w-full max-w-sm p-7 space-y-5 relative">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
+        <div className="m-card skin-header-card w-full max-w-sm p-4 sm:p-6 space-y-5 relative">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 basis-36 items-center gap-2.5">
               <SmilingCatLogo size={32} />
               <div>
                 <div className="text-base font-bold tracking-tight">W-UI</div>
@@ -422,7 +422,7 @@ export const AdminApp: React.FC = () => {
                 </div>
               </div>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="ml-auto flex items-center gap-1.5">
               <LanguageButton />
               <SkinPicker
                 theme={skin}
@@ -501,7 +501,7 @@ export const AdminApp: React.FC = () => {
         <StatusTooltipHost />
         {/* Top Floating Pill Navigation Bar */}
         <header className="sticky top-0 z-40 pt-2 px-2 sm:pt-3 sm:px-6">
-          <div className="max-w-[1840px] mx-auto m-card skin-header-card px-2.5 sm:px-4 py-2.5 2xl:py-3.5 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-2 2xl:gap-3">
+          <div className="max-w-[1840px] mx-auto relative m-card skin-header-card px-2.5 sm:px-4 py-2.5 2xl:py-3.5 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-2 2xl:gap-3">
             {/* Left Brand + Prominent Drool Mode Entry Pill */}
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -593,7 +593,7 @@ export const AdminApp: React.FC = () => {
             </nav>
 
             {/* Right Quick Search (Ctrl+K) + Skin Picker + Night Toggle + Admin Pill + Logout */}
-            <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
+            <div className="ml-auto flex items-center gap-0.5 sm:gap-1.5 shrink-0">
               {full && <button
                 type="button"
                 data-command-palette-trigger="true"

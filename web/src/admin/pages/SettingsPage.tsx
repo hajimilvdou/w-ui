@@ -1268,7 +1268,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 />
                 <div>
                   <div className="font-semibold flex flex-wrap items-center gap-1.5">
-                    <span>{tr('自动申请 Let&apos;s Encrypt 裸公网 IP 正规 HTTPS 证书', 'Request a Let\'s Encrypt HTTPS certificate for the public IP')}</span>
+                    <span>{tr('自动申请 Let\'s Encrypt 裸公网 IP 正规 HTTPS 证书', 'Request a Let\'s Encrypt HTTPS certificate for the public IP')}</span>
                     <span className="text-[10px] px-2 py-0.5 rounded-full m-teal-pill font-medium">{tr('默认开启 · 免域名', 'On by default · No domain needed')}</span>
                   </div>
                   <div className="text-xs m-muted mt-0.5 leading-relaxed">
@@ -1314,7 +1314,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 />
                 <div>
                   <div className="font-semibold">{tr('合法 CA 证书节点自动跳过指纹固定 (Pin-SHA256)', 'Skip fingerprint pinning (Pin-SHA256) for trusted CA certificates')}</div>
-                  <div className="text-xs m-muted mt-0.5">{tr('使用 Let&apos;s Encrypt / ZeroSSL 等正规证书时避免每 60 天自动续期导致旧订阅断连', 'Avoid broken subscriptions after routine certificate renewals by Let\'s Encrypt, ZeroSSL and other trusted CAs')}</div>
+                  <div className="text-xs m-muted mt-0.5">{tr('使用 Let\'s Encrypt / ZeroSSL 等正规证书时避免每 60 天自动续期导致旧订阅断连', 'Avoid broken subscriptions after routine certificate renewals by Let\'s Encrypt, ZeroSSL and other trusted CAs')}</div>
                 </div>
               </label>
             </div>
@@ -1322,7 +1322,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <label className="block m-muted mb-1.5">{tr('外部机场噪音节点过滤正则', 'Filter unrelated entries in external subscriptions (regex)')}</label>
               <input
                 className="m-input w-full font-mono"
-                placeholder="剩余|流量|到期|订阅|时间|重置"
+                placeholder={tr('剩余|流量|到期|订阅|时间|重置', 'remaining|traffic|expiry|subscription|time|reset')}
                 value={settings.external_node_filter_regex ?? '剩余|流量|到期|订阅|时间|重置'}
                 onChange={(e) => setVal('external_node_filter_regex', e.target.value)}
               />
@@ -1361,7 +1361,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               {ipCert?.cert_valid && !ipCert.show_warning ? (
                 <div className="p-3 rounded-xl m-teal-pill text-xs leading-relaxed space-y-1">
                   <div>
-                    <strong>{tr('Let&apos;s Encrypt 公网 IP 证书已生效', 'Let\'s Encrypt public IP certificate active')}{ipCert.issuer ? `（${ipCert.issuer}）` : ''}！</strong>
+                    <strong>{tr('已启用 Let\'s Encrypt 公网 IP 证书', 'Let\'s Encrypt public IP certificate active')}{ipCert.issuer && tr('（{0}）', ' ({0})', ipCert.issuer)}</strong>
                   </div>
                   <div className="font-mono text-[11px] break-all">
                     {ipCert.sub_base_url}/s/&lt;token&gt;

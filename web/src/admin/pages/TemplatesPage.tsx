@@ -1,3 +1,4 @@
+import { useOwner } from '../adminRole'
 import { tr } from '../../shared/language.ts'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ExternalLink, Eye, FileCode2, Globe, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
@@ -33,6 +34,7 @@ const previewFamily = (family: string) => {
 
 export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const confirm = useConfirm()
+  const owner = useOwner()
   const cachedTemplates = readSwrCache<SubTemplateModel[]>('./api/templates')
   const firstCached = cachedTemplates && cachedTemplates.length > 0 ? cachedTemplates[0] : null
   const [list, setList] = useState<SubTemplateModel[]>(() => cachedTemplates || [])
@@ -454,7 +456,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       </div>
                       <div className="text-[11px] opacity-80 mt-1">{src.description}</div>
                       <div className="text-[10px] opacity-70 mt-1">
-                        {tr('更新频率：', 'Update frequency')}{src.update_freq} {tr('· 内含', '· Includes')} {src.rule_count} {tr('组上游规则集 · sing-box 同步使用', 'upstream rule sets · Also used by sing-box')} {src.singbox_repo}
+                        {tr('更新频率：', 'Update frequency')} {src.update_freq} {tr('· 内含', '· Includes')} {src.rule_count} {tr('组上游规则集 · sing-box 同步使用', 'upstream rule sets · Also used by sing-box')} {src.singbox_repo}
                       </div>
                     </div>
                   )
@@ -707,7 +709,7 @@ export const TemplatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           <div className="lg:col-span-5 m-card p-5 flex flex-col space-y-3 lg:sticky lg:top-20 self-start">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="text-sm font-semibold">{tr('实时订阅编译预览', 'Live subscription preview')}</div>
+                <div className="text-sm font-semibold">{owner ? tr('实时订阅编译预览', 'Live subscription preview') : tr('模板预览（示例节点）', 'Template preview (sample node)')}</div>
                 <div className="text-[11px] m-muted">
                   {needsRepair ? tr('等待修复模板', 'Fix the template to preview') : previewError ? tr('预览失败', 'Preview failed') : preview
                     ? (preview.total_node_count != null && preview.total_node_count !== preview.node_count

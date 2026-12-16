@@ -46,7 +46,8 @@ export async function createWizardInbound(identity: Identity, details: Details) 
 
 /** 重试先按本次任务的固定标识核对已保存入口，再按原顺序补建缺失项。 */
 export function wizardInboundStep(nodeID: number, planTag: string, entries: Entry[], active: () => boolean) {
-  const tags = JSON.stringify([planTag, tr('流口水模式', 'Quick setup')])
+  // --- 标签参与任务身份核对，切换界面语言时保持原值。 ---
+  const tags = JSON.stringify([planTag, '流口水模式'])
   const planned = entries.map(({ protocol, port, build }) => ({
     identity: { NodeID: nodeID, Protocol: protocol, ListenPort: port, Tag: planTag + '-' + protocol, TagsJSON: tags },
     build,

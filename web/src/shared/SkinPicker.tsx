@@ -72,7 +72,7 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
   const accentColor = variant === 'probe' ? 'var(--p-accent, #3b82f6)' : 'var(--m-cocoa)'
 
   return (
-    <div ref={boxRef} className="relative">
+    <div ref={boxRef} className={variant === 'probe' ? 'relative' : 'md:relative'}>
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -97,7 +97,9 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
       {open && (
         <div
           data-skin-picker-popover="true"
-          className="skin-popover absolute right-0 mt-2 w-[316px] sm:w-[360px] p-3.5 z-50 space-y-3"
+          className={`skin-popover absolute mt-2 max-h-[70dvh] overflow-y-auto overscroll-contain p-3.5 z-50 space-y-3 ${
+            variant === 'probe' ? 'right-0 w-[316px] sm:w-[360px]' : 'inset-x-0 top-full md:left-auto md:w-[360px]'
+          }`}
         >
           <div className="flex items-center justify-between gap-2 pb-2 border-b" style={{ borderColor }}>
             <div>

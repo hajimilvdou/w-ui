@@ -149,30 +149,38 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		dailySeries[i].Avg7Bytes = sum.average(uint64(min(i+1, 7)))
 	}
 
+	// --- 流量查看权限保留总数，账号和节点明细沿用各自的查看权限。 ---
+	showUsers := canView(r, "users")
+	showNodes := canView(r, "nodes")
+	showServers := canView(r, "servers")
 	var overLimitUsers, expiringUsers int
 	var alerts []map[string]any
 	for _, u := range users {
 		limit := u.EffectiveTrafficLimit()
 		if limit > 0 && u.TrafficUsedBytes >= limit {
 			overLimitUsers++
-			alerts = append(alerts, map[string]any{
-				"severity": "high",
-				"kind":     "user_over_limit",
-				"title":    "用户流量超额已停用",
-				"detail":   u.Username,
-			})
+			if showUsers {
+				alerts = append(alerts, map[string]any{
+					"severity": "high",
+					"kind":     "user_over_limit",
+					"title":    "用户流量超额已停用",
+					"detail":   u.Username,
+				})
+			}
 		}
 		if u.ExpireAt != nil && !u.ExpiredAt(now) {
 			remDays := int(math.Ceil(u.ExpireAt.Sub(now).Hours() / 24.0))
 			if remDays >= 0 && remDays <= 7 {
 				expiringUsers++
-				alerts = append(alerts, map[string]any{
-					"severity": "medium",
-					"kind":     "user_expiring",
-					"title":    "用户 7 天内到期",
-					"detail":   u.Username,
-					"days":     remDays,
-				})
+				if showUsers {
+					alerts = append(alerts, map[string]any{
+						"severity": "medium",
+						"kind":     "user_expiring",
+						"title":    "用户 7 天内到期",
+						"detail":   u.Username,
+						"days":     remDays,
+					})
+				}
 			}
 		}
 	}
@@ -186,35 +194,31 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		BilledBytes int64  `json:"billed_bytes"`
 		Deleted     bool   `json:"deleted,omitempty"`
 	}
-	topUsers := make([]topUserRow, 0, len(users)+1)
-	for _, u := range users {
-		v := usage.current[u.ID]
-		topUsers = append(topUsers, topUserRow{
-			UserID: u.ID, Username: u.Username, UpBytes: v.up, DownBytes: v.down,
-			Total: v.raw(), BilledBytes: v.billed,
-		})
-	}
-	if v := usage.historical; v.raw() > 0 || v.billed > 0 {
-		topUsers = append(topUsers, topUserRow{
-			Username: "已删除/历史用户", Deleted: true, UpBytes: v.up, DownBytes: v.down,
-			Total: v.raw(), BilledBytes: v.billed,
-		})
-	}
-	sort.Slice(topUsers, func(i, j int) bool {
-		if topUsers[i].Total != topUsers[j].Total {
-			return topUsers[i].Total > topUsers[j].Total
+	topUsers := []topUserRow{}
+	if showUsers {
+		topUsers = make([]topUserRow, 0, len(users)+1)
+		for _, u := range users {
+			v := usage.current[u.ID]
+			topUsers = append(topUsers, topUserRow{
+				UserID: u.ID, Username: u.Username, UpBytes: v.up, DownBytes: v.down,
+				Total: v.raw(), BilledBytes: v.billed,
+			})
 		}
-		return topUsers[i].Username < topUsers[j].Username
-	})
-	if len(topUsers) > 8 {
-		topUsers = topUsers[:8]
-	}
-
-	nodeNameByID := map[uint]string{}
-	nodeRegionByID := map[uint]string{}
-	for _, n := range nodes {
-		nodeNameByID[n.ID] = n.Name
-		nodeRegionByID[n.ID] = n.RegionCode
+		if v := usage.historical; v.raw() > 0 || v.billed > 0 {
+			topUsers = append(topUsers, topUserRow{
+				Username: "已删除/历史用户", Deleted: true, UpBytes: v.up, DownBytes: v.down,
+				Total: v.raw(), BilledBytes: v.billed,
+			})
+		}
+		sort.Slice(topUsers, func(i, j int) bool {
+			if topUsers[i].Total != topUsers[j].Total {
+				return topUsers[i].Total > topUsers[j].Total
+			}
+			return topUsers[i].Username < topUsers[j].Username
+		})
+		if len(topUsers) > 8 {
+			topUsers = topUsers[:8]
+		}
 	}
 
 	type topNodeRow struct {
@@ -225,42 +229,53 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 		RegionCode string `json:"region_code"`
 		Bytes      int64  `json:"bytes"`
 	}
-	topNodes := make([]topNodeRow, 0, len(inbounds)+1)
-	for _, inb := range inbounds {
-		b := entries.current[inb.ID].raw()
-		topNodes = append(topNodes, topNodeRow{
-			InboundID:  inb.ID,
-			Name:       inb.Name,
-			Protocol:   inb.Protocol,
-			ServerName: nodeNameByID[inb.NodeID],
-			RegionCode: nodeRegionByID[inb.NodeID],
-			Bytes:      b,
-		})
-	}
-	if deletedInbBytes := entries.historical.raw(); deletedInbBytes > 0 {
-		topNodes = append(topNodes, topNodeRow{
-			InboundID:  0,
-			Name:       historicalInbound,
-			Protocol:   "HISTORICAL",
-			ServerName: "历史记录",
-			Bytes:      deletedInbBytes,
-		})
-	}
-	sort.Slice(topNodes, func(i, j int) bool {
-		if topNodes[i].Bytes != topNodes[j].Bytes {
-			return topNodes[i].Bytes > topNodes[j].Bytes
+	topNodes := []topNodeRow{}
+	if showNodes {
+		nodeNameByID := map[uint]string{}
+		nodeRegionByID := map[uint]string{}
+		if showServers {
+			for _, n := range nodes {
+				nodeNameByID[n.ID] = n.Name
+				nodeRegionByID[n.ID] = n.RegionCode
+			}
 		}
-		return topNodes[i].Name < topNodes[j].Name
-	})
-	if len(topNodes) > 8 {
-		topNodes = topNodes[:8]
+		topNodes = make([]topNodeRow, 0, len(inbounds)+1)
+		for _, inb := range inbounds {
+			b := entries.current[inb.ID].raw()
+			topNodes = append(topNodes, topNodeRow{
+				InboundID:  inb.ID,
+				Name:       inb.Name,
+				Protocol:   inb.Protocol,
+				ServerName: nodeNameByID[inb.NodeID],
+				RegionCode: nodeRegionByID[inb.NodeID],
+				Bytes:      b,
+			})
+		}
+		if deletedInbBytes := entries.historical.raw(); deletedInbBytes > 0 {
+			topNodes = append(topNodes, topNodeRow{
+				InboundID:  0,
+				Name:       historicalInbound,
+				Protocol:   "HISTORICAL",
+				ServerName: "历史记录",
+				Bytes:      deletedInbBytes,
+			})
+		}
+		sort.Slice(topNodes, func(i, j int) bool {
+			if topNodes[i].Bytes != topNodes[j].Bytes {
+				return topNodes[i].Bytes > topNodes[j].Bytes
+			}
+			return topNodes[i].Name < topNodes[j].Name
+		})
+		if len(topNodes) > 8 {
+			topNodes = topNodes[:8]
+		}
 	}
 
 	// Server status with cycle-elapsed tick & cycle-accurate quota ratio (reuses single nodeDaily query).
 	cycleTraffic := hub.ComputeNodesCycleTrafficFromRows(nodes, nodeDaily, now)
 	var limitedQuotaSum, limitedUsedSum float64
 	serverStatuses := make([]map[string]any, 0, len(nodes))
-	serverDest := servers.rows(nodes, false)
+	serverDest := []map[string]any{}
 	for _, n := range nodes {
 		cycleUsed := cycleTraffic[n.ID].Used
 		elapsedPct := computeCycleElapsedPct(now, n.QuotaResetDay)
@@ -271,7 +286,7 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 			limitedUsedSum += float64(cycleUsed)
 			quotaPct = math.Min(100, float64(cycleUsed)/float64(n.MonthlyQuotaBytes)*100.0)
 			status = quotaPace(quotaPct, elapsedPct, cycleUsed >= n.MonthlyQuotaBytes)
-			if status == "exhaust_early" || status == "exhausted" {
+			if showServers && (status == "exhaust_early" || status == "exhausted") {
 				title := "服务器配额预计提前用完"
 				if status == "exhausted" {
 					title = "服务器配额已耗尽"
@@ -283,6 +298,9 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 					"detail":   n.Name,
 				})
 			}
+		}
+		if !showServers {
+			continue
 		}
 		downBps, online := live.OnlineDownBps[n.ID]
 		if !online {
@@ -306,9 +324,12 @@ func (a *AnalyticsHandler) HandleDashboard(w http.ResponseWriter, r *http.Reques
 			"pace_status":         status,
 		})
 	}
-	sort.Slice(serverDest, func(i, j int) bool {
-		return serverDest[i]["bytes"].(int64) > serverDest[j]["bytes"].(int64)
-	})
+	if showServers {
+		serverDest = servers.rows(nodes, false)
+		sort.Slice(serverDest, func(i, j int) bool {
+			return serverDest[i]["bytes"].(int64) > serverDest[j]["bytes"].(int64)
+		})
+	}
 
 	var limitedQuotaPct float64
 	if limitedQuotaSum > 0 {
@@ -528,8 +549,10 @@ func (a *AnalyticsHandler) HandleNodesAnalytics(w http.ResponseWriter, r *http.R
 		return
 	}
 	nodeMap := make(map[uint]*store.Node, len(nodes))
-	for i := range nodes {
-		nodeMap[nodes[i].ID] = &nodes[i]
+	if canView(r, "servers") {
+		for i := range nodes {
+			nodeMap[nodes[i].ID] = &nodes[i]
+		}
 	}
 	protoCount := map[string]int{}
 	protoBytes := map[string]int64{}
@@ -789,6 +812,11 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 	}
 	sort.Slice(dailyStacked, func(i, j int) bool { return dailyStacked[i].Date < dailyStacked[j].Date })
 
+	showServers := canView(r, "servers")
+	serverRows := []map[string]any{}
+	if showServers {
+		serverRows = servers.rows(nodes, true)
+	}
 	var totalQuotaRemain, totalQuotaCap int64
 	forecasts := make([]map[string]any, 0, len(nodes))
 	for _, n := range nodes {
@@ -797,6 +825,9 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 			rem := max(int64(0), n.MonthlyQuotaBytes-cycle.Used)
 			totalQuotaRemain = hub.AdjustTrafficBytes(totalQuotaRemain, rem)
 			totalQuotaCap = hub.AdjustTrafficBytes(totalQuotaCap, n.MonthlyQuotaBytes)
+			if !showServers {
+				continue
+			}
 			daysLeft := daysUntilResetDay(now, n.QuotaResetDay)
 			forecast := forecastQuota(n, cycle, node7dSum[n.ID], daysLeft)
 			forecasts = append(forecasts, map[string]any{
@@ -831,7 +862,7 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 		},
 		"daily_stacked": dailyStacked,
 		"forecasts":     forecasts,
-		"servers":       servers.rows(nodes, true),
+		"servers":       serverRows,
 	})
 }
 

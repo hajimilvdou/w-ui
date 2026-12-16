@@ -1,3 +1,5 @@
+import { serverMessage } from '@shared/serverMessages'
+import { useAccess } from '../adminRole'
 import { tr } from '../../shared/language.ts'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
@@ -42,6 +44,7 @@ function analyticsURL(tab: SubTab, rng: RangeOpt): string {
 }
 
 export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => void }> = ({ notify, onOpenCerts }) => {
+  const access = useAccess()
   const [subTab, setSubTab] = useState<SubTab>('dashboard')
   const [range, setRange] = useState<RangeOpt>('month')
   const onError = useCallback((err: unknown) => {
@@ -127,12 +130,12 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
       {/* Header Row: 4-tab switcher + Sub-IP HTTPS Warning Badge + Time Range Pills */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="inline-flex items-center gap-1.5 p-1.5 rounded-full m-card">
-            {subTabs.map((t) => (
+          <div className="inline-flex flex-wrap items-center gap-1.5 p-1.5 rounded-2xl m-card">
+            {subTabs.filter(t => t.id === 'dashboard' || access[t.id]).map((t) => (
               <button
                 key={t.id}
                 onClick={() => setSubTab(t.id)}
-                className={`px-4 py-1.5 rounded-full text-xs font-medium transition cursor-pointer ${
+                className={`px-2 sm:px-4 py-1.5 rounded-full text-xs font-medium transition cursor-pointer ${
                   subTab === t.id ? 'm-cocoa shadow-sm skin-nav-active' : 'm-muted hover:opacity-80'
                 }`}
               >
@@ -243,7 +246,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
             />
             <KpiCard
               icon={<ShieldAlert className="w-4 h-4" style={{ color: 'var(--m-amber)' }} />}
-              label={tr('待处理关注', 'Needs attention')}
+              label={tr('可见告警', 'Visible alerts')}
               value={tr('{0} 项', '{0} items', (dash.alerts || []).length)}
               sub={tr('超额 {0} · 快到期 {1}', 'Over quota {0} · Expiring soon {1}', dash.kpi.over_limit_users, dash.kpi.expiring_users)}
             />
@@ -266,14 +269,14 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           {/* Row 3: Top Users, Top Nodes, Composition / Server Donut */}
           {(() => {
             const topUserItems = (dash.top_users || []).map((u: any) => ({
-              label: u.username,
+              label: u.deleted ? tr('已删除/历史用户', 'Deleted users') : u.username,
               value: u.total_bytes || 0,
               sub: u.deleted
                 ? tr('已删账号历史记录 · 上 {0} · 下 {1}', 'Deleted accounts · Up {0} · Down {1}', formatBytes(u.up_bytes), formatBytes(u.down_bytes))
                 : tr('上 {0} · 下 {1}', 'Up {0} · Down {1}', formatBytes(u.up_bytes), formatBytes(u.down_bytes)),
             }))
             const topNodeItems = (dash.top_nodes || []).map((n: any) => ({
-              label: n.name,
+              label: n.inbound_id === 0 ? tr('已删除入站节点', 'Deleted nodes') : n.name,
               value: n.bytes || 0,
               sub: n.inbound_id === 0 ? tr('历史记录', 'History') : `${(n.protocol || '').toUpperCase()} · ${n.server_name || '—'}`,
             }))
@@ -322,7 +325,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
               if (c > 0) parts.push(tr('转发 {0}', 'Relay {0}', formatBytes(c)))
               if (o > 0) parts.push(tr('未归类 {0}', 'Unclassified {0}', formatBytes(o)))
               return {
-                name: s.name,
+                name: s.node_id === 0 ? tr('已删除服务器', 'Deleted servers') : s.name,
                 value: Number(s.bytes) || 0,
                 valueText: formatBytes(s.bytes || 0),
                 sub: parts.join(' · '),
@@ -331,8 +334,8 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
             })
 
             return (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                <div className="lg:col-span-4 m-card p-5">
+              <div className="grid gap-4 lg:grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))]">
+                {access.users && <div className="m-card min-w-0 p-5">
                   <div className="flex items-center justify-between gap-2 mb-3">
                     <div className="text-sm font-semibold">{tr('用户流量排行', 'Top users by traffic')}</div>
                     <span className="text-[10px] font-mono m-muted">
@@ -346,9 +349,9 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                     nicTotal={nicTotal}
                     baseLabel={tr('周期代理流量', 'Proxy traffic this period')}
                   />
-                </div>
+                </div>}
 
-                <div className="lg:col-span-4 m-card p-5">
+                {access.nodes && <div className="m-card min-w-0 p-5">
                   <div className="flex items-center justify-between gap-2 mb-3">
                     <div className="text-sm font-semibold">{tr('节点流量排行', 'Top nodes by traffic')}</div>
                     <span className="text-[10px] font-mono m-muted">
@@ -362,15 +365,15 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                     nicTotal={nicTotal}
                     baseLabel={tr('周期代理流量', 'Proxy traffic this period')}
                   />
-                </div>
+                </div>}
 
-                <div className="lg:col-span-4 m-card p-5 flex flex-col justify-between" data-card="traffic-share-donut">
+                <div className="m-card min-w-0 p-5 flex flex-col justify-between" data-card="traffic-share-donut">
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-3">
                       <div className="text-sm font-semibold">
                         {donutMode === 'composition' ? tr('对账流量构成', 'Traffic mix') : tr('各服务器占比', 'Share by server')}
                       </div>
-                      <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full m-subtle text-[10px]">
+                      {access.servers && <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full m-subtle text-[10px]">
                         <button
                           type="button"
                           onClick={() => setDonutMode('composition')}
@@ -389,7 +392,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                         >
                           {tr('按服务器', 'By server')}
                         </button>
-                      </div>
+                      </div>}
                     </div>
                     <SimpleDonut
                       segments={donutMode === 'composition' ? compSegments : serverSegments}
@@ -411,14 +414,14 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           })()}
 
           {/* Row 4: Needs Attention & Server Quota Progress with Cycle Tick */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          {(access.users || access.servers) && <div className={access.servers ? 'grid grid-cols-1 lg:grid-cols-12 gap-4' : ''}>
             <div className="lg:col-span-5 m-card p-5">
               <div className="text-sm font-semibold mb-3">{tr('需要关注', 'Attention needed')}</div>
               {(dash.alerts || []).length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-6 text-center">
                   <SleepingCatIllustration />
                   <div className="text-xs font-medium mt-2">{tr('一切平稳，小猫安心打盹中', 'All clear. The cat can nap.')}</div>
-                  <div className="text-[11px] m-muted mt-0.5">{tr('当前无离线服务器、无超额或临期告警', 'All servers are online. No quota or expiry alerts.')}</div>
+                  <div className="text-[11px] m-muted mt-0.5">{tr('当前可查看的范围内没有告警', 'No alerts for the accounts or servers you can view.')}</div>
                 </div>
               ) : (
                 <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
@@ -432,7 +435,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                           className="w-3.5 h-3.5 shrink-0"
                           style={{ color: al.severity === 'high' ? 'var(--m-danger)' : 'var(--m-amber)' }}
                         />
-                        <span className="font-medium">{al.title}</span>
+                        <span className="font-medium">{serverMessage(al.title)}</span>
                       </div>
                       <span className="font-mono m-muted">{al.detail}</span>
                     </div>
@@ -441,8 +444,8 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
               )}
             </div>
 
-            <div className="lg:col-span-7 m-card p-5">
-              <div className="flex items-center justify-between mb-3">
+            {access.servers && <div className="lg:col-span-7 m-card p-5">
+              <div className="flex flex-wrap gap-1 items-center justify-between mb-3">
                 <div className="text-sm font-semibold">{tr('服务器配额消耗与周期进度', 'Server quota and billing cycle')}</div>
                 <span className="text-[11px] m-muted">{tr('竖线标记为当前计费周期已过比例', 'The vertical line shows how much of the billing cycle has passed')}</span>
               </div>
@@ -500,8 +503,8 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                   ))
                 )}
               </div>
-            </div>
-          </div>
+            </div>}
+          </div>}
         </div>
       )}
 
@@ -830,13 +833,13 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                               }}
                             >
                               <div className="flex items-center justify-between gap-1">
-                                <span className="text-xs font-semibold truncate">{n.name}</span>
+                                <span className="text-xs font-semibold truncate">{n.id === 0 ? tr('已删除入站节点', 'Deleted nodes') : n.name}</span>
                                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded m-card shrink-0">
                                   {n.id === 0 ? tr('历史', 'History') : n.protocol}
                                 </span>
                               </div>
                               <div className="mt-2 flex items-end justify-between gap-1">
-                                <span className="text-[11px] m-muted truncate">{n.server_name}</span>
+                                <span className="text-[11px] m-muted truncate">{n.id === 0 ? tr('历史记录', 'History') : n.server_name}</span>
                                 <span className="text-xs font-mono font-semibold shrink-0">
                                   {formatBytes(bytes)}
                                   {totalNodeBytes > 0 && (
@@ -873,11 +876,11 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
               <tbody className="divide-y m-border">
                 {(nodesData.nodes || []).map((n: any) => (
                   <tr key={n.id}>
-                    <td className="py-2.5 pr-3 font-medium">{n.name}</td>
+                    <td className="py-2.5 pr-3 font-medium">{n.id === 0 ? tr('已删除入站节点', 'Deleted nodes') : n.name}</td>
                     <td className="py-2.5 pr-3">
                       <span className="inline-flex items-center gap-1.5">
                         <RegionFlag code={n.region_code} />
-                        {n.server_name}
+                        {n.id === 0 ? tr('历史记录', 'History') : n.server_name}
                       </span>
                     </td>
                     <td className="py-2.5 pr-3 font-mono">{n.id === 0 ? '—' : n.protocol}</td>

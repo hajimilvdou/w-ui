@@ -23,7 +23,7 @@ export async function wizardLanding(node: NodeSummary, planTag: string, active: 
   if (!active()) throw new Error(tr('已离开向导，停止选择落地节点', 'Wizard closed. Exit node selection stopped.'))
   // --- 新建回执丢失后，优先找回本次落地。独立标签避免被入口套餐直接选中 ---
   const tag = 'landing-' + planTag
-  const tags = JSON.stringify([tr('链式落地', 'Chain exit'), tag])
+  const tags = JSON.stringify(['链式落地', tag])
   const own = inbounds.find(x => x.Tag === tag)
   if (own && (!own.Enabled || own.Protocol !== 'trojan' || own.TagsJSON !== tags)) {
     throw new Error(tr('本次落地入站已变更，请先核对节点', 'The exit inbound changed. Check the node first.'))

@@ -5,7 +5,7 @@ import { Modal } from '@shared/Modal'
 import { apiFetch } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import type { ToastFn } from '../types'
-import { features, fullAccess, requiredBy, setGrant, type Access } from '../permissions'
+import { features, requiredBy, setGrant, type Access } from '../permissions'
 import { NAV_ITEMS } from '../navigation'
 
 type Account = { access: Access | null; id: number; username: string; otp: boolean; owner: boolean }
@@ -17,7 +17,7 @@ export function Administrators({ close, notify }: { close: () => void; notify: T
   const [access, setAccess] = useState<Access>({})
   function select(account?: Account) {
     setEditing(account)
-    setAccess(account ? account.access ?? fullAccess : {})
+    setAccess(account?.access ?? {})
     setPassword('')
     setName('')
   }
@@ -68,8 +68,8 @@ export function Administrators({ close, notify }: { close: () => void; notify: T
             <ShieldCheck size={18} />
             <strong className="break-all">{a.username}</strong>
             <span className="m-muted">{a.owner ? tr('主管理员', 'Owner') : tr('业务管理员', 'Operator')}</span>
-            <span className={a.otp ? 'm-teal-pill' : 'm-muted'}>{tr('二步验证', 'Two-step verification')}{a.otp ? tr('已开', 'Enabled') : tr('未开', 'Off')}</span>
-            {!a.owner && <div className="ml-auto flex items-center gap-2">
+            <span className={a.otp ? 'm-teal-pill' : 'm-muted'}>{a.otp ? tr('二步验证已开', 'Two-step verification on') : tr('二步验证未开', 'Two-step verification off')}</span>
+            {!a.owner && <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
               <button className="m-subtle px-3 py-2 rounded-xl" disabled={busy} onClick={() => select(a)}>{tr('编辑权限', 'Permissions')}</button>
               {a.otp && <button className="m-subtle px-3 py-2 rounded-xl" disabled={busy} onClick={() => void change(a)}>{tr('重置二步验证', 'Reset two-step verification')}</button>}
               <button className="text-red-500 px-2 py-2" disabled={busy} onClick={() => void change(a, true)}>{tr('删除', 'Delete')}</button>
@@ -85,15 +85,15 @@ export function Administrators({ close, notify }: { close: () => void; notify: T
         </div>}
         <fieldset disabled={busy} className="space-y-2 text-sm">
           <legend className="text-xs m-muted mb-2">{tr('修改包含查看。编辑用到的关联列表会自动勾选。未勾选任何权限时，只能管理自己的账号安全。', 'Edit includes view. Required lists are selected automatically. With no permissions, operators can only manage their own sign-in security.')}</legend>
-          <div className="m-subtle rounded-xl px-4 py-2">
-            <div className="grid grid-cols-[1fr_5rem_5rem] text-center m-muted py-1">
+          <div className="m-subtle rounded-xl px-2 sm:px-4 py-2">
+            <div className="grid grid-cols-[minmax(0,1fr)_3rem_3rem] sm:grid-cols-[1fr_5rem_5rem] text-center m-muted py-1">
               <span className="text-left">{tr('功能', 'Feature')}</span><span>{tr('查看', 'View')}</span><span>{tr('修改', 'Edit')}</span>
             </div>
             {features.map(key => {
               const label = (id: string) => NAV_ITEMS.find(item => item.id === id)?.label
               const deps = requiredBy(access, key)
-              return <div key={key} className="grid grid-cols-[1fr_5rem_5rem] items-center py-1.5 border-t m-border">
-                <span>{key === 'traffic' ? tr('流量信息和明细', 'Traffic overview and details') : label(key)}
+              return <div key={key} className="grid grid-cols-[minmax(0,1fr)_3rem_3rem] sm:grid-cols-[1fr_5rem_5rem] items-center py-1.5 border-t m-border">
+                <span className="break-words">{key === 'traffic' ? tr('流量信息和明细', 'Traffic overview and details') : label(key)}
                   {!!deps.length && <small className="block m-muted">{tr('编辑{0}时需要', 'Needed to edit {0}', deps.map(label).join(' / '))}</small>}
                 </span>
                 <input className="mx-auto size-4" type="checkbox" checked={!!access[key]} disabled={!!deps.length}
@@ -105,7 +105,7 @@ export function Administrators({ close, notify }: { close: () => void; notify: T
           </div>
           {editing && <p className="m-muted text-xs">{tr('保存后，这位管理员需要重新登录。', 'After saving, this operator must sign in again.')}</p>}
         </fieldset>
-        <div className="flex gap-2 justify-end text-sm">
+        <div className="flex flex-wrap gap-2 justify-end text-sm">
           {editing && <button type="button" className="m-subtle rounded-xl px-4 py-2" disabled={busy} onClick={() => select()}>{tr('取消', 'Cancel')}</button>}
           <button className="m-cocoa rounded-xl px-4 py-2" disabled={busy || !accounts}>{editing ? tr('保存权限', 'Save permissions') : tr('新增管理员', 'Add administrator')}</button>
         </div>

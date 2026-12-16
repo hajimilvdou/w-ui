@@ -1,4 +1,46 @@
-import { tr } from '../shared/language.ts'
+import { english, tr } from '../shared/language.ts'
+
+export interface UserAlertBanner {
+  level: 'warning' | 'critical' | 'info'
+  code: string
+  title: string
+  message: string
+  days_left?: number
+  expires_on?: string
+  pct?: number
+  https_required?: boolean
+}
+
+// --- 后端按业务条件生成提醒。按状态码显示英文，不解析中文句子或重新判定到期。 ---
+export function portalAlert(alert: UserAlertBanner, profile: { auto_renew: boolean; monthly_reset_enabled?: boolean }) {
+  if (!english) return alert
+  switch (alert.code) {
+    case 'sub_disabled':
+      return { title: 'Subscription updates paused', message: 'Contact your administrator to resume updates for your existing nodes.' }
+    case 'sub_unavailable':
+      return { title: 'Subscription unavailable', message: alert.https_required
+        ? 'Open the user portal over HTTPS to get your subscription, or contact your administrator.'
+        : 'Your administrator has paused subscription delivery. Try again later.' }
+    case 'expired':
+      return { title: 'Subscription expired', message: profile.auto_renew
+        ? 'Automatic renewal is pending. Refresh later or contact your administrator.'
+        : 'Contact your administrator to renew your subscription.' }
+    case 'expiring_soon': {
+      const days = alert.days_left
+      const advice = profile.auto_renew ? 'Automatic renewal will reset your usage.' : 'Contact your administrator to renew.'
+      return { title: 'Subscription expiring soon', message: `${days} ${days === 1 ? 'day' : 'days'} left (expires ${alert.expires_on} UTC). ${advice}` }
+    }
+    case 'quota_exceeded':
+      return { title: 'Data allowance used up', message: profile.monthly_reset_enabled
+        ? 'Wait for the next reset or contact your administrator for more data.'
+        : 'This plan does not reset monthly. Contact your administrator for more data.' }
+    case 'quota_warning':
+      return { title: 'Data usage alert', message: `You have used ${alert.pct}% of your allowance this cycle.` }
+    default:
+      return alert
+  }
+}
+
 interface PortalStatusInput {
   enabled: boolean
   sub_enabled: boolean

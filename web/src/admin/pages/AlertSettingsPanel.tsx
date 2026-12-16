@@ -687,7 +687,7 @@ export const AlertSettingsPanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                   />
                 </div>
                 <div>
-                  <label className="block text-xs m-muted mb-1">{tr('Body 模板（留空用默认 JSON；支持 &#123;&#123;title&#125;&#125; &#123;&#123;message&#125;&#125; &#123;&#123;node&#125;&#125; &#123;&#123;value&#125;&#125;）', 'Body template (blank for default JSON). Supports {{title}}, {{message}}, {{node}} and {{value}}.')}</label>
+                  <label className="block text-xs m-muted mb-1">{tr('Body 模板（留空用默认 JSON；支持 {{title}} {{message}} {{node}} {{value}}）', 'Body template (blank for default JSON). Supports {{title}}, {{message}}, {{node}} and {{value}}.')}</label>
                   <input
                     className="m-input w-full font-mono"
                     value={cfg.channels.webhook.body_template}

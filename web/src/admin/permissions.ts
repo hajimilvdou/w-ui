@@ -28,6 +28,11 @@ export function setGrant(access: Access, key: Feature, level: 'read' | 'write', 
   return next
 }
 
+/** 线路诊断和停服影响同时展示账号、节点和服务器。 */
+export function canDiagnose(access: Access) {
+  return Boolean(access.users && access.nodes && access.servers)
+}
+
 export function canVisit(page: NavID, owner: boolean, access: Access) {
   if (page === 'settings') return true
   if (page === 'certs') return owner

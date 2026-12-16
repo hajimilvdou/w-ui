@@ -1,3 +1,4 @@
+import { canDiagnose } from '../permissions'
 import { useAccess } from '../adminRole'
 import { tr } from '../../shared/language.ts'
 import React, { useCallback, useState } from 'react'
@@ -156,9 +157,9 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
       </div>
 
       {/* Stacked Daily Bar + Composition Bar */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div className={access.servers ? 'grid grid-cols-1 lg:grid-cols-12 gap-4' : ''}>
         <div className="lg:col-span-8 m-card p-5">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex flex-wrap gap-2 items-center justify-between mb-3">
             <div className="text-sm font-semibold">{tr('每日三层堆叠柱状图', 'Daily traffic by category')}</div>
             <div className="flex items-center gap-3 text-[11px]">
               <span className="inline-flex items-center gap-1">
@@ -179,7 +180,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
         </div>
 
         {/* 7-Day Burn-Rate Exhaustion Forecast with Hatched Bar */}
-        <div className="lg:col-span-4 m-card p-5 space-y-3">
+        {access.servers && <div className="lg:col-span-4 m-card p-5 space-y-3">
           <div>
             <div className="text-sm font-semibold">{tr('服务器配额与停服影响', 'Server quotas and outage impact')}</div>
             <div className="text-xs m-muted">{tr('按近 7 天用量估算，斜纹表示可能提前用完。实际限速或停服以服务商规则为准。', 'Based on the past 7 days. Stripes indicate the quota may run out early. Your provider decides whether to slow or stop service.')}</div>
@@ -227,7 +228,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
                         {exhausted ? tr('已用 {0} / {1}', 'Used {0} / {1}', formatBytes(f.used_bytes), formatBytes(f.quota_bytes)) : tr('剩余 {0}', '{0} left', formatBytes(f.remaining_bytes))}
                         {willExhaust && tr(' · 预计缺 {0}', ' · Estimated shortfall {0}', formatBytes(projected - f.remaining_bytes))}
                       </span>
-                      {access.users && <button className={`px-3 py-1.5 rounded-full font-medium ${exhausted || willExhaust ? 'm-rose-pill' : 'm-subtle'}`}
+                      {canDiagnose(access) && <button className={`px-3 py-1.5 rounded-full font-medium ${exhausted || willExhaust ? 'm-rose-pill' : 'm-subtle'}`}
                         onClick={() => setImpact(f)} aria-label={tr('查看{0}停服影响', 'Check outage impact for {0}', f.name)}>{tr('查看影响', 'View impact')}</button>}
                     </div>
                   </div>
@@ -235,11 +236,11 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
               })}
             </div>
           )}
-        </div>
+        </div>}
       </div>
 
       {/* Per-Server 3-Layer Reconciliation Table */}
-      <div className="m-card p-5 overflow-x-auto">
+      {access.servers && <div className="m-card p-5 overflow-x-auto">
         <div className="text-sm font-semibold mb-3">{tr('各服务器三层流量对账表', 'Traffic breakdown by server')}</div>
         <table className="w-full text-xs text-left">
           <thead>
@@ -255,7 +256,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
           <tbody className="divide-y m-border">
             {servers.map((s: any) => (
               <tr key={s.node_id}>
-                <td className="py-2.5 pr-3 font-medium">{s.name}</td>
+                <td className="py-2.5 pr-3 font-medium">{s.node_id === 0 ? tr('已删除服务器', 'Deleted servers') : s.name}</td>
                 <td className="py-2.5 pr-3 font-mono font-semibold">
                   {formatBytes(s.nic_bytes)}
                   {s.adjustment_bytes > 0 && (
@@ -291,7 +292,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
             ))}
           </tbody>
         </table>
-      </div>
+      </div>}
       {impact && <ImpactDialog id={impact.node_id} name={impact.name} onClose={() => setImpact(undefined)} />}
       </>
       )}

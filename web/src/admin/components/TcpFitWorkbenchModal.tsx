@@ -692,7 +692,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
           </div>
           <div className="text-[11px] m-muted flex items-center justify-between gap-2 flex-wrap">
             <span>
-              {tr('默认使用全球 18 个公共 iperf3 节点（Leaseweb / Clouvider），单机开箱即用；', 'By default, 18 public iperf3 servers worldwide (Leaseweb / Clouvider) are available for single-server setups.')}{prof?.has_iperf3 ? tr('本机已就绪 iperf3。', 'iperf3 is ready on this server.') : tr('启动测速时若未安装 iperf3 将自动安装。', 'If needed, iperf3 will be installed when the test starts.')}
+              {tr('默认使用全球 18 个公共 iperf3 节点（Leaseweb / Clouvider），单机开箱即用；', 'By default, 18 public iperf3 servers worldwide (Leaseweb / Clouvider) are available for single-server setups.')} {prof?.has_iperf3 ? tr('本机已就绪 iperf3。', 'iperf3 is ready on this server.') : tr('启动测速时若未安装 iperf3 将自动安装。', 'If needed, iperf3 will be installed when the test starts.')}
             </span>
             {!prof?.has_iperf3 && (
               <button
@@ -1272,7 +1272,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                       <span>{tr('即使初始重传极低也强制执行全档位拐点扫描', 'Scan all rates even if initial retransmissions are very low')}</span>
                     </label>
                     <span className="text-[11px] m-muted">
-                      {tr('若触发拐点扫描预计消耗 ~', 'A full scan may use about')}{preview.estTrafficGB} {tr('GB 流量。取消会清理临时队列，已应用的设置会保留。', 'GB of traffic. Canceling clears temporary queues but keeps applied settings.')}
+                      {tr('若触发拐点扫描预计消耗 ~', 'A full scan may use about')} {preview.estTrafficGB} {tr('GB 流量。取消会清理临时队列，已应用的设置会保留。', 'GB of traffic. Canceling clears temporary queues but keeps applied settings.')}
                     </span>
                   </div>
 
@@ -1508,7 +1508,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                         </div>
                       </div>
                       <span className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${prof?.shaper_rate_mbit ? 'm-violet-pill' : 'm-teal-pill'}`}>
-                        {tr('当前：', 'Current:')}{prof?.shaper_rate_mbit ? `HTB+FQ ${prof.shaper_rate_mbit} Mbit` : tr('纯 {0} (无限速)', '{0} only (unlimited)', prof?.active_qdisc || 'fq')}
+                        {tr('当前：', 'Current:')} {prof?.shaper_rate_mbit ? `HTB+FQ ${prof.shaper_rate_mbit} Mbit` : tr('纯 {0} (无限速)', '{0} only (unlimited)', prof?.active_qdisc || 'fq')}
                       </span>
                     </div>
 
@@ -1820,7 +1820,7 @@ const Workbench: React.FC<TcpFitWorkbenchProps> = ({
                           {tr('低内存防 OOM Swap 加固与组件检查', 'Swap and component checks for low-memory servers')}
                         </div>
                         <div className="text-[11px] m-muted mt-0.5">
-                          {tr('当前 Swap：', 'Current swap:')}{prof?.swap_total_mb || 0} {tr('MB（已用', 'MB (used')} {prof?.swap_used_mb || 0} MB） · tc: {prof?.has_tc ? tr('就绪', 'Ready') : tr('缺失', 'Missing')} · iperf3: {prof?.has_iperf3 ? tr('已安装', 'Installed') : tr('测速时自动安装', 'Installs automatically during a test')}
+                          {tr('当前 Swap：{0} MB（已用 {1} MB）', 'Swap {0} MB ({1} MB used)', prof?.swap_total_mb || 0, prof?.swap_used_mb || 0)} · tc: {prof?.has_tc ? tr('就绪', 'Ready') : tr('缺失', 'Missing')} · iperf3: {prof?.has_iperf3 ? tr('已安装', 'Installed') : tr('测速时自动安装', 'Installs automatically during a test')}
                         </div>
                       </div>
                       {!prof?.has_iperf3 && (

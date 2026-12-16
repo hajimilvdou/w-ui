@@ -838,6 +838,14 @@ func (s *Store) migrateAndSeedLocked() error {
 	if err := s.db.AutoMigrate(models...); err != nil {
 		return fmt.Errorf("auto-migrate schema: %w", err)
 	}
+	// --- 仅在首次升级时补齐旧业务管理员权限，保留显式空权限。之后缺失权限不再自动授权。 ---
+	const accessMigrated = "admin_access_migrated"
+	if err := s.db.Exec(`UPDATE admin_users SET access = ?
+		WHERE operator_revision > 0 AND access IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM system_settings WHERE key = ?)`,
+		`{"traffic":"read","servers":"write","nodes":"write","chains":"write","plans":"write","users":"write","templates":"write"}`, accessMigrated).Error; err != nil {
+		return fmt.Errorf("迁移业务管理员权限: %w", err)
+	}
 	if err := s.db.Exec(`
 		INSERT OR IGNORE INTO agent_report_boot_states
 		    (node_id, xray_boot_id, last_seq, last_batch_id, updated_at)
@@ -870,6 +878,7 @@ func (s *Store) migrateAndSeedLocked() error {
 	}
 
 	defaults := map[string]string{
+		accessMigrated:              "true",
 		SettingAutoFirewall:         fmt.Sprint(newInstall),
 		SettingProbeEnabled:         "false", // Default off: Pure Proxy Panel mode; toggle on anytime in Settings or installer
 		SettingProbeDomain:          "",

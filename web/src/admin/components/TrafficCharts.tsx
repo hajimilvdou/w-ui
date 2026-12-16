@@ -285,7 +285,7 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
               <strong className="font-mono" style={{ color: 'var(--m-ink)' }}>
                 {formatBytes(stats.avgActive)}
               </strong>
-              {stats.activeDays > 0 && <span className="ml-1 opacity-75">({stats.activeDays}{tr('天)', 'days)')}</span>}
+              {stats.activeDays > 0 && <span className="ml-1 opacity-75">({stats.activeDays} {tr('天)', 'days)')}</span>}
             </span>
           </div>
         </div>

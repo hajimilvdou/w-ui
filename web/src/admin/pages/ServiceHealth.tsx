@@ -1,4 +1,5 @@
-import { tr } from '../../shared/language.ts'
+import { serverMessage } from '@shared/serverMessages'
+import { english, tr } from '../../shared/language.ts'
 import { useEffect, useState } from 'react'
 import { RefreshCw, Users } from 'lucide-react'
 import { apiFetch } from '@shared/format'
@@ -52,13 +53,13 @@ function HealthReport({ userID, serverID }: { userID: number; serverID?: never }
           <span className="text-xs m-muted">{row.alternatives ? tr('{0} 条备用线路状态正常', '{0} healthy backup routes', row.alternatives) : tr('暂无稳妥备用线路', 'No reliable backup route')}
             {!!row.at_risk && tr(' · 另有 {0} 条有配额风险', ' · {0} more at risk of running out of data', row.at_risk)}</span>
         </div>}
-        {row.issues?.map(issue => <p key={issue} className="font-medium" style={{ color: 'var(--m-rose)' }}>{issue}</p>)}
+        {row.issues?.map(issue => <p key={issue} className="font-medium" style={{ color: 'var(--m-rose)' }}>{serverMessage(issue)}</p>)}
         {!row.lines?.length && <p>{tr('没有已启用的自管线路，请检查套餐选线及转发授权。外部订阅请联系提供方。', 'No active self-hosted routes. Check plan routes and forwarding access. Contact the provider for external subscriptions.')}</p>}
         {row.lines?.map((line, i) => <div key={i} className="grid sm:grid-cols-2 gap-x-4 gap-y-1 items-baseline break-words">
           <div>{line.name}<div className="text-xs m-muted">{line.servers.join(' → ')}</div></div>
           <div>
-            <span style={{ color: line.issues ? 'var(--m-rose)' : 'var(--m-teal)' }}>{line.issues?.join('。') || tr('服务器在线，配置已同步', 'Server online, settings synced')}</span>
-            {line.quota_warnings?.map(note => <p key={note} style={{ color: 'var(--m-amber)' }}>{note}</p>)}
+            <span style={{ color: line.issues ? 'var(--m-rose)' : 'var(--m-teal)' }}>{line.issues?.map(serverMessage).join(english ? '. ' : '。') || tr('服务器在线，配置已同步', 'Server online, settings synced')}</span>
+            {line.quota_warnings?.map(note => <p key={note} style={{ color: 'var(--m-amber)' }}>{serverMessage(note)}</p>)}
           </div>
         </div>)}
       </div>)}

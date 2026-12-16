@@ -110,7 +110,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-subtle font-medium cursor-pointer border m-border"
             >
               {settings.probe_builtin_night !== 'false' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-              <span>{tr('探针默认：', 'Status page default')}{settings.probe_builtin_night !== 'false' ? tr('夜间', 'Dark') : tr('日间', 'Light')}</span>
+              <span>{tr('探针默认：', 'Status page default')} {settings.probe_builtin_night !== 'false' ? tr('夜间', 'Dark') : tr('日间', 'Light')}</span>
             </button>
             <button
               type="button"
@@ -124,7 +124,7 @@ export const SkinsPanel: React.FC<SkinsPanelProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl m-subtle font-medium cursor-pointer border m-border"
             >
               {panelNight ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-              <span>{tr('面板默认：', 'Admin panel default')}{panelNight ? tr('夜间', 'Dark') : tr('日间', 'Light')}</span>
+              <span>{tr('面板默认：', 'Admin panel default')} {panelNight ? tr('夜间', 'Dark') : tr('日间', 'Light')}</span>
             </button>
           </div>
         </div>

@@ -115,13 +115,35 @@ type openRequest struct {
 	id    uint
 }
 
+// --- 业务密钥只在开放接口生效，不能借用浏览器已有的管理员会话。 ---
+func rejectBusinessKey(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, header := range r.Header.Values("Authorization") {
+			if businessToken(header) != "" {
+				writeErr(w, http.StatusUnauthorized, "API keys require /api/v1/")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func businessToken(header string) string {
+	scheme, token, ok := strings.Cut(header, " ")
+	token = strings.TrimSpace(token)
+	if ok && strings.EqualFold(scheme, "Bearer") && strings.HasPrefix(token, "wui_") {
+		return token
+	}
+	return ""
+}
+
 func registerOpenAPI(router chi.Router, deps AdminDeps) {
 	for _, route := range openRoutes() {
 		router.MethodFunc(route.method, "/api/v1"+route.path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			var key store.APIKey
-			scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-			if ok && strings.EqualFold(scheme, "Bearer") && strings.HasPrefix(token, "wui_") && len(r.Header.Values("Authorization")) == 1 {
+			token := businessToken(r.Header.Get("Authorization"))
+			if token != "" && len(r.Header.Values("Authorization")) == 1 {
 				err := deps.Store.ReadDB().WithContext(r.Context()).Omit("Digest").Where("digest = ?", protocol.HashToken(token)).First(&key).Error
 				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 					writeErr(w, 503, "key lookup failed")

@@ -90,20 +90,20 @@ export function APIKeys({ close, notify }: { close: () => void; notify: ToastFn 
       {token ? <div className="m-subtle rounded-xl p-4 space-y-3">
         <strong role="status">{tr('密钥仅显示一次，请立即保存到安全的地方。', 'This key is shown only once. Save it securely now.')}</strong>
         <code className="block break-all select-all">{token}</code>
-        <div className="flex gap-4">
+        <div className="flex flex-wrap gap-4">
           <button className="m-cocoa rounded-xl px-4 py-2" onClick={() => void copy(token)}>{tr('复制密钥', 'Copy key')}</button>
           <button onClick={() => setToken('')}>{tr('已保存，隐藏密钥', 'Saved, hide key')}</button>
         </div>
       </div> : <form className="space-y-4" onSubmit={e => { e.preventDefault(); void create(e.currentTarget) }}>
         <div className="grid sm:grid-cols-2 gap-3">
           <label>{tr('密钥名称', 'Key name')}<input className="m-input w-full mt-1" name="name" autoComplete="off" maxLength={64} required placeholder={tr('例如 订单系统', 'e.g. Billing')} /></label>
-          <label>{tr('到期时间（本地时间，可选）', 'Expiry (local time, optional)')}<input type="datetime-local" className="m-input w-full mt-1" name="expiry" /></label>
+          <label className="min-w-0">{tr('到期时间（本地时间，可选）', 'Expiry (local time, optional)')}<input type="datetime-local" className="m-input w-full min-w-0 mt-1" name="expiry" /></label>
         </div>
-        <fieldset className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+        <fieldset className="grid grid-cols-1 min-[360px]:grid-cols-2 sm:grid-cols-3 gap-3">
           <legend className="mb-2 m-muted">{tr('只勾选业务需要的权限', 'Select only the permissions this system needs')}</legend>
           {Object.entries(scopes).map(([id, label]) => <label className="flex items-start gap-2" key={id}>
             <input name="scope" value={id} type="checkbox" className="mt-1" />
-            <span>{label}<code className="m-muted block text-xs">{id}</code></span>
+            <span className="min-w-0 break-words">{label}<code className="m-muted block text-xs">{id}</code></span>
           </label>)}
         </fieldset>
         <button className="m-cocoa rounded-xl inline-flex items-center gap-2 px-4 py-2" disabled={busy}>

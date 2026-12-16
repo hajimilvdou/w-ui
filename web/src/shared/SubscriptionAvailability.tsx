@@ -1,3 +1,4 @@
+import { serverMessage } from './serverMessages'
 import { tr } from './language.ts'
 import { useEffect, useState } from 'react'
 import { apiFetch } from './format'
@@ -73,7 +74,7 @@ export function SubscriptionAvailability({ data, error }: { data?: Availability;
         <details className="m-muted">
           <summary className="cursor-pointer">{tr('部分格式会跳过线路，查看原因', 'Some formats skip routes. See why.')}</summary>
           <div className="max-h-40 overflow-auto py-2 space-y-2 break-words">
-            {excluded.map(key => <div key={key}><strong>{labels[key]}</strong>　{data[key].skipped?.join('、')}</div>)}
+            {excluded.map(key => <div key={key}><strong>{labels[key]}</strong>　{data[key].skipped?.map(serverMessage).join(tr('、', ', '))}</div>)}
           </div>
         </details>
       )}

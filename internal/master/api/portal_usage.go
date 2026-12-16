@@ -46,6 +46,11 @@ func serveUsage(w http.ResponseWriter, r *http.Request, st *store.Store, id uint
 		writeErr(w, 400, "请选择近 7 天或近 30 天")
 		return
 	}
+	// --- 只本地化系统占位名，实际的服务器名和线路名按原样显示。 ---
+	deletedServer, noLine, deletedLine := historicalServer, "未区分线路", historicalInbound
+	if r.URL.Query().Get("lang") == "en" {
+		deletedServer, noLine, deletedLine = "Deleted server", "Unassigned route", "Deleted node"
+	}
 	today := time.Now().UTC()
 	start := today.AddDate(0, 0, 1-days)
 	from, to := start.Format(time.DateOnly), today.Format(time.DateOnly)
@@ -60,15 +65,18 @@ func serveUsage(w http.ResponseWriter, r *http.Request, st *store.Store, id uint
 			return err
 		}
 		if session == nil {
-			user.PortalAccess = store.PortalTrend | store.PortalLines
+			user.PortalAccess = store.PortalTrend
+			if canView(r, "nodes") {
+				user.PortalAccess |= store.PortalLines
+			}
 		}
 		if user.PortalAccess&(store.PortalTrend|store.PortalLines) == 0 {
 			return errPortalDenied
 		}
 		usage := func() *gorm.DB { return tx.Where("user_id = ?", id) }
-		if session == nil {
+		if session == nil && user.PortalAccess&store.PortalLines != 0 && canView(r, "servers") {
 			if err := tx.Table("traffic_dailies AS d").
-				Select("d.stat_date AS date, COALESCE(n.name, '已删除服务器') AS server, CASE WHEN d.inbound_id = 0 THEN '未区分线路' ELSE COALESCE(i.name, ?) END AS line, d.raw_up_bytes AS up, d.raw_down_bytes AS down, d.billed_bytes AS billed", historicalInbound).
+				Select("d.stat_date AS date, COALESCE(n.name, ?) AS server, CASE WHEN d.inbound_id = 0 THEN ? ELSE COALESCE(i.name, ?) END AS line, d.raw_up_bytes AS up, d.raw_down_bytes AS down, d.billed_bytes AS billed", deletedServer, noLine, deletedLine).
 				Joins("LEFT JOIN nodes n ON n.id = d.node_id LEFT JOIN inbounds i ON i.id = d.inbound_id").
 				Where("d.user_id = ? AND d.stat_date BETWEEN ? AND ?", id, from, to).
 				Order("d.stat_date DESC,d.id DESC").Limit(100).Scan(&report.History).Error; err != nil {
@@ -109,9 +117,9 @@ func serveUsage(w http.ResponseWriter, r *http.Request, st *store.Store, id uint
 			for i, key := range ids {
 				label := names[key]
 				if key == 0 {
-					label = "未区分线路"
+					label = noLine
 				} else if label == "" {
-					label = historicalInbound
+					label = deletedLine
 				}
 				report.Lines[i].Label = label
 			}

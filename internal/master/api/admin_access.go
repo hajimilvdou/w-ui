@@ -33,9 +33,8 @@ func validAccess(access map[string]string) bool {
 	return true
 }
 
-// --- 旧账号的 NULL 沿用已有业务权限。显式的空对象只允许管理本人的登录安全。 ---
 func (c *AuthClaims) allows(feature string, modify bool) bool {
-	if c.OperatorRevision == 0 || c.Access == nil {
+	if c.OperatorRevision == 0 {
 		return true
 	}
 	level := c.Access[feature]
@@ -58,8 +57,13 @@ func businessAllowed(c *AuthClaims, method, route string) bool {
 	}
 	write := method != http.MethodGet
 	switch route {
-	case "/api/nodes/{id}/impact":
-		return c.allows("users", false) && (c.allows("servers", false) || c.allows("traffic", false))
+	case "/api/analytics/dashboard", "/api/analytics/detail":
+		return !write && c.allows("traffic", false)
+	case "/api/analytics/users", "/api/analytics/nodes", "/api/analytics/servers":
+		return !write && c.allows("traffic", false) && c.allows(strings.TrimPrefix(route, "/api/analytics/"), false)
+	// --- 两种诊断共用一份报告，包含账号、线路和服务器运行状态。 ---
+	case "/api/nodes/{id}/impact", "/api/users/{id}/diagnosis":
+		return !write && c.allows("users", false) && c.allows("nodes", false) && c.allows("servers", false)
 	case "/api/nodes/{id}/cmd":
 		return c.allows("servers", true) || c.allows("nodes", true)
 	case "/api/nodes/{id}/brutal/config", "/api/nodes/{id}/brutal/state":
@@ -76,15 +80,11 @@ func businessAllowed(c *AuthClaims, method, route string) bool {
 		return c.fullBusiness()
 	case "/api/users/{id}/uris", "/api/users/portal", "/api/users/{id}/compatibility":
 		return c.allows("users", true)
-	case "/api/users/{id}/diagnosis":
-		return c.allows("users", false) && c.allows("nodes", false)
 	case "/api/plans/catalog":
 		return c.allows("plans", true)
 	}
 	area, _, _ := strings.Cut(strings.TrimPrefix(route, "/api/"), "/")
 	switch area {
-	case "analytics":
-		return c.allows("traffic", false) && !write
 	case "nodes":
 		return c.allows("servers", write)
 	case "tools":
@@ -116,6 +116,12 @@ func requireBusinessAccess(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// --- 用于已授权业务下的关联明细。直接生成内部报表时没有管理员会话。 ---
+func canView(r *http.Request, feature string) bool {
+	c := currentAdminClaims(r)
+	return c == nil || c.allows(feature, false)
 }
 
 func viewOnly(r *http.Request, feature string) bool {

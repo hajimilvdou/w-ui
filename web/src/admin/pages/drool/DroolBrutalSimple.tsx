@@ -770,7 +770,7 @@ export const DroolBrutalSimple: React.FC<{
                 <div className="flex items-center gap-2 min-w-0">
                   <Gauge className="w-4 h-4 shrink-0" style={{ color: 'var(--m-teal)' }} />
                   <div className="text-xs">
-                    <span className="font-bold">{tr('共享 Brutal 目标带宽已设：', 'Shared Brutal bandwidth target:')}{rateState.configuredMbps} Mbps</span>
+                    <span className="font-bold">{tr('共享 Brutal 目标带宽已设：', 'Shared Brutal bandwidth target:')} {rateState.configuredMbps} Mbps</span>
                     <span className="m-muted ml-2">{tr('本机共享 Brutal 节点自动共用，无需二次设置', 'All shared Brutal nodes on this server use this setting automatically')}</span>
                   </div>
                 </div>
@@ -981,7 +981,7 @@ export const DroolBrutalSimple: React.FC<{
               ))}
               {brutalStatus?.first_packet_error && (
                 <div className="text-[11px]" style={{ color: 'var(--m-rose)' }}>
-                  {tr('首包双发提示（不影响 Brutal 正常运行）：', 'First-packet duplication notice (Brutal still works):')}{brutalStatus.first_packet_error}
+                  {tr('首包双发提示（不影响 Brutal 正常运行）：', 'First-packet duplication notice (Brutal still works):')} {brutalStatus.first_packet_error}
                 </div>
               )}
             </div>

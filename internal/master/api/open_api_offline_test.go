@@ -88,9 +88,14 @@ func TestOfflineOpenAPI(t *testing.T) {
 	// 每把单权限密钥都不能越界访问任何其他开放路由。
 	for _, scope := range scopes {
 		k := issue([]string{scope})
+		send(owner, k.Token, "GET", "auth/status", "", 401)
+		send(owner, k.Token, "GET", "keys", "", 401)
+		send(owner, k.Token, "POST", "admins", "{}", 401)
 		for _, route := range openRoutes() {
 			if route.scope != scope {
-				send(nil, k.Token, route.method, "v1"+strings.ReplaceAll(route.path, "{id}", "1"), "", 403)
+				path := "v1" + strings.ReplaceAll(route.path, "{id}", "1")
+				send(nil, k.Token, route.method, path, "", 403)
+				send(owner, k.Token, route.method, path, "", 403)
 			}
 		}
 		revoke(k)
@@ -145,13 +150,20 @@ func TestOfflineOpenAPI(t *testing.T) {
 	call(k, "PUT", path+"/enabled", `{}`, 400)
 	call(k, "PUT", path+"/enabled", `{"enabled":false}`, 200)
 	renew := fmt.Sprintf(`{"days":5,"expected_expire_at":%q}`, user.ExpireAt.Format(time.RFC3339Nano))
-	call(k, "POST", path+"/renew", renew, 200)
+	renewOnly := issue([]string{"users.renew"})
+	call(renewOnly, "POST", path+"/renew", strings.TrimSuffix(renew, "}")+`,"enabled":true,"portal_access":15}`, 200)
+	revoke(renewOnly)
 	call(k, "POST", path+"/renew", renew, 409)
 	var updated store.User
-	if err := st.DB().First(&updated, user.ID).Error; err != nil || updated.Enabled || !updated.ExpireAt.Equal(user.ExpireAt.AddDate(0, 0, 5)) {
+	if err := st.DB().First(&updated, user.ID).Error; err != nil || updated.Enabled || updated.PortalAccess != 0 || !updated.ExpireAt.Equal(user.ExpireAt.AddDate(0, 0, 5)) {
 		t.Fatal("重复续期或误启用")
 	}
-	call(k, "PUT", path+"/enabled", `{"enabled":true}`, 200)
+	statusOnly := issue([]string{"users.status"})
+	call(statusOnly, "PUT", path+"/enabled", `{"enabled":true,"expire_at":null,"portal_access":15}`, 200)
+	if err := st.DB().First(&updated, user.ID).Error; err != nil || !updated.Enabled || updated.PortalAccess != 0 || !updated.ExpireAt.Equal(user.ExpireAt.AddDate(0, 0, 5)) {
+		t.Fatal("停启操作越过字段边界")
+	}
+	revoke(statusOnly)
 	now = now.Add(time.Hour)
 	call(k, "GET", "plans", "", 401)
 	revoke(k)
@@ -172,6 +184,17 @@ func TestOfflineOpenAPI(t *testing.T) {
 	admin("PUT", access, `{"access":{"settings":"write"}}`, 400)
 	if !strings.Contains(admin("GET", "admins", "", 200).Body.String(), `"users":"read"`) {
 		t.Fatal("管理员列表未显示实际权限")
+	}
+	// --- 用量总数与线路明细分开授权。系统占位名随界面语言变化。 ---
+	if err := st.DB().Create(&store.TrafficDaily{UserID: user.ID, StatDate: now.Format(time.DateOnly), NodeID: 999, BilledBytes: 37}).Error; err != nil {
+		t.Fatal(err)
+	}
+	usage := path + "/usage?lang=en"
+	if body := request("GET", usage, "", 200); !strings.Contains(body, `"billed":37`) || strings.Contains(body, `"history"`) || strings.Contains(body, `"lines"`) {
+		t.Fatal("仅查看用户应只返回每日用量")
+	}
+	if body := admin("GET", usage, "", 200).Body.String(); !strings.Contains(body, "Deleted server") || !strings.Contains(body, "Unassigned route") {
+		t.Fatal("主管理员应看到英文线路记录")
 	}
 	profile := request("GET", "users", "", 200)
 	if strings.Contains(profile, user.SubToken) || strings.Contains(profile, user.UUID) || !strings.Contains(profile, "member") {
@@ -214,14 +237,68 @@ func TestOfflineOpenAPI(t *testing.T) {
 	}
 	request("GET", "nodes/1/impact", "", 403)
 	request("GET", "analytics/detail", "", 200)
+	request("GET", "analytics/users", "", 403)
+	request("GET", "analytics/nodes", "", 200)
+	request("GET", "analytics/servers", "", 200)
+	if dashboard := request("GET", "analytics/dashboard", "", 200); strings.Contains(dashboard, user.Username) || !strings.Contains(dashboard, `"top_users":[]`) {
+		t.Fatal("无用户权限时概览只应保留统计")
+	}
+	admin("PUT", access, `{"access":{"traffic":"read","templates":"write"}}`, 200)
+	ck = operator()
+	request("GET", "analytics/servers", "", 403)
+	for _, endpoint := range []string{"analytics/dashboard", "analytics/detail"} {
+		if body := request("GET", endpoint, "", 200); strings.Contains(body, "remote") || !strings.Contains(body, `"kpi"`) {
+			t.Fatalf("%s 不应显示未授权的服务器信息", endpoint)
+		}
+	}
+	request("GET", "analytics/nodes", "", 403)
+	if dashboard := request("GET", "analytics/dashboard", "", 200); !strings.Contains(dashboard, `"top_nodes":[]`) {
+		t.Fatal("无节点权限时仍显示节点排名")
+	}
+	// --- 业务模板预览使用独立示例，不投递已配置的线路信息。 ---
+	source := store.ExternalSub{Name: "external", SourceType: "manual_uri", ParsedNodesJSON: fmt.Sprintf(`[{"id":"sample","name":"customer","protocol":"trojan","password":%q,"server":"private.invalid","port":443}]`, pw)}
+	if err := st.DB().Create(&source).Error; err != nil {
+		t.Fatal(err)
+	}
+	preview := request("POST", "templates/preview", `{"format":"clash"}`, 200)
+	if strings.Contains(preview, pw) || strings.Contains(preview, "private.invalid") || !strings.Contains(preview, "example.invalid") {
+		t.Fatal("模板预览与实际线路未隔离")
+	}
+	if body := admin("POST", "templates/preview", `{"format":"clash"}`, 200).Body.String(); !strings.Contains(body, "private.invalid") {
+		t.Fatal("主管理员未取到实际预览数据")
+	}
 	request("GET", "users", "", 403)
 	request("GET", "nodes/1/brutal/state", "", 403)
 	admin("PUT", access, `{"access":{"nodes":"write","servers":"read"}}`, 200)
 	ck = operator()
 	request("POST", "nodes/1/cmd", `{"action":"brutal_install"}`, 403)
+	request("PUT", "inbounds/1", `{"settings_patch":{"tcpBrutal":{"enabled":true}}}`, 403)
+	request("POST", "inbounds", `{"NodeID":1,"Protocol":"anytls","ListenPort":8443,"SettingsJSON":"{\"tcpBrutal\":{\"enabled\":true}}"}`, 403)
 	request("DELETE", "inbounds/1", "", 403)
 	request("DELETE", "nodes/1", "", 403)
 	request("POST", "probe-targets", "{}", 403)
+}
+
+// --- 诊断与影响名单包含同样的三类明细，逐一验证缺少任一权限的情形。 ---
+func TestOfflineAdminDiagnosisPermissions(t *testing.T) {
+	claims := AuthClaims{OperatorRevision: 1}
+	for _, route := range []string{"/api/users/{id}/diagnosis", "/api/nodes/{id}/impact"} {
+		if businessAllowed(&claims, "GET", route) {
+			t.Fatalf("缺失权限不应开放 %s", route)
+		}
+		claims.Access = map[string]string{"users": "read", "nodes": "read", "servers": "read"}
+		if !businessAllowed(&claims, "GET", route) {
+			t.Fatalf("三项查看权限应允许 %s", route)
+		}
+		for _, key := range []string{"users", "nodes", "servers"} {
+			delete(claims.Access, key)
+			if businessAllowed(&claims, "GET", route) {
+				t.Fatalf("缺少 %s 权限时不应开放 %s", key, route)
+			}
+			claims.Access[key] = "read"
+		}
+		claims.Access = nil
+	}
 }
 
 func TestOfflineOpenAPIDocument(t *testing.T) {

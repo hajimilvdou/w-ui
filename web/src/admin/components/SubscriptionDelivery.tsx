@@ -65,7 +65,7 @@ export function SubscriptionDelivery({ userID, username, url, transportAllowed, 
         />
         <div className="min-w-0 space-y-3">
           <div>
-            <h3 className="text-base font-semibold">{formats[format]}{tr('订阅链接', 'Subscription link')}</h3>
+            <h3 className="text-base font-semibold">{tr('{0} 订阅链接', '{0} subscription link', formats[format])}</h3>
             <p className="text-[13px] m-muted mt-1 leading-relaxed">
               {format === 'auto' ? tr('用客户端扫码，或把链接粘贴到「添加订阅」。不确定选哪个时先用通用。', 'Scan with your client or paste the link into “Add subscription”. Choose Universal if unsure.')
                 : format === 'shadowrocket' ? tr('用小火箭扫码导入。手动添加时，复制下方的 Base64 订阅链接。', 'Scan with Shadowrocket. To add manually, copy the Base64 subscription link below.')

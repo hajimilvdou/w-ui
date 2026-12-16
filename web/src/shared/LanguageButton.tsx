@@ -15,8 +15,8 @@ export function LanguageButton() {
   return (
     <button type="button" onClick={switchLanguage}
       title={tr('切换到英语并刷新页面', 'Switch to Chinese and reload')}
-      className="m-subtle shrink-0 inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-sm font-medium">
-      <Languages size={16} />{english ? '中文' : 'EN'}
+      className="m-subtle shrink-0 inline-flex items-center gap-1.5 rounded-full px-2 sm:px-3 py-2 text-sm font-medium">
+      <Languages className="hidden sm:block" size={16} />{english ? '中文' : 'EN'}
     </button>
   )
 }

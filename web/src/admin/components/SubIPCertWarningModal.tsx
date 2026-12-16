@@ -277,7 +277,7 @@ export const SubIPCertWarningModal: React.FC<SubIPCertWarningModalProps> = ({
               {checking ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>{tr('正在检测并向 Let&apos;s Encrypt 签发...', 'Checking and requesting a certificate from Let\'s Encrypt…')}</span>
+                  <span>{tr('正在向 Let\'s Encrypt 申请证书…', 'Checking and requesting a certificate from Let\'s Encrypt…')}</span>
                 </>
               ) : (
                 <>
@@ -308,8 +308,8 @@ export const SubIPCertWarningModal: React.FC<SubIPCertWarningModalProps> = ({
             <span>{tr('为什么会有这项检测？开启后有什么好处？', 'Why is this checked and what does it do?')}</span>
           </div>
           <p className="leading-relaxed m-muted">
-            {tr('面板默认在您', 'By default, if you')}<strong>{tr('尚未绑定自有域名', 'haven\'t added a domain')}</strong>{tr('时，自动向', ', the panel asks')} <strong>Let&apos;s Encrypt</strong> {tr('申请免费的', 'for a free')}
-            <strong>{tr('公网 IP 正规 CA 证书', 'public IP certificate')}</strong>{tr('（约 6.7 天有效、后台自动无感续签），将订阅拉取链接升级为', '(valid for about 6.7 days and renewed automatically). Subscription links switch to')}{' '}
+            {tr('面板默认在您', 'By default, if you ')}<strong>{tr('尚未绑定自有域名', 'haven\'t added a domain')}</strong>{tr('时，自动向', ', the panel asks')} <strong>Let&apos;s Encrypt</strong> {tr('申请免费的', 'for a free ')}
+            <strong>{tr('公网 IP 正规 CA 证书', 'public IP certificate')}</strong>{tr('（约 6.7 天有效、后台自动无感续签），将订阅拉取链接升级为', ' (valid for about 6.7 days and renewed automatically). Subscription links switch to')}{' '}
             <code className="font-mono px-1 py-0.5 rounded m-card">{tr('https://公网IP:', 'https://public-IP:')}{status?.https_port || 12889}/s/…</code>{tr('，同时原生支持浏览器（Edge / Chrome / Safari）绿锁 HTTPS 安全访问管理面板与用户中心；一旦您日后在「证书管理」绑定了正式域名与证书，本 IP 证书会自动停用并无缝切换。', '. Browsers such as Edge, Chrome and Safari can also access the panel and user portal over HTTPS. Adding your own domain and certificate under Certificates automatically replaces the IP certificate.')}
           </p>
           <div className="flex flex-wrap gap-2 pt-0.5">

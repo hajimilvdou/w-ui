@@ -715,7 +715,7 @@ export const BrutalWorkbenchPanel: React.FC<{
             {(rt?.aggregate_delivery_mbps || 0).toFixed(1)} Mbps
           </div>
           <div className="text-[10px] m-muted font-mono">
-            {transportStats(rt?.avg_rtt_ms, rt?.avg_retrans_pct, rt?.retrans_sampled)} {tr('· 降速', '· Slowdowns')} {rt?.anti_collapse_count || 0}{tr('次', 'times')}
+            {transportStats(rt?.avg_rtt_ms, rt?.avg_retrans_pct, rt?.retrans_sampled)} {tr('· 降速 {0} 次', '· Slowdowns {0}', rt?.anti_collapse_count || 0)}
             {rt?.anti_collapse_hit_count && rt.anti_collapse_hit_count > (rt.anti_collapse_count || 0)
               ? tr(' (命中{0})', ' ({0} triggers)', rt.anti_collapse_hit_count)
               : ''}
@@ -728,7 +728,7 @@ export const BrutalWorkbenchPanel: React.FC<{
       {lastConfigErr && (
         <div className="p-2.5 rounded-xl m-rose-pill text-[11px] flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>{tr('最近一次配置同步报错：', 'Last sync error:')}{lastConfigErr}</span>
+          <span>{tr('最近一次配置同步报错：', 'Last sync error:')} {lastConfigErr}</span>
         </div>
       )}
 
@@ -1223,7 +1223,7 @@ export const BrutalWorkbenchPanel: React.FC<{
                               )}
                             </div>
                             <div className="text-[10px] m-muted">
-                              {metric.active_conns}{tr('流', 'flows')}{' · '}{transportStats(metric.avg_rtt_ms, metric.retrans_pct, metric.retrans_sampled)}
+                              {tr('{0} 流', '{0} flows', metric.active_conns)}{' · '}{transportStats(metric.avg_rtt_ms, metric.retrans_pct, metric.retrans_sampled)}
                             </div>
                             {(metric.loopback_conns || 0) > 0 && (
                               <div className="text-[10px] text-amber-500">
@@ -1308,7 +1308,7 @@ export const BrutalWorkbenchPanel: React.FC<{
                     {cp.proxy_protocol && <span className="px-1.5 py-0.5 rounded m-violet-pill text-[10px]">PROXY v2</span>}
                     {metric && (
                       <span className="font-mono text-[10px]" style={{ color: 'var(--m-teal)' }}>
-                        {metric.active_conns}{tr('流 ·', 'flows ·')} {metric.delivery_rate_mbps.toFixed(1)} Mbps
+                        {tr('{0} 流', '{0} flows', metric.active_conns)} · {metric.delivery_rate_mbps.toFixed(1)} Mbps
                       </span>
                     )}
                   </div>

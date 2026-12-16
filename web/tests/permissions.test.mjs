@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canVisit, fullAccess, hasFullBusiness, readOnlyPage, requiredBy, setGrant } from '../src/admin/permissions.ts'
+import { canDiagnose, canVisit, fullAccess, hasFullBusiness, readOnlyPage, requiredBy, setGrant } from '../src/admin/permissions.ts'
 
 test('无业务权限只显示账号安全，完整业务权限也不能进入证书管理', () => {
   for (const page of Object.keys(fullAccess)) assert.equal(canVisit(page, false, {}), false)
@@ -13,6 +13,12 @@ test('无业务权限只显示账号安全，完整业务权限也不能进入�
   assert.equal(canVisit('detail', false, { users: 'write' }), false)
   assert.equal(readOnlyPage('users', { users: 'read' }), 'users')
   assert.equal(readOnlyPage('users', { users: 'write' }), null)
+})
+
+test('诊断与影响名单需要用户、节点、服务器三项查看权限', () => {
+  const access = { users: 'read', nodes: 'read', servers: 'read' }
+  assert.equal(canDiagnose(access), true)
+  for (const key of Object.keys(access)) assert.equal(canDiagnose({ ...access, [key]: undefined }), false)
 })
 
 test('修改自动包含关联查看，不能覆盖更高权限，取消修改后保留查看', () => {

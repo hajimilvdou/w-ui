@@ -731,7 +731,7 @@ const AddUserModal: React.FC<{
                 onChange={(e) => setExpireDays(e.target.value)}
               />
               {plan && !neverExpire && (
-                <p className="mt-1 text-xs m-muted">{tr('套餐默认有效期为', 'Default plan duration:')}{plan.DefaultExpireDays ? tr(' {0} 天', ' {0} days', plan.DefaultExpireDays) : tr('永久', 'Permanent')}{tr('，留空或填 0 时生效。', '. Applies when blank or set to 0.')}</p>
+                <p className="mt-1 text-xs m-muted">{tr('套餐默认有效期为', 'Default plan duration')} {plan.DefaultExpireDays ? tr('{0} 天', '{0} days', plan.DefaultExpireDays) : tr('永久', 'Permanent')}{tr('，留空或填 0 时生效。', '. Applies when blank or set to 0.')}</p>
               )}
             </div>
           </div>

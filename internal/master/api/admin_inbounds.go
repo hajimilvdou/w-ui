@@ -81,10 +81,17 @@ type adminInboundRow struct {
 }
 
 // --- 业务账号可以新建自动签发的入口。已有配置只允许局部修改，避免整段覆盖证书或把密钥迁到另一台机器 ---
-func operatorCanCreateInbound(inb store.Inbound) bool {
+func (c *AuthClaims) canCreateInbound(inb store.Inbound) bool {
 	settings, err := protocol.DecodeInboundSettings([]byte(inb.SettingsJSON))
 	if err != nil {
 		return false
+	}
+	if !c.allows("servers", true) {
+		for key := range settings {
+			if strings.EqualFold(key, "tcpBrutal") {
+				return false
+			}
+		}
 	}
 	source := settings["tlsCertSource"]
 	if source != nil && source != "" && source != "self_signed" {
@@ -94,12 +101,12 @@ func operatorCanCreateInbound(inb store.Inbound) bool {
 	return err == nil && !cert.Nested && cert.CertFile == "" && cert.SHA256 == ""
 }
 
-func operatorCanEditInbound(edit inboundEdit) bool {
+func (c *AuthClaims) canEditInbound(edit inboundEdit) bool {
 	if edit.has("SettingsJSON") || edit.has("NodeID") || edit.has("TLSMode") || edit.has("Protocol") {
 		return false
 	}
 	for key := range edit.settingsPatch {
-		if allowedSettingsPatchKeys[key] != businessField {
+		if allowedSettingsPatchKeys[key] != businessField || key == "tcpBrutal" && !c.allows("servers", true) {
 			return false
 		}
 	}
@@ -201,8 +208,8 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		inb := create.row
-		if claims := currentAdminClaims(r); claims != nil && claims.OperatorRevision != 0 && !operatorCanCreateInbound(inb) {
-			writeErr(w, 403, "自定义证书请由主管理员配置")
+		if claims := currentAdminClaims(r); claims != nil && claims.OperatorRevision != 0 && !claims.canCreateInbound(inb) {
+			writeErr(w, 403, "请检查证书或加速设置的管理权限")
 			return
 		}
 		inb.ID = 0
@@ -306,8 +313,8 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if claims := currentAdminClaims(r); claims != nil && claims.OperatorRevision != 0 && !operatorCanEditInbound(edit) {
-			writeErr(w, 403, "更换证书、协议或所属服务器请联系主管理员")
+		if claims := currentAdminClaims(r); claims != nil && claims.OperatorRevision != 0 && !claims.canEditInbound(edit) {
+			writeErr(w, 403, "没有修改此节点配置的权限")
 			return
 		}
 		ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))

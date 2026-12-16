@@ -1,4 +1,4 @@
-import { tr } from './language.ts'
+import { english, tr } from './language.ts'
 import { useEffect, useState } from 'react'
 import { apiFetch, formatBytes } from './format'
 
@@ -15,7 +15,7 @@ export function PortalUsage({ userID, access }: { userID?: number; access: numbe
   const [result, setResult] = useState<Usage>()
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
-  const url = `./api/${userID ? 'users/' + userID : 'me'}/usage?days=${days}`
+  const url = `./api/${userID ? 'users/' + userID : 'me'}/usage?days=${days}&lang=${english ? 'en' : 'zh'}`
   useEffect(() => {
     const controller = new AbortController()
     setResult(undefined)

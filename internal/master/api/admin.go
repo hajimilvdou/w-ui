@@ -132,11 +132,12 @@ func NewAdminRouter(deps AdminDeps) http.Handler {
 	analytics := NewAnalyticsHandler(st, h)
 
 	// ---- Public Bootstrap & Auth Endpoints (inside /{AdminPath}/api/) ----
-	registerAdminPublicAuthRoutes(r, deps)
 	registerOpenAPI(r, deps)
+	panel := r.With(rejectBusinessKey)
+	registerAdminPublicAuthRoutes(panel, deps)
 
 	// ---- Authenticated Admin Routes ----
-	r.Group(func(pr chi.Router) {
+	panel.Group(func(pr chi.Router) {
 		pr.Use(func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ck, err := r.Cookie(AdminCookieName)

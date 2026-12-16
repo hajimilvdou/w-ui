@@ -1,3 +1,4 @@
+import { canDiagnose } from '../permissions'
 import { useAccess } from '../adminRole'
 import { tr } from '../../shared/language.ts'
 import { lineSummary, SubscriptionAvailability, usePlanImpact } from '@shared/SubscriptionAvailability'
@@ -20,9 +21,9 @@ import { useUserSubmit } from './useUserSubmit'
 
 // --- 列表入口与面板切换共用名称和顺序 ---
 export const userSections = [
-  { id: 'subscription', label: tr('订阅二维码', 'Subscription QR code'), Icon: QrCode, hint: tr('查看各客户端二维码、复制链接或导出节点', 'View client QR codes, copy links or export nodes') },
-  { id: 'plan', label: tr('套餐与续期', 'Plan & renewal'), Icon: CalendarPlus, hint: tr('换套餐、延长有效期或调整个人额度', 'Change plans, extend access or set individual limits') },
-  { id: 'usage', label: tr('记录与诊断', 'History & diagnostics'), Icon: ChartColumn, hint: tr('排查线路异常，查看每天用过的线路', 'Troubleshoot routes and view daily route usage') },
+  { id: 'subscription', short: tr('二维码', 'QR code'), label: tr('订阅二维码', 'Subscription QR code'), Icon: QrCode, hint: tr('查看各客户端二维码、复制链接或导出节点', 'View client QR codes, copy links or export nodes') },
+  { id: 'plan', short: tr('套餐', 'Plan'), label: tr('套餐与续期', 'Plan & renewal'), Icon: CalendarPlus, hint: tr('换套餐、延长有效期或调整个人额度', 'Change plans, extend access or set individual limits') },
+  { id: 'usage', short: tr('用量', 'Usage'), label: tr('记录与诊断', 'History & diagnostics'), Icon: ChartColumn, hint: tr('排查线路异常，查看每天用过的线路', 'Troubleshoot routes and view daily route usage') },
 ] as const
 
 export type UserTab = typeof userSections[number]['id']
@@ -133,15 +134,17 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
     >
       <div inert={locked} className="flex h-full min-h-0 flex-col gap-4">
         <div className="flex shrink-0 rounded-2xl m-subtle p-1 gap-1" role="group" aria-label={tr('管理内容', 'Manage')}>
-          {userSections.map(({ id, label, Icon }) => (
+          {userSections.map(({ id, label, short, Icon }) => (
             <button
               type="button"
               key={id}
               aria-pressed={tab === id}
               onClick={() => setTab(id)}
-              className={`inline-flex flex-1 items-center justify-center gap-1.5 px-1 py-2.5 text-[13px] sm:text-sm font-semibold rounded-xl cursor-pointer ${tab === id ? 'm-cocoa' : 'm-muted'}`}
+              className={`inline-flex min-w-0 flex-1 flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 px-1 py-2.5 text-xs sm:text-sm font-semibold rounded-xl cursor-pointer ${tab === id ? 'm-cocoa' : 'm-muted'}`}
             >
-              <Icon size={16} />{label}
+              <Icon size={16} />
+              <span className="sm:hidden">{short}</span>
+              <span className="hidden sm:inline">{id === 'usage' && !canDiagnose(access) ? tr('用量记录', 'Usage history') : label}</span>
             </button>
           ))}
         </div>
@@ -162,8 +165,8 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
             </>
           ) : tab === 'usage' ? (
             <div className="space-y-6">
-              {access.nodes && <UserDiagnosis id={user.id} />}
-              <PortalUsage key={user.id} userID={user.id} access={portal.trend | portal.lines} />
+              {canDiagnose(access) && <UserDiagnosis id={user.id} />}
+              <PortalUsage key={user.id} userID={user.id} access={access.nodes ? portal.trend | portal.lines : portal.trend} />
             </div>
           ) : (
             <form id="user-plan-form" onSubmit={submit} className="space-y-4 text-sm">
@@ -199,7 +202,7 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
                     <h3 className="font-semibold">{tr('套餐有效期', 'Plan duration')}</h3>
                     <span className="m-muted text-xs tabular-nums">{preview.source} · {termTime(preview.expiry)}</span>
                   </div>
-                  <div className="grid grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-3">
+                  <div className="grid min-[435px]:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-3">
                     <label className="min-w-0">
                       <span className="block mb-1 text-xs m-muted">{tr('起算日期（可选）', 'Start date (optional)')}</span>
                       <input type="date" className="m-input w-full min-w-0" value={term.start} min="0001-01-01" max="9999-12-31"
@@ -240,7 +243,7 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
                       onChange={e => setLimits({ ...limits, speedMbps: e.target.value })} placeholder={tr('跟随套餐', 'Use plan settings')} />
                   </label>
                 </div>
-                <p className="text-xs m-muted">{tr('留空跟随套餐，填 0 表示不限。换套餐和手动续期保留用量。', 'Leave blank to use plan settings or enter 0 for unlimited. Plan changes and manual renewals keep usage.')}{plan?.ExpireAction === 'auto_renew' && tr('到期自动续期会清零用量。', 'Automatic renewal at expiry resets usage.')}</p>
+                <p className="text-xs m-muted">{tr('留空跟随套餐，填 0 表示不限。换套餐和手动续期保留用量。', 'Leave blank to use plan settings or enter 0 for unlimited. Plan changes and manual renewals keep usage.')}{plan?.ExpireAction === 'auto_renew' && tr('到期自动续期会清零用量。', ' Automatic renewal at expiry resets usage.')}</p>
               </div>
               {changedPlan && plan && (
                 <section className="m-subtle rounded-xl p-4 space-y-2 text-[13px] leading-relaxed">

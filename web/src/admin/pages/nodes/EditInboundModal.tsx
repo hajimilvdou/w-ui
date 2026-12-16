@@ -1,3 +1,4 @@
+import { useAccess } from '../../adminRole'
 import { tr } from '../../../shared/language.ts'
 import { useSniCheck } from './useSniCheck'
 import React, { useEffect, useMemo, useState } from 'react'
@@ -23,6 +24,7 @@ export const EditInboundModal: React.FC<{
   onClose: () => void
   onSaved: () => void
 }> = ({ inb, server, notify, onClose, onSaved }) => {
+  const access = useAccess()
   const defaults = useMemo(() => parseMasterBrutalConfig(server?.brutal_config_json), [server?.brutal_config_json])
   const mode = serverBandwidthMode(defaults?.strategy)
   const modeLabel = bandwidthModes.find(item => item.value === mode)?.label
@@ -341,7 +343,7 @@ export const EditInboundModal: React.FC<{
             />
           </div>
 
-          {supportsTcpBrutal && settingsValid && (
+          {access.servers === 'write' && supportsTcpBrutal && settingsValid && (
             <div className="col-span-2 p-3.5 rounded-2xl m-subtle border m-border space-y-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2">

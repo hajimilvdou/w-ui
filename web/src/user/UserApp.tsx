@@ -30,7 +30,7 @@ import { useScopedCopy } from '@shared/useScopedCopy'
 import { SkinPicker, SkinSvgFilters } from '@shared/SkinPicker'
 import { SkinSelect } from '@shared/SkinSelect'
 import { SkinMeterBar, StatusTooltipHost } from '@shared/StatusBlocks'
-import { portalStatus } from './portalStatus'
+import { portalAlert, portalStatus, type UserAlertBanner } from './portalStatus'
 import {
   applyDocumentSkin,
   loadStoredSkin,
@@ -40,16 +40,8 @@ import {
   usePolarSpotlight,
 } from '@shared/themes'
 
-interface UserAlertBanner {
-  level: 'warning' | 'critical' | 'info'
-  code: string
-  title: string
-  message: string
-  days_left?: number
-  pct?: number
-}
-
 interface UserProfile {
+  auto_renew: boolean
   portal_access: number
   username: string
   nickname: string
@@ -424,7 +416,7 @@ const UserPortalInner: React.FC = () => {
             </span>
             <span className="font-bold text-sm tracking-tight">{tr('个人订阅中心', 'My subscription')}</span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-1 sm:gap-2">
             <LanguageButton />
             <SkinPicker
               theme={skin}
@@ -447,19 +439,21 @@ const UserPortalInner: React.FC = () => {
                 <button
                   type="button"
                   data-change-password-btn="true"
+                  title={tr('修改密码', 'Change password')}
                   disabled={portalActionsLocked}
                   onClick={() => setPwdModalOpen(true)}
                   className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:opacity-85 disabled:opacity-50"
                 >
-                  <KeyRound size={13} /> {tr('改密', 'Change password')}
+                  <KeyRound size={13} /><span className="sr-only sm:not-sr-only">{tr('改密', 'Change password')}</span>
                 </button>
                 <button
                   type="button"
                   disabled={portalActionsLocked}
                   onClick={onLogout}
+                  title={tr('退出', 'Sign out')}
                   className="px-3 py-1.5 rounded-full m-subtle text-xs flex items-center gap-1.5 cursor-pointer m-muted hover:text-red-500 disabled:opacity-50"
                 >
-                  <LogOut size={13} /> {tr('退出', 'Sign out')}
+                  <LogOut size={13} /><span className="sr-only sm:not-sr-only">{tr('退出', 'Sign out')}</span>
                 </button>
               </>
             )}
@@ -522,6 +516,7 @@ const UserPortalInner: React.FC = () => {
             {profile.alerts && profile.alerts.length > 0 && (
               <div className="space-y-2" data-user-alerts="true">
                 {profile.alerts.map((al, idx) => {
+                  const { title, message } = portalAlert(al, profile)
                   const isCrit = al.level === 'critical'
                   return (
                     <div
@@ -541,8 +536,8 @@ const UserPortalInner: React.FC = () => {
                         <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--m-amber)' }} />
                       )}
                       <div className="min-w-0">
-                        <div className="font-bold">{al.title}</div>
-                        <div className="m-muted mt-0.5 leading-relaxed">{al.message}</div>
+                        <div className="font-bold">{title}</div>
+                        <div className="m-muted mt-0.5 leading-relaxed">{message}</div>
                       </div>
                     </div>
                   )
@@ -551,10 +546,10 @@ const UserPortalInner: React.FC = () => {
             )}
 
             <div className="m-card p-5 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="text-base font-bold">{tr('你好，', 'Hello,')}{profile.nickname || profile.username}</div>
+              <div className="min-w-0 [overflow-wrap:anywhere]">
+                <div className="text-base font-bold">{tr('你好，{0}', 'Hello, {0}', profile.nickname || profile.username)}</div>
                 <div className="text-xs m-muted mt-0.5">
-                  {tr('套餐：', 'Plan')}{profile.plan_name} {tr('· 订阅节点', '· Subscription nodes')} {profile.node_count} {tr('个', 'total')}
+                  {tr('套餐：{0} · 订阅节点 {1} 个', 'Plan {0} · Nodes {1}', profile.plan_name, profile.node_count)}
                 </div>
               </div>
               <span className="px-3 py-1 rounded-full m-rose-pill text-xs font-semibold">
@@ -566,7 +561,7 @@ const UserPortalInner: React.FC = () => {
               <div className="m-card p-4 space-y-2">
                 <div className="m-muted">
                   {tr('本周期已用流量', 'Data used this cycle')}
-                  {profile.traffic_calc_mode && tr('（{0}×倍率）', '({0}× usage rate)', calcModeShort(profile.traffic_calc_mode))}
+                  {profile.traffic_calc_mode && tr('（{0}×倍率）', ' ({0}× usage rate)', calcModeShort(profile.traffic_calc_mode))}
                 </div>
                 <div className="skin-kpi-num text-xl font-bold font-mono">
                   {formatBytes(profile.traffic_used_bytes)}{' '}
@@ -638,7 +633,7 @@ const UserPortalInner: React.FC = () => {
                     <div className="text-sm font-bold">{tr('客户端一键导入与离线二维码', 'Import into a client or scan a QR code')}</div>
                     <div className="m-muted mt-0.5">{tr('选择设备和客户端，或打开二维码扫码导入。', 'Choose your device and client, or open the QR code and scan it to import.')}</div>
                   </div>
-                  <div className="inline-flex items-center gap-1 p-1 rounded-full m-subtle border m-border">
+                  <div className="grid w-full grid-cols-2 sm:inline-flex sm:w-auto items-center gap-1 p-1 rounded-2xl sm:rounded-full m-subtle border m-border">
                     {(
                       [
                         ['ios', 'iOS', <Smartphone key="i" size={12} />],
@@ -652,7 +647,7 @@ const UserPortalInner: React.FC = () => {
                         type="button"
                         data-device-tab={id}
                         onClick={() => setDeviceTab(id)}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-medium cursor-pointer transition ${
+                        className={`inline-flex justify-center items-center gap-1 px-1.5 sm:px-2.5 py-2 sm:py-1 rounded-full font-medium cursor-pointer transition ${
                           deviceTab === id ? 'm-cocoa shadow-sm' : 'm-muted hover:opacity-80'
                         }`}
                       >
@@ -818,7 +813,7 @@ const UserPortalInner: React.FC = () => {
                             key={fmt}
                             type="button"
                             disabled={!canExport(availability, fmt)}
-                          onClick={() => setQrFormat(fmt)}
+                            onClick={() => setQrFormat(fmt)}
                             className={`px-3 py-1 rounded-full font-medium cursor-pointer ${
                               qrFormat === fmt ? 'm-cocoa' : 'm-card border m-border m-muted hover:opacity-85'
                             }`}
@@ -851,7 +846,7 @@ const UserPortalInner: React.FC = () => {
               {canImport && canExport(availability, "auto") ? (
                 <>
                   <div className="flex flex-wrap gap-2">
-                    <input readOnly value={profile.sub_url} className="m-input flex-1 min-w-[240px] font-mono" />
+                    <input readOnly value={profile.sub_url} className="m-input w-full min-w-0 sm:flex-1 font-mono" />
                     <button
                       type="button"
                       onClick={() => copyLink('auto')}

@@ -1,3 +1,4 @@
+import { canDiagnose } from '../permissions'
 import { tr } from '../../shared/language.ts'
 import { useOwner, useAccess } from '@admin/adminRole'
 import React, { useEffect, useRef, useState } from 'react'
@@ -316,7 +317,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         </div>
       </div>
 
-      {access.users && loaded && <ServerImpact nodes={nodes} />}
+      {canDiagnose(access) && loaded && <ServerImpact nodes={nodes} />}
       {loadError && (
         <div role="alert" className="m-card p-4 flex items-center justify-between gap-3 text-xs">
           {loaded ? tr('刷新失败，部分服务器信息可能已过期。', 'Refresh failed. Some server details may be out of date.') : tr('服务器列表加载失败。', 'Failed to load servers.')}
@@ -420,7 +421,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               {n.last_config_error && (
                 <div className="flex items-start gap-2 p-2.5 rounded-xl bg-red-500/10 text-red-500 text-[11px] break-all">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                  <span>{tr('内核配置异常：', 'Core configuration issue:')}{n.last_config_error}</span>
+                  <span>{tr('内核配置异常：', 'Core configuration issue:')} {n.last_config_error}</span>
                 </div>
               )}
 
@@ -447,7 +448,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                 </div>
                 {n.remark && (
                   <div className="pt-1.5 mt-1 border-t m-border font-sans text-[11px] m-muted truncate" title={n.remark}>
-                    {tr('备注：', 'Note:')}{n.remark}
+                    {tr('备注：', 'Note:')} {n.remark}
                   </div>
                 )}
               </div>

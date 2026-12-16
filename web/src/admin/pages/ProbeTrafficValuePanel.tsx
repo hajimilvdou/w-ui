@@ -369,7 +369,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
             <div className="text-lg font-bold font-mono mt-1">
               {fleetTotals.pricedCount} / {nodes.length}
             </div>
-            <div className="text-[10.5px] m-muted mt-0.5">{tr('已设月流量限额：', 'Monthly data cap set on:')}{fleetTotals.quotaCount} {tr('台', 'servers')}</div>
+            <div className="text-[10.5px] m-muted mt-0.5">{tr('已设月流量限额：', 'Monthly data cap set on:')} {fleetTotals.quotaCount} {tr('台', 'servers')}</div>
           </div>
         </div>
 
@@ -530,12 +530,12 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                         </div>
                         <div className="text-[11px] m-muted mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                           <span>
-                            {tr('流量：', 'Data:')}{formatBytes(usedBytes)} / {quotaBytes > 0 ? formatBytes(quotaBytes) : tr('不限', 'Unlimited')}
+                            {tr('流量：', 'Data:')} {formatBytes(usedBytes)} / {quotaBytes > 0 ? formatBytes(quotaBytes) : tr('不限', 'Unlimited')}
                             {quotaBytes > 0 ? ` (${pct.toFixed(1)}%)` : ''}
                           </span>
-                          <span>{tr('口径：', 'Counting:')}{calcModeShortLabel(n.traffic_calc_mode)}</span>
+                          <span>{tr('口径：', 'Counting:')} {calcModeShortLabel(n.traffic_calc_mode)}</span>
                           <span>{tr('每月', 'Monthly reset on day')} {n.quota_reset_day || 1} {tr('日重置', 'of the month')}</span>
-                          {n.nic_interface && <span>{tr('网卡：', 'Interface:')}{n.nic_interface}</span>}
+                          {n.nic_interface && <span>{tr('网卡：', 'Interface:')} {n.nic_interface}</span>}
                         </div>
                       </div>
                     </div>
@@ -603,7 +603,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                           <div className="text-xs font-bold flex items-center justify-between">
                             <span>{tr('月流量配额、计费口径与校正', 'Monthly allowance, counting method and adjustments')}</span>
                             <span className="font-mono text-[11px] m-muted font-normal">
-                              {tr('周期起点：', 'Cycle start:')}{n.cycle_start_date || tr('本月 1 日', 'First of this month')}
+                              {tr('周期起点：', 'Cycle start:')} {n.cycle_start_date || tr('本月 1 日', 'First of this month')}
                             </span>
                           </div>
 
@@ -700,7 +700,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
                               {formatBytes(n.raw_monthly_tx_bytes || 0)}
                             </span>
                             <span>
-                              {tr('当前计费已用：', 'Billable usage:')}{formatBytes(usedBytes)}
+                              {tr('当前计费已用：', 'Billable usage:')} {formatBytes(usedBytes)}
                             </span>
                           </div>
                         </div>
@@ -779,9 +779,7 @@ export const ProbeTrafficValuePanel: React.FC<Props> = ({ settings, setVal, save
 
                           <div className="text-[11px] m-muted pt-1 border-t m-border flex flex-wrap justify-between gap-2 font-mono">
                             <span>
-                              {tr('折合月费：', 'Monthly equivalent:')}{assetSym}
-                              {monthlyConv.toFixed(2)}{tr('/月 · 年化：', 'per month · Annualized:')}{assetSym}
-                              {yearlyConv.toFixed(2)}{tr('/年', 'per year')}
+                              {tr('折合月费：{0}{1}/月 · 年化：{0}{2}/年', '{0}{1} per month · {0}{2} per year', assetSym, monthlyConv.toFixed(2), yearlyConv.toFixed(2))}
                             </span>
                             <span>
                               {d.cycle === 'onetime'

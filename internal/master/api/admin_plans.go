@@ -354,12 +354,17 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		// --- 模板有效后再加载预览数据 ---
-		previewUser := &store.User{Username: "preview", UUID: "00000000-0000-0000-0000-000000000000"}
-		nodes, err := loadUserNodes(r.Context(), st, previewUser, nil)
-		if err != nil {
-			writeSubscriptionReadError(w, err)
-			return
+		// --- 真实订阅可能包含外部线路凭据。业务管理员用示例节点校对模板。 ---
+		const previewID = "00000000-0000-0000-0000-000000000000"
+		var nodes []sub.ProxyNodeIR
+		if c := currentAdminClaims(r); c != nil && c.OperatorRevision != 0 {
+			nodes = []sub.ProxyNodeIR{{Name: "Example", Protocol: "vless", Server: "example.invalid", Port: 443, UUID: previewID}}
+		} else {
+			nodes, err = loadUserNodes(r.Context(), st, &store.User{Username: "preview", UUID: previewID}, nil)
+			if err != nil {
+				writeSubscriptionReadError(w, err)
+				return
+			}
 		}
 		hardenedSec := strings.EqualFold(st.GetSetting(r.Context(), store.SettingSubHardenedSecurity, "true"), "true")
 		blockQUIC := strings.EqualFold(st.GetSetting(r.Context(), store.SettingSubBlockQUIC, "true"), "true")

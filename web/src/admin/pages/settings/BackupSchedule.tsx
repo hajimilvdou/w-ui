@@ -72,7 +72,7 @@ export function BackupSchedule({ notify }: { notify: ToastFn }) {
           onChange={e => setPlan({ ...plan, keep: Number(e.target.value) })} /> {tr('份', 'backups')}</label>
         <button className="m-cocoa rounded-xl px-4 py-2">{tr('保存计划', 'Save schedule')}</button>
       </fieldset>
-      <p className="m-muted text-xs leading-relaxed mt-3">{tr('最近备份（UTC）', 'Latest backup (UTC)')}{dates[0] || tr('暂无', 'None')}{tr('。每天最多一份，错过时间会在当天补做。新备份完成后才清理旧文件，停用会保留现有文件。', '. Missed backups run later the same day, at most once a day. Old files are removed only after a new backup succeeds. Turning off backups keeps existing files.')}</p>
+      <p className="m-muted text-xs leading-relaxed mt-3">{tr('最近备份（UTC）', 'Latest backup (UTC)')} {dates[0] || tr('暂无', 'None')}{tr('。每天最多一份，错过时间会在当天补做。新备份完成后才清理旧文件，停用会保留现有文件。', '. Missed backups run later the same day, at most once a day. Old files are removed only after a new backup succeeds. Turning off backups keeps existing files.')}</p>
     </form> : !error && <p role="status">{tr('正在读取备份计划…', 'Loading backup schedule…')}</p>}
     <form className="border-t m-border pt-5 space-y-3" onSubmit={e => { e.preventDefault(); void download() }}>
       <h3 className="font-bold text-base flex items-center gap-2"><LockKeyhole size={17} />{tr('迁移到另一台主控', 'Move to another controller')}</h3>

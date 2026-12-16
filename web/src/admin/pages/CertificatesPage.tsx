@@ -1237,7 +1237,7 @@ export const CertificatesPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
 
               {httpsStatus?.last_error && !httpsStatus.active && (
                 <div className="p-3 rounded-xl bg-red-500/10 border border-red-400/35 text-xs text-red-600 dark:text-red-300">
-                  {tr('上次启动提示：', 'Last startup message:')}{httpsStatus.last_error}
+                  {tr('上次启动提示：', 'Last startup message:')} {httpsStatus.last_error}
                 </div>
               )}
             </div>

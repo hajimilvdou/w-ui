@@ -256,11 +256,12 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			alerts := buildUserPortalAlerts(&user, limitBytes, now)
 			if subURL == "" && canPullSubscription(&user, now) {
 				message := "管理员已暂停全站订阅下发，请稍后再试。"
-				if subscriptionServiceEnabled(ctx, st) {
+				httpsRequired := subscriptionServiceEnabled(ctx, st)
+				if httpsRequired {
 					message = "当前仅允许通过 HTTPS 拉取订阅，请从加密入口访问用户中心或联系管理员。"
 				}
 				alerts = append(alerts, map[string]any{
-					"level": "warning", "code": "sub_unavailable", "title": "订阅暂不可用", "message": message,
+					"level": "warning", "code": "sub_unavailable", "https_required": httpsRequired, "title": "订阅暂不可用", "message": message,
 				})
 			}
 			respBody := map[string]any{
@@ -275,6 +276,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				"max_connections":       user.Plan.MaxConnections,
 				"max_online_ips":        user.Plan.MaxOnlineIPs,
 				"over_limit_action":     user.Plan.OverLimitAction,
+				"auto_renew":            user.Plan.ExpireAction == "auto_renew",
 				"monthly_reset_enabled": resetEnabled,
 				"reset_day":             resetDay,
 				"days_until_reset":      daysUntilReset,
@@ -503,6 +505,7 @@ func buildUserPortalAlerts(u *store.User, limitBytes int64, now time.Time) []map
 		} else {
 			daysLeft := int(math.Ceil(rem.Hours() / 24.0))
 			if daysLeft <= 7 {
+				expiresOn := u.ExpireAt.UTC().Format(time.DateOnly)
 				lvl := "warning"
 				if daysLeft <= 1 {
 					lvl = "critical"
@@ -512,11 +515,12 @@ func buildUserPortalAlerts(u *store.User, limitBytes int64, now time.Time) []map
 					advice = "套餐已开启自动续期，续期成功后会清零本周期用量。"
 				}
 				out = append(out, map[string]any{
-					"level":     lvl,
-					"code":      "expiring_soon",
-					"days_left": daysLeft,
-					"title":     "订阅即将到期",
-					"message":   "距离到期还剩 " + strconv.Itoa(daysLeft) + " 天（UTC 到期日 " + u.ExpireAt.UTC().Format(time.DateOnly) + "）。" + advice,
+					"level":      lvl,
+					"code":       "expiring_soon",
+					"days_left":  daysLeft,
+					"expires_on": expiresOn,
+					"title":      "订阅即将到期",
+					"message":    "距离到期还剩 " + strconv.Itoa(daysLeft) + " 天（UTC 到期日 " + expiresOn + "）。" + advice,
 				})
 			}
 		}

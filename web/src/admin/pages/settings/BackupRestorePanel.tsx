@@ -130,7 +130,7 @@ export const BackupRestorePanel: React.FC<{ notify: ToastFn }> = ({ notify }) =>
                 <div className="font-semibold">{tr('数据库已成功热恢复', 'Database restored without restarting')}</div>
                 {restoreResult.pre_restore_backup && (
                   <div className="m-muted font-mono mt-0.5">
-                    {tr('恢复前自动快照：', 'Automatic snapshot before restore:')}{restoreResult.pre_restore_backup}
+                    {tr('恢复前自动快照：', 'Automatic snapshot before restore:')} {restoreResult.pre_restore_backup}
                   </div>
                 )}
               </div>
