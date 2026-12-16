@@ -1,6 +1,7 @@
 import { lineSummary, SubscriptionAvailability, usePlanImpact } from '@shared/SubscriptionAvailability'
 import { useState } from 'react'
 import { portal, PortalUsage } from '@shared/PortalUsage'
+import { UserDiagnosis } from './ServiceHealth'
 import { ChartColumn, CalendarPlus, Copy, FileDown, QrCode, RefreshCw, RotateCcw } from 'lucide-react'
 import { ApiHTTPError, apiFetch, formatBytes, formatLimitSpeed, formatShortDate } from '@shared/format'
 import { Modal } from '@shared/Modal'
@@ -19,7 +20,7 @@ import { useUserSubmit } from './useUserSubmit'
 export const userSections = [
   { id: 'subscription', label: '订阅二维码', Icon: QrCode, hint: '查看各客户端二维码、复制链接或导出节点' },
   { id: 'plan', label: '套餐与续期', Icon: CalendarPlus, hint: '换套餐、延长有效期或调整个人额度' },
-  { id: 'usage', label: '流量查询', Icon: ChartColumn, hint: '按日和线路查看用户流量' },
+  { id: 'usage', label: '记录与诊断', Icon: ChartColumn, hint: '排查线路异常，查看每天用过的线路' },
 ] as const
 
 export type UserTab = typeof userSections[number]['id']
@@ -157,7 +158,10 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
               <SubscriptionExtras user={user} notify={notify} onReset={() => onAction({ action: 'reset_link' })} />
             </>
           ) : tab === 'usage' ? (
-            <PortalUsage userID={user.id} access={portal.trend | portal.lines} />
+            <div className="space-y-6">
+              <UserDiagnosis id={user.id} />
+              <PortalUsage key={user.id} userID={user.id} access={portal.trend | portal.lines} />
+            </div>
           ) : (
             <form id="user-plan-form" onSubmit={submit} className="space-y-4 text-sm">
               <section className="space-y-2">

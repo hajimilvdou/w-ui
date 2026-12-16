@@ -94,6 +94,8 @@
 
 ### 1. 一键安装主控（默认开启本机一体节点 + 纯代理无探针模式）
 
+**v2.2.26** 首次创建主管理员后可直接选择「自己用」「多人使用」或导入旧主控的加密迁移包。[查看开通、用户诊断、定时备份和换机步骤](docs/v2.2.26.md)
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/install-master.sh | sudo sh
 ```

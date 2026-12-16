@@ -1212,11 +1212,21 @@ configure_firewall() {
 resolve_default_listen
 resolve_default_standalone
 
-# Zero-arg interactive TTY wizard
-if [ "${ARG_COUNT:-1}" -eq 0 ] && [ "${NON_INTERACTIVE:-false}" != "true" ] && [ -t 0 ]; then
-  echo "=========================================="
-  echo "  W-UI Master 交互式一键安装向导 (${ARCH_TAG})"
-  echo "=========================================="
+# --- 首次交互安装只选用途。升级与高级选项沿用原来的逐项设置 ---
+choose_first_install() {
+  printf '1) 单机使用，主控同时提供线路（默认）\n2) 只安装主控，后续添加远程服务器\n3) 自定义安装\n'
+  printf '管理端口 %s，数据目录 %s。默认不启用公开探针和内置 HTTPS。\n' "$LISTEN_ADDR" "$DATA_DIR"
+  printf '选择安装方式 [1/2/3]：'
+  read -r profile || return 1
+  case "$profile" in
+    ""|1) STANDALONE=true ;;
+    2) STANDALONE=false ;;
+    3) custom_install=true ;;
+    *) echo "请输入 1、2 或 3，已取消安装。" >&2; return 1 ;;
+  esac
+}
+
+customize_install() {
   printf "监听端口地址 [默认 %s，可直接回车或输入具体端口/random]: " "$LISTEN_ADDR"
   read -r in_listen || true
   if [ -n "${in_listen:-}" ]; then
@@ -1278,6 +1288,19 @@ if [ "${ARG_COUNT:-1}" -eq 0 ] && [ "${NON_INTERACTIVE:-false}" != "true" ] && [
       read -r in_mirror || true
       [ -n "${in_mirror:-}" ] && MIRROR="$in_mirror"
     fi
+  fi
+}
+
+# Zero-arg interactive TTY wizard
+if [ "${ARG_COUNT:-1}" -eq 0 ] && [ "${NON_INTERACTIVE:-false}" != "true" ] && [ -t 0 ]; then
+  echo "W-UI 主控安装 (${ARCH_TAG})"
+  custom_install=true
+  if [ ! -f "$DATA_DIR/w-ui.db" ] && [ ! -x /usr/local/bin/w-ui-master ] && [ -z "${existing_sa:-}" ]; then
+    custom_install=false
+    choose_first_install || exit 1
+  fi
+  if [ "$custom_install" = true ]; then
+    customize_install
   fi
 fi
 
@@ -1356,7 +1379,7 @@ print_startup_summary() {
     elif [ -n "$probe_line" ]; then
       echo "  公开探针地址 : ${probe_line}"
     fi
-    echo "  初始账号密码 : 无默认弱密码 — 首次打开上方「管理面板地址」直接网页创建"
+    echo "  首次使用请打开管理面板创建主管理员，再选「自己用」「多人使用」或迁入备份。"
   else
     echo "  服务正在后台初始化中，请稍等 2 秒后执行下方命令查看随机入口地址："
     if [ "$init_sys" = "systemd" ]; then

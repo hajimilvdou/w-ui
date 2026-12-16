@@ -31,7 +31,7 @@ import { chainSummaryURL } from './pages/chainRoutes'
 import { CommandPalette, CommandPaletteTarget } from './components/CommandPalette'
 import type { SettingsSubTab } from './pages/SettingsPage'
 import { AccountSecurity } from './pages/settings/AccountSecurity'
-import { NAV_ITEMS, type NavID } from './navigation'
+import { NAV_GROUPS, NAV_ITEMS, type NavID } from './navigation'
 
 // A1 + Plan A: Shared chunk loaders power both React.lazy(), hover preloading, and post-login idle warmup.
 const CHUNK_LOADERS = {
@@ -360,6 +360,7 @@ export const AdminApp: React.FC = () => {
       }
       clearSwrCache()
       setOtp(null)
+      if (!auth.initialized) setDroolMode(true)
       setAuth({ initialized: true, authed: true, username: res.username || username, owner: res.owner })
       setPassword('')
     } catch (err: any) {
@@ -467,7 +468,7 @@ export const AdminApp: React.FC = () => {
               disabled={submitting}
               className="w-full py-2.5 rounded-xl m-cocoa font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
             >
-              {submitting ? '请稍候...' : auth.initialized ? '登录控制台' : '完成初始化并进入 W-UI'}
+              {submitting ? '请稍候...' : auth.initialized ? '登录控制台' : '创建主管理员，选择开通方式'}
             </button>
           </form>
         </div>
@@ -519,7 +520,7 @@ export const AdminApp: React.FC = () => {
                 title={droolMode ? '返回管理页面' : '跟随向导创建订阅'}
               >
                 <span className="hidden min-[380px]:inline-flex"><DroolCatIcon size={19} /></span>
-                <span>流口水模式</span>
+                <span>{droolMode ? '返回管理' : '快速开通'}</span>
               </button>
             </div>
 
@@ -532,7 +533,7 @@ export const AdminApp: React.FC = () => {
               }`}
             >
               {skin === 'liquid-latte' && !droolMode && gooeyRect.width > 0 && (
-                <div className="skin-gooey-layer" aria-hidden="true">
+                <div className="skin-gooey-layer" style={{ top: '1.25rem' }} aria-hidden="true">
                   <div
                     className="skin-gooey-trail"
                     style={{ transform: `translateX(${gooeyRect.left}px)`, width: `${gooeyRect.width}px` }}
@@ -543,31 +544,39 @@ export const AdminApp: React.FC = () => {
                   />
                 </div>
               )}
-              {NAV_ITEMS.map((item) => {
-                if (!auth.owner && item.id === 'certs') return null
-                const active = !droolMode && nav === item.id
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    data-nav-id={item.id}
-                    aria-current={active ? 'page' : undefined}
-                    data-nav-active={active ? 'true' : undefined}
-                    onMouseEnter={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
-                    onFocus={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
-                    onClick={() => {
-                      setDroolMode(false)
-                      setNav(item.id)
-                    }}
-                    className={`relative z-10 inline-flex shrink-0 items-center gap-1.5 px-2.5 min-[1800px]:px-3.5 py-2 rounded-full text-sm min-[1800px]:text-[15px] font-semibold whitespace-nowrap transition cursor-pointer ${
-                      active ? 'm-cocoa shadow-sm skin-nav-active' : 'm-muted hover:opacity-80'
-                    }`}
-                  >
-                    <item.Icon className="w-4 h-4" aria-hidden="true" />
-                    {item.id === 'settings' && !auth.owner ? '账号安全' : item.label}
-                  </button>
-                )
-              })}
+              {NAV_GROUPS.map(group => (
+                <div role="group" key={group.label} aria-label={group.label}
+                  className="shrink-0 border-l first-of-type:border-l-0 m-border px-1">
+                  <div className="h-5 text-center text-xs m-muted" aria-hidden="true">{group.label}</div>
+                  <div className="flex items-center gap-0.5">
+                    {group.items.map((item) => {
+                      if (!auth.owner && item.id === 'certs') return null
+                      const active = !droolMode && nav === item.id
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          data-nav-id={item.id}
+                          aria-current={active ? 'page' : undefined}
+                          data-nav-active={active ? 'true' : undefined}
+                          onMouseEnter={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
+                          onFocus={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
+                          onClick={() => {
+                            setDroolMode(false)
+                            setNav(item.id)
+                          }}
+                          className={`relative z-10 inline-flex shrink-0 items-center gap-1.5 px-2.5 min-[1800px]:px-3.5 py-2 rounded-full text-sm min-[1800px]:text-[15px] font-semibold whitespace-nowrap transition cursor-pointer ${
+                            active ? 'm-cocoa shadow-sm skin-nav-active' : 'm-muted hover:opacity-80'
+                          }`}
+                        >
+                          <item.Icon className="w-4 h-4" aria-hidden="true" />
+                          {item.id === 'settings' && !auth.owner ? '账号安全' : item.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              ))}
             </nav>
 
             {/* Right Quick Search (Ctrl+K) + Skin Picker + Night Toggle + Admin Pill + Logout */}
@@ -625,10 +634,10 @@ export const AdminApp: React.FC = () => {
                 <CatgirlAvatar mood="drool" size={56} />
                 <div>
                   <div className="text-sm font-bold flex items-center gap-2">
-                    <span>第一次用 W-UI？点击开启「流口水模式」，小喵带你 1 分钟直出订阅！</span>
+                    <span>开通第一条线路</span>
                   </div>
                   <div className="text-xs m-muted mt-0.5">
-                    不用懂 VLESS / AnyTLS / Hysteria2 参数，支持一键出单人订阅、多人限流发车、两机中转与套 CF 救活，自带本地离线二维码及 Clash / Surge 链接。
+                    选一台服务器，给自己生成订阅，或为亲友分别创建账号。完成后即可扫码导入。
                   </div>
                 </div>
               </div>
@@ -639,7 +648,7 @@ export const AdminApp: React.FC = () => {
                   onClick={() => setDroolMode(true)}
                   className="skin-btn-rose px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 shadow-sm hover:opacity-90 cursor-pointer"
                 >
-                  立即开启流口水模式
+                  开始开通
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
                 <button

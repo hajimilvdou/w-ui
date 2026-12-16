@@ -110,7 +110,7 @@ func TestOfflinePortalPermissions(t *testing.T) {
 		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
 			t.Fatalf("读取失败 %d %s", rec.Code, rec.Body.String())
 		}
-		if (len(result.Days) == 30) != (access&store.PortalTrend != 0) || (len(result.Lines) == 1) != (access&store.PortalLines != 0) {
+		if len(result.History) != 0 || (len(result.Days) == 30) != (access&store.PortalTrend != 0) || (len(result.Lines) == 1) != (access&store.PortalLines != 0) {
 			t.Fatal("权限不符")
 		}
 		if len(result.Days) > 0 && result.Days[29].Billed != 30 || len(result.Lines) > 0 && (result.Lines[0].Label != f.inbound.Name || result.Lines[0].Billed != 30) {

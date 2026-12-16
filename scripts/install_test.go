@@ -11,6 +11,32 @@ import (
 	"w-ui/internal/testutil"
 )
 
+// --- 只运行安装方式选择函数。不给测试脚本任何安装、端口探测或服务管理命令 ---
+func TestOfflineFirstInstallProfiles(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("需要 POSIX sh")
+	}
+	data, err := os.ReadFile("install-master.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, ok := strings.Cut(strings.ReplaceAll(string(data), "\r\n", "\n"), "choose_first_install() {")
+	fn, _, end := strings.Cut(body, "\n}")
+	if !ok || !end {
+		t.Fatal("未找到首次安装选择")
+	}
+	script := "set -eu\nLISTEN_ADDR=:12345; DATA_DIR=.; STANDALONE=true; custom_install=false\nchoose_first_install() {" + fn + "\n}\nchoose_first_install\necho \"$STANDALONE/$custom_install\""
+	for input, want := range map[string]string{"\n": "true/false", "1\n": "true/false", "2\n": "false/false", "3\n": "true/true", "x\n": "", "": ""} {
+		cmd := exec.CommandContext(t.Context(), sh, "-c", script)
+		cmd.Stdin = strings.NewReader(input)
+		result, err := cmd.Output()
+		if (err == nil) != (want != "") || !strings.HasSuffix(strings.TrimSpace(string(result)), want) {
+			t.Errorf("输入 %q，结果 %s，错误 %v", input, result, err)
+		}
+	}
+}
+
 // --- 只抽取参数检查及文件写入函数，禁止执行安装、联网和服务管理步骤 ---
 func TestOfflineInstallBootstrap(t *testing.T) {
 	sh, err := exec.LookPath("sh")

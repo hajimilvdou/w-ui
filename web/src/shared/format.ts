@@ -179,6 +179,7 @@ export async function apiFetch<T = any>(
     throw new ApiHTTPError(resp.status, msg)
   }
   const ct = resp.headers.get('content-type') || ''
+  if (ct.includes('application/octet-stream')) return (await resp.blob()) as T
   if (ct.includes('application/json')) {
     return resp.json()
   }

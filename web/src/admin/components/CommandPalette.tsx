@@ -18,7 +18,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { NAV_ITEMS } from '../navigation'
+import { NAV_GROUPS } from '../navigation'
 import { apiFetch } from '@shared/format'
 import { InboundModel, NodeSummary, PlanModel, UserSummary } from '../types'
 
@@ -94,18 +94,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     const base: CommandItem[] = [
-      ...NAV_ITEMS.map(({ id, label, Icon, sublabel, keywords }) => ({
+      ...NAV_GROUPS.flatMap(({ label: group, items }) => items.map(({ id, label, Icon, sublabel, keywords }) => ({
         id: `nav-${id}`,
-        group: '控制台页面',
+        group,
         label, sublabel, keywords,
         icon: <Icon className="w-4 h-4" />,
         run: () => go({ nav: id }),
-      })),
+      }))),
       {
         id: 'nav-drool',
         group: '快捷操作',
-        label: '进入流口水模式',
-        sublabel: '一键傻瓜引导出订阅与多机中转',
+        label: '快速开通',
+        sublabel: '给自己或亲友开通订阅',
         keywords: 'drool wizard guide 流口水 向导 新手',
         icon: <Sparkles className="w-4 h-4" />,
         run: () => go({ nav: 'traffic', drool: true }),
@@ -171,7 +171,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'set-backup',
         group: '系统设置',
         label: '设置 · 数据备份与在线恢复',
-        sublabel: '下载 SQLite 备份或上传 .db 原子恢复',
+        sublabel: '定时备份、迁移到新机或恢复数据库',
         keywords: 'settings backup restore sqlite 备份 恢复 迁移',
         icon: <Database className="w-4 h-4" />,
         run: () => go({ nav: 'settings', settingsTab: 'backup' }),

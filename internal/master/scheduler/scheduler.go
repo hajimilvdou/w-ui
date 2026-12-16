@@ -53,6 +53,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 	var workers sync.WaitGroup
 	workers.Go(func() { s.runQuotaClock(ctx) })
 	workers.Go(func() { s.runExpiryClock(ctx) })
+	workers.Go(func() { s.runBackupClock(ctx) })
 	defer workers.Wait()
 
 	initTimer := time.NewTimer(10 * time.Second)
@@ -71,6 +72,41 @@ func (s *Scheduler) Run(ctx context.Context) {
 			s.runMaintenance(ctx, time.Now().UTC())
 		}
 	}
+}
+
+// --- 只读设置缓存，错过整点时当天补做一次。失败留审计记录，避免磁盘满时反复写库 ---
+func (s *Scheduler) runBackupClock(ctx context.Context) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	var attempted string
+	for {
+		attempted = s.checkBackup(ctx, time.Now().UTC(), attempted)
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func (s *Scheduler) checkBackup(ctx context.Context, now time.Time, attempted string) string {
+	date := now.Format(time.DateOnly)
+	if attempted == date {
+		return attempted
+	}
+	p, err := s.store.BackupSchedule(ctx)
+	if err != nil {
+		log.Printf("[backup] 读取定时备份计划失败: %v", err)
+		return attempted
+	}
+	if !p.Enabled || now.Hour() < p.Hour {
+		return attempted
+	}
+	if err := s.store.RunScheduledBackup(ctx, now, p.Keep); err != nil {
+		log.Printf("[backup] 定时备份失败: %v", err)
+		s.store.RecordAudit(ctx, "scheduler", "system", "backup.scheduled", date, "请检查存储空间、权限与服务日志", "", "fail")
+	}
+	return date
 }
 
 // --- 与小时巡检共用事务内的日期标记，两个任务同时触发也只提交一次 ---

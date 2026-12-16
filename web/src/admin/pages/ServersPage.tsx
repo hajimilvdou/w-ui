@@ -32,6 +32,7 @@ import { NodeSummary, ToastFn } from '../types'
 import { useListOrder } from '../useListOrder'
 import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenchModal'
 import { ServerFormModal } from './servers/ServerFormModal'
+import { ServerImpact } from './ServiceHealth'
 
 export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const owner = useOwner()
@@ -312,6 +313,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         </div>
       </div>
 
+      {loaded && <ServerImpact nodes={nodes} />}
       {loadError && (
         <div role="alert" className="m-card p-4 flex items-center justify-between gap-3 text-xs">
           {loaded ? '刷新失败，部分服务器信息可能已过期。' : '服务器列表加载失败。'}

@@ -320,6 +320,39 @@ func selectUserNodes(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error) 
 			}
 		}
 	}
+	// Prebuild only authorized external nodes; skip reading/parsing unneeded external subs.
+	var extSubs []store.ExternalSub
+	if !explicit || len(selectedSources) > 0 {
+		var sourceIDs []uint
+		if explicit {
+			sourceIDs = make([]uint, 0, len(selectedSources))
+			for id := range selectedSources {
+				sourceIDs = append(sourceIDs, id)
+			}
+		}
+		if err := findSelectedRows(func() *gorm.DB {
+			return rdb.Where("enabled = ?", true).Order("id asc").Select("ID", "Name", "TagsJSON", "ParsedNodesJSON")
+		}, sourceIDs, &extSubs); err != nil {
+			return nil, fmt.Errorf("读取外部订阅: %w", err)
+		}
+		if len(sourceIDs) > maxSelectedFilterIDs && len(extSubs) > 1 {
+			slices.SortFunc(extSubs, func(a, b store.ExternalSub) int {
+				if a.ID < b.ID {
+					return -1
+				}
+				if a.ID > b.ID {
+					return 1
+				}
+				return 0
+			})
+		}
+	}
+	return projectUserNodes(user, overrides, inbounds, chains, dbNodes, extSubs)
+}
+
+// --- 订阅、账号诊断和服务器影响分析共用线路筛选，批量分析只加载一次目录 ---
+func projectUserNodes(user *store.User, overrides *store.PlanNodePolicy, inbounds []store.Inbound, chains []store.ChainRoute, dbNodes []store.Node, extSubs []store.ExternalSub) ([]sub.ProxyNodeIR, error) {
+	explicit, selectedSources := overrides.Explicit, overrides.SourceIDs
 	nodeByID := make(map[uint]*store.Node, len(dbNodes))
 	for i := range dbNodes {
 		nodeByID[dbNodes[i].ID] = &dbNodes[i]
@@ -375,56 +408,29 @@ func selectUserNodes(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error) 
 		}
 	}
 
-	// Prebuild only authorized external nodes; skip reading/parsing unneeded external subs.
-	if !explicit || len(selectedSources) > 0 {
-		var extSubs []store.ExternalSub
-		var sourceIDs []uint
+	for _, es := range extSubs {
 		if explicit {
-			sourceIDs = make([]uint, 0, len(selectedSources))
-			for id := range selectedSources {
-				sourceIDs = append(sourceIDs, id)
-			}
-		}
-		if err := findSelectedRows(func() *gorm.DB {
-			return rdb.Where("enabled = ?", true).Order("id asc").Select("ID", "Name", "TagsJSON", "ParsedNodesJSON")
-		}, sourceIDs, &extSubs); err != nil {
-			return nil, fmt.Errorf("读取外部订阅: %w", err)
-		}
-		if len(sourceIDs) > maxSelectedFilterIDs && len(extSubs) > 1 {
-			slices.SortFunc(extSubs, func(a, b store.ExternalSub) int {
-				if a.ID < b.ID {
-					return -1
-				}
-				if a.ID > b.ID {
-					return 1
-				}
-				return 0
-			})
-		}
-		for _, es := range extSubs {
-			if explicit {
-				if !selectedSources[es.ID] {
-					continue
-				}
-			} else if !overrides.MatchesTags(es.TagsJSON, es.Name) {
+			if !selectedSources[es.ID] {
 				continue
 			}
+		} else if !overrides.MatchesTags(es.TagsJSON, es.Name) {
+			continue
+		}
 
-			parsed, err := resolvedExternalNodes(es.ID, es.ParsedNodesJSON)
-			if err != nil {
-				return nil, fmt.Errorf("解析外部订阅 %d: %w", es.ID, err)
+		parsed, err := resolvedExternalNodes(es.ID, es.ParsedNodesJSON)
+		if err != nil {
+			return nil, fmt.Errorf("解析外部订阅 %d: %w", es.ID, err)
+		}
+		for _, item := range parsed {
+			key := item.NodeKey
+			if explicit && !overrides.ExternalKeys[key] {
+				continue
 			}
-			for _, item := range parsed {
-				key := item.NodeKey
-				if explicit && !overrides.ExternalKeys[key] {
-					continue
-				}
-				item.CatalogRef = ""
-				item.IsExternal = true
-				irByKey[key] = applyOverride(key, item)
-				if !explicit {
-					defaultOrderKeys = append(defaultOrderKeys, key)
-				}
+			item.CatalogRef = ""
+			item.IsExternal = true
+			irByKey[key] = applyOverride(key, item)
+			if !explicit {
+				defaultOrderKeys = append(defaultOrderKeys, key)
 			}
 		}
 	}

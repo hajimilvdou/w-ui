@@ -20,8 +20,19 @@ type usageRow struct {
 }
 
 type usageReport struct {
-	Days  []usageRow `json:"days,omitempty"`
-	Lines []usageRow `json:"lines,omitempty"`
+	Days    []usageRow   `json:"days,omitempty"`
+	Lines   []usageRow   `json:"lines,omitempty"`
+	History []usageVisit `json:"history,omitempty"`
+}
+
+// --- 管理端最近 100 条日账单，免费线路也保留实际传输量。无访问内容或客户端地址 ---
+type usageVisit struct {
+	Date   string `json:"date"`
+	Server string `json:"server"`
+	Line   string `json:"line"`
+	Up     int64  `json:"up"`
+	Down   int64  `json:"down"`
+	Billed int64  `json:"billed"`
 }
 
 // --- 账号来自当前会话或管理员路由。权限与用量来自同一快照，不返回其他人的明细 ---
@@ -55,6 +66,15 @@ func serveUsage(w http.ResponseWriter, r *http.Request, st *store.Store, id uint
 			return errPortalDenied
 		}
 		usage := func() *gorm.DB { return tx.Where("user_id = ?", id) }
+		if session == nil {
+			if err := tx.Table("traffic_dailies AS d").
+				Select("d.stat_date AS date, COALESCE(n.name, '已删除服务器') AS server, CASE WHEN d.inbound_id = 0 THEN '未区分线路' ELSE COALESCE(i.name, ?) END AS line, d.raw_up_bytes AS up, d.raw_down_bytes AS down, d.billed_bytes AS billed", historicalInbound).
+				Joins("LEFT JOIN nodes n ON n.id = d.node_id LEFT JOIN inbounds i ON i.id = d.inbound_id").
+				Where("d.user_id = ? AND d.stat_date BETWEEN ? AND ?", id, from, to).
+				Order("d.stat_date DESC,d.id DESC").Limit(100).Scan(&report.History).Error; err != nil {
+				return err
+			}
+		}
 		var row usageRow
 		if user.PortalAccess&store.PortalTrend != 0 {
 			byDate := make(map[string]usageRow, days)

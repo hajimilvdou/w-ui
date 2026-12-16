@@ -1,4 +1,5 @@
 import { useOwner } from '@admin/adminRole'
+import { accountDrafts, type AccountMode, type LaunchPreset } from './drool/accountDrafts'
 import { canExport, SubscriptionAvailability, usePlanImpact } from '@shared/SubscriptionAvailability'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -97,7 +98,8 @@ export const DroolModePage: React.FC<{
 }> = ({ notify, onExit, onNavigate }) => {
   const owner = useOwner()
   const [stage, setStage] = useState<WizardStage>(0)
-  const [preset, setPreset] = useState<PresetID>('quick_vless')
+  const [preset, setPreset] = useState<LaunchPreset>('quick_vless')
+  const quickLaunch = preset === 'quick_vless' || preset === 'anytls_modern' || preset === 'multi_share'
   const [hoveredPreset, setHoveredPreset] = useState<PresetID | null>(null)
   const [droolToolView, setDroolToolView] = useState<null | 'tcpfit' | 'brutal'>(null)
   const [simpleTcpFitModalNode, setSimpleTcpFitModalNode] = useState<NodeSummary | null>(null)
@@ -177,16 +179,15 @@ export const DroolModePage: React.FC<{
   const [nodeResetDay, setNodeResetDay] = useState('1')
 
   // Stage 3: Distribute (Users + Plan Limits + Rules + External Sub)
-  const [userMode, setUserMode] = useState<'solo' | 'batch'>('solo')
-  const [soloUsername, setSoloUsername] = useState('me')
-  const [batchPrefix, setBatchPrefix] = useState('friend')
+  const [userMode, setUserMode] = useState<AccountMode>('solo')
+  const [accounts, setAccounts] = useState(() => accountDrafts('quick_vless'))
   const [batchCount, setBatchCount] = useState('5')
-  const [planName, setPlanName] = useState('流口水极速套餐')
-  const [trafficGB, setTrafficGB] = useState('0') // 0 = unlimited
-  const [speedMbps, setSpeedMbps] = useState('0') // 0 = unlimited
-  const [maxOnlineIPs, setMaxOnlineIPs] = useState<number>(0) // 0 = unlimited
-  const [maxConnections, setMaxConnections] = useState<number>(0) // 0 = unlimited
-  const [expireDays, setExpireDays] = useState<number>(0) // 0 = permanent
+  const { planName, trafficGB, speedMbps, maxOnlineIPs, maxConnections, expireDays } = accounts[userMode]
+  const soloUsername = accounts.solo.name
+  const batchPrefix = accounts.batch.name
+  const editAccount = (change: Partial<typeof accounts.solo>) => {
+    setAccounts(prev => ({ ...prev, [userMode]: { ...prev[userMode], ...change } }))
+  }
   const [ruleSource, setRuleSource] = useState<'metacubex_official' | 'blackmatrix7' | 'loyalsoldier'>('metacubex_official')
   const [enableExtSub, setEnableExtSub] = useState(false)
   const [extSubName, setExtSubName] = useState('备用机场')
@@ -357,7 +358,7 @@ export const DroolModePage: React.FC<{
   const typed = useSniCheck(selectedNodeId, realitySni, stage === 2 && selectedProtos.includes('vless') && !candidate)
   const targetStatus = candidate ? sniMessage(candidate) : typed.sniStatus
 
-  const applyPreset = (id: PresetID) => {
+  const applyPreset = (id: LaunchPreset) => {
     resumeRef.current = null
     // --- 新场景不能带入上次的出口认证或外部订阅 ---
     setChainExtUri('')
@@ -383,149 +384,46 @@ export const DroolModePage: React.FC<{
     setNodeResetDay('1')
     setPostPortCheck(null)
 
+    setUserMode(id === 'multi_share' ? 'batch' : 'solo')
+    setAccounts(accountDrafts(id))
+    setBatchCount('5')
+    setEnableNodeQuota(false)
+    setEnableDualStackOpt(false)
+    setEnableExtSub(false)
+    setRuleSource('metacubex_official')
+    setShowMoreProtos(id === 'custom' || id === 'cf_cdn_rescue')
+    setEnableCFCDN(id === 'cf_cdn_rescue')
+    setEnableChain(id === 'chain_relay')
+
     switch (id) {
       case 'quick_vless':
         setSelectedProtos(['vless'])
-        setShowMoreProtos(false)
-        setEnableCFCDN(false)
-        setEnableDualStackOpt(false)
-        setEnableChain(false)
-        setEnableNodeQuota(false)
-        setUserMode('solo')
-        setSoloUsername('me')
-        setPlanName('流口水极速自用包')
-        setTrafficGB('0')
-        setSpeedMbps('0')
-        setMaxOnlineIPs(0)
-        setMaxConnections(0)
-        setExpireDays(0)
-        setRuleSource('metacubex_official')
-        setEnableExtSub(false)
         break
-
       case 'hy2_boost':
         setSelectedProtos(['hysteria2'])
-        setShowMoreProtos(false)
         setHy2UseObfs(true)
         setHy2ObfsPwd(randomAlphaNum(14))
-        setHy2PortHop('')
-        setEnableCFCDN(false)
-        setEnableDualStackOpt(false)
-        setEnableChain(false)
-        setEnableNodeQuota(false)
-        setUserMode('solo')
-        setSoloUsername('hy2user')
-        setPlanName('Hysteria2 弱网加速包')
-        setTrafficGB('0')
-        setSpeedMbps('0')
-        setMaxOnlineIPs(0)
-        setMaxConnections(0)
-        setExpireDays(0)
-        setRuleSource('metacubex_official')
-        setEnableExtSub(false)
         break
-
       case 'anytls_modern':
         setSelectedProtos(['anytls'])
-        setShowMoreProtos(false)
-        setEnableCFCDN(false)
-        setEnableDualStackOpt(false)
-        setEnableChain(false)
-        setEnableNodeQuota(false)
-        setUserMode('solo')
-        setSoloUsername('anyuser')
-        setPlanName('AnyTLS 抗检测尊享包')
-        setTrafficGB('0')
-        setSpeedMbps('0')
-        setMaxOnlineIPs(0)
-        setMaxConnections(0)
-        setExpireDays(0)
-        setRuleSource('metacubex_official')
-        setEnableExtSub(false)
         break
-
-      case 'multi_share':
-        setSelectedProtos(['vless', 'anytls'])
-        setShowMoreProtos(false)
-        setEnableCFCDN(false)
-        setEnableDualStackOpt(false)
-        setEnableChain(false)
-        setEnableNodeQuota(false)
-        setUserMode('batch')
-        setBatchPrefix('friend')
-        setBatchCount('5')
-        setPlanName('亲友合租发车包')
-        setTrafficGB('100')
-        setSpeedMbps('100')
-        setMaxOnlineIPs(2)
-        setMaxConnections(200)
-        setExpireDays(30)
-        setRuleSource('metacubex_official')
-        setEnableExtSub(false)
-        break
-
       case 'chain_relay':
         setSelectedProtos(['vless'])
-        setShowMoreProtos(false)
-        setEnableCFCDN(false)
-        setEnableDualStackOpt(false)
-        setEnableChain(true)
-        setChainKind(otherNodes.length > 0 ? 'vps' : 'external_uri')
-        if (otherNodes.length > 0) setChainTargetNodeId(otherNodes[0].id)
+        if (otherNodes.length > 0) {
+          setChainKind('vps')
+          setChainTargetNodeId(otherNodes[0].id)
+        }
         setChainDisplayName('双跳专线落地')
-        setEnableNodeQuota(false)
-        setUserMode('solo')
-        setSoloUsername('relay')
-        setPlanName('链式落地解锁包')
-        setTrafficGB('0')
-        setSpeedMbps('0')
-        setMaxOnlineIPs(0)
-        setMaxConnections(0)
-        setExpireDays(0)
-        setRuleSource('metacubex_official')
-        setEnableExtSub(false)
         break
-
       case 'cf_cdn_rescue':
         setSelectedProtos(['vmess'])
-        setShowMoreProtos(true)
-        setEnableCFCDN(true)
         setCfPath('/w-cdn')
-        setEnableDualStackOpt(false)
-        setEnableChain(false)
-        setEnableNodeQuota(false)
-        setUserMode('solo')
-        setSoloUsername('cfuser')
-        setPlanName('Cloudflare CDN 救活包')
-        setTrafficGB('0')
-        setSpeedMbps('0')
-        setMaxOnlineIPs(0)
-        setMaxConnections(0)
-        setExpireDays(0)
-        setRuleSource('metacubex_official')
-        setEnableExtSub(false)
         break
-
+      case 'multi_share':
       case 'custom':
         setSelectedProtos(['vless', 'anytls'])
-        setShowMoreProtos(true)
-        setEnableCFCDN(false)
-        setEnableDualStackOpt(false)
-        setEnableChain(false)
-        setEnableNodeQuota(false)
-        setEnableExtSub(false)
-        setUserMode('solo')
-        setSoloUsername('me')
-        setPlanName('自定义组合套餐')
-        setTrafficGB('0')
-        setSpeedMbps('0')
-        setMaxOnlineIPs(0)
-        setMaxConnections(0)
-        setExpireDays(0)
-        setRuleSource('metacubex_official')
         break
     }
-
     setStage(1)
   }
 
@@ -1095,9 +993,9 @@ export const DroolModePage: React.FC<{
             ...distribution.fields,
             ResetMode: 'fixed_day',
             ResetDay: 1,
-            MaxConnections: maxConnections > 0 ? maxConnections : 0,
-            MaxOnlineIPs: maxOnlineIPs > 0 ? maxOnlineIPs : 0,
-            DefaultExpireDays: expireDays > 0 ? expireDays : 0,
+            MaxConnections: maxConnections,
+            MaxOnlineIPs: maxOnlineIPs,
+            DefaultExpireDays: expireDays,
             DefaultTemplateID: memo.templateId,
             NodeTagsJSON: JSON.stringify([memo.planTag]),
           })
@@ -1110,7 +1008,7 @@ export const DroolModePage: React.FC<{
               prefix,
               count: distribution.users,
               expire_days: expireDays,
-              remark: `流口水模式 (${preset})`,
+              remark: userMode === 'solo' ? '快速开通 · 自用' : '快速开通 · 多人',
               exact_single: userMode === 'solo',
             })
             if (!mountedRef.current) throw new Error('已离开向导，请到用户管理核对开户结果')
@@ -1238,9 +1136,9 @@ export const DroolModePage: React.FC<{
       }
       return {
         mood: 'welcome',
-        title: '喵！欢迎来到流口水模式，零门槛 1 分钟直出订阅',
-        message: '不用理解 Xray 参数、TLS 证书、套餐绑定和分流规则！直接挑下面最合心意的场景卡，剩下的全交给小喵来办～',
-        subtext: '想自由搭配多种协议和人数？也可以点下方「4 阶段自由积木拼装」，任意组合零遗漏。',
+        title: '谁会用这份订阅？',
+        message: '自己用，一个账号就能在手机和电脑上导入。多人用，每个人都有单独的订阅、流量和到期时间。',
+        subtext: '已有账号？可以在用户管理里查看订阅、续期或排查故障。',
       }
     }
 
@@ -1320,7 +1218,7 @@ export const DroolModePage: React.FC<{
         mood: 'drool',
         title: `已收到「${selectedNode?.name || '本机'}」的环境信息`,
         message: '请核对推荐端口和手动设置的端口，提交前会再次检查配置是否冲突。',
-        subtext: '纯新手可以直接点「按默认最优配置一键直出」，想微调协议或人数就点「下一步」。',
+        subtext: '自用可直接开通，多人使用请先确认人数和额度。需要调整线路时可进入高级设置。',
       }
     }
 
@@ -1382,8 +1280,8 @@ export const DroolModePage: React.FC<{
       if (userMode === 'batch') {
         return {
           mood: 'thinking',
-          title: `多人发车模式：一次开 ${batchCount} 位亲友独立账号！`,
-          message: `点下面的快捷芯片就能秒设每人月流量、限速、最大设备 IP 数和并发连接数；点击一键搭建后，我会一口气给你出全员订阅清单和 CSV 表格！`,
+          title: `本次开通 ${batchCount} 个独立账号`,
+          message: '下面的流量、速度、连接数和有效期都按每人计算。开通后请把每个账号的二维码单独发给本人。',
           subtext: `将自动生成 ${batchPrefix || 'friend'}01 ~ ${batchPrefix || 'friend'}${String(batchCount).padStart(2, '0')}，遇到同名会自动顺延绝不冲突。`,
         }
       }
@@ -1507,12 +1405,56 @@ export const DroolModePage: React.FC<{
     notify('已发起完整 CSV 清单下载')
   }
 
+  const presetButton = (p: typeof PRESETS[number]) => (
+    <button
+      key={p.id}
+      type="button"
+      onMouseEnter={() => setHoveredPreset(p.id)}
+      onMouseLeave={() => setHoveredPreset(null)}
+      onClick={() => applyPreset(p.id)}
+      data-preset-card={p.id}
+      className="m-card p-5 text-left flex flex-col justify-between gap-4 hover:border-[var(--m-rose)] transition group"
+    >
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div
+            className="w-9 h-9 rounded-2xl flex items-center justify-center m-subtle"
+            style={{ color: 'var(--m-rose)' }}
+          >
+            {p.icon}
+          </div>
+          <span className={`text-xs px-2.5 py-0.5 rounded-full font-semibold ${p.badgeClass}`}>
+            {p.badge}
+          </span>
+        </div>
+        <div>
+          <div className="text-lg font-bold tracking-tight group-hover:underline">{p.title}</div>
+          <p className="text-sm m-muted leading-relaxed mt-1 mb-0">{p.subtitle}</p>
+        </div>
+        <div className="flex flex-wrap gap-1.5 pt-1">
+          {p.defaults.map((d) => (
+            <span key={d} className="text-xs px-2 py-0.5 rounded-lg m-subtle m-muted">
+              {d}
+            </span>
+          ))}
+        </div>
+      </div>
+      <div
+        className="inline-flex items-center justify-between pt-2 border-t m-border text-xs font-semibold"
+        style={{ color: 'var(--m-cocoa)' }}
+      >
+        <span>选择服务器</span>
+        <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+      </div>
+    </button>
+  )
+
   const stageSteps: Array<{ id: WizardStage; label: string }> = [
-    { id: 0, label: '0. 选场景' },
-    { id: 1, label: '1. 前期准备' },
-    { id: 2, label: '2. 中期搭建' },
-    { id: 3, label: '3. 后期分发' },
-    { id: 4, label: '4. 执行交付' },
+    { id: 0, label: '用途' },
+    { id: 1, label: '服务器' },
+    { id: 2, label: '线路选项' },
+    { id: 3, label: userMode === 'batch' ? '人数和额度' : '账号设置' },
+    { id: 4, label: '获取订阅' },
   ]
 
 
@@ -1534,7 +1476,7 @@ export const DroolModePage: React.FC<{
                   ? '服务器级调优'
                   : droolToolView === 'brutal'
                     ? '节点级优化'
-                    : '新手傻瓜向导'}
+                    : '快速开通'}
               </span>
             </div>
             <div className="text-[11px] m-muted">
@@ -1542,7 +1484,7 @@ export const DroolModePage: React.FC<{
                 ? '服务器内核网络调优 · 二选一自动提速 · 随时可还原出厂状态'
                 : droolToolView === 'brutal'
                   ? '给 TCP 节点提速抗丢包 · 按服务器设一次带宽 · 手机电脑订阅零改动'
-                  : '只填必要项 · 全程自动优选默认 · 零技术门槛直出多端订阅'}
+                  : '先选用途，再选服务器。线路选项可以跳过。'}
             </div>
           </div>
         </div>
@@ -1665,51 +1607,16 @@ export const DroolModePage: React.FC<{
       {/* ============ STAGE 0: 6 ONE-CLICK PRESETS + SERVER TUNING + NODE BRUTAL + CUSTOM BUILDER ============ */}
       {stage === 0 && !droolToolView && (
         <div className="space-y-4" onMouseLeave={() => setHoveredPreset(null)}>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {PRESETS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onMouseEnter={() => setHoveredPreset(p.id)}
-                onMouseLeave={() => setHoveredPreset(null)}
-                onClick={() => applyPreset(p.id)}
-                data-preset-card={p.id}
-                className="m-card p-5 text-left flex flex-col justify-between gap-4 hover:border-[var(--m-rose)] transition group"
-              >
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div
-                      className="w-9 h-9 rounded-2xl flex items-center justify-center m-subtle"
-                      style={{ color: 'var(--m-rose)' }}
-                    >
-                      {p.icon}
-                    </div>
-                    <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-semibold ${p.badgeClass}`}>
-                      {p.badge}
-                    </span>
-                  </div>
-                  <div>
-                    <div className="text-sm font-bold tracking-tight group-hover:underline">{p.title}</div>
-                    <p className="text-xs m-muted leading-relaxed mt-1 mb-0">{p.subtitle}</p>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {p.defaults.map((d) => (
-                      <span key={d} className="text-[10px] px-2 py-0.5 rounded-lg m-subtle m-muted">
-                        {d}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-                <div
-                  className="inline-flex items-center justify-between pt-2 border-t m-border text-xs font-semibold"
-                  style={{ color: 'var(--m-cocoa)' }}
-                >
-                  <span>一键按此引导开始</span>
-                  <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-                </div>
-              </button>
-            ))}
+          <div className="grid sm:grid-cols-2 gap-4">
+            {PRESETS.filter(p => p.id === 'quick_vless' || p.id === 'multi_share').map(presetButton)}
           </div>
+          <details className="m-card px-5 py-4">
+            <summary className="cursor-pointer text-sm font-bold">更多开通方式 · Hysteria2、AnyTLS、中转、CDN</summary>
+            <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-3 pt-4">
+              {PRESETS.filter(p => p.id !== 'quick_vless' && p.id !== 'multi_share').map(presetButton)}
+            </div>
+          </details>
+          {owner && <a href="#settings/backup" className="inline-flex items-center gap-2 text-sm underline underline-offset-4">已有备份？从原主控迁入数据</a>}
 
           {/* Dedicated Studios: Server Tuning (TCPFit) vs Node Optimization (TCP Brutal) vs Custom Builder */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -1822,7 +1729,7 @@ export const DroolModePage: React.FC<{
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Server className="w-4 h-4" style={{ color: 'var(--m-cocoa)' }} />
-                <span className="text-sm font-bold">第一步：选在哪台 VPS 上搭建</span>
+                <span className="text-sm font-bold">{userMode === 'solo' ? '选择自用服务器' : '选择多人共用的服务器'}</span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {canEnableLocal && (
@@ -2230,6 +2137,13 @@ export const DroolModePage: React.FC<{
             )}
           </div>
 
+          {userMode === 'solo' && quickLaunch && (
+            <label className="m-card p-4 flex flex-wrap gap-3 items-center text-sm">
+              <strong>自用账号名</strong>
+              <input className="m-input flex-1 min-w-0" value={soloUsername} onChange={e => editAccount({ name: e.target.value })} />
+              <span className="m-muted">需要设置限速或到期日？请进入高级设置。</span>
+            </label>
+          )}
           {/* Stage 1 Bottom Action Bar */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <button
@@ -2241,16 +2155,16 @@ export const DroolModePage: React.FC<{
               返回选场景
             </button>
             <div className="flex flex-wrap items-center gap-2.5">
-              {(preset === 'quick_vless' || preset === 'anytls_modern') && selectedNodeId > 0 && (
+              {quickLaunch && selectedNodeId > 0 && (
                 <button
                   type="button"
-                  disabled={preflighting || !!checkingGate}
-                  onClick={startPipeline}
+                  disabled={preflighting || !!checkingGate || !selectedNode?.online || selectedNode.monitor_only}
+                  onClick={userMode === 'batch' ? reviewQuota : startPipeline}
                   data-quick-launch="true"
                   className="skin-btn-rose px-5 py-2.5 rounded-xl text-xs font-bold shadow-sm inline-flex items-center gap-1.5 hover:opacity-90 cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  跳过微调 · 按最优默认直接出订阅！
+                  {userMode === 'batch' ? '下一步，设置人数和每人额度' : '开通自用订阅'}
                 </button>
               )}
               <button
@@ -2260,7 +2174,7 @@ export const DroolModePage: React.FC<{
                 data-next-stage="2"
                 className="px-5 py-2.5 rounded-xl m-cocoa text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50"
               >
-                下一步：选协议与增强积木
+                自选线路和高级设置
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -2737,7 +2651,7 @@ export const DroolModePage: React.FC<{
             <div className="lg:col-span-5 m-card p-5 space-y-4 text-xs">
               <div className="font-bold text-sm flex items-center gap-2">
                 <Users className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
-                第三步：几个人用？
+                账号类型
               </div>
 
               <div className="grid grid-cols-2 gap-2">
@@ -2760,8 +2674,8 @@ export const DroolModePage: React.FC<{
                     userMode === 'batch' ? 'border-[var(--m-rose)] m-subtle' : 'm-border'
                   }`}
                 >
-                  <div className="font-bold">多人合租 / 发车</div>
-                  <div className="text-[11px] m-muted mt-0.5">填人数 N，一键批量出 N 份独立订阅</div>
+                  <div className="font-bold">多人使用</div>
+                  <div className="text-[11px] m-muted mt-0.5">每人一个账号，分别计算用量</div>
                 </button>
               </div>
 
@@ -2772,7 +2686,7 @@ export const DroolModePage: React.FC<{
                     <input
                       className="m-input w-full font-mono"
                       value={soloUsername}
-                      onChange={(e) => setSoloUsername(e.target.value)}
+                      onChange={(e) => editAccount({ name: e.target.value })}
                       placeholder="例如 me 或 mynode"
                     />
                   </div>
@@ -2811,7 +2725,7 @@ export const DroolModePage: React.FC<{
                     <input
                       className="m-input w-full font-mono"
                       value={batchPrefix}
-                      onChange={(e) => setBatchPrefix(e.target.value)}
+                      onChange={(e) => editAccount({ name: e.target.value })}
                       placeholder="如 friend"
                     />
                     <div className="text-[11px] m-muted mt-1">
@@ -2830,7 +2744,7 @@ export const DroolModePage: React.FC<{
                 <input
                   className="m-input w-full"
                   value={planName}
-                  onChange={(e) => setPlanName(e.target.value)}
+                  onChange={(e) => editAccount({ planName: e.target.value })}
                 />
               </div>
             </div>
@@ -2839,7 +2753,7 @@ export const DroolModePage: React.FC<{
             <div className="lg:col-span-7 m-card p-5 space-y-4 text-xs">
               <div className="font-bold text-sm flex items-center gap-2">
                 <Shield className="w-4 h-4" style={{ color: 'var(--m-teal)' }} />
-                流控与防分享限制（点一下快捷芯片就行）
+                {userMode === 'batch' ? '每个人的额度和使用期限' : '我的使用额度'}
               </div>
 
               {/* Monthly Traffic */}
@@ -2853,7 +2767,7 @@ export const DroolModePage: React.FC<{
                     <button
                       key={v}
                       type="button"
-                      onClick={() => setTrafficGB(String(v))}
+                      onClick={() => editAccount({ trafficGB: String(v) })}
                       className={`px-3 py-1 rounded-full font-medium ${
                         trafficGB === String(v) ? 'm-cocoa' : 'm-subtle m-muted hover:opacity-80'
                       }`}
@@ -2868,7 +2782,7 @@ export const DroolModePage: React.FC<{
                     className="m-input w-24 py-1 font-mono"
                     placeholder="自定义 GB"
                     value={trafficGB}
-                    onChange={(e) => setTrafficGB(e.target.value)}
+                    onChange={(e) => editAccount({ trafficGB: e.target.value })}
                   />
                 </div>
               </div>
@@ -2884,7 +2798,7 @@ export const DroolModePage: React.FC<{
                     <button
                       key={v}
                       type="button"
-                      onClick={() => setSpeedMbps(String(v))}
+                      onClick={() => editAccount({ speedMbps: String(v) })}
                       className={`px-3 py-1 rounded-full font-medium ${
                         speedMbps === String(v) ? 'm-cocoa' : 'm-subtle m-muted hover:opacity-80'
                       }`}
@@ -2899,7 +2813,7 @@ export const DroolModePage: React.FC<{
                     className="m-input w-24 py-1 font-mono"
                     placeholder="自定义 M"
                     value={speedMbps}
-                    onChange={(e) => setSpeedMbps(e.target.value)}
+                    onChange={(e) => editAccount({ speedMbps: e.target.value })}
                   />
                 </div>
               </div>
@@ -2916,7 +2830,7 @@ export const DroolModePage: React.FC<{
                       <button
                         key={v}
                         type="button"
-                        onClick={() => setMaxOnlineIPs(v)}
+                        onClick={() => editAccount({ maxOnlineIPs: v })}
                         className={`px-2.5 py-1 rounded-full font-medium ${
                           maxOnlineIPs === v ? 'm-cocoa' : 'm-subtle m-muted'
                         }`}
@@ -2937,7 +2851,7 @@ export const DroolModePage: React.FC<{
                       <button
                         key={v}
                         type="button"
-                        onClick={() => setMaxConnections(v)}
+                        onClick={() => editAccount({ maxConnections: v })}
                         className={`px-2.5 py-1 rounded-full font-medium ${
                           maxConnections === v ? 'm-cocoa' : 'm-subtle m-muted'
                         }`}
@@ -2965,7 +2879,7 @@ export const DroolModePage: React.FC<{
                     <button
                       key={o.v}
                       type="button"
-                      onClick={() => setExpireDays(o.v)}
+                      onClick={() => editAccount({ expireDays: o.v })}
                       className={`px-3 py-1 rounded-full font-medium ${
                         expireDays === o.v ? 'm-cocoa' : 'm-subtle m-muted'
                       }`}
@@ -3052,7 +2966,7 @@ export const DroolModePage: React.FC<{
               className="skin-btn-rose px-6 py-2.5 rounded-xl text-xs font-bold shadow-md inline-flex items-center gap-2 hover:opacity-90 cursor-pointer"
             >
               <Play className="w-4 h-4" />
-              开始一键搭建并出订阅
+              {userMode === 'batch' ? `开通 ${batchCount} 个独立账号` : '开通自用订阅'}
             </button>
           </div>
         </div>

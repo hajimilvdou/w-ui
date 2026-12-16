@@ -415,7 +415,7 @@ func writeSnapshot(src io.Reader, dstPath string) error {
 
 // prepareRestoreCandidate migrates the staged SQLite candidate in isolation, rotates the JWT secret
 // so all pre-restore Web/probe sessions must re-authenticate, checkpoints WAL, and loads its settings map.
-func prepareRestoreCandidate(ctx context.Context, path string) (map[string]string, error) {
+func prepareRestoreCandidate(ctx context.Context, path string, local map[string]string) (map[string]string, error) {
 	staged, err := Open(path)
 	if err != nil {
 		return nil, err
@@ -423,7 +423,8 @@ func prepareRestoreCandidate(ctx context.Context, path string) (map[string]strin
 	var rows []SystemSetting
 	nextSecret, prepareErr := protocol.GenerateSecureToken(32)
 	if prepareErr == nil {
-		prepareErr = staged.SetSetting(ctx, SettingJWTSecret, nextSecret)
+		local[SettingJWTSecret] = nextSecret
+		prepareErr = staged.SetSettings(ctx, local)
 	}
 	if prepareErr == nil {
 		prepareErr = staged.ReadDB().WithContext(ctx).Find(&rows).Error
@@ -471,6 +472,15 @@ func (s *Store) RestoreFromFileWithCutover(
 func (s *Store) RestoreFromReaderWithCutover(
 	ctx context.Context, src io.Reader, backupDir string, pause func() func(),
 ) (string, error) {
+	return s.restoreSnapshot(ctx, src, backupDir, pause, false)
+}
+
+// MigrateFromReader 在候选库中保留新机网关与本地运行方式，沿用备份中的账号与二步验证。
+func (s *Store) MigrateFromReader(ctx context.Context, src io.Reader, backupDir string, pause func() func()) (string, error) {
+	return s.restoreSnapshot(ctx, src, backupDir, pause, true)
+}
+
+func (s *Store) restoreSnapshot(ctx context.Context, src io.Reader, backupDir string, pause func() func(), migrate bool) (string, error) {
 	if s.dbPath == ":memory:" {
 		return "", errors.New("in-memory database cannot be restored from file")
 	}
@@ -497,7 +507,20 @@ func (s *Store) RestoreFromReaderWithCutover(
 	if err := ValidateBackupFile(ctx, stagedPath); err != nil {
 		return "", err
 	}
-	fresh, err := prepareRestoreCandidate(ctx, stagedPath)
+	local := make(map[string]string)
+	if migrate {
+		settings := s.AllSettings()
+		for _, key := range []string{
+			SettingAdminPath, SettingUserPath, SettingPanelDomain, SettingProbeDomain, SettingIngressMode,
+			SettingExternalHTTPS, SettingHTTPSAutoStart, SettingHTTPSListenAddr, SettingCertAPIToken,
+			SettingSubIPCertEnabled, SettingSubIPCertIP, SettingSubIPCertPEM, SettingSubIPKeyPEM,
+			SettingSubIPCertIssuer, SettingSubIPCertNotAfter, SettingStandaloneEnabled, SettingAutoFirewall,
+			SettingProbeEnabled, SettingActiveProbeSkin, SettingBackupSchedule,
+		} {
+			local[key] = settings[key]
+		}
+	}
+	fresh, err := prepareRestoreCandidate(ctx, stagedPath, local)
 	if err != nil {
 		return "", fmt.Errorf("准备候选库失败: %w", err)
 	}

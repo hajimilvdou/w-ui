@@ -205,6 +205,7 @@ func NewAdminRouter(deps AdminDeps) http.Handler {
 		registerAdminInboundRoutes(pr, deps)
 		registerAdminPlanRoutes(pr, deps)
 		registerAdminUserRoutes(pr, deps)
+		registerDiagnostics(pr, deps)
 		// --- 系统配置、更新、证书私钥和备份只向主管理员开放 ---
 		owner := pr.With(requireOwner)
 		registerAdminSettingsRoutes(owner, deps)

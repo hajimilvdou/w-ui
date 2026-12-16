@@ -413,8 +413,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     </td>
                     <td className="min-w-0 xl:max-w-52 xl:pr-4 break-words">
                       <div className="font-semibold text-[15px]">
-                        <button className="underline underline-offset-4 text-left break-all" title="查看用量与线路明细"
-                          onClick={() => setPanel({ id: u.id, tab: 'usage' })}>{u.username}</button>
+                        <button className="underline underline-offset-4 text-left break-all" title="查看使用记录和故障诊断"
+                          onClick={() => setPanel({ id: u.id, tab: 'usage' })}>{u.username}<span className="ml-2 text-xs m-muted">记录与诊断</span></button>
                         {u.nickname && u.nickname !== u.username && <span className="ml-1.5 text-[13px] font-normal m-muted">({u.nickname})</span>}
                       </div>
                       {u.remark && <p className="text-xs m-muted mt-1">{u.remark}</p>}

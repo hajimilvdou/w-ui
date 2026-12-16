@@ -1,8 +1,6 @@
 package api
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -18,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/scrypt"
 	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
@@ -50,22 +47,10 @@ func matchingStep(secret []byte, code string, now time.Time, last int64) (int64,
 }
 
 // --- 密钥随管理员密码加密。恢复备份会轮换会话密钥，不能依赖它来解密验证器 ---
-func otpCipher(password string, salt []byte) (cipher.AEAD, error) {
-	key, err := scrypt.Key([]byte(password), salt, 32768, 8, 1, 32)
-	if err != nil {
-		return nil, err
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCMWithRandomNonce(block)
-}
-
 func sealTOTP(secret []byte, password string) ([]byte, error) {
 	var salt [16]byte
 	rand.Read(salt[:])
-	c, err := otpCipher(password, salt[:])
+	c, err := passwordCipher(password, salt[:])
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +61,7 @@ func openTOTP(data []byte, password string) ([]byte, error) {
 	if len(data) < 16 {
 		return nil, errors.New("验证器密钥不完整")
 	}
-	c, err := otpCipher(password, data[:16])
+	c, err := passwordCipher(password, data[:16])
 	if err != nil {
 		return nil, err
 	}

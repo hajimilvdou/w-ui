@@ -5,7 +5,8 @@ import { apiFetch, formatBytes } from './format'
 export const portal = { trend: 1, lines: 2, template: 4, reset: 8 } as const
 
 interface Row { label: string; up: number; down: number; billed: number }
-interface Usage { days?: Row[]; lines?: Row[] }
+interface Visit extends Omit<Row, 'label'> { date: string; server: string; line: string }
+interface Usage { days?: Row[]; lines?: Row[]; history?: Visit[] }
 
 /** 两侧共用计费口径，用户端由服务端从会话确定查询对象。 */
 export function PortalUsage({ userID, access }: { userID?: number; access: number }) {
@@ -34,6 +35,10 @@ export function PortalUsage({ userID, access }: { userID?: number; access: numbe
         <button className="px-2 py-1.5 underline" onClick={() => setRevision(v => v + 1)}>刷新</button>
       </div>
       {error ? <p role="alert">{error}</p> : !result ? <p role="status">正在读取用量…</p> : <>
+        {userID && result.history && <details open>
+          <summary className="cursor-pointer py-1 font-medium">使用记录 <span className="text-xs m-muted">按天汇总，最近 100 条</span></summary>
+          <UsageTable rows={result.history.map(row => ({ ...row, label: [row.date, row.server, row.line].join(' · ') }))} label="日期 · 服务器 · 线路" />
+        </details>}
         {Boolean(access & portal.trend) && result.days && <>
           <div className="flex justify-between items-baseline">
             <span>每日计费用量</span>

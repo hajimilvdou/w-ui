@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -405,6 +404,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		delete(req, store.SettingSubIPCertPEM)
 		delete(req, store.SettingActiveProbeSkin)
 		delete(req, store.SettingStandaloneEnabled)
+		delete(req, store.SettingBackupSchedule)
 
 		if _, err := sub.ExternalNodeFilter(req[store.SettingExternalNodeFilter]); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -587,27 +587,10 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		})
 	})
 
-	pr.Get("/api/backup/download", func(w http.ResponseWriter, r *http.Request) {
-		tmpDir := os.TempDir()
-		if strings.TrimSpace(deps.DataDir) != "" {
-			tmpDir = filepath.Join(deps.DataDir, "tmp")
-		}
-		auditAdmin(r, st, "backup.download", "w-ui.db", "导出 SQLite 热备份")
-		tmpPath, err := st.CreateTempBackup(r.Context(), tmpDir)
-		if err != nil {
-			log.Printf("[backup] 导出数据库失败: %v", err)
-			writeErr(w, http.StatusInternalServerError, "导出数据库失败，请检查存储空间和服务日志")
-			return
-		}
-		defer func() { _ = os.Remove(tmpPath) }()
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="w-ui-backup-%s.db"`, time.Now().Format("20060102-1504")))
-		http.ServeFile(w, r, tmpPath)
-	})
+	registerBackupRoutes(pr, deps)
 
 	// U2: One-click SQLite Backup Upload & Live Restore (with integrity validation + automatic pre-restore snapshot).
 	pr.Post("/api/backup/restore", func(w http.ResponseWriter, r *http.Request) {
-		const maxBackupUpload = 200 << 20 // 200 MiB ceiling
 		r.Body = http.MaxBytesReader(w, r.Body, maxBackupUpload+1024*64)
 		if err := r.ParseMultipartForm(4 << 20); err != nil {
 			var limitErr *http.MaxBytesError
@@ -625,8 +608,16 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		defer func() { _ = file.Close() }()
 
-		// --- 表单额外空间只留给边界和字段名，文件本身仍受独立限制 ---
-		if header.Size > maxBackupUpload {
+		var src io.Reader = file
+		restore := st.RestoreFromReaderWithCutover
+		if strings.EqualFold(filepath.Ext(header.Filename), ".wui") {
+			stream, err := newMigrationStream(file, r.FormValue("password"), 0)
+			if err != nil || stream.encodedSize() != header.Size {
+				writeErr(w, 400, errMigration.Error())
+				return
+			}
+			src, restore = stream, st.MigrateFromReader
+		} else if header.Size > maxBackupUpload {
 			writeErr(w, http.StatusRequestEntityTooLarge, "备份文件超过 200 MiB")
 			return
 		}
@@ -642,7 +633,7 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			pause = h.PauseAgentsForRestore
 		}
 		probeSkinMu.Lock()
-		preBackupPath, err := st.RestoreFromReaderWithCutover(r.Context(), file, backupDir, pause)
+		preBackupPath, err := restore(r.Context(), src, backupDir, pause)
 		if err != nil {
 			probeSkinMu.Unlock()
 			if st.DB() == nil {
@@ -651,7 +642,11 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 				return
 			}
 			st.RecordAudit(r.Context(), actor, "admin", "backup.restore", header.Filename, err.Error(), clientIP, "fail")
-			writeErr(w, http.StatusBadRequest, err.Error())
+			if errors.Is(err, errMigration) {
+				writeErr(w, 400, errMigration.Error())
+			} else {
+				writeErr(w, 400, "恢复失败，请检查备份是否完整，详情见审计日志")
+			}
 			return
 		}
 

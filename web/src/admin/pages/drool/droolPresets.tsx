@@ -116,12 +116,12 @@ export const PRESETS: Array<{
 }> = [
   {
     id: 'quick_vless',
-    title: '最简极速直出（VLESS）',
-    badge: '90% 新手首选',
+    title: '自己用',
+    badge: '一个账号',
     badgeClass: 'm-teal-pill',
-    subtitle: '免域名、免证书、自动挑最快安全伪装域名，3 步直出可用订阅。',
-    defaults: ['VLESS-Vision-REALITY', '自动防 CF 安全 SNI', '1 个自用账号', 'MetaCubeX 分流'],
-    catPitch: '最省心的王牌方案！不用买域名也不用懂参数，我自动测速挑最快的安全伪装目标，点几下直接拿订阅！',
+    subtitle: '手机和电脑共用一个订阅。选好服务器就能开通，无需准备域名。',
+    defaults: ['VLESS', '默认不限流量', '长期有效'],
+    catPitch: '默认创建一个自用账号，开通后可扫码或复制订阅链接。',
     icon: <Zap className="w-4 h-4" />,
   },
   {
@@ -146,12 +146,12 @@ export const PRESETS: Array<{
   },
   {
     id: 'multi_share',
-    title: '多人合租 / 亲友发车',
-    badge: '批量直出 N 份订阅',
+    title: '多人使用',
+    badge: '每人单独计量',
     badgeClass: 'm-rose-pill',
-    subtitle: '设定每人流量、限速、设备 IP 数与连接数，填人数 N 一键全开完。',
-    defaults: ['VLESS + AnyTLS 双协议', '每人 100GB / 100M', '限 2 台设备防分享', '批量 CSV / TXT 导出'],
-    catPitch: '给亲友或小团队开独立账号？设置好每人配额、限速和防分享 IP 上限，填个人数 N，我一口气生成全员清单！',
+    subtitle: '先选人数和每人可用的额度，再分别生成订阅。以后可以单独续期或停用。',
+    defaults: ['VLESS + AnyTLS', '每人每月 100 GB', '每人 100 Mbps', '默认 30 天'],
+    catPitch: '默认开通 5 个账号。可以改人数、每人用量、限速和使用期限。',
     icon: <Users className="w-4 h-4" />,
   },
   {
