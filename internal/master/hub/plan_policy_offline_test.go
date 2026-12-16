@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"w-ui/internal/core"
 	"w-ui/internal/master/store"
 	"w-ui/pkg/protocol"
 )
@@ -143,13 +144,24 @@ func TestOfflinePlanPolicyStaticSync(t *testing.T) {
 }
 
 func TestOfflinePlanPolicyFreeLine(t *testing.T) {
-	plan := &store.Plan{EnforceRules: true}
+	plan := &store.Plan{EnforceRules: true, NodeOverridesJSON: `{"items":{"inb:1":{"quota_gb":1}}}`}
 	acl, err := plan.NodePolicy()
 	if err != nil {
 		t.Fatal(err)
 	}
-	rule := nodeQuotaRule(plan, acl, 0, nil)
-	if rule == nil || rule.Multiplier != 0 {
-		t.Fatal("免费线路预估扣量不应回退为一倍")
+	if nodeQuotaRule(plan, acl, 0, []store.Inbound{{ID: 2}}) != nil {
+		t.Fatal("没有单线额度的免费入口无需额外计费规则")
+	}
+	entries := []store.Inbound{{ID: 1}}
+	tracker := core.NewTrafficTracker()
+	enforcer := core.NewPolicyEnforcer(tracker)
+	user := protocol.UserPolicy{UserID: 1, UUID: t.Name(), Enabled: true, Limits: acl.NodeLimits(entries)}
+	tracker.Counter(1, 1).AddDown(1 << 30)
+	for _, mult := range []float64{1, 0} {
+		user.QuotaRule = nodeQuotaRule(plan, acl, mult, entries)
+		enforcer.UpsertUser(user)
+		if enforcer.ShouldFlushQuotaEarly() != (mult == 1) {
+			t.Fatalf("单线额度 1 GiB，倍率 %g 时提前上报判断错误", mult)
+		}
 	}
 }

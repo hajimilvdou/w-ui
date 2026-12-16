@@ -74,9 +74,12 @@ func nodeQuotaRule(plan *store.Plan, acl *store.PlanNodePolicy, mult float64, in
 	}
 	mult = billing.NodeMultiplier(mult)
 	rule := &protocol.QuotaRule{Mode: plan.TrafficCalcMode, Multiplier: mult}
+	hasLineQuota := false
 	if len(acl.Items) > 0 {
 		for _, inb := range inbounds {
-			rate := acl.Items[fmt.Sprintf("inb:%d", inb.ID)].Multiplier
+			item := acl.Items[fmt.Sprintf("inb:%d", inb.ID)]
+			hasLineQuota = hasLineQuota || acl.Rules != nil && item.QuotaGB > 0
+			rate := item.Multiplier
 			if rate == nil || *rate < 0 || *rate == mult {
 				continue
 			}
@@ -86,9 +89,14 @@ func nodeQuotaRule(plan *store.Plan, acl *store.PlanNodePolicy, mult float64, in
 			rule.Inbounds[inb.ID] = *rate
 		}
 	}
-	// --- 省略规则等价于按一倍计费，免费入口也要显式下发零倍率 ---
-	if len(rule.Inbounds) == 0 && mult == 1 && (rule.Mode == "both" || rule.Mode == "") {
-		return nil
+	// --- 全免费时仅单线额度需要显式零倍率，否则节点会按默认一倍提前上报 ---
+	if len(rule.Inbounds) == 0 {
+		if mult == 0 && !hasLineQuota {
+			return nil
+		}
+		if mult == 1 && (rule.Mode == "both" || rule.Mode == "") {
+			return nil
+		}
 	}
 	return rule
 }
