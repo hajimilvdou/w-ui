@@ -9,6 +9,30 @@ import (
 	"gorm.io/gorm"
 )
 
+const firewallDefaultMigrated = "auto_firewall_default_on_migrated"
+
+// --- 旧库缺项由默认设置补齐。仅在原策略未开启时通知跟随者重载。 ---
+func migrateFirewallDefault(tx *gorm.DB, hasPolicy bool) error {
+	if hasPolicy {
+		result := tx.Model(&SystemSetting{}).Where("key = ? AND value = ?", SettingAutoFirewall, "false").Update("value", "true")
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+	}
+	_, err := BumpFirewallFollowers(tx)
+	return err
+}
+
+// BumpFirewallFollowers 只更新跟随全局端口策略的业务服务器，在设置事务中调用。
+func BumpFirewallFollowers(tx *gorm.DB) ([]uint, error) {
+	var ids []uint
+	followers := tx.Model(&Node{}).Where("firewall_mode = ? AND monitor_only = ?", "", false).Session(&gorm.Session{})
+	if err := followers.Pluck("id", &ids).Error; err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	return ids, followers.Update("config_version", gorm.Expr("config_version + 1")).Error
+}
+
 // ManagesPorts 合并全局和单机设置，监控节点不需要公网入口。
 func (node Node) ManagesPorts(global bool) bool {
 	return !node.MonitorOnly && (node.FirewallMode == "on" || (node.FirewallMode == "" && global))

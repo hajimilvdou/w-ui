@@ -35,7 +35,7 @@ export function canDiagnose(access: Access) {
 
 export function canVisit(page: NavID, owner: boolean, access: Access) {
   if (page === 'settings') return true
-  if (page === 'certs') return owner
+  if (page === 'certs' || page === 'probe') return owner
   return !!access[page === 'detail' ? 'traffic' : page]
 }
 
@@ -44,5 +44,5 @@ export function hasFullBusiness(access: Access) {
 }
 
 export function readOnlyPage(page: NavID, access: Access) {
-  return page !== 'settings' && page !== 'certs' && page !== 'traffic' && page !== 'detail' && access[page] === 'read' ? page : null
+  return page !== 'settings' && page !== 'certs' && page !== 'probe' && page !== 'traffic' && page !== 'detail' && access[page] === 'read' ? page : null
 }

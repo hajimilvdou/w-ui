@@ -102,7 +102,7 @@ func networkCheck(deps AdminDeps) http.HandlerFunc {
 			return
 		}
 		remote, version, configErr := deps.Hub.NetworkPeer(id)
-		result := networkReport{Rows: []networkRow{}, Auto: node.ManagesPorts(deps.Store.GetSetting(ctx, store.SettingAutoFirewall, "false") == "true")}
+		result := networkReport{Rows: []networkRow{}, Auto: node.ManagesPorts(deps.Store.GetSetting(ctx, store.SettingAutoFirewall, "true") == "true")}
 		switch {
 		case remote == "":
 			result.Warning = "服务器离线，请检查 Agent 服务和主控连接"

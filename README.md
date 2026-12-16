@@ -60,6 +60,8 @@ curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/insta
 
 ## 备份、更新和卸载
 
+**升级到 v2.4.3 时**，跟随系统设置的服务器会自动放行节点端口。需要限制访问来源的服务器，请在升级前到「服务器 → 网络诊断」单独选用[手动管理](docs/network-management.md)。
+
 - **备份或换机**　在「系统设置」→「数据备份」开启定时备份。换机时下载带密码的迁移包，在新机器上恢复。[操作步骤](docs/v2.2.26.md)
 - **更新**　先备份，再升级主控，最后[更新远程 Agent](docs/agent-updates.md)。恢复数据库后需要重新创建 API 密钥。
 - **卸载**　脚本安装的用户可以[先预览清理范围](docs/installation.md#卸载-w-ui脚本安装)，再决定是否保留数据。

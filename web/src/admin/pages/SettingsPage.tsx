@@ -47,7 +47,8 @@ import { SecurityAuditPanel } from './settings/SecurityAuditPanel'
 import { BackupRestorePanel } from './settings/BackupRestorePanel'
 import { SubIPCertStatus, SubIPCertWarningModal } from '../components/SubIPCertWarningModal'
 
-export type SettingsSubTab = 'probe' | 'skins' | 'alerts' | 'security' | 'sub' | 'backup' | 'update'
+import type { SettingsSubTab } from '../navigation'
+import { portPrompt } from './nodes/portPolicy'
 
 interface SettingsPageProps {
   notify: ToastFn
@@ -55,8 +56,8 @@ interface SettingsPageProps {
   activePanelNight?: boolean
   onApplyPanelSkin?: (id: SkinID, night?: boolean) => void
   onOpenCerts?: () => void
-  initialTab?: SettingsSubTab
-  onTabChange?: (tab: SettingsSubTab) => void
+  tab: SettingsSubTab | 'probe'
+  onTabChange: (tab: SettingsSubTab) => void
 }
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
@@ -65,12 +66,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   activePanelNight = false,
   onApplyPanelSkin,
   onOpenCerts,
-  initialTab,
+  tab,
   onTabChange,
 }) => {
   const confirm = useConfirm()
   const cachedSettings = readSwrCache<Record<string, string>>('./api/settings')
-  const [tab, setTabState] = useState<SettingsSubTab>(initialTab || 'probe')
   const draftRef = useRef<SettingsDraft | null>(null)
   if (!draftRef.current) draftRef.current = new SettingsDraft(cachedSettings || {})
   const draft = draftRef.current
@@ -90,22 +90,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [ipCertRetrying, setIpCertRetrying] = useState(false)
 
   useEffect(() => {
-    if (initialTab && initialTab !== tab) {
-      setTabState(initialTab)
-    }
-  }, [initialTab])
-
-  useEffect(() => {
     if (tab !== 'sub') return
     apiFetch('./api/sub-ip-cert/status')
       .then((res) => setIpCert(res as SubIPCertStatus))
       .catch(() => {})
   }, [tab])
-
-  const setTab = (next: SettingsSubTab) => {
-    setTabState(next)
-    onTabChange?.(next)
-  }
 
   // Hot-update state
   const [sysVer, setSysVer] = useState<any>(() => readSwrCache('./api/system/version') ?? null)
@@ -304,13 +293,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   }
 
-  const loadAll = async () => {
-    await Promise.all([loadSettings(), loadSkins(), loadTargets(), loadVersion()])
-  }
-
   useEffect(() => {
-    loadAll()
+    void loadSettings()
   }, [])
+
+  // --- 探针和系统设置共享草稿，目标列表、皮肤及版本信息按页面加载。 ---
+  useEffect(() => {
+    if (tab === 'probe') void loadTargets()
+    if (tab === 'skins') void loadSkins()
+    if (tab === 'update') void loadVersion()
+  }, [tab])
 
   const setVal = (key: string, value: string) => {
     setSettings(draft.edit(key, value))
@@ -384,6 +376,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       draft.finish()
       setSaving(false)
     }
+  }
+
+  const autoFirewall = settings.auto_firewall === 'true'
+  const toggleFirewallDefault = async () => {
+    if (!await confirm(portPrompt(!autoFirewall))) return
+    setVal('auto_firewall', String(!autoFirewall))
+    if (!await saveSettings(['auto_firewall'])) setVal('auto_firewall', String(autoFirewall))
   }
 
   const addTarget = async () => {
@@ -484,8 +483,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       publishSavedSettings({ probe_enabled: nextVal })
       notify(
         enable
-          ? tr('公开探针模块已开启并热生效（访问 / 即可查看，Agent 已自动恢复拨测）', 'Public status page enabled at /. Agents have resumed checks.')
-          : tr('公开探针模块已关闭（/ 入口已切换为零指纹 404，Agent 已停止外部拨测与历史落库）', 'Public status page disabled. / now returns an empty 404. External checks and history collection stopped.'),
+          ? tr('探针已开启，可在首页查看服务器状态和线路延迟', 'Public status page enabled at /. Agents have resumed checks.')
+          : tr('探针已关闭，已停止线路检测和历史记录', 'Public status page disabled. / now returns an empty 404. External checks and history collection stopped.'),
       )
     } catch (err: any) {
       notify(err.message, 'err')
@@ -522,7 +521,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       }
       clearSwrCache([skinsURL])
       setSkinList(undefined)
-      await loadAll()
+      await loadSettings()
     } catch (err: any) {
       notify(err.message, 'err')
     } finally {
@@ -531,7 +530,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   }
 
   const tabs: { id: SettingsSubTab; label: string; icon: React.ReactNode }[] = [
-    { id: 'probe', label: probeEnabled ? tr('探针设置', 'Status page') : tr('探针模块 (已关)', 'Status page (off)'), icon: <Activity className="w-4 h-4" /> },
     { id: 'skins', label: tr('皮肤外观', 'Appearance'), icon: <Palette className="w-4 h-4" /> },
     { id: 'alerts', label: tr('通知告警', 'Alerts'), icon: <Bell className="w-4 h-4" /> },
     { id: 'security', label: tr('安全设置', 'Security'), icon: <Shield className="w-4 h-4" /> },
@@ -543,12 +541,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const prefetchSettingsSubTab = (id: SettingsSubTab) => {
     if (id === 'alerts') prefetchSwr(['./api/alerts/config', './api/alerts/events?limit=80'])
     else if (id === 'security') prefetchSwr(['./api/audit-logs?limit=15&offset=0'])
-    else if (id === 'probe') prefetchSwr(['./api/nodes'])
   }
 
   return (
     <div className="space-y-5 w-full">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {tab !== 'probe' && <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex flex-wrap items-center gap-1.5 p-1.5 rounded-full m-card">
           {tabs.map((t) => (
             <button
@@ -557,7 +554,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               data-settings-tab={t.id}
               onMouseEnter={() => prefetchSettingsSubTab(t.id)}
               onFocus={() => prefetchSettingsSubTab(t.id)}
-              onClick={() => setTab(t.id)}
+              onClick={() => onTabChange(t.id)}
               className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-[13px] font-medium transition cursor-pointer ${
                 tab === t.id ? 'm-cocoa shadow-sm skin-nav-active' : 'm-muted hover:opacity-80'
               }`}
@@ -580,7 +577,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <ArrowRight className="w-3.5 h-3.5 m-muted" />
           </button>
         )}
-      </div>
+      </div>}
 
       {!loaded && tab !== 'alerts' && tab !== 'backup' ? (
         loadError ? (
@@ -600,20 +597,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <Activity className="w-5 h-5" style={{ color: probeEnabled ? 'var(--m-teal)' : 'var(--m-muted)' }} />
-                  <span className="text-base font-bold">{tr('可选模块：公开探针与多线路延迟拨测', 'Optional public status page and latency checks')}</span>
+                  <span className="text-base font-bold">{tr('公开探针', 'Public status page')}</span>
                   <span
                     data-probe-status-badge="true"
                     className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
                       probeEnabled ? 'm-teal-pill' : 'm-subtle m-muted border m-border'
                     }`}
                   >
-                    {probeEnabled ? tr('已启用 · 运行中', 'Enabled · Running') : tr('已关闭 · 纯代理面板模式', 'Off · Proxy panel only')}
+                    {probeEnabled ? tr('已开启', 'On') : tr('已关闭', 'Off')}
                   </span>
                 </div>
                 <div className="text-xs m-muted max-w-2xl leading-relaxed">
                   {probeEnabled
-                    ? tr('当前已对外开放公开探针首页 /、实时 WebSocket 推送、历史趋势入库与 Agent 多线路 TCPing/ICMP 拨测。随时可一键关闭切换回纯代理模式。', 'The public page at /, live WebSocket updates, history and Agent TCP/ICMP checks are active. Turn them off at any time.')
-                    : tr('默认关闭以保持极致隐蔽与低占用：公开探针 / 与全部 /api/probe/* 接口均返回零指纹静默 404，后台停止历史时序写盘，Agent 自动停跑外部拨测（仅保留极轻量节点心跳与代理管理）。', 'Off by default. The root page / and all /api/probe/* endpoints return an empty 404. Agents stop external checks and history collection. Only heartbeats and proxy management remain active.')}
+                    ? tr('访客可以在首页查看服务器状态和线路延迟。可在下方选择公开哪些信息。', 'Visitors can see server status and latency on the home page. Choose which details to share below.')
+                    : tr('关闭时，访客看不到状态页，服务器也会停止检测线路延迟和记录趋势。节点服务照常运行。', 'The public page, latency checks and history collection are off. Your nodes keep running.')}
                 </div>
               </div>
 
@@ -628,7 +625,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   }`}
                 >
                   {togglingProbe ? <Loader2 className="w-4 h-4 animate-spin" /> : <Power className="w-4 h-4" />}
-                  <span>{probeEnabled ? tr('关闭探针模块', 'Disable status page') : tr('一键开启探针模块', 'Enable status page')}</span>
+                  <span>{probeEnabled ? tr('关闭探针', 'Disable status page') : tr('开启探针', 'Enable status page')}</span>
                 </button>
                 <button
                   type="button"
@@ -639,26 +636,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   title={tr('关闭探针并清空全部历史延迟、趋势表及自定义探针皮肤', 'Disable the status page and delete all latency history, trends and custom status page themes')}
                 >
                   {purgingProbe ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
-                  <span>{tr('卸载 / 清空探针数据', 'Disable and clear data')}</span>
+                  <span>{tr('清空探针数据', 'Clear monitoring data')}</span>
                 </button>
               </div>
             </div>
 
             {!probeEnabled && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-                <div className="p-3.5 rounded-2xl m-subtle space-y-1">
-                  <div className="font-semibold text-xs">{tr('零暴露伪装', 'Private by default')}</div>
-                  <div className="text-[11.5px] m-muted">{tr('根路径', 'Root path')} <code>/</code>、<code>/api/probe/*</code> {tr('与', 'and')} <code>/ws/probe</code> {tr('全部返回空壳 404，不暴露任何探针特征。', 'return an empty 404 with no status page details.')}</div>
-                </div>
-                <div className="p-3.5 rounded-2xl m-subtle space-y-1">
-                  <div className="font-semibold text-xs">{tr('零后台开销', 'Lower background usage')}</div>
-                  <div className="text-[11.5px] m-muted">{tr('Agent 自动停止 30s 三网拨测且心跳降频至 10s，SQLite 零时序写入，极省小鸡 CPU 与磁盘。', 'Agents stop the 30-second carrier checks and send heartbeats every 10 seconds. SQLite stops recording trend data to save CPU and disk space.')}</div>
-                </div>
-                <div className="p-3.5 rounded-2xl m-subtle space-y-1">
-                  <div className="font-semibold text-xs">{tr('随时即插即用', 'Enable at any time')}</div>
-                  <div className="text-[11.5px] m-muted">{tr('无需重装或重启服务，点击上方「一键开启探针模块」或运行安装脚本', 'No reinstall or restart needed. Select Enable status page above or run the installer with')} <code>--with-probe</code> {tr('即可秒开。', 'to activate it.')}</div>
-                </div>
-              </div>
+              <p className="border-t m-border pt-4 text-sm m-muted">
+                {tr('随时可以重新开启，无需重启。清空数据会删除历史记录和自定义探针皮肤。', 'You can turn monitoring back on without restarting. Clearing data deletes the history and custom status page themes.')}
+              </p>
             )}
           </div>
 
@@ -1180,15 +1166,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <div className="space-y-5">
           <section className="m-card p-5 space-y-3">
             <div className="flex items-center justify-between flex-wrap gap-3">
-              <label className="inline-flex items-center gap-2 font-semibold">
-                <input type="checkbox" checked={settings.auto_firewall === 'true'}
-                  onChange={e => setVal('auto_firewall', String(e.target.checked))} />
-                {tr('自动管理节点端口', 'Manage node ports automatically')}
-              </label>
-              <button type="button" disabled={saving} className="m-cocoa rounded-xl px-4 py-2 text-sm"
-                onClick={() => void saveSettings(['auto_firewall'])}>{tr('保存端口设置', 'Save port settings')}</button>
+              <div className="flex items-center gap-2 font-semibold">
+                {tr('自动管理节点端口', 'Automatic port rules')}
+                <span className={`rounded-full px-2 py-1 text-xs ${autoFirewall ? 'm-teal-pill' : 'm-amber-pill'}`}>
+                  {autoFirewall ? tr('默认开启', 'On by default') : tr('默认关闭', 'Off by default')}
+                </span>
+              </div>
+              <button type="button" disabled={saving} className="m-cocoa rounded-xl px-4 py-2 text-sm disabled:opacity-50"
+                onClick={toggleFirewallDefault}>
+                {autoFirewall ? tr('关闭自动放行', 'Turn off automatic rules') : tr('开启自动放行', 'Enable automatic rules')}
+              </button>
             </div>
-            <p className="m-muted text-sm leading-relaxed">{tr('节点监听后按需放行，停用、关闭托管或卸载时回收面板创建的规则。关闭后可能影响连接。云安全组需单独配置。', 'Allow ports when nodes start listening. W-UI removes its rules when you disable nodes, turn off management or uninstall. This may interrupt connections. Configure cloud security groups separately.')}</p>
+            <p className="m-muted text-sm leading-relaxed">{autoFirewall
+              ? tr('节点启动后自动放行所需端口，停用后撤回面板添加的规则。云安全组需要单独设置。', 'W-UI opens the required ports when nodes start and removes its rules when they stop. Configure cloud security groups separately.')
+              : tr('新建或更改节点时，请自己在服务器防火墙中放行端口，并检查云安全组。', 'When creating or editing nodes, open the ports in the server firewall yourself and check your cloud security group.')}</p>
             <p className="m-muted text-xs">{tr('单台服务器可在「服务器 → 网络诊断」单独设置，优先于此处。远程服务器需要同步更新 Agent。', 'Override individual servers under Servers → Network diagnostics. Update remote Agents first.')}</p>
           </section>
         <SecurityAuditPanel

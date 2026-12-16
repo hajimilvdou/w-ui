@@ -11,7 +11,6 @@ import {
   Radio,
   Search,
   Server,
-  Settings,
   Shield,
   Sliders,
   Sparkles,
@@ -19,13 +18,14 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { NAV_GROUPS } from '../navigation'
+import { NAV_GROUPS, type NavID, type SettingsSubTab } from '../navigation'
+import { canVisit, fullAccess } from '../permissions'
 import { apiFetch } from '@shared/format'
 import { InboundModel, NodeSummary, PlanModel, UserSummary } from '../types'
 
 export interface CommandPaletteTarget {
-  nav: string
-  settingsTab?: string
+  nav: NavID
+  settingsTab?: SettingsSubTab
   drool?: boolean
 }
 
@@ -95,7 +95,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     const base: CommandItem[] = [
-      ...NAV_GROUPS.flatMap(({ label: group, items }) => items.map(({ id, label, Icon, sublabel, keywords }) => ({
+      ...NAV_GROUPS.flatMap(({ label: group, items }) => items.filter(item => canVisit(item.id, owner, fullAccess)).map(({ id, label, Icon, sublabel, keywords }) => ({
         id: `nav-${id}`,
         group,
         label, sublabel, keywords,
@@ -122,15 +122,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           onToggleNight()
           onClose()
         },
-      },
-      {
-        id: 'set-probe',
-        group: tr('系统设置', 'Settings'),
-        label: tr('设置 · 探针设置', 'Settings · Monitoring'),
-        sublabel: tr('探针显示项、三网目标、流量与价值配置', 'Probe display, network targets, traffic and cost'),
-        keywords: tr('settings probe 探针 延迟 价值', 'settings probe monitoring latency cost'),
-        icon: <Settings className="w-4 h-4" />,
-        run: () => go({ nav: 'settings', settingsTab: 'probe' }),
       },
       {
         id: 'set-skins',
@@ -228,7 +219,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     })
 
     if (owner) return base
-    return base.filter(item => item.group !== tr('系统设置', 'Settings') && item.id !== 'nav-certs')
+    return base.filter(item => item.group !== tr('系统设置', 'Settings'))
       .map(item => item.id === 'nav-settings' ? { ...item, label: tr('账号安全', 'Account security'), sublabel: tr('修改密码与二步验证', 'Change password and two-step verification') } : item)
   }, [owner, nodes, inbounds, users, plans, dark, onClose, onNavigate, onToggleNight])
 

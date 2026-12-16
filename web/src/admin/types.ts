@@ -46,7 +46,8 @@ export interface NodeSummary {
   remark?: string
   monitor_only?: boolean
   firewall_mode?: '' | 'on' | 'off'
-  auto_firewall?: boolean
+  auto_firewall: boolean
+  auto_firewall_default: boolean
   telemetry_sec?: number
   report_sec?: number
   ping_mode?: string

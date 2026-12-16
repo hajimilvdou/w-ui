@@ -61,7 +61,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		liveMap := h.LiveNodeSnapshot(false)
 		fxRates := hub.LoadFXRates(r.Context(), st)
 		out := make([]map[string]any, 0, len(nodes))
-		autoFirewall := st.GetSetting(r.Context(), store.SettingAutoFirewall, "false") == "true"
+		autoFirewall := st.GetSetting(r.Context(), store.SettingAutoFirewall, "true") == "true"
 		for _, n := range nodes {
 			inbCnt := inbCounts[n.ID]
 			lv := liveMap[n.ID]
@@ -132,6 +132,7 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 				"monitor_only":           n.MonitorOnly,
 				"firewall_mode":          n.FirewallMode,
 				"auto_firewall":          n.ManagesPorts(autoFirewall),
+				"auto_firewall_default":  autoFirewall,
 				"telemetry_sec":          n.TelemetrySec,
 				"report_sec":             n.ReportSec,
 				"ping_mode":              n.PingMode,

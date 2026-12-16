@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 import { Activity, RefreshCw } from 'lucide-react'
 import { useAccess } from '../../adminRole'
 import { useConfirm } from '@shared/ConfirmDialog'
+import { portModePrompt } from './portPolicy'
 import { Modal } from '@shared/Modal'
 import { SkinSelect } from '@shared/SkinSelect'
 import { apiFetch } from '@shared/format'
@@ -13,36 +14,35 @@ import { checkNetwork, networkAdvice, type NetworkReport } from './networkCheck'
 
 type Props = { node: NodeSummary; reload: () => Promise<void>; entry?: number }
 
-async function savePortMode(id: number, mode: string, reload: Props['reload']) {
-  await apiFetch(`./api/nodes/${id}`, { method: 'PUT', body: JSON.stringify({ firewall_mode: mode }) })
-  clearSwrCache(['./api/nodes'])
-  await reload()
-}
-
-/** 两种建节点流程共用服务器的实际策略，单独开启时不修改全局默认值。 */
-export function PortManagement({ node, reload }: Pick<Props, 'node' | 'reload'>) {
-  const canEdit = useAccess().servers === 'write'
+// --- 建节点和网络诊断共用同一保存流程。取消确认时不发送修改请求。 ---
+function usePortMode(node: NodeSummary, reload: Props['reload']) {
   const confirm = useConfirm()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  if (node.monitor_only) return null
 
-  const enable = async () => {
-    if (!await confirm({
-      title: tr('为这台服务器开启自动放行？', 'Enable automatic port management?'),
-      message: tr('「{0}」现有和今后启用的对外监听端口都会由面板管理。如果只允许指定来源访问，请保留手动管理。', 'W-UI will manage ports for all current and future public listeners on “{0}”. Keep manual mode if access is limited to specific sources.', node.name),
-      confirmLabel: tr('开启自动放行', 'Enable automatic rules'),
-    })) return
+  const save = async (mode: string) => {
+    const prompt = portModePrompt(node, mode)
+    if (prompt && !await confirm(prompt)) return
     setSaving(true)
     setError('')
     try {
-      await savePortMode(node.id, 'on', reload)
+      await apiFetch(`./api/nodes/${node.id}`, { method: 'PUT', body: JSON.stringify({ firewall_mode: mode }) })
+      clearSwrCache(['./api/nodes'])
+      await reload()
     } catch (err) {
       setError(err instanceof Error ? err.message : tr('未能保存端口设置', 'Could not save port settings'))
     } finally {
       setSaving(false)
     }
   }
+  return { save, saving, error }
+}
+
+/** 两种建节点流程显示服务器的实际策略，开关只影响选中的服务器。 */
+export function PortManagement({ node, reload }: Pick<Props, 'node' | 'reload'>) {
+  const canEdit = useAccess().servers === 'write'
+  const { save, saving, error } = usePortMode(node, reload)
+  if (node.monitor_only) return null
 
   return <div className="m-subtle rounded-xl px-3 py-2.5 flex flex-wrap items-center gap-2 text-xs">
     <div className="flex-1 basis-48">
@@ -51,12 +51,14 @@ export function PortManagement({ node, reload }: Pick<Props, 'node' | 'reload'>)
         <span className="m-muted">{node.firewall_mode ? tr('本机单独设置', 'Server override') : tr('跟随系统设置', 'System default')}</span>
       </div>
       <p className="m-muted mt-1">{node.auto_firewall
-        ? tr('节点启动后，Agent 会检查并按需放行服务器防火墙。云安全组需另行配置。', 'After startup, the Agent checks the server firewall and adds rules as needed. Configure cloud security groups separately.')
-        : tr('当前不会自动放行。请手动核对服务器防火墙和云安全组。', 'Automatic rules are off. Check the server firewall and cloud security group.')}</p>
+        ? tr('节点启动后会自动放行所需端口。云安全组需要单独设置。', 'After startup, the Agent checks the server firewall and adds rules as needed. Configure cloud security groups separately.')
+        : tr('已关闭自动放行，请自己在服务器防火墙中放行端口，并检查云安全组。', 'Automatic rules are off. Check the server firewall and cloud security group.')}</p>
     </div>
-    {!node.auto_firewall && canEdit && <button type="button" disabled={saving} onClick={enable}
-      className="m-cocoa rounded-xl px-3 py-2 font-medium disabled:opacity-50">
-      {saving ? tr('正在保存…', 'Saving…') : tr('开启自动放行', 'Enable automatic rules')}
+    {canEdit && <button type="button" disabled={saving} onClick={() => save(node.auto_firewall ? 'off' : 'on')}
+      className={`rounded-xl px-3 py-2 font-medium disabled:opacity-50 ${node.auto_firewall ? 'm-card border m-border' : 'm-cocoa'}`}>
+      {saving ? tr('正在保存…', 'Saving…') : node.auto_firewall
+        ? tr('关闭自动放行', 'Turn off automatic rules')
+        : tr('开启自动放行', 'Enable automatic rules')}
     </button>}
     {error && <p className="basis-full m-amber-pill rounded-lg p-2" role="alert">{error}</p>}
   </div>
@@ -80,7 +82,7 @@ function NetworkPanel({ node, reload, entry, close }: Props & { close: () => voi
   const [report, setReport] = useState<NetworkReport>()
   const [error, setError] = useState('')
   const [round, refresh] = useState(0)
-  const [saving, setSaving] = useState(false)
+  const { save, saving, error: saveError } = usePortMode(node, reload)
   const [mode, setMode] = useState(node.firewall_mode || '')
   const [checked, setChecked] = useState('')
   useEffect(() => {
@@ -97,17 +99,6 @@ function NetworkPanel({ node, reload, entry, close }: Props & { close: () => voi
     return () => ctrl.abort()
   }, [node.id, node.config_version, entry, round])
 
-  const save = async () => {
-    setSaving(true)
-    try {
-      await savePortMode(node.id, mode, reload)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('未能保存端口设置', 'Couldn\'t save port settings'))
-    } finally {
-      setSaving(false)
-    }
-  }
-
   const rows = report?.rows
   return <Modal open onClose={() => { if (!saving) close() }} title={tr('网络诊断', 'Network diagnostics')} subtitle={node.name} maxWidthClass="max-w-xl">
     <div className="space-y-4 text-sm text-left whitespace-normal font-sans">
@@ -119,8 +110,8 @@ function NetworkPanel({ node, reload, entry, close }: Props & { close: () => voi
         <div className="flex items-center gap-2">
           <SkinSelect className="flex-1 min-w-0" ariaLabel={tr('选择端口托管方式', 'Select port management mode')} disabled={saving} value={mode || 'inherit'}
             onChange={v => setMode(v === 'inherit' ? '' : String(v))}
-            options={[{ value: 'inherit', label: tr('跟随系统设置', 'Use system settings') }, { value: 'on', label: tr('自动管理', 'Automatic') }, { value: 'off', label: tr('手动管理', 'Manual') }]} />
-          <button type="button" className="m-cocoa py-2 px-4 rounded-xl disabled:opacity-50" disabled={saving || mode === (node.firewall_mode || '')} onClick={save}>{tr('保存', 'Save')}</button>
+            options={[{ value: 'inherit', label: node.auto_firewall_default ? tr('跟随系统（自动放行）', 'System default (automatic)') : tr('跟随系统（手动放行）', 'System default (manual)') }, { value: 'on', label: tr('自动管理', 'Automatic') }, { value: 'off', label: tr('手动管理', 'Manual') }]} />
+          <button type="button" className="m-cocoa py-2 px-4 rounded-xl disabled:opacity-50" disabled={saving || mode === (node.firewall_mode || '')} onClick={() => save(mode)}>{tr('保存', 'Save')}</button>
         </div>
         <p className="m-muted text-xs">{tr('自动管理会为本机对外监听添加放行规则。切到手动时回收托管规则，可能影响连接。云安全组需单独配置。', 'Automatic mode allows public listeners through the local firewall. Switching to manual removes managed rules and may affect connections. Configure cloud security groups separately.')}</p>
       </section>}
@@ -128,7 +119,7 @@ function NetworkPanel({ node, reload, entry, close }: Props & { close: () => voi
         <span className="m-muted text-xs" role="status">{report ? tr('检查时间 ', 'Checked at ') + checked : error ? tr('检查未完成', 'Check incomplete') : tr('正在核对节点状态…', 'Checking node status…')}</span>
         <button type="button" disabled={saving || (!report && !error)} onClick={() => refresh(v => v + 1)} className="inline-flex items-center gap-1 text-xs m-muted"><RefreshCw size={13}/>{tr('重新诊断', 'Run diagnostics again')}</button>
       </div>
-      {(error || report?.warning) && <p role="alert" className="m-amber-pill p-3 rounded-xl break-words">{error || report?.warning}</p>}
+      {(saveError || error || report?.warning) && <p role="alert" className="m-amber-pill p-3 rounded-xl break-words">{saveError || error || report?.warning}</p>}
       {!report?.warning && rows?.length === 0 && <p className="m-muted">{tr('没有已启用的入口。', 'No enabled entries.')}</p>}
       {rows?.map(row => {
         const advice = networkAdvice(row)

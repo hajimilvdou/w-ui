@@ -13,9 +13,6 @@ func TestUserPlanTermUpgrade(t *testing.T) {
 	}
 	defer st.Close()
 	db := st.DB()
-	if err := db.Where("key = ?", SettingAutoFirewall).Delete(&SystemSetting{}).Error; err != nil {
-		t.Fatal(err)
-	}
 	if err := db.Migrator().DropTable(&UserPlanTerm{}); err != nil {
 		t.Fatal(err)
 	}
@@ -32,10 +29,6 @@ func TestUserPlanTermUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got User
-	var setting SystemSetting
-	if err := db.Where("key = ?", SettingAutoFirewall).First(&setting).Error; err != nil || setting.Value != "false" {
-		t.Fatal("升级后不应自动接管防火墙", err)
-	}
 	if err := db.First(&got, u.ID).Error; err != nil || got.PlanID != u.PlanID || got.ExpireAt == nil || !got.ExpireAt.Equal(end) || got.TrafficUsedBytes != u.TrafficUsedBytes {
 		t.Fatal("升级未保留用户套餐、到期时间或用量", err)
 	}

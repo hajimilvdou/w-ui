@@ -464,12 +464,9 @@ func registerAdminSettingsRoutes(pr chi.Router, deps AdminDeps) {
 			if err := tx.Where("key = ?", store.SettingAutoFirewall).First(&prior).Error; err != nil || prior.Value == mode {
 				return err
 			}
-			q := tx.Model(&store.Node{}).Where("firewall_mode = ? AND monitor_only = ?", "", false)
-			if err := q.Pluck("id", &syncIDs).Error; err != nil || len(syncIDs) == 0 {
-				return err
-			}
-			return tx.Model(&store.Node{}).Where("firewall_mode = ? AND monitor_only = ?", "", false).
-				Update("config_version", gorm.Expr("config_version + 1")).Error
+			var err error
+			syncIDs, err = store.BumpFirewallFollowers(tx)
+			return err
 		}); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

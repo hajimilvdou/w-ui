@@ -39,6 +39,7 @@ func (s *nodeConfigSnapshot) load(tx *gorm.DB, nodeID uint) error {
 	if err := tx.Select("key", "value").Where("key IN ?", []string{store.SettingProbeEnabled, store.SettingProbeWSIntervalSec, store.SettingAutoFirewall}).Find(&settings).Error; err != nil {
 		return fmt.Errorf("读取节点探针设置: %w", err)
 	}
+	s.autoFirewall = true
 	for _, row := range settings {
 		switch row.Key {
 		case store.SettingAutoFirewall:

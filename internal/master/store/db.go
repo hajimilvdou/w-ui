@@ -807,8 +807,6 @@ func (s *Store) migrateAndSeed() error {
 }
 
 func (s *Store) migrateAndSeedLocked() error {
-	// --- 仅全新安装默认托管。已有安装升级后由管理员决定是否接管 ---
-	newInstall := !s.db.Migrator().HasTable(&SystemSetting{})
 	models := []any{
 		&AdminUser{},
 		&APIKey{},
@@ -879,7 +877,8 @@ func (s *Store) migrateAndSeedLocked() error {
 
 	defaults := map[string]string{
 		accessMigrated:              "true",
-		SettingAutoFirewall:         fmt.Sprint(newInstall),
+		firewallDefaultMigrated:     "true",
+		SettingAutoFirewall:         "true",
 		SettingProbeEnabled:         "false", // Default off: Pure Proxy Panel mode; toggle on anytime in Settings or installer
 		SettingProbeDomain:          "",
 		SettingPanelDomain:          "",
@@ -934,7 +933,9 @@ func (s *Store) migrateAndSeedLocked() error {
 		SettingFXRatesJSON:          `{"CNY":1.0,"USD":7.25,"EUR":7.85,"GBP":9.20,"HKD":0.93,"JPY":0.048,"TWD":0.225,"SGD":5.40,"AUD":4.75,"CAD":5.20}`,
 	}
 	var existingKeys []string
-	_ = s.db.Model(&SystemSetting{}).Pluck("key", &existingKeys).Error
+	if err := s.db.Model(&SystemSetting{}).Pluck("key", &existingKeys).Error; err != nil {
+		return fmt.Errorf("读取已有设置: %w", err)
+	}
 	existingSet := make(map[string]struct{}, len(existingKeys))
 	for _, k := range existingKeys {
 		existingSet[k] = struct{}{}
@@ -947,7 +948,16 @@ func (s *Store) migrateAndSeedLocked() error {
 		}
 	}
 	if len(toSeed) > 0 {
-		if err := s.db.Create(&toSeed).Error; err != nil {
+		// --- 旧版升级默认关闭。策略、配置版本与迁移标记一起提交，之后尊重管理员的选择。 ---
+		if err := s.db.Transaction(func(tx *gorm.DB) error {
+			if _, done := existingSet[firewallDefaultMigrated]; !done {
+				_, hasPolicy := existingSet[SettingAutoFirewall]
+				if err := migrateFirewallDefault(tx, hasPolicy); err != nil {
+					return err
+				}
+			}
+			return tx.Create(&toSeed).Error
+		}); err != nil {
 			return fmt.Errorf("seed default settings: %w", err)
 		}
 	}

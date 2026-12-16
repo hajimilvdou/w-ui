@@ -8,7 +8,7 @@ interface SkinPickerProps {
   night: boolean
   onSelectTheme: (id: SkinID) => void
   onToggleNight: () => void
-  variant?: 'panel' | 'probe'
+  variant?: 'panel' | 'probe' | 'toolbar'
   showResetDefault?: boolean
   onResetDefault?: () => void
 }
@@ -72,7 +72,7 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
   const accentColor = variant === 'probe' ? 'var(--p-accent, #3b82f6)' : 'var(--m-cocoa)'
 
   return (
-    <div ref={boxRef} className={variant === 'probe' ? 'relative' : 'md:relative 2xl:min-w-[3.75rem]'}>
+    <div ref={boxRef} className={variant === 'probe' ? 'relative' : 'md:relative'}>
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -80,18 +80,19 @@ export const SkinPicker: React.FC<SkinPickerProps> = ({
         aria-expanded={open}
         aria-label={tr('切换皮肤风格', 'Change theme')}
         className={
-          variant === 'probe'
+          variant === 'toolbar' ? 'relative grid place-items-center size-8 sm:size-9 rounded-full hover:bg-[var(--m-card)]'
+          : variant === 'probe'
             ? 'p-btn px-2.5 py-1.5 inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer'
             : 'max-w-full px-2.5 py-1.5 rounded-full m-subtle inline-flex items-center gap-1.5 text-xs font-medium hover:opacity-90 cursor-pointer border m-border'
         }
         title={tr('当前皮肤: {0} ({1})', 'Current theme: {0} ({1})', current.name, current.enName)}
       >
         <span
-          className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/15"
+          className={variant === 'toolbar' ? 'absolute right-1 top-1 size-2 rounded-full border border-[var(--m-card)]' : 'w-2.5 h-2.5 rounded-full shrink-0 border border-black/15'}
           style={{ background: swatches[1] }}
         />
-        <Palette className="w-3.5 h-3.5 shrink-0" />
-        <span className="hidden md:inline max-w-[78px] truncate">{current.name}</span>
+        <Palette size={variant === 'toolbar' ? 17 : 14} className="shrink-0" />
+        {variant !== 'toolbar' && <span className="hidden md:inline max-w-[78px] truncate">{current.name}</span>}
       </button>
 
       {open && (

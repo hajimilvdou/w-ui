@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/hajimilvdou/w-ui/main/scripts/insta
 
 ## 开关公开状态页
 
-进入「系统设置」→「探针模块」，可以直接开启或关闭，无需重启。安装脚本也支持 `--with-probe` 和 `--no-probe`。如果还要删除探针历史记录和自定义皮肤，才使用 `--purge-probe`。
+进入顶部导航的「探针」，可以直接开启或关闭，无需重启。安装脚本也支持 `--with-probe` 和 `--no-probe`。如果还要删除探针历史记录和自定义皮肤，才使用 `--purge-probe`。
 
 ## Docker 部署
 

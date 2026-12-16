@@ -1,13 +1,15 @@
 import { tr } from '../shared/language.ts'
-import { Activity, Layers, Server, Radio, Package, Users, ShieldCheck, GitFork, FileCode2, Settings } from 'lucide-react'
+import { Activity, Layers, Radar, Server, Radio, Package, Users, ShieldCheck, GitFork, FileCode2, Settings } from 'lucide-react'
 
 // --- 顶栏与快捷搜索使用同一份页面顺序和名称 ---
 export const NAV_GROUPS = [
-  { label: tr('流量概览', 'Overview'), items: [
+  { label: tr('流量与探针', 'Traffic & monitoring'), items: [
     { id: 'traffic', label: tr('流量信息', 'Traffic'), Icon: Activity,
       sublabel: tr('全局速率、在线节点与拓扑总览', 'Overall speed, online nodes and network map'), keywords: tr('流量信息 traffic dashboard home 流量 首页 概览', 'traffic dashboard home overview') },
     { id: 'detail', label: tr('流量明细', 'Usage'), Icon: Layers,
       sublabel: tr('按用户/节点查看实时与周期流量', 'Live and period traffic by user or node'), keywords: tr('流量明细 detail usage 流量明细 统计', 'usage detail statistics traffic') },
+    { id: 'probe', label: tr('探针', 'Monitor'), Icon: Radar,
+      sublabel: tr('管理公开状态页和线路延迟检测', 'Public status page and latency checks'), keywords: tr('探针设置 监控 状态页 延迟 probe', 'probe monitoring status page latency') },
   ] },
   { label: tr('服务器与线路', 'Servers & routes'), items: [
     { id: 'servers', label: tr('服务器', 'Servers'), Icon: Server,
@@ -36,3 +38,21 @@ export const NAV_GROUPS = [
 export const NAV_ITEMS = NAV_GROUPS.flatMap(group => [...group.items])
 
 export type NavID = typeof NAV_ITEMS[number]['id']
+const settingsTabs = ['skins', 'alerts', 'security', 'sub', 'backup', 'update'] as const
+export type SettingsSubTab = typeof settingsTabs[number]
+
+/** 探针独立后，保留旧书签入口。系统设置默认打开第一项「皮肤外观」。 */
+export function parseAdminHash(hash: string) {
+  const [head, sub] = hash.replace(/^#\/?/, '').trim().split('/')
+  const page = head === 'settings' && sub === 'probe' ? 'probe' : head
+  const nav = NAV_ITEMS.find(item => item.id === page)?.id ?? 'traffic'
+  const settingsTab = (page === 'settings' && settingsTabs.find(tab => tab === sub)) || settingsTabs[0]
+  return { nav, settingsTab, drool: head === 'drool' }
+}
+
+/** 生成当前管理页面可收藏的地址。 */
+export function buildAdminHash(nav: NavID, settingsTab: SettingsSubTab, drool: boolean): string {
+  if (drool) return '#drool'
+  if (nav === 'settings' && settingsTab !== settingsTabs[0]) return `#settings/${settingsTab}`
+  return `#${nav}`
+}

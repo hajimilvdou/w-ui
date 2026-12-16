@@ -1,4 +1,4 @@
-import { tr } from '../shared/language.ts'
+import { english, tr } from '../shared/language.ts'
 import { LanguageButton } from '@shared/LanguageButton'
 import { canVisit, fullAccess, hasFullBusiness, readOnlyPage } from './permissions'
 import { ReadOnlyPage } from './pages/ReadOnlyPage'
@@ -17,7 +17,7 @@ import { DroolCatIcon, SmilingCatLogo } from '@shared/CatArt'
 import { CatgirlAvatar } from '@shared/CatgirlGuide'
 import { ConfirmProvider } from '@shared/ConfirmDialog'
 import { DashboardSkeleton } from '@shared/PageSkeleton'
-import { SkinPicker, SkinSvgFilters } from '@shared/SkinPicker'
+import { SkinPicker } from '@shared/SkinPicker'
 import { StatusTooltipHost } from '@shared/StatusBlocks'
 import { clearSwrCache, fetchSwr, prefetchSwr } from '@shared/swrCache'
 import { ToastStack, useToastStack } from '@shared/ToastStack'
@@ -33,9 +33,8 @@ import { AdminAuthStatus, InboundModel } from './types'
 import { externalSummaryURL } from './pages/nodes/externalSources'
 import { chainSummaryURL } from './pages/chainRoutes'
 import { CommandPalette, CommandPaletteTarget } from './components/CommandPalette'
-import type { SettingsSubTab } from './pages/SettingsPage'
 import { AccountSecurity } from './pages/settings/AccountSecurity'
-import { NAV_GROUPS, NAV_ITEMS, type NavID } from './navigation'
+import { NAV_GROUPS, NAV_ITEMS, buildAdminHash, parseAdminHash, type NavID, type SettingsSubTab } from './navigation'
 
 // A1 + Plan A: Shared chunk loaders power both React.lazy(), hover preloading, and post-login idle warmup.
 const CHUNK_LOADERS = {
@@ -74,16 +73,18 @@ const NAV_PREFETCH_APIS: Record<NavID | 'drool', string[]> = {
   certs: ['./api/certs', './api/dns-providers', './api/settings'],
   chains: [chainSummaryURL, './api/nodes', './api/inbounds'],
   templates: ['./api/templates', './api/templates/rule-sources'],
-  settings: ['./api/settings', './api/probe-skins', './api/probe-targets', './api/system/version'],
+  probe: ['./api/settings', './api/probe-targets', './api/nodes'],
+  settings: ['./api/settings', './api/probe-skins'],
   drool: ['./api/nodes', './api/inbounds', './api/templates', './api/plans', chainSummaryURL, externalSummaryURL],
 }
 
 const preloadedChunks = new Set<string>()
 function preloadChunkOnly(target: NavID | 'drool') {
-  if (preloadedChunks.has(target)) return
-  preloadedChunks.add(target)
-  CHUNK_LOADERS[target]().catch(() => {
-    preloadedChunks.delete(target)
+  const chunk = target === 'probe' ? 'settings' : target
+  if (preloadedChunks.has(chunk)) return
+  preloadedChunks.add(chunk)
+  CHUNK_LOADERS[chunk]().catch(() => {
+    preloadedChunks.delete(chunk)
   })
 }
 
@@ -111,36 +112,10 @@ const ALL_ROUTE_KEYS: (NavID | 'drool')[] = [
 
 const VALID_NAVS = new Set<NavID>(NAV_ITEMS.map(item => item.id))
 
-const VALID_SETTINGS_TABS = new Set<SettingsSubTab>([
-  'probe',
-  'skins',
-  'alerts',
-  'security',
-  'sub',
-  'backup',
-  'update',
-])
-
-function parseAdminHash(): { nav: NavID; settingsTab: SettingsSubTab; drool: boolean } {
-  const raw = window.location.hash.replace(/^#\/?/, '').trim()
-  if (!raw) return { nav: 'traffic', settingsTab: 'probe', drool: false }
-  if (raw === 'drool') return { nav: 'traffic', settingsTab: 'probe', drool: true }
-  const [head, sub] = raw.split('/')
-  if (head === 'settings') {
-    const st: SettingsSubTab = VALID_SETTINGS_TABS.has(sub as SettingsSubTab) ? (sub as SettingsSubTab) : 'probe'
-    return { nav: 'settings', settingsTab: st, drool: false }
-  }
-  if (VALID_NAVS.has(head as NavID)) {
-    return { nav: head as NavID, settingsTab: 'probe', drool: false }
-  }
-  return { nav: 'traffic', settingsTab: 'probe', drool: false }
-}
-
-function buildAdminHash(nav: NavID, settingsTab: SettingsSubTab, drool: boolean): string {
-  if (drool) return '#drool'
-  if (nav === 'settings' && settingsTab !== 'probe') return `#settings/${settingsTab}`
-  return `#${nav}`
-}
+// --- 英文菜单较长，优先给文字留出空间。 ---
+const navPadding = english
+  ? 'px-2 2xl:px-1.5 min-[1640px]:px-2 min-[1780px]:px-2.5 min-[1850px]:px-3'
+  : 'px-2 sm:px-2.5 min-[1640px]:px-3 min-[1780px]:px-4'
 
 const PageFallback: React.FC = () => <DashboardSkeleton />
 
@@ -154,7 +129,7 @@ export const AdminApp: React.FC = () => {
     }
     return loadStoredSkin('panel', 'classic', legacyDark)
   }, [])
-  const initialRoute = useMemo(() => parseAdminHash(), [])
+  const initialRoute = useMemo(() => parseAdminHash(window.location.hash), [])
 
   const [skin, setSkin] = useState<SkinID>(initialPref.theme)
   const [dark, setDark] = useState<boolean>(initialPref.night)
@@ -176,7 +151,6 @@ export const AdminApp: React.FC = () => {
   const { items: toastItems, notify, dismiss: dismissToast } = useToastStack()
 
   const navRef = useRef<HTMLElement | null>(null)
-  const [gooeyRect, setGooeyRect] = useState<{ left: number; width: number }>({ left: 0, width: 0 })
 
   // Auth / First-run setup form
   const [username, setUsername] = useState('admin')
@@ -190,7 +164,7 @@ export const AdminApp: React.FC = () => {
   // Bidirectional URL Hash synchronization (A4)
   useEffect(() => {
     const syncFromHash = () => {
-      const parsed = parseAdminHash()
+      const parsed = parseAdminHash(window.location.hash)
       setNav(parsed.nav)
       setSettingsTab(parsed.settingsTab)
       setDroolMode(parsed.drool)
@@ -251,7 +225,6 @@ export const AdminApp: React.FC = () => {
       const width = btn.offsetWidth
       if (left < el.scrollLeft) el.scrollLeft = left
       else if (left + width > el.scrollLeft + el.clientWidth) el.scrollLeft = left + width - el.clientWidth
-      if (skin === 'liquid-latte') setGooeyRect({ left, width })
     }
     const raf = window.requestAnimationFrame(updateNav)
     window.addEventListener('resize', updateNav)
@@ -287,13 +260,10 @@ export const AdminApp: React.FC = () => {
       setDroolMode(true)
       return
     }
-    const nextNav = VALID_NAVS.has(target.nav as NavID) ? (target.nav as NavID) : null
-    if (nextNav) preloadRoute(nextNav)
+    preloadRoute(target.nav)
     setDroolMode(false)
-    if (nextNav) setNav(nextNav)
-    if (target.settingsTab && VALID_SETTINGS_TABS.has(target.settingsTab as SettingsSubTab)) {
-      setSettingsTab(target.settingsTab as SettingsSubTab)
-    }
+    setNav(target.nav)
+    if (target.settingsTab) setSettingsTab(target.settingsTab)
   }, [preloadRoute])
 
   const checkAuth = async () => {
@@ -410,7 +380,6 @@ export const AdminApp: React.FC = () => {
         data-panel-theme={skin}
         data-night={dark ? 'true' : 'false'}
       >
-        <SkinSvgFilters />
         <div className="m-card skin-header-card w-full max-w-sm p-4 sm:p-6 space-y-5 relative">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-1 basis-36 items-center gap-2.5">
@@ -497,13 +466,11 @@ export const AdminApp: React.FC = () => {
         data-panel-theme={skin}
         data-night={dark ? 'true' : 'false'}
       >
-        <SkinSvgFilters />
         <StatusTooltipHost />
-        {/* Top Floating Pill Navigation Bar */}
+        {/* --- 品牌和工具按实际宽度排布，中间留给业务导航。 --- */}
         <header className="sticky top-0 z-40 pt-2 px-2 sm:pt-3 sm:px-6">
-          <div className="max-w-[1840px] mx-auto relative m-card skin-header-card px-2.5 sm:px-4 py-2.5 2xl:py-3.5 flex flex-wrap items-center justify-between gap-2 2xl:grid 2xl:grid-cols-[minmax(16rem,1fr)_minmax(0,max-content)_minmax(16rem,1fr)] 2xl:gap-3">
-            {/* Left Brand + Prominent Drool Mode Entry Pill */}
-            <div className="flex items-center gap-2 shrink-0">
+          <div className="max-w-[1792px] mx-auto relative m-card skin-header-card px-2 sm:px-4 py-2 sm:py-2.5 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-x-1 sm:gap-x-3 gap-y-1">
+            <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
               <button
                 type="button"
                 onMouseEnter={() => preloadRoute('traffic')}
@@ -516,7 +483,7 @@ export const AdminApp: React.FC = () => {
                 className="flex items-center gap-1.5 cursor-pointer"
               >
                 <SmilingCatLogo size={30} />
-                <span className="hidden min-[400px]:inline text-[17px] font-bold tracking-tight">W-UI</span>
+                <span className="hidden min-[440px]:inline text-[17px] font-bold tracking-tight">W-UI</span>
               </button>
 
               {full && <button
@@ -525,7 +492,7 @@ export const AdminApp: React.FC = () => {
                 onFocus={() => preloadRoute('drool')}
                 onClick={() => setDroolMode((v) => !v)}
                 data-drool-mode-toggle="true"
-                className={`inline-flex items-center gap-1 px-2 sm:px-3 py-1.5 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap transition-opacity shadow-sm border cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-1.5 sm:px-3 py-1.5 rounded-full text-xs sm:text-sm font-semibold whitespace-nowrap transition-opacity border cursor-pointer ${
                   droolMode
                     ? 'skin-btn-rose border-transparent'
                     : 'm-rose-pill border-transparent hover:opacity-90'
@@ -533,104 +500,80 @@ export const AdminApp: React.FC = () => {
                 title={droolMode ? tr('返回管理页面', 'Back to the admin panel') : tr('跟随向导创建订阅', 'Create a subscription with the setup guide')}
               >
                 <span className="hidden min-[380px]:inline-flex"><DroolCatIcon size={19} /></span>
-                <span>{droolMode ? tr('返回管理', 'Back to panel') : tr('快速开通', 'Quick setup')}</span>
+                <span className="hidden min-[380px]:inline">{droolMode ? tr('返回管理', 'Back to panel') : tr('快速开通', 'Quick setup')}</span>
+                <span className="min-[380px]:hidden">{droolMode ? tr('返回', 'Back') : tr('快速开通', 'Setup')}</span>
               </button>}
             </div>
 
-            {/* --- 宽屏两侧等宽，窄屏导航独占一行。自动外边距在溢出时归零，首项仍可滚到。 --- */}
+            {/* --- 窄屏独占一行。首尾自动边距在溢出时归零，仍能滚动到第一项。 --- */}
             <nav
               ref={navRef}
               aria-label={tr('管理页面', 'Admin panel')}
-              className={`relative order-last basis-full 2xl:order-none min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5 ${
-                skin === 'liquid-latte' && !droolMode && gooeyRect.width > 0 ? 'skin-nav-has-gooey' : ''
-              }`}
+              className="relative order-last basis-full 2xl:order-none 2xl:flex-1 min-w-0 flex items-center overflow-x-auto no-scrollbar py-0.5"
             >
-              {skin === 'liquid-latte' && !droolMode && gooeyRect.width > 0 && (
-                <span className="skin-gooey-layer" style={{ top: '1.25rem' }} aria-hidden="true">
-                  <span
-                    className="skin-gooey-trail"
-                    style={{ transform: `translateX(${gooeyRect.left}px)`, width: `${gooeyRect.width}px` }}
-                  />
-                  <span
-                    className="skin-gooey-pill"
-                    style={{ transform: `translateX(${gooeyRect.left}px)`, width: `${gooeyRect.width}px` }}
-                  />
-                </span>
-              )}
               {NAV_GROUPS.filter(group => group.items.some(item => visible(item.id))).map(group => (
                 <div role="group" key={group.label} aria-label={group.label}
-                  className="shrink-0 first-of-type:ml-auto last-of-type:mr-auto border-l first-of-type:border-l-0 m-border px-1">
-                  <div className="h-5 text-center text-xs m-muted" aria-hidden="true">{group.label}</div>
-                  <div className="flex items-center justify-center gap-0.5">
-                    {group.items.map((item) => {
-                      if (!visible(item.id)) return null
-                      const active = !droolMode && nav === item.id
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          data-nav-id={item.id}
-                          aria-current={active ? 'page' : undefined}
-                          data-nav-active={active ? 'true' : undefined}
-                          onMouseEnter={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
-                          onFocus={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
-                          onClick={() => {
-                            setDroolMode(false)
-                            setNav(item.id)
-                          }}
-                          className={`relative z-10 inline-flex shrink-0 items-center gap-1.5 px-2.5 2xl:px-1.5 min-[1640px]:px-2.5 min-[1800px]:px-3 py-2 rounded-full text-sm min-[1800px]:text-[15px] font-semibold whitespace-nowrap transition cursor-pointer ${
-                            active ? 'm-cocoa shadow-sm skin-nav-active' : 'm-muted hover:opacity-80'
-                          }`}
-                        >
-                          <item.Icon className="w-4 h-4" aria-hidden="true" />
-                          {item.id === 'settings' && !auth.owner ? tr('账号安全', 'Account security') : item.label}
-                        </button>
-                      )
-                    })}
-                  </div>
+                  className="flex shrink-0 items-center gap-0.5 first-of-type:ml-auto last-of-type:mr-auto before:mx-1 min-[1680px]:before:mx-2 before:h-5 before:w-px before:bg-[var(--m-border)] first-of-type:before:hidden">
+                  {group.items.map((item) => {
+                    if (!visible(item.id)) return null
+                    const active = !droolMode && nav === item.id
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-nav-id={item.id}
+                        aria-current={active ? 'page' : undefined}
+                        data-nav-active={active ? 'true' : undefined}
+                        onMouseEnter={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
+                        onFocus={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
+                        onClick={() => {
+                          setDroolMode(false)
+                          setNav(item.id)
+                        }}
+                        className={`inline-flex shrink-0 items-center gap-1.5 h-10 ${navPadding} rounded-full text-sm min-[1640px]:text-[15px] min-[1780px]:text-base font-semibold whitespace-nowrap cursor-pointer focus-visible:outline-offset-[-2px] ${
+                          active ? 'm-cocoa shadow-sm skin-nav-active' : 'm-muted hover:bg-[var(--m-subtle)]'
+                        }`}
+                      >
+                        <item.Icon className="w-4 h-4 min-[1780px]:size-[17px]" aria-hidden="true" />
+                        {item.id === 'settings' && !auth.owner ? tr('账号安全', 'Account security') : item.label}
+                      </button>
+                    )
+                  })}
                 </div>
               ))}
             </nav>
 
-            {/* Right Quick Search (Ctrl+K) + Skin Picker + Night Toggle + Admin Pill + Logout */}
-            <div className="ml-auto flex items-center gap-0.5 sm:gap-1 shrink-0 2xl:max-w-full">
-              {full && <button
-                type="button"
-                data-command-palette-trigger="true"
-                onClick={() => setPaletteOpen(true)}
-                className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-2 rounded-full m-subtle m-muted hover:opacity-85 cursor-pointer text-xs font-mono"
-                title={tr('全局快捷搜索跳转 (Ctrl+K / ⌘K)', 'Search and jump to a page (Ctrl+K / ⌘K)')}
-              >
-                <Search className="w-4 h-4" />
-                <span className="hidden min-[1800px]:inline">⌘K</span>
-              </button>}
-              <LanguageButton />
-              <SkinPicker
-                theme={skin}
-                night={dark}
-                onSelectTheme={(id) => handleSelectSkin(id)}
-                onToggleNight={handleToggleNight}
-                variant="panel"
-              />
-              <button
-                type="button"
-                onClick={handleToggleNight}
-                data-night-toggle="true"
-                className="p-2 rounded-full m-subtle m-muted hover:opacity-80 cursor-pointer"
-                title={tr('切换日间 / 夜间模式', 'Toggle light/dark mode')}
-              >
-                {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              </button>
-              <div className="hidden min-[1800px]:flex min-w-0 max-w-20 px-2.5 py-1.5 rounded-full m-rose-pill text-sm font-medium">
-                <span className="truncate">{auth.username}</span>
+            <div className="ml-auto flex shrink-0 items-center m-muted">
+              <div className="flex items-center rounded-full m-subtle p-0.5">
+                {full && <button
+                  type="button"
+                  data-command-palette-trigger="true"
+                  onClick={() => setPaletteOpen(true)}
+                  className="grid place-items-center size-8 sm:size-9 rounded-full hover:bg-[var(--m-card)]"
+                  title={tr('搜索 (Ctrl+K / ⌘K)', 'Search (Ctrl+K / ⌘K)')}
+                >
+                  <Search size={17} />
+                </button>}
+                <LanguageButton compact />
+                <SkinPicker theme={skin} night={dark} onSelectTheme={handleSelectSkin} onToggleNight={handleToggleNight} variant="toolbar" />
+                <button
+                  type="button"
+                  onClick={handleToggleNight}
+                  data-night-toggle="true"
+                  className="grid place-items-center size-8 sm:size-9 rounded-full hover:bg-[var(--m-card)]"
+                  title={tr('切换日间 / 夜间模式', 'Toggle light/dark mode')}
+                >
+                  {dark ? <Sun size={17} /> : <Moon size={17} />}
+                </button>
               </div>
+              <span className="hidden sm:block 2xl:hidden min-[1680px]:block ml-3 max-w-20 truncate text-sm font-medium" title={auth.username}>{auth.username}</span>
               <button
                 type="button"
                 onClick={logout}
-                className="p-2 rounded-full m-subtle m-muted hover:text-red-500 cursor-pointer"
+                className="grid place-items-center size-8 sm:size-9 sm:ml-1 rounded-full hover:bg-[var(--m-subtle)] hover:text-red-500"
                 title={tr('退出登录', 'Sign out')}
               >
-                <LogOut className="w-4 h-4" />
+                <LogOut size={16} />
               </button>
             </div>
           </div>
@@ -638,7 +581,7 @@ export const AdminApp: React.FC = () => {
 
         {/* Main Content Container */}
         <main className="max-w-[1560px] mx-auto px-4 sm:px-6 lg:px-8 pt-6 space-y-5">
-          {full && !droolMode && inboundCount === 0 && !bannerDismissed && (
+          {full && !droolMode && nav !== 'probe' && inboundCount === 0 && !bannerDismissed && (
             <div
               data-drool-welcome-banner="true"
               className="m-card p-4 flex flex-col sm:flex-row items-center justify-between gap-4 border"
@@ -715,7 +658,7 @@ export const AdminApp: React.FC = () => {
                 {nav === 'certs' && auth.owner && <CertificatesPage notify={notify} />}
                 {nav === 'templates' && <TemplatesPage notify={notify} />}
                 {!auth.owner && (nav === 'settings' || nav === 'certs') && <div className="mx-auto max-w-xl"><AccountSecurity notify={notify} /></div>}
-                {auth.owner && nav === 'settings' && (
+                {auth.owner && (nav === 'settings' || nav === 'probe') && (
                   <SettingsPage
                     notify={notify}
                     activePanelSkin={skin}
@@ -725,7 +668,7 @@ export const AdminApp: React.FC = () => {
                       preloadRoute('certs')
                       setNav('certs')
                     }}
-                    initialTab={settingsTab}
+                    tab={nav === 'probe' ? 'probe' : settingsTab}
                     onTabChange={setSettingsTab}
                   />
                 )}

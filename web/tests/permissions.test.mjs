@@ -7,6 +7,8 @@ test('无业务权限只显示账号安全，完整业务权限也不能进入�
   assert.equal(canVisit('settings', false, {}), true)
   assert.equal(canVisit('certs', false, fullAccess), false)
   assert.equal(canVisit('certs', true, fullAccess), true)
+  assert.equal(canVisit('probe', false, fullAccess), false)
+  assert.equal(canVisit('probe', true, fullAccess), true)
   assert.equal(hasFullBusiness(fullAccess), true)
   assert.equal(hasFullBusiness({ ...fullAccess, users: 'read' }), false)
   assert.equal(canVisit('detail', false, { traffic: 'read' }), true)

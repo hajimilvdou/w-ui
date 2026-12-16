@@ -3,7 +3,7 @@
   "info": {
     "title": "W-UI 开放 API",
     "version": "1.0.0",
-    "description": "适用于 W-UI v2.4.2。请将服务地址改为主管理员在「用户 → API 密钥」复制的地址，去掉最后一个斜杠。每个操作的 x-scope 是独立权限。"
+    "description": "适用于 W-UI v2.4.3。请将服务地址改为主管理员在「用户 → API 密钥」复制的地址，去掉最后一个斜杠。每个操作的 x-scope 是独立权限。"
   },
   "servers": [
     {
