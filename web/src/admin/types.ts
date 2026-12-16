@@ -313,6 +313,8 @@ export interface BrutalPortMetric {
   engine_active: 'brutal' | 'mixed' | 'fallback' | string
   strategy: string
   custom_pool?: boolean
+  configured_rate_mbps?: number
+  configured_gain?: number
   active_conns: number
   brutal_conns?: number
   fallback_conns: number
@@ -328,6 +330,16 @@ export interface BrutalPortMetric {
 }
 
 export interface BrutalRuntimeSnapshot {
+  sample?: {
+    session: string
+    policy: number
+    elapsed_ms: number
+    acked_bytes: number
+    sent_bytes: number
+    retrans_bytes: number
+    sharing: { sources: number; min_mbps: number; max_mbps: number; fairness_pct: number }
+  }
+  first_packet_stats_ready?: boolean
   unverified_param_writes?: number
   group_floor_overbooked?: boolean
   group_floor_sum_mbps?: number

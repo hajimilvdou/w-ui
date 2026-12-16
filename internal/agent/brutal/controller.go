@@ -23,6 +23,7 @@ const (
 	tickHighConcurrencyMs         = 350
 	highConcurrencyConnCap        = 120
 	activeWindow                  = 1500 * time.Millisecond
+	newConnWarmup                 = 450 * time.Millisecond
 	notsentActiveThreshB          = 16 * 1024 // 16 KiB queued in kernel marks connection active immediately
 	notsentDemandingThresh        = 48 * 1024 // 48 KiB queued in kernel identifies genuinely demanding flows (<1 RTT)
 )
@@ -140,6 +141,8 @@ type Controller struct {
 	lastConfirmedPoolMbps float64     // F04: preserves last explicitly confirmed shared pool ceiling so unconfigured fallback never jumps to 200 Mbps
 	portConflictConns     map[int]int // F06: live non-brutal/loopback connection count keyed by real TCP listenPort
 	guard                 guardEvalState
+	startedAt             time.Time
+	sample                AccelerationSample
 	currentTickMs         int
 	demandingGroups       int
 	appLimitedGroups      int
@@ -161,6 +164,7 @@ func newControllerBase() *Controller {
 	def := protocol.DefaultNodeBrutalConfig()
 	return &Controller{
 		cfg:               def,
+		startedAt:         time.Now(),
 		conns:             make(map[uint64]*trackedConn),
 		activeByClient:    make(map[string]int),
 		ports:             make(map[string]registeredPort),
@@ -1108,6 +1112,37 @@ func evaluateGuardAndGain(
 
 }
 
+// --- 调度和观察使用同一套需求判定，避免两处阈值漂移。 ---
+func (ca *smartClientAgg) underPressure() bool {
+	capMbps := float64(ca.appliedRateBps) * 8 / 1e6
+	return ca.notsentBytes >= notsentDemandingThresh || ca.maxUnackedRatio >= 0.72 ||
+		capMbps <= 0.6 || math.Max(ca.ewmaMbps, ca.instMbps) >= capMbps*0.72
+}
+
+func measureSharing(clients map[string]*smartClientAgg) SharingSample {
+	var s SharingSample
+	var sum, squares float64
+	for _, ca := range clients {
+		// 新增一条短连接不应让同一来源正在下载的长连接退出统计。
+		if !ca.active || !ca.underPressure() || (ca.newestConnAge < newConnWarmup && ca.ewmaMbps == 0) {
+			continue
+		}
+		rate := ca.ewmaMbps
+		if s.Sources == 0 || rate < s.MinMbps {
+			s.MinMbps = rate
+		}
+		s.MaxMbps = math.Max(s.MaxMbps, rate)
+		s.Sources++
+		sum += rate
+		squares += rate * rate
+	}
+	// Jain 公平指数。没有速度样本或没有竞争时不打分。
+	if s.Sources >= 2 && squares > 0 {
+		s.FairnessPct = round1(100 * sum * sum / (float64(s.Sources) * squares))
+	}
+	return s
+}
+
 // allocateSmartAutoRates executes the S13 Kernel-Queue-Pressure-Aware Elastic Water-Filling
 // algorithm across a slice of clients sharing poolMbps (scale-invariant from 5 Mbps to 10 Gbps).
 func allocateSmartAutoRates(
@@ -1154,15 +1189,7 @@ func allocateSmartAutoRates(
 	appActualSum := 0.0
 
 	for _, ca := range active {
-		curCapMbps := float64(ca.appliedRateBps) * 8.0 / 1e6
-		isNew := ca.newestConnAge < 450*time.Millisecond
-		peakDemand := math.Max(ca.ewmaMbps, ca.instMbps)
-		// Kernel queue backlog (>=48 KiB) or window saturation (>=72%) identifies greedy/burst
-		// flows before the first cross-ocean RTT ACK returns, while ignoring brief web page loads.
-		kernelHungry := ca.notsentBytes >= notsentDemandingThresh || ca.maxUnackedRatio >= 0.72
-		// Scale-invariant rate saturation check (works smoothly from 5 Mbps to 10 Gbps and 2 to 200+ users).
-		rateSaturated := curCapMbps <= 0.6 || peakDemand >= curCapMbps*0.72
-		if isNew || kernelHungry || rateSaturated {
+		if ca.newestConnAge < newConnWarmup || ca.underPressure() {
 			demanding = append(demanding, ca)
 		} else {
 			appLimited = append(appLimited, ca)
@@ -1217,6 +1244,7 @@ func (c *Controller) step() {
 		return
 	}
 	if len(c.conns) == 0 {
+		c.sample.Sharing = SharingSample{}
 		// Restore effectivePoolMbps when idle ONLY from a confirmed ceiling (F04: release if unconfigured!).
 		if c.cfg.RateConfigured && c.cfg.TotalRateMbps >= protocol.MinBrutalRateMbps {
 			c.lastConfirmedPoolMbps = float64(c.cfg.TotalRateMbps)
@@ -1458,6 +1486,10 @@ func (c *Controller) step() {
 			continue
 		}
 
+		c.sample.AckedBytes += sr.dAcked
+		c.sample.SentBytes += sr.dSent
+		c.sample.RetransBytes += tc.lastRetransBytes
+
 		if tc.customPool {
 			b, ok := customBuckets[tc.opts.PortKey]
 			if !ok {
@@ -1620,6 +1652,7 @@ func (c *Controller) step() {
 	// effectivePoolMbps via S13 elastic water-filling so mixed strategies never double-book 2x pool.
 	totalDemanding := 0
 	totalAppLimited := 0
+	c.sample.Sharing = measureSharing(sharedSmartClients)
 	if len(sharedSmartClients) > 0 && sharedCeiling > 0 && c.guard.effectivePoolMbps > 0 {
 		list := make([]*smartClientAgg, 0, len(sharedSmartClients)+1)
 		for _, ca := range sharedSmartClients {
@@ -1813,7 +1846,12 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 		configuredMbps = c.cfg.TotalRateMbps
 	}
 
+	sample := c.sample
+	sample.Session = c.startedAt.UTC().Format(time.RFC3339Nano)
+	sample.ElapsedMS = now.Sub(c.startedAt).Milliseconds()
+	sample.Policy = c.policyGen
 	snap := RuntimeSnapshot{
+		Sample:                sample,
 		Strategy:              string(c.cfg.Strategy),
 		AutoProtect:           c.cfg.AutoProtectEnabled(),
 		ConfiguredTotalMbps:   configuredMbps,
@@ -1858,17 +1896,19 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 		}
 		portMap[key] = &portAcc{
 			metric: PortRuntimeMetric{
-				Key:             rp.key,
-				Kind:            rp.kind,
-				Name:            rp.name,
-				ListenPort:      rp.listenPort,
-				TargetAddr:      rp.targetAddr,
-				EngineRequested: engReq,
-				EngineActive:    engAct,
-				Strategy:        strat,
-				CustomPool:      customPool,
-				TargetRateMbps:  round1(targetRate),
-				LastError:       engErr,
+				Key:                rp.key,
+				Kind:               rp.kind,
+				Name:               rp.name,
+				ListenPort:         rp.listenPort,
+				TargetAddr:         rp.targetAddr,
+				EngineRequested:    engReq,
+				EngineActive:       engAct,
+				Strategy:           strat,
+				CustomPool:         customPool,
+				ConfiguredRateMbps: rp.rateMbps,
+				ConfiguredGain:     rp.cwndGain,
+				TargetRateMbps:     round1(targetRate),
+				LastError:          engErr,
 			},
 			groups: make(map[uint64]struct{}),
 		}
@@ -1914,14 +1954,16 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 		if !ok {
 			acc = &portAcc{
 				metric: PortRuntimeMetric{
-					Key:             tc.opts.PortKey,
-					Kind:            tc.opts.PortKind,
-					Name:            tc.opts.PortName,
-					ListenPort:      tc.opts.ListenPort,
-					TargetAddr:      tc.opts.TargetAddr,
-					EngineRequested: tc.engineReq,
-					EngineActive:    tc.engineAct,
-					Strategy:        string(tc.strategy),
+					Key:                tc.opts.PortKey,
+					Kind:               tc.opts.PortKind,
+					Name:               tc.opts.PortName,
+					ListenPort:         tc.opts.ListenPort,
+					TargetAddr:         tc.opts.TargetAddr,
+					EngineRequested:    tc.engineReq,
+					EngineActive:       tc.engineAct,
+					Strategy:           string(tc.strategy),
+					ConfiguredRateMbps: tc.opts.RateMbps,
+					ConfiguredGain:     tc.opts.CwndGain,
 				},
 				groups: make(map[uint64]struct{}),
 			}

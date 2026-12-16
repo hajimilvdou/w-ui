@@ -771,14 +771,9 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 		OtherBytes int64  `json:"other_bytes"`
 	}
 	dayMap := map[string]serverBytes{}
-	node7dSum := make(map[uint]weeklyNIC, len(nodes))
+	node7dSum := recentNIC(nds, d7Start, todayStr)
 	for _, nd := range nds {
 		nic := effectiveNICBytes(nd)
-		if _, current := servers.current[nd.NodeID]; current && nd.StatDate >= d7Start && nd.StatDate <= todayStr {
-			v := node7dSum[nd.NodeID]
-			v.addDay(nd)
-			node7dSum[nd.NodeID] = v
-		}
 		if nd.StatDate < from || nd.StatDate > to {
 			continue
 		}

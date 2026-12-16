@@ -5,6 +5,20 @@ import { DashboardSkeleton } from '@shared/PageSkeleton'
 import { useKeyedSwr } from '@shared/useKeyedSwr'
 import { StackedBarChart } from '../components/TrafficCharts'
 import { ToastFn } from '../types'
+import { ImpactDialog } from './ServiceHealth'
+
+interface Forecast {
+  node_id: number
+  name: string
+  used_bytes: number
+  quota_bytes: number
+  remaining_bytes: number
+  avg7_daily: number
+  days_to_reset: number
+  early_days: number
+  projected_add_bytes: number
+  exhausted: boolean
+}
 
 function isoDateOffset(days: number): string {
   const d = new Date(Date.now() + days * 86400000)
@@ -26,6 +40,7 @@ function formatSharePct(part: number, total: number): string {
 export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
   const [from, setFrom] = useState(() => isoDateOffset(-29))
   const [to, setTo] = useState(() => isoDateOffset(0))
+  const [impact, setImpact] = useState<Forecast>()
   const url = from && to && from <= to ? detailURL(from, to) : ''
   const onError = useCallback((err: unknown) => {
     notify(err instanceof Error ? err.message : '加载流量明细失败', 'err')
@@ -34,7 +49,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
 
   const kpi = data?.kpi || {}
   const daily = data?.daily_stacked || []
-  const forecasts = data?.forecasts || []
+  const forecasts: Forecast[] = data?.forecasts ?? []
   const servers = data?.servers || []
 
   const reconciledTotal = Number(kpi.nic_total_bytes) || 0
@@ -163,24 +178,24 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
         {/* 7-Day Burn-Rate Exhaustion Forecast with Hatched Bar */}
         <div className="lg:col-span-4 m-card p-5 space-y-3">
           <div>
-            <div className="text-sm font-semibold">近 7 日速率配额耗尽预测</div>
-            <div className="text-[11px] m-muted">按各服务器的计费方式预测，红色斜纹表示可能提前耗尽</div>
+            <div className="text-sm font-semibold">服务器配额与停服影响</div>
+            <div className="text-xs m-muted">按近 7 天用量估算，斜纹表示可能提前用完。实际限速或停服以服务商规则为准。</div>
           </div>
           {forecasts.length === 0 ? (
             <div className="text-xs m-muted py-10 text-center">当前没有设置月配额上限的服务器</div>
           ) : (
             <div className="space-y-3 max-h-56 overflow-y-auto pr-1">
-              {forecasts.map((f: any) => {
-                const usedPct = f.quota_bytes > 0 ? Math.min(100, (f.used_bytes / f.quota_bytes) * 100) : 0
-                const projected = f.projected_add_bytes ?? f.avg7_daily * f.days_to_reset
-                const projAdd = f.quota_bytes > 0 ? Math.min(100 - usedPct, (projected / f.quota_bytes) * 100) : 0
-                const exhausted = f.exhausted ?? f.remaining_bytes === 0
+              {forecasts.map(f => {
+                const usedPct = Math.min(100, (f.used_bytes / f.quota_bytes) * 100)
+                const projected = f.projected_add_bytes
+                const projAdd = Math.min(100 - usedPct, (projected / f.quota_bytes) * 100)
+                const exhausted = f.exhausted
                 const willExhaust = f.early_days > 0
                 const resetLabel = `距重置 ${f.days_to_reset} 天`
                 return (
                   <div key={f.node_id} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium">{f.name}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                      <span className="font-medium break-all">{f.name}</span>
                       <span className={`font-mono text-[11px] ${exhausted || willExhaust ? 'text-red-500 font-semibold' : 'm-muted'}`}>
                         {exhausted
                           ? `已耗尽 · ${resetLabel}`
@@ -203,6 +218,14 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
                         }}
                         title={`按近 7 日速率预计新增 ${formatBytes(projected)}`}
                       />
+                    </div>
+                    <div className="flex flex-wrap justify-between items-center gap-2 text-xs">
+                      <span className="m-muted">
+                        {exhausted ? `已用 ${formatBytes(f.used_bytes)} / ${formatBytes(f.quota_bytes)}` : `剩余 ${formatBytes(f.remaining_bytes)}`}
+                        {willExhaust && ` · 预计缺 ${formatBytes(projected - f.remaining_bytes)}`}
+                      </span>
+                      <button className={`px-3 py-1.5 rounded-full font-medium ${exhausted || willExhaust ? 'm-rose-pill' : 'm-subtle'}`}
+                        onClick={() => setImpact(f)} aria-label={`查看${f.name}停服影响`}>查看影响</button>
                     </div>
                   </div>
                 )
@@ -266,6 +289,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
           </tbody>
         </table>
       </div>
+      {impact && <ImpactDialog id={impact.node_id} name={impact.name} onClose={() => setImpact(undefined)} />}
       </>
       )}
     </div>

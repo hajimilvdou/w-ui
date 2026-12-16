@@ -387,6 +387,7 @@ func (m *Manager) Detect() HostStatus {
 		st.FirstPacketAttachedAt = fp.AttachedAt
 		st.FirstPacketError = fp.LastError
 		st.Runtime.FirstPacketActive = fp.Active
+		st.Runtime.FirstPacketStatsReady = fp.StatsReady
 		st.Runtime.FirstPacketDegraded = fp.Degraded
 		st.Runtime.FirstPacketActivePorts = fp.ActivePortCount
 		st.Runtime.FirstPacketClonedPkts = fp.Counters.ClonedPkts

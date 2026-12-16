@@ -102,9 +102,13 @@ func readServerLedger(tx *gorm.DB, now time.Time, recentStart, from, to string, 
 		"billing_cycle", "billing_expire_at", "billing_auto_renew").Order("id asc").Find(nodes).Error; err != nil {
 		return err
 	}
+	return readTrafficDays(tx, now, recentStart, from, to, *nodes, rows)
+}
+
+func readTrafficDays(tx *gorm.DB, now time.Time, recentStart, from, to string, nodes []store.Node, rows *[]store.NodeTrafficDaily) error {
 	today := now.UTC().Format(time.DateOnly)
-	for i := range *nodes {
-		recentStart = min(recentStart, hub.TrafficCycleStartDate(now, (*nodes)[i].QuotaResetDay))
+	for i := range nodes {
+		recentStart = min(recentStart, hub.TrafficCycleStartDate(now, nodes[i].QuotaResetDay))
 	}
 	q := tx.Where("stat_date BETWEEN ? AND ?", recentStart, today)
 	if from != "" && from < recentStart {

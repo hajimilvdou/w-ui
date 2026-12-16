@@ -23,6 +23,7 @@ import {
 import { apiFetch } from '@shared/format'
 import { useConfirm } from '@shared/ConfirmDialog'
 import { SkinSelect } from '@shared/SkinSelect'
+import { AccelerationReview } from './AccelerationReview'
 import {
   BrutalHostStatus,
   BrutalInboundItem,
@@ -252,8 +253,11 @@ export const BrutalWorkbenchPanel: React.FC<{
   const refreshLiveStatusOnly = async () => {
     const { id, signal } = liveStatusGuard.begin()
     try {
-      const host = await sendCmd('brutal_detect', {}, signal)
-      if (liveStatusGuard.isCurrent(id)) applyHostStatus(host)
+      const host: BrutalHostStatus = await sendCmd('brutal_detect', {}, signal)
+      if (liveStatusGuard.isCurrent(id)) {
+        applyHostStatus(host)
+        return host
+      }
     } catch {
       if (liveStatusGuard.isCurrent(id)) notify('刷新加速状态失败，请稍后重试', 'err')
     }
@@ -718,6 +722,8 @@ export const BrutalWorkbenchPanel: React.FC<{
         </div>
       </div>
 
+      {rt && <AccelerationReview runtime={rt} read={refreshLiveStatusOnly} disabled={!!busy || isTaskRunning || !status?.brutal_loaded} />}
+
       {lastConfigErr && (
         <div className="p-2.5 rounded-xl m-rose-pill text-[11px] flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -847,9 +853,11 @@ export const BrutalWorkbenchPanel: React.FC<{
 
             <div className="p-2.5 rounded-xl m-card border m-border text-xs m-muted leading-relaxed space-y-1">
               <div>
-                会多用一些流量。所有加速端口共用一份额外带宽，按参与加速的带宽总和的 5% 计算。拥堵保护生效时，暂停多发数据。
+                线路稳定时，双发可能只增加用量。所有端口共用每秒副本预算，通常按加速带宽的 5% 计算，最多 10 MB/s。拥堵保护期间只重复握手包。
               </div>
-              {status?.first_packet_active && (
+              {status?.first_packet_active && rt?.sample && !rt.first_packet_stats_ready
+                ? <p>暂时读不到副本统计。</p>
+                : status?.first_packet_active && (
                 <div className="font-mono text-xs space-y-0.5" style={{ color: 'var(--m-teal)' }}>
                   <div>
                     这次开启后共多发 {status.first_packet_cloned_pkts || 0} 包（

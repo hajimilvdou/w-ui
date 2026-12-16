@@ -38,31 +38,54 @@ type InstallTaskState struct {
 
 // PortRuntimeMetric summarizes live TCP Brutal acceleration stats for one taken-over port.
 type PortRuntimeMetric struct {
-	Key              string  `json:"key"`
-	Kind             string  `json:"kind"` // inbound | custom
-	Name             string  `json:"name"`
-	ListenPort       int     `json:"listen_port"`
-	TargetAddr       string  `json:"target_addr,omitempty"`
-	EngineRequested  string  `json:"engine_requested"`
-	EngineActive     string  `json:"engine_active"` // brutal | fallback
-	Strategy         string  `json:"strategy"`
-	CustomPool       bool    `json:"custom_pool,omitempty"`
-	ActiveConns      int     `json:"active_conns"`
-	BrutalConns      int     `json:"brutal_conns,omitempty"`
-	FallbackConns    int     `json:"fallback_conns"`
-	LoopbackConns    int     `json:"loopback_conns,omitempty"`
-	ActiveGroups     int     `json:"active_groups"`
-	TargetRateMbps   float64 `json:"target_rate_mbps"`
-	DeliveryRateMbps float64 `json:"delivery_rate_mbps"`
-	AvgRTTMs         float64 `json:"avg_rtt_ms"`
-	MinRTTMs         float64 `json:"min_rtt_ms"`
-	RetransSampled   bool    `json:"retrans_sampled"`
-	RetransPct       float64 `json:"retrans_pct"`
-	LastError        string  `json:"last_error,omitempty"`
+	Key                string  `json:"key"`
+	Kind               string  `json:"kind"` // inbound | custom
+	Name               string  `json:"name"`
+	ListenPort         int     `json:"listen_port"`
+	TargetAddr         string  `json:"target_addr,omitempty"`
+	EngineRequested    string  `json:"engine_requested"`
+	EngineActive       string  `json:"engine_active"` // brutal | fallback
+	Strategy           string  `json:"strategy"`
+	CustomPool         bool    `json:"custom_pool,omitempty"`
+	ConfiguredRateMbps int     `json:"configured_rate_mbps,omitempty"`
+	ConfiguredGain     int     `json:"configured_gain,omitempty"`
+	ActiveConns        int     `json:"active_conns"`
+	BrutalConns        int     `json:"brutal_conns,omitempty"`
+	FallbackConns      int     `json:"fallback_conns"`
+	LoopbackConns      int     `json:"loopback_conns,omitempty"`
+	ActiveGroups       int     `json:"active_groups"`
+	TargetRateMbps     float64 `json:"target_rate_mbps"`
+	DeliveryRateMbps   float64 `json:"delivery_rate_mbps"`
+	AvgRTTMs           float64 `json:"avg_rtt_ms"`
+	MinRTTMs           float64 `json:"min_rtt_ms"`
+	RetransSampled     bool    `json:"retrans_sampled"`
+	RetransPct         float64 `json:"retrans_pct"`
+	LastError          string  `json:"last_error,omitempty"`
+}
+
+// AccelerationSample 只累计公网 Brutal 连接的 TCP_INFO 采样差值，不作为计费依据。
+type AccelerationSample struct {
+	Session      string        `json:"session"`
+	Policy       uint64        `json:"policy"`
+	ElapsedMS    int64         `json:"elapsed_ms"`
+	AckedBytes   uint64        `json:"acked_bytes"`
+	SentBytes    uint64        `json:"sent_bytes"`
+	RetransBytes uint64        `json:"retrans_bytes"`
+	Sharing      SharingSample `json:"sharing"`
+}
+
+// SharingSample 描述共享池中有持续需求的来源，避免用轻量浏览和大下载比速度。
+type SharingSample struct {
+	Sources     int     `json:"sources"`
+	MinMbps     float64 `json:"min_mbps"`
+	MaxMbps     float64 `json:"max_mbps"`
+	FairnessPct float64 `json:"fairness_pct"`
 }
 
 // RuntimeSnapshot summarizes node-wide live TCP acceleration controller metrics.
 type RuntimeSnapshot struct {
+	Sample                   AccelerationSample  `json:"sample"`
+	FirstPacketStatsReady    bool                `json:"first_packet_stats_ready,omitempty"`
 	Strategy                 string              `json:"strategy"`
 	AutoProtect              bool                `json:"auto_protect"`
 	ConfiguredTotalMbps      int                 `json:"configured_total_mbps"`

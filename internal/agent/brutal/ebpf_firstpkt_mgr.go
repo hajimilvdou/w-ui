@@ -14,6 +14,7 @@ import (
 const firstPktOwnerFileName = "firstpkt-owner.json"
 
 type firstPacketStatus struct {
+	StatsReady      bool
 	Active          bool
 	Degraded        bool
 	Ifaces          []string
@@ -478,7 +479,7 @@ func (f *firstPacketAccelerator) Stats() firstPacketStatus {
 		LastError:       f.lastErr,
 	}
 	if !f.attachedAt.IsZero() && st.Active {
-		st.AttachedAt = f.attachedAt.UTC().Format(time.RFC3339)
+		st.AttachedAt = f.attachedAt.UTC().Format(time.RFC3339Nano)
 	}
 	if len(f.attached) > 0 {
 		st.Ifaces = make([]string, 0, len(f.attached))
@@ -489,6 +490,7 @@ func (f *firstPacketAccelerator) Stats() firstPacketStatus {
 	if f.backend != nil && f.progFD >= 0 {
 		if counters, err := f.backend.ReadStats(); err == nil {
 			st.Counters = counters
+			st.StatsReady = true
 		}
 	}
 	return st

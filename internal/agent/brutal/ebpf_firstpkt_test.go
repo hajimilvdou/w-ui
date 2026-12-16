@@ -872,6 +872,7 @@ type fakeKernel struct {
 	failList    error
 	failDel     error
 	failConfig  error
+	failStats   error
 	failPutPort map[uint32]error
 	failDelPort map[uint32]error
 	delCalls    int
@@ -915,7 +916,7 @@ func (b *fakeFirstPktBackend) PID() int                  { return b.pid }
 func (b *fakeFirstPktBackend) ProcessAlive(pid int) bool { return b.k.alivePIDs[pid] }
 func (b *fakeFirstPktBackend) EnsureClsact(int) error    { return nil }
 func (b *fakeFirstPktBackend) ReadStats() (firstPacketCounters, error) {
-	return firstPacketCounters{}, nil
+	return firstPacketCounters{}, b.k.failStats
 }
 
 func (b *fakeFirstPktBackend) DiscoverDefaultLinks() ([]firstPktLinkDesc, error) {
@@ -1413,6 +1414,14 @@ func TestFirstPacketBudgetFailureAndHandoff(t *testing.T) {
 	acc := create()
 	ports := []int{10001}
 	acc.Sync(true, ports, 100, false, "")
+	if st := acc.Stats(); !st.StatsReady || st.AttachedAt == "" {
+		t.Fatal("挂载后应能区分零副本与无样本")
+	}
+	k.failStats = errors.New("EIO")
+	if st := acc.Stats(); st.StatsReady || !st.Active {
+		t.Fatal("读取失败不应误报为零副本或停用")
+	}
+	k.failStats = nil
 	k.failConfig = errors.New("EIO")
 	acc.Sync(true, ports, 5, true, "")
 	if len(k.filters[2]) != 0 || !acc.NeedsFullResync() {

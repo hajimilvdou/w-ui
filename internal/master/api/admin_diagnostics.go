@@ -18,11 +18,12 @@ import (
 
 // --- 只读现有遥测与授权快照，既不拨号也不把服务器配置带进响应 ---
 type routeHealth struct {
-	Name    string   `json:"name"`
-	Servers []string `json:"servers"`
-	Issues  []string `json:"issues,omitempty"`
-	nodes   []uint
-	quotas  map[uint]int64
+	Name          string   `json:"name"`
+	Servers       []string `json:"servers"`
+	QuotaWarnings []string `json:"quota_warnings,omitempty"`
+	Issues        []string `json:"issues,omitempty"`
+	nodes         []uint
+	quotas        map[uint]int64
 }
 
 type accountHealth struct {
@@ -31,6 +32,7 @@ type accountHealth struct {
 	Issues       []string      `json:"issues,omitempty"`
 	Lines        []routeHealth `json:"lines,omitempty"`
 	Alternatives int           `json:"alternatives"`
+	AtRisk       int           `json:"at_risk,omitempty"`
 }
 
 type serviceCatalog struct {
@@ -42,10 +44,12 @@ type serviceCatalog struct {
 	transit    map[uint]store.ChainRoute
 	dialers    map[string]store.ChainRoute
 	live       map[uint]*hub.NodeLiveState
+	quotaRisk  map[uint]string
 }
 
 func (c *serviceCatalog) load(tx *gorm.DB) error {
-	if err := tx.Select("ID", "Name", "MonitorOnly", "ConfigVersion", "PublicHost", "PublicIPv4", "PublicIPv6").Find(&c.nodes).Error; err != nil {
+	if err := tx.Select("ID", "Name", "MonitorOnly", "ConfigVersion", "PublicHost", "PublicIPv4", "PublicIPv6",
+		"MonthlyQuotaBytes", "QuotaResetDay", "TrafficCalcMode", "TrafficOffsetRx", "TrafficOffsetTx").Find(&c.nodes).Error; err != nil {
 		return err
 	}
 	if err := tx.Select("id,node_id,name,tags_json,protocol,listen_port,entry_ip_mode").Where("enabled = ?", true).Order("sort_order,id").Find(&c.entries).Error; err != nil {
@@ -74,6 +78,37 @@ func (c *serviceCatalog) load(tx *gorm.DB) error {
 	return nil
 }
 
+// --- 一次读完有配额的服务器。只影响备用线路评估，不改变用户授权或实际路由。 ---
+func (c *serviceCatalog) assessQuota(tx *gorm.DB, now time.Time) error {
+	var ids []uint
+	for _, n := range c.nodes {
+		if n.MonthlyQuotaBytes > 0 {
+			ids = append(ids, n.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	now = now.UTC()
+	start := now.AddDate(0, 0, -6).Format(time.DateOnly)
+	var rows []store.NodeTrafficDaily
+	if err := readTrafficDays(tx.Where("node_id IN ?", ids), now, start, "", "", c.nodes, &rows); err != nil {
+		return err
+	}
+	cycles := hub.ComputeNodesCycleTrafficFromRows(c.nodes, rows, now)
+	week := recentNIC(rows, start, now.Format(time.DateOnly))
+	c.quotaRisk = make(map[uint]string)
+	for _, id := range ids {
+		n, cycle := c.servers[id], cycles[id]
+		if cycle.Used >= n.MonthlyQuotaBytes {
+			c.quotaRisk[id] = n.Name + " 本期配额已用完"
+		} else if forecastQuota(n, cycle, week[id], daysUntilResetDay(now, n.QuotaResetDay)).earlyDays > 0 {
+			c.quotaRisk[id] = n.Name + " 预计提前用完配额"
+		}
+	}
+	return nil
+}
+
 func (c *serviceCatalog) addServer(line *routeHealth, id uint) {
 	if id == 0 || slices.Contains(line.nodes, id) {
 		return
@@ -90,6 +125,9 @@ func (c *serviceCatalog) addServer(line *routeHealth, id uint) {
 		line.Issues = append(line.Issues, n.Name+" 配置下发失败，请在服务器管理重新同步")
 	case live.AppliedConfigVersion < n.ConfigVersion:
 		line.Issues = append(line.Issues, n.Name+" 正在等待配置同步")
+	}
+	if risk := c.quotaRisk[id]; risk != "" {
+		line.QuotaWarnings = append(line.QuotaWarnings, risk)
 	}
 }
 
@@ -146,6 +184,9 @@ func inspectAccounts(tx *gorm.DB, live map[uint]*hub.NodeLiveState, userID, serv
 	} else {
 		if _, ok := catalog.servers[serverID]; !ok {
 			return nil, gorm.ErrRecordNotFound
+		}
+		if err := catalog.assessQuota(tx, now); err != nil {
+			return nil, err
 		}
 		query = query.Where("enabled = ?", true)
 	}
@@ -208,7 +249,11 @@ func inspectAccounts(tx *gorm.DB, live map[uint]*hub.NodeLiveState, userID, serv
 				}
 				if !slices.Contains(line.nodes, serverID) {
 					if len(line.Issues) == 0 {
-						report.Alternatives++
+						if len(line.QuotaWarnings) > 0 {
+							report.AtRisk++
+						} else {
+							report.Alternatives++
+						}
 					}
 					continue
 				}

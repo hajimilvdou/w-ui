@@ -23,6 +23,14 @@ func makeOfflineController(totalConns, uniqueClients int) *Controller {
 	return c
 }
 
+type fakeRawConn struct {
+	fd uintptr
+}
+
+func (f fakeRawConn) Control(fn func(uintptr)) error { fn(f.fd); return nil }
+func (f fakeRawConn) Read(func(uintptr) bool) error  { return nil }
+func (f fakeRawConn) Write(func(uintptr) bool) error { return nil }
+
 func TestOfflineNextAdaptiveTickMsThresholdsAndClosing(t *testing.T) {
 	// 0 连接、1 客户端、2 客户端、阈值 120 与 121
 	cases := []struct {

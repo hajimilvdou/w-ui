@@ -65,6 +65,19 @@ func (s byteSum) estimate() float64 {
 
 type weeklyNIC struct{ rx, tx byteSum }
 
+// --- 历史筛选不能改变最近七天的预测，流量页和备用线路共用同一个窗口。 ---
+func recentNIC(rows []store.NodeTrafficDaily, start, today string) map[uint]weeklyNIC {
+	week := make(map[uint]weeklyNIC)
+	for _, row := range rows {
+		if row.StatDate >= start && row.StatDate <= today {
+			v := week[row.NodeID]
+			v.addDay(row)
+			week[row.NodeID] = v
+		}
+	}
+	return week
+}
+
 func (w *weeklyNIC) addDay(day store.NodeTrafficDaily) {
 	rx, tx := day.NICDirections()
 	w.rx.add(rx)

@@ -54,6 +54,24 @@ func TestOfflineServiceHealth(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Alternatives != 1 {
 		t.Fatalf("备用线路 %v %v", rows, err)
 	}
+	// --- 隐藏落地依赖和备用入口同时存在。入口用尽或将用尽时单列，重置后恢复。 ---
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	create(&store.NodeTrafficDaily{NodeID: 1, StatDate: "2026-12-10", NICTxBytes: 90, NICTotalBytes: 90})
+	for _, tc := range []struct {
+		quota int64
+		at    time.Time
+		risk  int
+	}{
+		{90, now, 1}, {91, now, 1}, {1000, now, 0}, {90, now.AddDate(0, 1, 0), 0}, {0, now, 0},
+	} {
+		if err := db.Model(&store.Node{}).Where("id = ?", 1).Updates(map[string]any{"monthly_quota_bytes": tc.quota, "quota_reset_day": 1, "traffic_calc_mode": "up_only"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		reports, err := inspectAccounts(db, online, 0, 2, tc.at)
+		if err != nil || len(reports) != 1 || reports[0].AtRisk != tc.risk || reports[0].Alternatives != 1-tc.risk || len(reports[0].Lines[0].QuotaWarnings) != tc.risk {
+			t.Fatalf("组合配额风险 %+v: %+v %v", tc, reports, err)
+		}
+	}
 	if err := db.Model(&store.ChainRoute{}).Where("id = 1").Update("delivery_mode", "client_dialer").Error; err != nil {
 		t.Fatal(err)
 	}

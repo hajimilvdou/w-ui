@@ -18,14 +18,6 @@ import (
 	"w-ui/pkg/protocol"
 )
 
-type fakeRawConn struct {
-	fd uintptr
-}
-
-func (f fakeRawConn) Control(fn func(uintptr)) error { fn(f.fd); return nil }
-func (f fakeRawConn) Read(func(uintptr) bool) error  { return nil }
-func (f fakeRawConn) Write(func(uintptr) bool) error { return nil }
-
 func TestAuditF06_F07_ActiveFirstPacketPortsConflictAndBudgetBase(t *testing.T) {
 	ctrl := newControllerForTest()
 
