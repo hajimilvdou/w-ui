@@ -151,6 +151,12 @@ func TestOfflineTemplateWritePreference(t *testing.T) {
 			t.Fatalf("preference: %v, want %v", err, want)
 		}
 	}
+	save(2, tpl.ID, errPortalDenied)
+	save(2, 0, errPortalDenied)
+	save(2, 999999, errPortalDenied)
+	if err := db.Model(&user).Update("portal_access", store.PortalTemplate).Error; err != nil {
+		t.Fatal(err)
+	}
 	save(2, tpl.ID, nil)
 	if err := db.Exec("CREATE TRIGGER skip_template BEFORE UPDATE OF preferred_template_id ON users BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
 		t.Fatal(err)
@@ -181,9 +187,10 @@ func TestOfflineTemplateWritePreference(t *testing.T) {
 	}
 	var bumpOnce atomic.Bool
 	bumpOnce.Store(true)
+	update := "UPDATE users SET session_epoch = session_epoch + 1 WHERE id = ?"
 	if err := db.Callback().Update().Before("gorm:update").Register("test:offline_pref_bump", func(tx *gorm.DB) {
 		if tx.Statement != nil && tx.Statement.Table == "users" && bumpOnce.CompareAndSwap(true, false) {
-			_ = db.Exec("UPDATE users SET session_epoch = session_epoch + 1 WHERE id = ?", user.ID).Error
+			tx.AddError(db.Exec(update, user.ID).Error)
 		}
 	}); err != nil {
 		t.Fatal(err)
@@ -191,5 +198,11 @@ func TestOfflineTemplateWritePreference(t *testing.T) {
 	save(2, tpl.ID, gorm.ErrRecordNotFound)
 	if err := db.First(&got, user.ID).Error; err != nil || got.PreferredTemplateID != 0 || got.SessionEpoch != 3 {
 		t.Fatalf("mid-flight epoch bump mismatch: %+v err=%v", got, err)
+	}
+	update = "UPDATE users SET portal_access = 0 WHERE id = ?"
+	bumpOnce.Store(true)
+	save(3, tpl.ID, errPortalDenied)
+	if err := db.First(&got, user.ID).Error; err != nil || got.PreferredTemplateID != 0 {
+		t.Fatalf("操作中撤权后仍写入了模板 %v", err)
 	}
 }

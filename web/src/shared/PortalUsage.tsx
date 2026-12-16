@@ -1,0 +1,70 @@
+import { useEffect, useState } from 'react'
+import { apiFetch, formatBytes } from './format'
+
+// --- 与 store.PortalAccess 对应，四项权限可单独开关 ---
+export const portal = { trend: 1, lines: 2, template: 4, reset: 8 } as const
+
+interface Row { label: string; up: number; down: number; billed: number }
+interface Usage { days?: Row[]; lines?: Row[] }
+
+/** 两侧共用计费口径，用户端由服务端从会话确定查询对象。 */
+export function PortalUsage({ userID, access }: { userID?: number; access: number }) {
+  const [days, setDays] = useState(7)
+  const [result, setResult] = useState<Usage>()
+  const [error, setError] = useState('')
+  const [revision, setRevision] = useState(0)
+  const url = `./api/${userID ? 'users/' + userID : 'me'}/usage?days=${days}`
+  useEffect(() => {
+    const controller = new AbortController()
+    setResult(undefined)
+    setError('')
+    apiFetch<Usage>(url, { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setResult(data) })
+      .catch(err => { if (!controller.signal.aborted) setError(err.message || '查询流量失败') })
+    return () => controller.abort()
+  }, [url, revision, access])
+
+  const max = Math.max(1, ...result?.days?.map(d => d.billed) ?? [])
+  return (
+    <section className="space-y-3 text-sm" aria-label="用量查询">
+      <div className="flex items-center gap-2 flex-wrap">
+        <strong className="mr-auto">流量查询 <span className="m-muted text-xs font-normal">按 UTC 日期</span></strong>
+        {[7, 30].map(n => <button key={n} className={`rounded-full px-3 py-1.5 ${days === n ? 'm-cocoa' : 'm-subtle'}`}
+          aria-pressed={n === days} onClick={() => setDays(n)}>近 {n} 天</button>)}
+        <button className="px-2 py-1.5 underline" onClick={() => setRevision(v => v + 1)}>刷新</button>
+      </div>
+      {error ? <p role="alert">{error}</p> : !result ? <p role="status">正在读取用量…</p> : <>
+        {Boolean(access & portal.trend) && result.days && <>
+          <div className="flex justify-between items-baseline">
+            <span>每日计费用量</span>
+            <strong>{formatBytes(result.days.reduce((sum, row) => sum + row.billed, 0))}</strong>
+          </div>
+          <div className="flex gap-1 items-end h-24 border-b m-border" aria-hidden="true">
+            {result.days.map(row => <span key={row.label} className="flex-1 rounded-t-sm" title={row.label + ' · ' + formatBytes(row.billed)}
+              style={{ background: 'var(--m-rose)', height: row.billed ? `max(2px, ${100 * row.billed / max}%)` : 0 }} />)}
+          </div>
+          <div className="flex justify-between text-xs m-muted"><span>{result.days[0].label}</span><span>今天</span></div>
+          <details><summary className="cursor-pointer py-1">查看每天上传、下载和计费用量</summary>
+            <UsageTable rows={result.days} label="日期" />
+          </details>
+        </>}
+        {Boolean(access & portal.lines) && (result.lines?.length
+          ? <UsageTable rows={result.lines} label="线路" />
+          : <p className="m-muted">所选日期内暂无线路用量。</p>)}
+        <p className="text-xs m-muted">计费用量按套餐方向和倍率折算。重置本期额度会保留历史记录。</p>
+      </>}
+    </section>
+  )
+}
+
+function UsageTable({ rows, label }: { rows: Row[]; label: string }) {
+  return <div className="overflow-auto max-h-72">
+    <table className="w-full text-xs text-right">
+      <thead className="m-muted"><tr><th className="text-left py-2">{label}</th><th>上传</th><th>下载</th><th>计费用量</th></tr></thead>
+      <tbody>{rows.map((row, i) => <tr key={i} className="border-t m-border">
+        <th className="text-left py-2 max-w-40 break-words font-normal">{row.label}</th>
+        {[row.up, row.down, row.billed].map((amount, col) => <td key={col} className="whitespace-nowrap pl-2 tabular-nums">{formatBytes(amount)}</td>)}
+      </tr>)}</tbody>
+    </table>
+  </div>
+}

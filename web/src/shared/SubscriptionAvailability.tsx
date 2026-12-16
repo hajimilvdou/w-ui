@@ -1,0 +1,81 @@
+import { useEffect, useState } from 'react'
+import { apiFetch } from './format'
+
+const labels = { clash: 'Clash', surge: 'Surge', singbox: 'sing-box', base64: 'Base64' }
+type Format = keyof typeof labels
+const formats = Object.keys(labels) as Format[]
+const clients = { shadowrocket: 'base64', stash: 'clash', v2rayng: 'base64' } as const
+
+export type Availability = Record<Format, { count: number; skipped?: string[] }>
+export interface PlanImpact {
+  availability: Availability
+  members?: number
+  total: number
+  added?: string[]
+  removed?: string[]
+  limited?: { name: string; speed: number; connections: number; quota: number }[]
+  reset_day?: number
+  unavailable?: boolean
+}
+
+/** 仅列出真正限制了用量、速度或连接数的自管线路。 */
+export function lineSummary(impact: PlanImpact) {
+  return impact.limited?.map(line => [
+    line.name,
+    line.speed && line.speed + ' Mbps',
+    line.connections && line.connections + ' 个连接',
+    line.quota && line.quota + ' GB',
+  ].filter(Boolean).join(' · ')).join('、')
+}
+
+/** 通用链接由客户端请求时选择格式，专用链接按实际编译结果判断。 */
+export function canExport(data: Availability | undefined, client: Format | keyof typeof clients | 'auto') {
+  if (!data) return false
+  if (client === 'auto') return formats.some(key => data[key].count > 0)
+  const format = client in clients ? clients[client as keyof typeof clients] : client as Format
+  return data[format].count > 0
+}
+
+/** 只在交付或对比套餐时读取。切换用户时不展示上一个账号的结果。 */
+export function usePlanImpact(userID?: number, planID?: number) {
+  const [state, setState] = useState<{ url: string; data?: PlanImpact; error?: string }>()
+  const url = userID ? `./api/users/${userID}/compatibility${planID ? '?plan_id=' + planID : ''}` : ''
+  useEffect(() => {
+    if (!url) return
+    const controller = new AbortController()
+    const { signal } = controller
+    apiFetch<PlanImpact>(url, { signal })
+      .then(data => { if (!signal.aborted) setState({ url, data }) })
+      .catch(err => { if (!signal.aborted) setState({ url, error: err.message || '查询线路失败' }) })
+    return () => controller.abort()
+  }, [url])
+  return state?.url === url ? state : undefined
+}
+
+/** 同一线路即使提供两个地址也只计一次。 */
+export function SubscriptionAvailability({ data, error }: { data?: Availability; error?: string }) {
+  if (error) return <p role="alert" className="m-amber-pill rounded-xl p-3">{error}</p>
+  if (!data) return <p role="status" className="m-muted text-sm">正在核对各客户端可用线路…</p>
+  const excluded = formats.filter(key => data[key].skipped?.length)
+  return (
+    <div className="space-y-2 text-[13px]">
+      <p className="m-muted">以下为可导入的线路数。通用链接会根据客户端选择格式，实际连通情况请在客户端查看。</p>
+      <div className="flex flex-wrap gap-2" aria-label="各格式可导入的线路数">
+        {formats.map(key => (
+          <span key={key} className={`rounded-lg px-2.5 py-1 font-medium ${data[key].count ? 'm-subtle' : 'm-amber-pill'}`}>
+            {labels[key]} · {data[key].count} 条
+          </span>
+        ))}
+      </div>
+      {!canExport(data, 'auto') && <p role="alert">没有可导入的线路，请检查套餐分配和入口地址。</p>}
+      {excluded.length > 0 && (
+        <details className="m-muted">
+          <summary className="cursor-pointer">部分格式会跳过线路，查看原因</summary>
+          <div className="max-h-40 overflow-auto py-2 space-y-2 break-words">
+            {excluded.map(key => <div key={key}><strong>{labels[key]}</strong>　{data[key].skipped?.join('、')}</div>)}
+          </div>
+        </details>
+      )}
+    </div>
+  )
+}

@@ -30,6 +30,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 	h := deps.Hub
 
 	// ---- Plans (套餐管理) ----
+	pr.Get("/api/plans/catalog", planCatalogHandler(st))
 	pr.Get("/api/plans", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.Plan
 		if err := st.ReadDB().WithContext(r.Context()).Order("id asc").Find(&list).Error; err != nil {
@@ -63,6 +64,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusBadRequest, "套餐名称不能为空")
 			return
 		}
+		p.EnforceRules = true
 		wantReset := p.MonthlyResetEnabled
 		wizard := r.URL.Query().Get("wizard") == "1"
 		hasExpiry := slices.Contains(fields, "DefaultExpireDays")
@@ -86,10 +88,10 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		if p.OverLimitAction == "" {
 			p.OverLimitAction = "reject_new"
 		}
-		if p.AutoThrottleRulesJSON == "" {
+		if !slices.Contains(fields, "AutoThrottleRulesJSON") {
 			p.AutoThrottleRulesJSON = "[]"
 		}
-		if p.ForwardQuotaJSON == "" {
+		if !slices.Contains(fields, "ForwardQuotaJSON") {
 			p.ForwardQuotaJSON = "{}"
 		}
 		if p.NodeTagsJSON == "" {
@@ -124,6 +126,9 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 					return nil
 				}
 			}
+			if err := validateExecution(tx, &p); err != nil {
+				return err
+			}
 			return createWithOverrides(tx, &p, overrides)
 		})
 		if errors.Is(err, errWizardRecordChanged) {
@@ -145,6 +150,7 @@ func registerAdminPlanRoutes(pr chi.Router, deps AdminDeps) {
 		auditAdmin(r, st, "plan.create", p.Name, fmt.Sprintf("创建套餐 id=%d", p.ID))
 		writeJSON(w, http.StatusCreated, p)
 	})
+	pr.Post("/api/plans/{id}/preview-rules", previewPlanRules(st))
 	pr.Put("/api/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		p, fields, err := readPlanFields(r)

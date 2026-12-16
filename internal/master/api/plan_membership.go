@@ -22,7 +22,7 @@ func writePlanError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.As(err, &validErr):
 		writeErr(w, http.StatusBadRequest, validErr.Error())
-	case errors.Is(err, errPlanMissing), errors.Is(err, store.ErrInvalidExpiry), errors.Is(err, errTermPast),
+	case errors.Is(err, errPlanRules), errors.Is(err, errPlanMissing), errors.Is(err, store.ErrInvalidExpiry), errors.Is(err, errTermPast),
 		errors.Is(err, errTemplateMissing), errors.Is(err, errTemplateMapping):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, gorm.ErrRecordNotFound):

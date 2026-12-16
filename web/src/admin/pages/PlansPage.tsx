@@ -1,3 +1,4 @@
+import { lineSummary, type PlanImpact } from '@shared/SubscriptionAvailability'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
@@ -150,7 +151,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         <div>
           <div className="text-sm font-semibold">套餐模板管理</div>
           <div className="text-xs m-muted">
-            管理流量额度、周期与重置策略、限速、连接数、订阅模板和节点权限。自动限速规则与转发额度目前仅保存设置。
+            管理流量额度、周期与重置策略、限速、连接数、订阅模板和节点权限。新建套餐保存即生效，已有套餐可先预览再启用。
           </div>
         </div>
         <button
@@ -230,7 +231,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       <div className="m-muted">每节点限速</div>
                       <div className="font-mono font-semibold mt-0.5">
                         {formatLimitSpeed(p.SpeedLimitKbps)}
-                        {rules && rules.length > 0 && <span className="ml-1 text-[10px] m-muted">{rules.length} 条规则仅保存</span>}
+                        {rules && rules.length > 0 && <span className="ml-1 text-[10px] m-muted">{rules.length} 条自动降速 · {p.EnforceRules ? '已启用' : '待启用'}</span>}
                       </div>
                     </div>
                     <div>
@@ -273,7 +274,7 @@ export const PlansPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                   )}
                   {fq?.enabled && (
                     <span className="px-2 py-0.5 rounded-full text-[10px] m-amber-pill font-medium">
-                      转发额度仅保存 · {fq.allowed_chain_ids.length} 条链
+                      {p.EnforceRules ? '转发授权' : '转发待启用'} · {fq.allowed_chain_ids.length} 条链
                     </span>
                   )}
                   {!explicitNodes && tags.length > 0 &&
@@ -544,9 +545,9 @@ const PlanEditorModal: React.FC<{
     {
       id: 'forward',
       label: '转发额度',
-      badge: '仅保存',
+      badge: plan && !plan.EnforceRules ? '待启用' : quota?.enabled ? '已开启' : '已关闭',
       sub: !quota ? '原配置无法读取' : quota.enabled
-        ? `${quota.max_rules || '待填写'} 条规则 · 已选 ${chainSelection.count} 条可用链`
+        ? `${quota.max_rules || '待填写'} 条规则 · 已选 ${chainSelection.count} 条链`
         : '未启用配额设置',
     },
     {
@@ -647,7 +648,8 @@ const PlanEditorModal: React.FC<{
     }
   }
 
-  const save = async () => {
+  const pendingRules = plan && !plan.EnforceRules
+  const save = async (activate = false) => {
     if (writing.current) return
     if (!draft.name.trim()) {
       setSection('basic')
@@ -663,6 +665,7 @@ const PlanEditorModal: React.FC<{
         JSON.stringify(draft.unknownClientKeys) !== JSON.stringify(initialDraft.unknownClientKeys) ||
         draft.clientTemplatesCorrupt !== initialDraft.clientTemplatesCorrupt
       const payload = {
+        ...(activate ? { EnforceRules: true } : {}),
         ...(plan ? changedFields(fields, planFields(initialDraft)) : fields),
         ...(clientMetaChanged ? { ClientTemplatesJSON: fields.ClientTemplatesJSON } : {}),
         ...planCountFields(draft, plan ? initialDraft : undefined),
@@ -695,6 +698,21 @@ const PlanEditorModal: React.FC<{
           confirmLabel: draft.repairing ? '确认修复' : '确认分配',
           danger: true,
         }))) return
+      }
+      if (activate && plan) {
+        const impact = await apiFetch<PlanImpact>(`./api/plans/${plan.ID}/preview-rules`, { method: 'POST', body })
+        const changes = [
+          `影响 ${impact.members ?? 0} 个账号，启用后套餐共有 ${impact.total} 条线路。`,
+          impact.removed?.length && '移除线路　' + impact.removed.join('、'),
+          impact.added?.length && '新增线路　' + impact.added.join('、'),
+          impact.limited?.length && '单线限制　' + lineSummary(impact),
+          ...(rules ?? []).map(row => `持续 ${row.duration_sec} 秒达到 ${row.threshold_mbps} Mbps，降至 ${row.limit_mbps} Mbps，持续 ${row.penalty_min} 分钟。`),
+          quota?.enabled && Number(quota.max_rules) > 0
+            ? `转发授权 ${quota.allowed_chain_ids.length} 条，每台服务器合计 ${Number(quota.speed_limit_mbps) ? quota.speed_limit_mbps + ' Mbps' : '不限速'}，${Number(quota.max_conns) ? quota.max_conns + ' 个连接' : '不限连接数'}。`
+            : '此套餐将不再提供转发入口。',
+          '已用流量保留。确认后立即按新规则执行。',
+        ]
+        if (!(await confirm({ title: '预览并启用套餐规则', message: changes.filter(Boolean).join('\n'), confirmLabel: '确认保存并启用', danger: true }))) return
       }
       const reply = await apiFetch<{ ID?: number; ok?: boolean }>(plan ? `./api/plans/${plan.ID}` : './api/plans', {
         method: plan ? 'PUT' : 'POST',
@@ -1170,12 +1188,12 @@ const PlanEditorModal: React.FC<{
                   </div>
                 </div>
 
-                {/* --- 自动限速目前仅持久化，固定限速仍由套餐与个人设置决定 --- */}
+                {/* --- 自动降速与固定限速同时生效，采用更低的速度 --- */}
                 <div className="p-4 rounded-2xl border m-border space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="font-semibold">自动限速规则</div>
-                      <p className="text-[11px] m-muted mt-0.5">规则仅保存在套餐中，当前版本不会按阈值自动降速。固定限速仍按上方设置和用户个人限额执行。</p>
+                      <p className="text-[11px] m-muted mt-0.5">在同一台服务器上，用户上传和下载的总速度持续达到阈值后，临时降速。时间到了自动恢复。多条规则同时触发时取最低速度。</p>
                     </div>
                     {rules && (
                       <button
@@ -1235,7 +1253,7 @@ const PlanEditorModal: React.FC<{
               <div className="space-y-4">
                 <div>
                   <div className="text-sm font-bold">转发额度</div>
-                  <p className="text-[11px] m-muted mt-1">当前版本只保存这些设置。勾选转发链不会授予访问权限，也不会执行下方配额。</p>
+                  <p className="text-[11px] m-muted mt-1">启用后，用户只能使用下方勾选且已分配入口的转发链。每台服务器上，同一用户的转发共用速度和连接数。关闭或链数填 0 会停用全部转发入口。</p>
                 </div>
                 {!quota ? (
                   <UnreadableExtra name="转发额度" onReset={() => patch({ forwardQuota: readForwardQuota('{}') })} />
@@ -1275,7 +1293,7 @@ const PlanEditorModal: React.FC<{
                       </div>
                       {chainSelection.missing.length > 0 && (
                         <div className="m-amber-pill p-3 rounded-xl text-xs">
-                          另有 {chainSelection.missing.length} 条已选链不在当前目录中，保存时会保留。
+                          另有 {chainSelection.missing.length} 条链已不在目录中，请移除后再启用转发。
                           <button
                             type="button"
                             className="ml-2 underline cursor-pointer"
@@ -1296,10 +1314,14 @@ const PlanEditorModal: React.FC<{
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                           {chains.map((ch) => {
                             const checked = chainSelection.selected.has(ch.ID)
+                            const entry = catalogIndex.get('inb:' + ch.TransitInboundID)
+                            const unavailable = !ch.Enabled || !entry
                             return (
                               <button
                                 key={ch.ID}
                                 type="button"
+                                aria-pressed={checked}
+                                disabled={unavailable && !checked}
                                 onClick={() => {
                                   const ids = checked
                                     ? quota.allowed_chain_ids.filter((id) => id !== ch.ID)
@@ -1314,9 +1336,11 @@ const PlanEditorModal: React.FC<{
                               >
                                 <div className="min-w-0">
                                   <div className="font-semibold truncate">{ch.Name}</div>
-                                  <div className="text-[10px] m-muted font-mono">
-                                    {ch.ChainType} · {ch.DeliveryMode === 'client_dialer' ? '客户端接力' : '服务端隐形合成'}
+                                  <div className="text-xs m-muted">
+                                    {ch.DeliveryMode === 'client_dialer' ? '客户端接力' : '服务器转发'} · {entry?.name ?? '入口不可用'}
                                   </div>
+                                  {unavailable ? <span className="text-xs m-amber-pill">已停用，不能分配</span>
+                                    : checked && !selection.has(entry.key) && <span className="text-xs m-amber-pill">请在节点权限中分配该入口</span>}
                                 </div>
                                 <span
                                   className="w-4 h-4 rounded flex items-center justify-center shrink-0 border"
@@ -1461,7 +1485,7 @@ const PlanEditorModal: React.FC<{
 
                 <div className="text-[11px] m-muted space-y-1">
                   <p>倍率留空沿用服务器设置，填 0 表示免费。外部节点的倍率仅用于订阅展示。</p>
-                  <p>节点级限速、连接数和流量额度目前仅保存设置，实际执行用户和套餐的整体限制。</p>
+                  <p>自管线路可以单独限速、限制连接数和每周期用量。总额度用完会停用全部自管线路，单线用完只停该线路。外部线路由提供方管理。</p>
                 </div>
                 <div className="rounded-2xl border m-border overflow-x-auto">
                   <table className="w-full text-[11px] min-w-[620px]">
@@ -1534,7 +1558,7 @@ const PlanEditorModal: React.FC<{
                                       item.source === 'self' ? 'm-rose-pill' : 'm-amber-pill'
                                     }`}
                                   >
-                                    {item.source === 'self' ? '自建' : '外链'}
+                                    {item.source === 'self' ? '自管' : '提供方管理'}
                                   </span>
                                   {item.hidden_landing && (
                                     <span className="m-amber-pill rounded px-1 shrink-0">自动时隐藏</span>
@@ -1562,7 +1586,9 @@ const PlanEditorModal: React.FC<{
                                   </button>
                                 )}
                               </td>
-                              {nodeNumberFields.map(([field, label]) => (
+                              {nodeNumberFields.map(([field, label]) => item.source !== 'self' && field !== 'multiplier' ? (
+                                <td key={field} className="text-center m-muted" aria-label="由提供方管理">—</td>
+                              ) : (
                                 <td key={field} className="py-2 px-2">
                                   <div className="flex items-center gap-1">
                                     <input
@@ -1602,7 +1628,10 @@ const PlanEditorModal: React.FC<{
           </div>
         )}
 
-        {/* Bottom Sticky Footer matching Screenshot 3–8 */}
+        {pendingRules && <div className="mx-5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl m-amber-pill px-4 py-2 text-[13px]">
+          <span>自动降速、转发授权和单线限制尚未启用。普通保存会保留原执行方式。</span>
+          <button type="button" onClick={() => save(true)} className="underline font-semibold cursor-pointer">预览并启用规则</button>
+        </div>}
         <div className="px-6 py-3.5 border-t m-border flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <div className="m-muted text-[11px]">
             {dirtyLabels.length === 0 ? '没有未保存的改动' : `未保存: ${dirtyLabels.join('、')}`}
@@ -1628,7 +1657,7 @@ const PlanEditorModal: React.FC<{
               type="button"
               disabled={saving}
               data-plan-save="true"
-              onClick={save}
+              onClick={() => save()}
               className="px-5 py-1.5 rounded-xl m-cocoa font-semibold cursor-pointer disabled:opacity-50"
             >
               {saving ? '保存中...' : draft.repairing ? '保存并修复' : '保存'}

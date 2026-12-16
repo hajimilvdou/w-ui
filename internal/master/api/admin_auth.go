@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
@@ -25,17 +24,18 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusServiceUnavailable, "读取初始化状态失败")
 			return
 		}
-		authed := false
+		authed, owner := false, false
 		username := ""
 		if ck, err := r.Cookie(AdminCookieName); err == nil && ck.Value != "" {
 			if claims, err := auth.ParseToken(ck.Value, "admin"); err == nil {
 				authed = true
+				owner = claims.OperatorRevision == 0
 				username = claims.Username
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"initialized": cnt > 0,
-			"authed":      authed,
+			"authed":      authed, "owner": owner,
 			"username":    username,
 			"panel_theme": st.GetSetting(r.Context(), store.SettingPanelTheme, "classic"),
 			"panel_night": strings.EqualFold(st.GetSetting(r.Context(), store.SettingPanelNight, "false"), "true"),
@@ -78,7 +78,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 			if err := tx.Create(&adm).Error; err != nil {
 				return err
 			}
-			token, err = signSessionToken(key, adm.ID, adm.Username, "admin", epoch, 7*24*time.Hour)
+			token, err = signAdminToken(key, &adm, epoch)
 			if err != nil {
 				return err
 			}
@@ -95,7 +95,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 		}
 		auth.SetSessionCookie(w, r, AdminCookieName, token, adminPath, 7*86400)
 		st.RecordAudit(ctx, adm.Username, "admin", "admin.setup", adm.Username, "初始化创建首个管理员账户", ClientIP(r), "ok")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": adm.Username})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": adm.Username, "owner": adm.OperatorRevision == 0})
 	})
 
 	r.Post("/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
@@ -107,6 +107,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 		var req struct {
 			Username string `json:"username"`
 			Password string `json:"password"`
+			Code     string `json:"code"`
 		}
 		if err := readJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid payload")
@@ -124,8 +125,20 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 			return
 		}
+		if len(adm.TOTPSecret) > 0 {
+			if req.Code == "" {
+				writeJSON(w, http.StatusOK, map[string]any{"requires_otp": true})
+				return
+			}
+			if err := verifyAdminOTP(st.DB().WithContext(ctx), &adm, req.Password, req.Code, deps.currentTime()); err != nil {
+				auth.RecordLoginFailure(ctx, r)
+				st.RecordAudit(ctx, adm.Username, "admin", "admin.login", adm.Username, "二步验证失败", ClientIP(r), "fail")
+				writeOTPError(w, err)
+				return
+			}
+		}
 		auth.ClearLoginFailures(r)
-		tok, err := signSessionToken(signingKey, adm.ID, adm.Username, "admin", epoch, 7*24*time.Hour)
+		tok, err := signAdminToken(signingKey, &adm, epoch)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "token failed")
 			return
@@ -133,7 +146,7 @@ func registerAdminPublicAuthRoutes(r chi.Router, deps AdminDeps) {
 		adminPath := st.GetSetting(ctx, store.SettingAdminPath, "/")
 		auth.SetSessionCookie(w, r, AdminCookieName, tok, adminPath, 7*86400)
 		st.RecordAudit(ctx, adm.Username, "admin", "admin.login", adm.Username, "管理员登录成功", ClientIP(r), "ok")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": adm.Username})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": adm.Username, "owner": adm.OperatorRevision == 0})
 	})
 
 	r.Post("/api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -192,17 +205,20 @@ func registerAdminProtectedAuthAndAuditRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "密码加密失败")
 			return
 		}
-		epoch, err := auth.bumpAdminSessionEpoch(ctx, func(tx *gorm.DB) error {
-			res := tx.Model(&store.AdminUser{}).Where("id = ? AND password_hash = ?", adm.ID, adm.PasswordHash).
-				Update("password_hash", hash)
-			if res.Error != nil {
-				return res.Error
+		changes := map[string]any{"password_hash": hash}
+		if len(adm.TOTPSecret) > 0 {
+			secret, err := openTOTP(adm.TOTPSecret, req.CurrentPassword)
+			if err != nil {
+				writeErr(w, 500, "无法读取二步验证密钥")
+				return
 			}
-			if res.RowsAffected == 0 {
-				return gorm.ErrRecordNotFound
+			changes["totp_secret"], err = sealTOTP(secret, req.NewPassword)
+			if err != nil {
+				writeErr(w, 500, "无法更新二步验证密钥")
+				return
 			}
-			return nil
-		})
+		}
+		epoch, err := auth.changeAdminCredentials(ctx, claims, &adm, changes)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			writeErr(w, http.StatusConflict, "管理员密码已变化，请重新登录")
 			return
@@ -211,7 +227,7 @@ func registerAdminProtectedAuthAndAuditRoutes(pr chi.Router, deps AdminDeps) {
 			writeErr(w, http.StatusInternalServerError, "改密和吊销会话失败")
 			return
 		}
-		tok, err := signSessionToken(signingKey, adm.ID, adm.Username, "admin", epoch, 7*24*time.Hour)
+		tok, err := signAdminToken(signingKey, &adm, epoch)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "签发新会话失败")
 			return
@@ -223,7 +239,7 @@ func registerAdminProtectedAuthAndAuditRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	// U1: Force-revoke all admin sessions across every browser/device immediately.
-	pr.Post("/api/auth/revoke-sessions", func(w http.ResponseWriter, r *http.Request) {
+	pr.With(requireOwner).Post("/api/auth/revoke-sessions", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		actor := currentAdminName(r)
 		epoch, err := auth.BumpAdminSessionEpoch(ctx)
@@ -238,7 +254,7 @@ func registerAdminProtectedAuthAndAuditRoutes(pr chi.Router, deps AdminDeps) {
 	})
 
 	// U3: Operation Audit Logs listing & filtering.
-	pr.Get("/api/audit-logs", func(w http.ResponseWriter, r *http.Request) {
+	pr.With(requireOwner).Get("/api/audit-logs", func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 		rows, total, err := st.QueryAuditLogs(r.Context(), store.AuditQueryOptions{

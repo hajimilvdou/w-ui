@@ -1,12 +1,14 @@
+import { lineSummary, SubscriptionAvailability, usePlanImpact } from '@shared/SubscriptionAvailability'
 import { useState } from 'react'
-import { CalendarPlus, Copy, FileDown, QrCode, RefreshCw, RotateCcw } from 'lucide-react'
+import { portal, PortalUsage } from '@shared/PortalUsage'
+import { ChartColumn, CalendarPlus, Copy, FileDown, QrCode, RefreshCw, RotateCcw } from 'lucide-react'
 import { ApiHTTPError, apiFetch, formatBytes, formatLimitSpeed, formatShortDate } from '@shared/format'
 import { Modal } from '@shared/Modal'
 import { SkinSelect } from '@shared/SkinSelect'
 import { useCopyWithToast } from '@shared/useScopedCopy'
 import { SubscriptionDelivery } from '../components/SubscriptionDelivery'
 import type { PlanModel, ToastFn, UserSummary } from '../types'
-import { planLimitDraft, userLimitFields } from './planLimits'
+import { BYTES_PER_GB, KBPS_PER_MBPS, planLimitDraft, userLimitFields } from './planLimits'
 import { renewalSnapshot, type UserAction } from './userActions'
 import { previewPlanTerm, termTime, unchangedTerm } from './userPlanTerm'
 import { useConfirm } from '@shared/ConfirmDialog'
@@ -17,6 +19,7 @@ import { useUserSubmit } from './useUserSubmit'
 export const userSections = [
   { id: 'subscription', label: '订阅二维码', Icon: QrCode, hint: '查看各客户端二维码、复制链接或导出节点' },
   { id: 'plan', label: '套餐与续期', Icon: CalendarPlus, hint: '换套餐、延长有效期或调整个人额度' },
+  { id: 'usage', label: '流量查询', Icon: ChartColumn, hint: '按日和线路查看用户流量' },
 ] as const
 
 export type UserTab = typeof userSections[number]['id']
@@ -63,12 +66,22 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
   const confirm = useConfirm()
   const plan = plans.find(p => p.ID === planId)
   const changedPlan = planId !== user.plan_id
+  const impact = usePlanImpact(tab === 'plan' && changedPlan ? user.id : undefined, planId)
+  const nextQuota = limits.quotaGB === '' ? plan?.TrafficLimitBytes : Math.round(Number(limits.quotaGB) * BYTES_PER_GB)
+  const nextSpeed = limits.speedMbps === '' ? plan?.SpeedLimitKbps : Math.round(Number(limits.speedMbps) * KBPS_PER_MBPS)
+  const overQuota = !!nextQuota && user.traffic_used_bytes >= nextQuota
   const preview = plan && previewPlanTerm(user, plan, term)
   const { saving, submit, close } = useUserSubmit(onClose, notify, async () => {
     if (!plan || !preview) throw new Error('请选择当前可用的套餐')
     if (preview.error) throw new Error(preview.error)
     const { expiry, result } = preview
     const warnings: string[] = []
+    if (changedPlan) {
+      if (!impact?.data) throw new Error(impact?.error || '正在核对套餐线路')
+      if (impact.data.total === 0) warnings.push('新套餐没有可用线路。')
+      if (impact.data.removed?.length) warnings.push(`将移除 ${impact.data.removed.length} 条线路。`)
+    }
+    if (overQuota && (changedPlan || limits.quotaGB !== initialLimits.quotaGB)) warnings.push('当前用量已达到新额度，保存后会暂停服务。')
     if (preview.term && !user.enabled) warnings.push('续期会重新启用这个账号。')
     if (preview.term && result !== null && (expiry === null || result < expiry)) {
       warnings.push(`这会将${expiry === null ? '永久有效' : '原到期时间'}改为 ${termTime(result)}。`)
@@ -138,11 +151,13 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
             <>
               {warning && <p className="m-amber-pill text-[13px] rounded-xl p-3">{warning}</p>}
               <div hidden={busy}>
-                <SubscriptionDelivery username={user.username} url={user.sub_url} transportAllowed={user.sub_transport_allowed} notify={notify} />
+                <SubscriptionDelivery userID={user.id} username={user.username} url={user.sub_url} transportAllowed={user.sub_transport_allowed} notify={notify} />
               </div>
               {busy && <p role="status" className="text-sm m-muted">正在核对订阅链接…</p>}
               <SubscriptionExtras user={user} notify={notify} onReset={() => onAction({ action: 'reset_link' })} />
             </>
+          ) : tab === 'usage' ? (
+            <PortalUsage userID={user.id} access={portal.trend | portal.lines} />
           ) : (
             <form id="user-plan-form" onSubmit={submit} className="space-y-4 text-sm">
               <section className="space-y-2">
@@ -218,8 +233,25 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
                       onChange={e => setLimits({ ...limits, speedMbps: e.target.value })} placeholder="跟随套餐" />
                   </label>
                 </div>
-                <p className="text-xs m-muted">留空跟随套餐，填 0 表示不限。换套餐和续期都保留已用流量。</p>
+                <p className="text-xs m-muted">留空跟随套餐，填 0 表示不限。换套餐和手动续期保留用量。{plan?.ExpireAction === 'auto_renew' && '到期自动续期会清零用量。'}</p>
               </div>
+              {changedPlan && plan && (
+                <section className="m-subtle rounded-xl p-4 space-y-2 text-[13px] leading-relaxed">
+                  <h3 className="font-semibold text-sm">切换后 · {plan.Name}</h3>
+                  <p>流量　{user.traffic_limit_bytes ? formatBytes(user.traffic_limit_bytes) : '不限'} → {nextQuota ? formatBytes(nextQuota) : '不限'}
+                    {limits.quotaGB !== '' && '（个人设置）'}　{overQuota && <strong className="m-amber-pill">已达新上限</strong>}</p>
+                  <p>速度　{formatLimitSpeed(user.speed_limit_kbps, '')} → {formatLimitSpeed(nextSpeed ?? 0, '')}
+                    {limits.speedMbps !== '' && '（个人设置）'}</p>
+                  <p>连接　{plan.MaxConnections || '不限'}　在线 IP　{plan.MaxOnlineIPs || '不限'}</p>
+                  <SubscriptionAvailability data={impact?.data?.availability} error={impact?.error} />
+                  {impact?.data && <div className="space-y-1 break-words">
+                    <p>{impact.data.reset_day ? `每月 ${impact.data.reset_day} 日重置，短月取月末` : '不按月重置'}</p>
+                    <p>新增　{impact.data.added?.join('、') || '无'}</p>
+                    <p>移除　{impact.data.removed?.join('、') || '无'}</p>
+                    {impact.data.limited && <p>另有单线限制　{lineSummary(impact.data)}</p>}
+                  </div>}
+                </section>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
                 <span>本周期已用 {formatBytes(user.traffic_used_bytes)}</span>
                 <button type="button" className="inline-flex items-center gap-1.5 m-subtle px-3 py-2 rounded-xl cursor-pointer" onClick={() => onAction({ action: 'reset_traffic' })}>
@@ -236,7 +268,7 @@ export function UserManagementModal({ user, initialTab, plans, notify, busy, loa
               {preview?.error ? <p role="alert" className="text-xs text-red-500">{preview.error}</p> :
                 <p className="tabular-nums text-sm font-semibold">{preview ? termTime(preview.result) : '请选择套餐'}</p>}
             </div>
-            <button type="submit" form="user-plan-form" disabled={locked || !preview || !!preview.error}
+            <button type="submit" form="user-plan-form" disabled={locked || !preview || !!preview.error || (changedPlan && !impact?.data)}
               className="m-cocoa rounded-xl px-4 py-2.5 shrink-0 font-semibold text-sm cursor-pointer disabled:opacity-50">
               {saving ? '正在保存…' : '保存设置'}
             </button>

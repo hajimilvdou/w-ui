@@ -31,7 +31,8 @@ type planCatalogChain struct {
 	Name             string
 	ChainType        string
 	DeliveryMode     string
-	Enabled          bool `json:"-"`
+	TransitInboundID uint
+	Enabled          bool
 	HideLandingNode  bool `json:"-"`
 	LandingInboundID uint `json:"-"`
 }
@@ -56,7 +57,7 @@ func planCatalogHandler(st *store.Store) http.HandlerFunc {
 				return err
 			}
 			return tx.Model(&store.ChainRoute{}).Select("ID", "Name", "ChainType", "DeliveryMode",
-				"Enabled", "HideLandingNode", "LandingInboundID").Order("id asc").Find(&chains).Error
+				"Enabled", "TransitInboundID", "HideLandingNode", "LandingInboundID").Order("id asc").Find(&chains).Error
 		})
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "读取套餐节点目录失败，请重试")

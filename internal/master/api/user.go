@@ -15,6 +15,7 @@ import (
 	"w-ui/internal/master/gateway"
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
+	"w-ui/internal/master/sub"
 )
 
 // NewUserRouter builds the isolated friend self-service API mounted exclusively under /{UserPath}/api/*.
@@ -30,9 +31,10 @@ func userSessionIsCurrent(ctx context.Context, st *store.Store, claims *AuthClai
 }
 
 type portalProfile struct {
-	user      store.User
-	templates []store.SubTemplate
-	nodeCount int
+	user         store.User
+	templates    []store.SubTemplate
+	nodeCount    int
+	availability map[sub.ClientFormat]sub.Availability
 }
 
 // --- 在同一份数据库快照中校验会话并读取资料，避免旧会话读到轮换后的链接 ---
@@ -43,15 +45,18 @@ func loadPortalProfile(ctx context.Context, st *store.Store, claims *AuthClaims)
 			Preload("Plan").First(&profile.user).Error; err != nil {
 			return err
 		}
-		if err := tx.Select("id", "name", "client_family").Where("user_visible = ?", true).
-			Order("id asc").Find(&profile.templates).Error; err != nil {
-			return err
+		if profile.user.PortalAccess&store.PortalTemplate != 0 {
+			if err := tx.Select("id", "name", "client_family").Where("user_visible = ?", true).
+				Order("id asc").Find(&profile.templates).Error; err != nil {
+				return err
+			}
 		}
 		if !canPullSubscription(&profile.user, time.Now()) || !subscriptionServiceEnabled(ctx, st) {
 			return nil
 		}
-		nodes, err := buildUserNodesIR(tx, &profile.user)
-		profile.nodeCount = len(nodes)
+		nodes, err := selectUserNodes(tx, &profile.user)
+		profile.availability = sub.ClientAvailability(nodes)
+		profile.nodeCount = len(sub.ResolveDialers(nodes))
 		return err
 	})
 	return profile, err
@@ -187,6 +192,14 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 
 	// Protected Friend Self-Service routes.
 	r.Group(func(pr chi.Router) {
+		pr.Get("/api/me/usage", func(w http.ResponseWriter, r *http.Request) {
+			claims, release, ok := requireUser(w, r)
+			if !ok {
+				return
+			}
+			defer release()
+			serveUsage(w, r, st, claims.SubjectID, claims)
+		})
 		pr.Get("/api/me", func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
 			claims, release, ok := requireUser(w, r)
@@ -225,6 +238,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			subURL := subscriptionURL(r, &user, now)
 			if subURL == "" {
 				profile.nodeCount = 0
+				profile.availability = nil
 			}
 			resetDay, resetEnabled := user.TrafficResetDay()
 			daysUntilReset := 0
@@ -253,6 +267,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				"username":              user.Username,
 				"nickname":              user.Nickname,
 				"plan_name":             user.Plan.Name,
+				"portal_access":         user.PortalAccess,
 				"traffic_used_bytes":    user.TrafficUsedBytes,
 				"traffic_limit_bytes":   limitBytes,
 				"traffic_calc_mode":     user.Plan.TrafficCalcMode,
@@ -268,6 +283,7 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 				"sub_enabled":           user.SubEnabled,
 				"sub_url":               subURL,
 				"node_count":            profile.nodeCount,
+				"availability":          profile.availability,
 				"live_up_bps":           upBps,
 				"live_down_bps":         downBps,
 				"active_conns":          activeConns,
@@ -306,6 +322,9 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 			release()
 			var validErr templateValidationError
 			switch {
+			case errors.Is(err, errPortalDenied):
+				writeErr(w, 403, err.Error())
+				return
 			case errors.As(err, &validErr):
 				writeErr(w, http.StatusBadRequest, validErr.Error())
 				return
@@ -419,13 +438,17 @@ func NewUserRouterWithSubIP(st *store.Store, h *hub.Hub, auth *AuthService, http
 
 			var user store.User
 			if err := store.UserSessionScope(st.ReadDB().WithContext(ctx), claims.SubjectID, claims.Epoch).
-				Select("id", "username", "enabled", "sub_enabled", "expire_at").First(&user).Error; err != nil {
+				Select("id", "username", "enabled", "sub_enabled", "expire_at", "portal_access").First(&user).Error; err != nil {
 				release()
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					writeErr(w, http.StatusUnauthorized, "会话已失效，请重新登录")
 					return
 				}
 				writeErr(w, http.StatusInternalServerError, "读取用户信息失败")
+				return
+			}
+			if user.PortalAccess&store.PortalReset == 0 {
+				writeErr(w, 403, errPortalDenied.Error())
 				return
 			}
 			nextTok, err := st.ResetUserSubscriptionTokenForSession(ctx, claims.SubjectID, claims.Epoch)

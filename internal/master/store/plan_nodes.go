@@ -19,6 +19,7 @@ type PlanNodeOverride struct {
 
 // PlanNodePolicy 是订阅输出、全量配置和增量授权共用的已校验规则。
 type PlanNodePolicy struct {
+	Rules        *PlanRules
 	Explicit     bool
 	SelectedKeys []string
 	Items        map[string]PlanNodeOverride
@@ -41,6 +42,13 @@ func (u *User) NodePolicy() (*PlanNodePolicy, error) {
 // NodePolicy 兼容旧版仅有 selected_keys 的套餐，损坏的配置不参与授权。
 func (p *Plan) NodePolicy() (*PlanNodePolicy, error) {
 	policy := &PlanNodePolicy{}
+	if p.EnforceRules {
+		rules, err := p.compileRules()
+		if err != nil {
+			return nil, err
+		}
+		policy.Rules = rules
+	}
 	if p.ID != 0 && (p.NodeOverridesJSON == "" || p.NodeTagsJSON == "") {
 		return nil, errPlanNodes
 	}
@@ -164,7 +172,7 @@ func (p *PlanNodePolicy) matchesLowerTags(tagsLower []string, nameLower string) 
 
 // AllowsInbound 判断入站是否可用。空策略表示套餐解析失败。
 func (p *PlanNodePolicy) AllowsInbound(id uint, tagsLower []string, nameLower string) bool {
-	if p == nil {
+	if p == nil || !p.Rules.allowsEntry(id) {
 		return false
 	}
 	if p.Explicit {

@@ -60,21 +60,53 @@ func (format ClientFormat) supportsNode(n *ProxyNodeIR) bool {
 
 // CountSupportedNodes 返回按目标格式过滤协议、传输层与链路依赖后实际可导出的逻辑节点数量。
 func CountSupportedNodes(nodes []ProxyNodeIR, format ClientFormat) int {
+	return checkAvailability(nodes, format, nil)
+}
+
+// Availability 只包含逻辑线路数量和跳过原因，绝不返回节点凭据。
+type Availability struct {
+	Count   int      `json:"count"`
+	Skipped []string `json:"skipped,omitempty"`
+}
+
+// ClientAvailability 复用实际编译器的协议、前置依赖和双栈解析规则。
+func ClientAvailability(nodes []ProxyNodeIR) map[ClientFormat]Availability {
+	result := make(map[ClientFormat]Availability, 4)
+	for _, format := range []ClientFormat{FormatClash, FormatSurge, FormatSingBox, FormatURI} {
+		var a Availability
+		a.Count = checkAvailability(nodes, format, func(name, reason string) { a.Skipped = append(a.Skipped, name+" · "+reason) })
+		result[format] = a
+	}
+	return result
+}
+
+func checkAvailability(nodes []ProxyNodeIR, format ClientFormat, exclude func(string, string)) int {
 	if len(nodes) == 0 {
 		return 0
 	}
-	prepared, names := prepareDisplayNodes(nodes, RenderOptions{Format: format})
+	var missing func(string)
+	if exclude != nil {
+		missing = func(name string) { exclude(name, "前置线路不可用") }
+	}
+	prepared, names := prepareForClient(nodes, RenderOptions{Format: format}, missing)
 	count := 0
 	for i := range prepared {
-		if !format.supportsNode(&prepared[i]) {
-			continue
+		n := &prepared[i]
+		reason := ""
+		switch {
+		case !format.supportsNode(n):
+			reason = "此格式不支持该协议或传输方式"
+		case format == FormatURI && n.requiresDialer():
+			reason = "普通链接无法包含前置线路"
+		default:
+			if endpoints, _ := names.expand(*n); len(endpoints) > 0 {
+				count++
+				continue
+			}
+			reason = "没有可用的入口地址"
 		}
-		// Base64 纯链接格式跳过依赖前置链路的节点，计数与实际导出链接保持一致
-		if format == FormatURI && prepared[i].requiresDialer() {
-			continue
-		}
-		if endpoints, _ := names.expand(prepared[i]); len(endpoints) > 0 {
-			count++
+		if exclude != nil {
+			exclude(n.Name, reason)
 		}
 	}
 	return count
@@ -83,10 +115,10 @@ func CountSupportedNodes(nodes []ProxyNodeIR, format ClientFormat) int {
 // ResolveDialers 原地绑定当前列表中的前置节点，移除依赖缺失、重名不明或成环的链路。
 // 外部来源在应用套餐别名前单独调用一次，筛选授权节点后再次检查完整依赖。
 func ResolveDialers(nodes []ProxyNodeIR) []ProxyNodeIR {
-	return resolveDialers(nodes, nodes, "")
+	return resolveDialers(nodes, nodes, "", nil)
 }
 
-func resolveDialers(original, out []ProxyNodeIR, format ClientFormat) []ProxyNodeIR {
+func resolveDialers(original, out []ProxyNodeIR, format ClientFormat, missing func(string)) []ProxyNodeIR {
 	if !hasDialers(out) {
 		return out
 	}
@@ -113,6 +145,8 @@ func resolveDialers(original, out []ProxyNodeIR, format ClientFormat) []ProxyNod
 	for i, valid := range ready {
 		if valid {
 			kept = append(kept, out[i])
+		} else if missing != nil {
+			missing(out[i].Name)
 		}
 	}
 	clear(out[len(kept):])

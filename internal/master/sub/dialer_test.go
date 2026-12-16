@@ -82,3 +82,39 @@ func TestDialerURIExport(t *testing.T) {
 		}
 	}
 }
+
+// --- 比对实际输出，包含单独协议不支持和上游被过滤两种场景 ---
+func TestAvailabilityMatchesExports(t *testing.T) {
+	nodes := []ProxyNodeIR{
+		{Name: "entry", NodeKey: "one", Protocol: "vless", Network: "xhttp", Server: "entry.invalid", Port: 443},
+		{Name: "child", DialerKey: "one", Protocol: "http", Server: "child.invalid", Port: 80},
+		{Name: "direct", Protocol: "http", Server: "direct.invalid", Port: 80},
+	}
+	result := ClientAvailability(nodes)
+	for format, want := range map[ClientFormat]int{FormatClash: 3, FormatURI: 2, FormatSingBox: 1, FormatSurge: 1} {
+		a := result[format]
+		if a.Count != want || len(a.Skipped) != len(nodes)-want {
+			t.Fatalf("%s 计数或跳过原因不符 %+v", format, a)
+		}
+		if format == FormatURI {
+			_, items := ExportURIs(nodes)
+			if len(items) != want {
+				t.Fatal("分享链接数量不一致")
+			}
+			continue
+		}
+		_, body, err := Render(nodes, RenderOptions{Format: format})
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, n := range nodes {
+			if strings.Contains(string(body), n.Server) {
+				count++
+			}
+		}
+		if count != want {
+			t.Fatalf("%s 实际输出 %d 条，预期 %d", format, count, want)
+		}
+	}
+}

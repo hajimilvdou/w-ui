@@ -7,11 +7,16 @@ import (
 
 // AdminUser stores panel administrator credentials.
 type AdminUser struct {
-	ID           uint      `gorm:"primaryKey"`
-	Username     string    `gorm:"size:64;uniqueIndex;not null"`
-	PasswordHash string    `gorm:"size:255;not null" json:"-"`
-	CreatedAt    time.Time `gorm:"autoCreateTime"`
-	UpdatedAt    time.Time `gorm:"autoUpdateTime"`
+	// --- 首次初始化的主管理员使用全局会话版本。普通管理员从 1 起，独立撤销 ---
+	OperatorRevision int64     `gorm:"not null;default:0" json:"-"`
+	TOTPSecret       []byte    `json:"-"`
+	TOTPLastStep     int64     `gorm:"not null;default:0" json:"-"`
+	RecoveryHashes   string    `gorm:"not null;default:''" json:"-"`
+	ID               uint      `gorm:"primaryKey"`
+	Username         string    `gorm:"size:64;uniqueIndex;not null"`
+	PasswordHash     string    `gorm:"size:255;not null" json:"-"`
+	CreatedAt        time.Time `gorm:"autoCreateTime"`
+	UpdatedAt        time.Time `gorm:"autoUpdateTime"`
 }
 
 // SystemSetting is a KV table for hot-reloadable gateway, probe privacy, and FX rate settings.
@@ -63,6 +68,7 @@ type Plan struct {
 	MaxConnections        int       `gorm:"not null;default:0"`                    // 0 = unlimited
 	MaxOnlineIPs          int       `gorm:"not null;default:0"`                    // 0 = unlimited (60s sliding window)
 	OverLimitAction       string    `gorm:"size:24;not null;default:'reject_new'"` // reject_new | kick_oldest | warn_only
+	EnforceRules          bool      `gorm:"not null;default:false"`                // 旧套餐在管理员预览确认后启用
 	AutoThrottleRulesJSON string    `gorm:"type:text;not null;default:'[]'"`       // [{threshold_mbps,duration_sec,limit_mbps,penalty_min}]
 	ForwardQuotaJSON      string    `gorm:"type:text;not null;default:'{}'"`       // {enabled,max_rules,max_entry_ports,speed_limit_mbps,max_conns,allowed_chain_ids}
 	UsePlanNodeNames      bool      `gorm:"not null;default:false"`                // Override node display names per plan
@@ -84,8 +90,18 @@ type UserPlanTerm struct {
 	Plan     *Plan `gorm:"constraint:OnDelete:CASCADE" json:"-"`
 }
 
+// --- 个人中心附加权限，基础资料、改密和订阅不受这些开关影响 ---
+const (
+	PortalTrend uint8 = 1 << iota
+	PortalLines
+	PortalTemplate
+	PortalReset
+	PortalAll = PortalTrend | PortalLines | PortalTemplate | PortalReset
+)
+
 // User represents a proxy subscriber with optional self-service portal login.
 type User struct {
+	PortalAccess         uint8      `gorm:"not null;default:0" json:"portal_access"`
 	ID                   uint       `gorm:"primaryKey"`
 	Username             string     `gorm:"size:64;uniqueIndex;not null"`
 	Nickname             string     `gorm:"size:64;not null;default:''"`

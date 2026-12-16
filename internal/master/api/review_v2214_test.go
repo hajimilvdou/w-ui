@@ -33,7 +33,8 @@ func TestB03StaleUserSessionRejectedMidFlightAcrossWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := store.User{
-		Username: "alice-b03", PasswordHash: pwHash, UUID: "uuid-b03-u1", SubToken: "tok-b03-orig",
+		PortalAccess: store.PortalTemplate | store.PortalReset,
+		Username:     "alice-b03", PasswordHash: pwHash, UUID: "uuid-b03-u1", SubToken: "tok-b03-orig",
 		PlanID: plan.ID, Enabled: true, SessionEpoch: 1,
 	}
 	st.DB().Create(&u)

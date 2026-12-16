@@ -39,7 +39,7 @@ test('外部落地一次绑定所有入口，回执不全时不建套餐，重�
   })
   let plans = 0
   const run = wizardRun([{ id: 'chains' }, { id: 'plan' }], async st => {
-    if (st.id === 'chains') await createWizardChains(1, entries, exit)
+    if (st.id === 'chains') assert.deepEqual(await createWizardChains(1, entries, exit), [1, 2])
     else plans++
     return 'ok'
   }, () => {})

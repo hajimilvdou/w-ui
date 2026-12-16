@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
+	"w-ui/pkg/protocol"
 )
 
 // --- 一次下发只使用一个读快照。证书写入和授权计算留到事务结束后 ---
@@ -20,6 +21,8 @@ type nodeConfigSnapshot struct {
 	targets         []store.ProbeTarget
 	inbounds        []store.Inbound
 	users           []store.User
+	entries         []store.ChainRoute
+	lineUsed        map[uint]*protocol.LineUsage
 	chains          []store.ChainRoute
 	incoming        []store.ChainRoute
 	local           map[uint]*store.Inbound
@@ -58,6 +61,15 @@ func (s *nodeConfigSnapshot) load(tx *gorm.DB, nodeID uint) error {
 		return err
 	}
 	if err := queryAuthorizedUsers(tx).Find(&s.users).Error; err != nil {
+		return err
+	}
+	var err error
+	s.entries, err = store.ChainEntries(tx)
+	if err != nil {
+		return err
+	}
+	s.lineUsed, err = store.NodeLineUsage(tx, nodeID, 0)
+	if err != nil {
 		return err
 	}
 	if err := tx.Where("transit_node_id = ? AND enabled = ?", nodeID, true).Find(&s.chains).Error; err != nil {

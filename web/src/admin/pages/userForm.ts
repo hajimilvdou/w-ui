@@ -4,6 +4,7 @@ import type { PlanModel } from '../types'
 type EnrollmentPlan = Pick<PlanModel, 'ID' | 'DefaultExpireDays'>
 
 export interface CreatedUserInfo {
+  id: number
   username: string
   password: string
   subUrl: string
@@ -48,7 +49,7 @@ export function userPassword(input: string) {
 
 /** 只把与本次提交匹配的开户结果交给弹窗，不保存原始回包。 */
 export async function createUser(
-  draft: { username: string; nickname: string; remark: string; password: string },
+  draft: { username: string; nickname: string; remark: string; password: string; portal_access?: number },
   expiry: ReturnType<typeof enrollmentExpiry>,
 ): Promise<CreatedUserInfo> {
   const username = draft.username.trim()
@@ -57,7 +58,7 @@ export async function createUser(
     method: 'POST',
     body: JSON.stringify({
       username, nickname: draft.nickname.trim(), remark: draft.remark.trim(),
-      password: userPassword(draft.password), ...expiry,
+      password: userPassword(draft.password), portal_access: draft.portal_access, ...expiry,
     }),
   })
   const u = reply?.user
@@ -68,6 +69,7 @@ export async function createUser(
     throw new Error('开户回执不完整，请先核对用户列表，避免重复创建')
   }
   return {
+    id: u.ID,
     username,
     password: reply.initial_password,
     subUrl: reply.sub_url,

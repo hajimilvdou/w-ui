@@ -1,3 +1,4 @@
+import { OwnerContext } from './adminRole'
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
@@ -29,6 +30,7 @@ import { externalSummaryURL } from './pages/nodes/externalSources'
 import { chainSummaryURL } from './pages/chainRoutes'
 import { CommandPalette, CommandPaletteTarget } from './components/CommandPalette'
 import type { SettingsSubTab } from './pages/SettingsPage'
+import { AccountSecurity } from './pages/settings/AccountSecurity'
 import { NAV_ITEMS, type NavID } from './navigation'
 
 // A1 + Plan A: Shared chunk loaders power both React.lazy(), hover preloading, and post-login idle warmup.
@@ -168,6 +170,7 @@ export const AdminApp: React.FC = () => {
   // Auth / First-run setup form
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
+  const [otp, setOtp] = useState<string | null>(null)
   const [authErr, setAuthErr] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
@@ -349,10 +352,15 @@ export const AdminApp: React.FC = () => {
       const ep = auth.initialized ? './api/auth/login' : './api/auth/setup'
       const res = await apiFetch(ep, {
         method: 'POST',
-        body: JSON.stringify({ username: username.trim(), password }),
+        body: JSON.stringify({ username: username.trim(), password, code: otp?.trim() }),
       })
+      if (res.requires_otp) {
+        setOtp('')
+        return
+      }
       clearSwrCache()
-      setAuth({ initialized: true, authed: true, username: res.username || username })
+      setOtp(null)
+      setAuth({ initialized: true, authed: true, username: res.username || username, owner: res.owner })
       setPassword('')
     } catch (err: any) {
       setAuthErr(err.message || '认证失败')
@@ -428,7 +436,7 @@ export const AdminApp: React.FC = () => {
               <input
                 className="m-input w-full"
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => { setUsername(e.target.value); setOtp(null) }}
                 required
                 autoFocus
               />
@@ -441,11 +449,18 @@ export const AdminApp: React.FC = () => {
                 type="password"
                 className="m-input w-full"
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => { setPassword(e.target.value); setOtp(null) }}
                 required
                 minLength={auth.initialized ? 1 : 6}
               />
             </div>
+            {otp !== null && (
+              <label className="block">
+                <span className="block m-muted mb-1">验证器动态码或一次性恢复码</span>
+                <input autoFocus autoComplete="one-time-code" className="m-input w-full font-mono" required
+                  placeholder="6 位动态码或 16 位恢复码" maxLength={16} value={otp} onChange={e => setOtp(e.target.value)} />
+              </label>
+            )}
             {authErr && <div className="text-red-500 text-xs">{authErr}</div>}
             <button
               type="submit"
@@ -462,6 +477,7 @@ export const AdminApp: React.FC = () => {
 
   return (
     <ConfirmProvider>
+      <OwnerContext value={!!auth.owner}>
       <div
         className={`${themeClass} m-app pb-10`}
         data-panel-theme={skin}
@@ -528,6 +544,7 @@ export const AdminApp: React.FC = () => {
                 </div>
               )}
               {NAV_ITEMS.map((item) => {
+                if (!auth.owner && item.id === 'certs') return null
                 const active = !droolMode && nav === item.id
                 return (
                   <button
@@ -536,8 +553,8 @@ export const AdminApp: React.FC = () => {
                     data-nav-id={item.id}
                     aria-current={active ? 'page' : undefined}
                     data-nav-active={active ? 'true' : undefined}
-                    onMouseEnter={() => preloadRoute(item.id)}
-                    onFocus={() => preloadRoute(item.id)}
+                    onMouseEnter={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
+                    onFocus={() => (auth.owner || item.id !== 'settings') && preloadRoute(item.id)}
                     onClick={() => {
                       setDroolMode(false)
                       setNav(item.id)
@@ -547,7 +564,7 @@ export const AdminApp: React.FC = () => {
                     }`}
                   >
                     <item.Icon className="w-4 h-4" aria-hidden="true" />
-                    {item.label}
+                    {item.id === 'settings' && !auth.owner ? '账号安全' : item.label}
                   </button>
                 )
               })}
@@ -658,10 +675,10 @@ export const AdminApp: React.FC = () => {
                 {nav === 'traffic' && (
                   <TrafficInfoPage
                     notify={notify}
-                    onOpenCerts={() => {
+                    onOpenCerts={auth.owner ? () => {
                       preloadRoute('certs')
                       setNav('certs')
-                    }}
+                    } : undefined}
                   />
                 )}
                 {nav === 'detail' && <TrafficDetailPage notify={notify} />}
@@ -670,9 +687,10 @@ export const AdminApp: React.FC = () => {
                 {nav === 'servers' && <ServersPage notify={notify} />}
                 {nav === 'chains' && <ChainsPage notify={notify} />}
                 {nav === 'plans' && <PlansPage notify={notify} />}
-                {nav === 'certs' && <CertificatesPage notify={notify} />}
+                {nav === 'certs' && auth.owner && <CertificatesPage notify={notify} />}
                 {nav === 'templates' && <TemplatesPage notify={notify} />}
-                {nav === 'settings' && (
+                {!auth.owner && (nav === 'settings' || nav === 'certs') && <div className="mx-auto max-w-xl"><AccountSecurity notify={notify} /></div>}
+                {auth.owner && nav === 'settings' && (
                   <SettingsPage
                     notify={notify}
                     activePanelSkin={skin}
@@ -703,6 +721,7 @@ export const AdminApp: React.FC = () => {
         {/* U5: Stacked Toast Notifications with Undo Support */}
         <ToastStack items={toastItems} onDismiss={dismissToast} />
       </div>
+      </OwnerContext>
     </ConfirmProvider>
   )
 }

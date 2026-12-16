@@ -52,6 +52,7 @@ func incrementTraffic(tx *gorm.DB, totals map[uint]int64) error {
 
 // IngestTrafficResult describes the idempotent outcome of processing one Agent TrafficReport.
 type IngestTrafficResult struct {
+	LineUsed          map[uint]*protocol.LineUsage
 	Duplicate         bool
 	BlockedClients    []string       // Authoritative blocked User UUIDs to piggyback on traffic.ack
 	NewlyBlockedUsers []User         // Users newly exceeding quota in this report (pushed cluster-wide)
@@ -393,6 +394,16 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 				}
 			}
 
+			// --- 日明细保留迟到数据，当前周期只累计与用户总量同一批已确认扣量 ---
+			var lines []LineUsage
+			for _, row := range trafficRows {
+				if row.InboundID != 0 && row.BilledBytes > 0 && policies[row.UserID].quotaEligible {
+					lines = append(lines, LineUsage{UserID: row.UserID, InboundID: row.InboundID, BilledBytes: row.BilledBytes})
+				}
+			}
+			if err := addLineUsage(tx, lines); err != nil {
+				return fmt.Errorf("写入线路用量: %w", err)
+			}
 			billedByUser = userBilledTotals
 			if err := incrementTraffic(tx, userBilledTotals); err != nil {
 				return err
@@ -409,7 +420,8 @@ func (s *Store) IngestTrafficReport(ctx context.Context, report protocol.Traffic
 		if err := result.loadQuotaAck(tx, now, nodeMult, billedByUser, wasBlocked); err != nil {
 			return fmt.Errorf("准备计费回执策略: %w", err)
 		}
-		return nil
+		result.LineUsed, err = NodeLineUsage(tx, report.NodeID, 0)
+		return err
 	})
 	if err != nil {
 		return nil, err

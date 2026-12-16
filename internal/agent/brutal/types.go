@@ -56,6 +56,7 @@ type PortRuntimeMetric struct {
 	DeliveryRateMbps float64 `json:"delivery_rate_mbps"`
 	AvgRTTMs         float64 `json:"avg_rtt_ms"`
 	MinRTTMs         float64 `json:"min_rtt_ms"`
+	RetransSampled   bool    `json:"retrans_sampled"`
 	RetransPct       float64 `json:"retrans_pct"`
 	LastError        string  `json:"last_error,omitempty"`
 }
@@ -76,6 +77,7 @@ type RuntimeSnapshot struct {
 	AggregateDeliveryMbs     float64             `json:"aggregate_delivery_mbps"`
 	AvgRTTMs                 float64             `json:"avg_rtt_ms"`
 	AvgMinRTTMs              float64             `json:"avg_min_rtt_ms"`
+	RetransSampled           bool                `json:"retrans_sampled"`
 	AvgRetransPct            float64             `json:"avg_retrans_pct"`
 	AntiCollapseCount        uint64              `json:"anti_collapse_count"`
 	AntiCollapseHitCount     uint64              `json:"anti_collapse_hit_count,omitempty"`

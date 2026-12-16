@@ -9,10 +9,11 @@ import (
 	"gorm.io/gorm"
 
 	"w-ui/internal/master/store"
+	"w-ui/internal/testutil"
 )
 
 func TestMonthlyResetAcrossBatches(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "reset.db"))
+	st, err := store.Open(filepath.Join(testutil.TempDir(t), "reset.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,9 +41,9 @@ func TestMonthlyResetAcrossBatches(t *testing.T) {
 	var rows []store.TrafficDaily
 	for _, u := range users[:502] {
 		rows = append(rows,
-			store.TrafficDaily{UserID: u.ID, StatDate: "2026-02-28", BilledBytes: 10},
-			store.TrafficDaily{UserID: u.ID, StatDate: "2026-03-04", BilledBytes: int64(u.ID)},
-			store.TrafficDaily{UserID: u.ID, StatDate: "2026-03-05", BilledBytes: 2000})
+			store.TrafficDaily{UserID: u.ID, InboundID: 1, StatDate: "2026-02-28", BilledBytes: 10},
+			store.TrafficDaily{UserID: u.ID, InboundID: 1, StatDate: "2026-03-04", BilledBytes: int64(u.ID)},
+			store.TrafficDaily{UserID: u.ID, InboundID: 1, StatDate: "2026-03-05", BilledBytes: 2000})
 	}
 	if err := st.DB().CreateInBatches(&rows, 100).Error; err != nil {
 		t.Fatal(err)
@@ -62,6 +63,10 @@ func TestMonthlyResetAcrossBatches(t *testing.T) {
 	if err := st.DB().Order("id").Find(&got).Error; err != nil || len(got) != len(users) {
 		t.Fatalf("读取重置结果失败: %d, %v", len(got), err)
 	}
+	var lines []store.LineUsage
+	if err := st.DB().Order("user_id").Find(&lines).Error; err != nil || len(lines) != 502 {
+		t.Fatalf("读取单线用量失败 %d, %v", len(lines), err)
+	}
 	for i, u := range got {
 		date, used := "2026-02-28", int64(u.ID)+10
 		switch i {
@@ -69,6 +74,9 @@ func TestMonthlyResetAcrossBatches(t *testing.T) {
 			date, used = "2026-03-03", int64(u.ID)
 		case 502:
 			used = 0
+		}
+		if used > 0 && (lines[i].UserID != u.ID || lines[i].BilledBytes != used) {
+			t.Fatalf("用户 %d 单线用量 %d，预期与账号用量一致 %d", u.ID, lines[i].BilledBytes, used)
 		}
 		if u.QuotaResetUTCDate != date || u.TrafficUsedBytes != used {
 			t.Fatalf("用户 %d 重置日期=%s，用量=%d，预期 %s 和 %d", u.ID, u.QuotaResetUTCDate, u.TrafficUsedBytes, date, used)

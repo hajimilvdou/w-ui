@@ -1,3 +1,4 @@
+import { canExport, SubscriptionAvailability, usePlanImpact } from '@shared/SubscriptionAvailability'
 import { useState } from 'react'
 import { Copy } from 'lucide-react'
 import { QrCodeBox } from '@shared/QrCodeBox'
@@ -17,13 +18,16 @@ const formats: Record<Format, string> = {
 }
 
 /** 新建用户和日常管理共用同一份交付内容，切换格式时同步更新二维码与复制地址。 */
-export function SubscriptionDelivery({ username, url, transportAllowed, notify }: {
+export function SubscriptionDelivery({ userID, username, url, transportAllowed, notify }: {
+  userID: number
   username: string
   url: string
   transportAllowed: boolean
   notify: ToastFn
 }) {
   const [format, setFormat] = useState<Format>('auto')
+  const impact = usePlanImpact(userID)
+  const availability = transportAllowed && !impact?.data?.unavailable ? impact?.data?.availability : undefined
   const links = subscriptionLinks(url, `W-UI-${username}`)
   // --- 小火箭识别专用扫码内容，手动添加仍用 Base64 的原始订阅地址 ---
   const address = links.plain[format === 'shadowrocket' ? 'base64' : format]
@@ -36,20 +40,22 @@ export function SubscriptionDelivery({ username, url, transportAllowed, notify }
           当前地址无法更新订阅。请在「系统设置」中检查全站订阅开关和 HTTPS 要求。
         </p>
       )}
+      {transportAllowed && !impact?.data?.unavailable && <SubscriptionAvailability data={availability} error={impact?.error} />}
       <div className="flex flex-wrap gap-1.5" role="group" aria-label="选择客户端">
         {(Object.keys(formats) as Format[]).map(key => (
           <button
             key={key}
+            disabled={!canExport(availability, key)}
             type="button"
             aria-pressed={format === key}
             onClick={() => setFormat(key)}
-            className={`rounded-xl px-3 py-2 text-[13px] font-medium cursor-pointer ${format === key ? 'm-cocoa' : 'm-subtle hover:opacity-80'}`}
+            className={`rounded-xl px-3 py-2 text-[13px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${format === key ? 'm-cocoa' : 'm-subtle hover:opacity-80'}`}
           >
             {formats[key]}
           </button>
         ))}
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-[auto_minmax(0,1fr)] items-center gap-4 sm:gap-6">
+      {canExport(availability, format) && <div className="grid grid-cols-1 sm:grid-cols-[auto_minmax(0,1fr)] items-center gap-4 sm:gap-6">
         <QrCodeBox
           value={qr}
           size={192}
@@ -73,7 +79,7 @@ export function SubscriptionDelivery({ username, url, transportAllowed, notify }
           </button>
           <p className="text-xs m-muted">链接和二维码仅发给本人，拿到它们的人也能使用这份订阅。</p>
         </div>
-      </div>
+      </div>}
     </section>
   )
 }

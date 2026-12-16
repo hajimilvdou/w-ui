@@ -67,7 +67,8 @@ func TestOfflinePlanPolicyStaticSync(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	db := st.DB()
-	plan := store.Plan{Name: "mixed", TrafficLimitBytes: 100}
+	plan := store.Plan{Name: "mixed", TrafficLimitBytes: 100, EnforceRules: true,
+		AutoThrottleRulesJSON: `[{"threshold_mbps":8,"limit_mbps":4,"duration_sec":10,"penalty_min":2}]`}
 	node := store.Node{Name: "mixed"}
 	for _, row := range []any{&plan, &node} {
 		if err := db.Create(row).Error; err != nil {
@@ -116,6 +117,9 @@ func TestOfflinePlanPolicyStaticSync(t *testing.T) {
 		t.Fatal("静态账号同步遗漏了对旧入站的撤权")
 	}
 	pair := deltas(false, 2)
+	if pair[1].User.Limits == nil || cfg.Users[0].Limits == nil || !slices.Equal(pair[1].User.Limits.Throttle, cfg.Users[0].Limits.Throttle) || len(pair[1].User.Limits.Throttle) != 1 {
+		t.Fatal("增量和全量下发的自动降速规则不一致")
+	}
 	if pair[0].Action != protocol.UserDeltaRemove || pair[1].Action != protocol.UserDeltaUpsert ||
 		!slices.Equal(pair[1].InboundTags, []string{"new"}) {
 		t.Fatal("未安排全量同步的节点丢失了成对的授权更新")
@@ -135,5 +139,17 @@ func TestOfflinePlanPolicyStaticSync(t *testing.T) {
 	}
 	if block := deltas(true, 1)[0]; block.Action != protocol.UserDeltaBlock || block.QuotaOnly || block.User.Enabled {
 		t.Fatal("停用账号必须独立撤权")
+	}
+}
+
+func TestOfflinePlanPolicyFreeLine(t *testing.T) {
+	plan := &store.Plan{EnforceRules: true}
+	acl, err := plan.NodePolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := nodeQuotaRule(plan, acl, 0, nil)
+	if rule == nil || rule.Multiplier != 0 {
+		t.Fatal("免费线路预估扣量不应回退为一倍")
 	}
 }

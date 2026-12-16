@@ -52,6 +52,13 @@ import {
 } from '../pages/drool/brutalTask'
 import { accelerationLevels, bandwidthModes, normalizeBrutalStrategy, serverBandwidthMode } from '../pages/nodes/inboundEdit'
 
+// --- 未采样和实测为零需区分，旧节点只在有非零读数时展示 ---
+function transportStats(rtt?: number, retrans?: number, sampled?: boolean) {
+  const delay = rtt ? `${rtt.toFixed(0)} ms` : '暂无数据'
+  const ratio = retrans != null && (sampled || retrans > 0) ? `${retrans.toFixed(1)}%` : '暂无数据'
+  return `延迟 ${delay} · TCP 重传率 ${ratio}`
+}
+
 const QUICK_RATE_PRESETS = [50, 100, 200, 500, 1000]
 
 const DEFAULT_BRUTAL_CFG: NodeBrutalConfig = {
@@ -697,13 +704,13 @@ export const BrutalWorkbenchPanel: React.FC<{
 
         <div className="tcpfit-metric-tile space-y-0.5">
           <div className="text-[10px] m-muted flex items-center gap-1">
-            <Activity className="w-3 h-3" /> 实时速率 / 丢包
+            <Activity className="w-3 h-3" /> 实时速率 / TCP 重传
           </div>
           <div className="font-mono font-bold" style={{ color: 'var(--m-teal)' }}>
             {(rt?.aggregate_delivery_mbps || 0).toFixed(1)} Mbps
           </div>
           <div className="text-[10px] m-muted font-mono">
-            延迟 {(rt?.avg_rtt_ms || 0).toFixed(0)}ms · 丢包 {(rt?.avg_retrans_pct || 0).toFixed(1)}% · 降速 {rt?.anti_collapse_count || 0}次
+            {transportStats(rt?.avg_rtt_ms, rt?.avg_retrans_pct, rt?.retrans_sampled)} · 降速 {rt?.anti_collapse_count || 0}次
             {rt?.anti_collapse_hit_count && rt.anti_collapse_hit_count > (rt.anti_collapse_count || 0)
               ? ` (命中${rt.anti_collapse_hit_count})`
               : ''}
@@ -1207,7 +1214,7 @@ export const BrutalWorkbenchPanel: React.FC<{
                               )}
                             </div>
                             <div className="text-[10px] m-muted">
-                              {metric.active_conns}流{' · '}延迟 {metric.avg_rtt_ms.toFixed(0)}ms · 丢包 {metric.retrans_pct.toFixed(1)}%
+                              {metric.active_conns}流{' · '}{transportStats(metric.avg_rtt_ms, metric.retrans_pct, metric.retrans_sampled)}
                             </div>
                             {(metric.loopback_conns || 0) > 0 && (
                               <div className="text-[10px] text-amber-500">

@@ -99,11 +99,13 @@ func (h *SessionHandle) WaitDown(n int) error {
 // RecordUp atomically adds n uplink bytes to user counter (which also feeds node-level proxy/chain totals).
 func (h *SessionHandle) RecordUp(n int64) {
 	h.counter.AddUp(n)
+	h.recordSpeed(n)
 }
 
 // RecordDown atomically adds n downlink bytes to user counter (which also feeds node-level proxy/chain totals).
 func (h *SessionHandle) RecordDown(n int64) {
 	h.counter.AddDown(n)
+	h.recordSpeed(n)
 }
 
 // SetCleanup registers a resource teardown callback (such as stopping a context.AfterFunc)
@@ -167,6 +169,7 @@ type userState struct {
 	policy      protocol.UserPolicy
 	quotaRem    int64 // 与 metered 一同由 PolicyEnforcer.mu 保护
 	speed       atomic.Pointer[userSpeedLimit]
+	limits      atomic.Pointer[planRuntime]
 	first, last *SessionHandle
 	expiryTimer *time.Timer
 	connections int
@@ -190,6 +193,7 @@ type PolicyEnforcer struct {
 	blockedUUIDs map[string]struct{}
 	access       inboundAccess
 	tracker      *TrafficTracker
+	lineMetered  int
 	metered      int // 需要预判额度的用户数，包含已耗尽但可能还有尾流的用户
 	nowFn        func() time.Time
 }
@@ -251,11 +255,15 @@ func (e *PolicyEnforcer) ShouldFlushQuotaWithPending(pending [][]protocol.UserTr
 	// --- 与会话接入保持同一锁顺序：用户策略在前，流量跟踪器在后 ---
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.metered == 0 || e.tracker == nil {
+	if (e.metered == 0 && e.lineMetered == 0) || e.tracker == nil {
 		return false
 	}
 	rates := make(billing.Rates)
 	used := make(map[uint]int64)
+	var lineUsed map[counterKey]int64
+	if e.lineMetered > 0 {
+		lineUsed = make(map[counterKey]int64)
+	}
 	reached := func(d TrafficDelta, queued bool) bool {
 		prev := used[d.UserID]
 		// --- 只为本轮有新增扣量的用户补算旧批次，避免队列本身反复触发上报 ---
@@ -263,11 +271,15 @@ func (e *PolicyEnforcer) ShouldFlushQuotaWithPending(pending [][]protocol.UserTr
 			return false
 		}
 		st := e.usersByID[d.UserID]
-		if st == nil || st.quotaRem == 0 {
+		if st == nil {
 			return false
 		}
 		rem := st.quotaRem
-		if rem < 0 {
+		lineRem := lineRemaining(&st.policy, d.InboundID)
+		if rem == 0 && lineRem == 0 {
+			return false
+		}
+		if rem < 0 || lineRem < 0 {
 			return true
 		}
 		mode, mult := "", 1.0
@@ -284,7 +296,14 @@ func (e *PolicyEnforcer) ShouldFlushQuotaWithPending(pending [][]protocol.UserTr
 		if charge == 0 {
 			return false
 		}
-		if charge >= rem-prev {
+		if lineRem > 0 {
+			key := counterKey{d.UserID, d.InboundID}
+			if charge >= lineRem-lineUsed[key] {
+				return true
+			}
+			lineUsed[key] += charge
+		}
+		if rem > 0 && charge >= rem-prev {
 			return true
 		}
 		used[d.UserID] = prev + charge
@@ -381,6 +400,7 @@ func (e *PolicyEnforcer) applyUserLocked(u protocol.UserPolicy, toClose []*Sessi
 	speedChanged := st.policy.SpeedLimitKbps != u.SpeedLimitKbps
 	expiryChanged := !st.policy.ExpiresAt.Equal(u.ExpiresAt)
 	previous := len(toClose)
+	oldLimits, recount := e.changeLimitsLocked(st, u.Limits)
 	st.policy = u
 	e.setQuotaLocked(st, u.QuotaRemainingBytes, u.QuotaBilledBytes)
 	// --- 已经在线的用户可能刚被缩短有效期，必须在当前同步中完成撤权 ---
@@ -388,29 +408,38 @@ func (e *PolicyEnforcer) applyUserLocked(u protocol.UserPolicy, toClose []*Sessi
 	if st.first != nil && !u.ExpiresAt.IsZero() {
 		now = e.nowFn()
 	}
-	if _, blocked := e.blockedUUIDs[u.UUID]; !u.Enabled || blocked || changed || st.expiredAt(now) {
+	_, blocked := e.blockedUUIDs[u.UUID]
+	revoke := !u.Enabled || blocked || changed || st.expiredAt(now)
+	if revoke {
 		st.stopExpiryLocked()
-		toClose = st.appendSessionsLocked(toClose)
-	} else {
-		if expiryChanged && st.first != nil {
-			st.scheduleExpiryLocked(now)
-		}
-		if e.access != nil {
-			for sh := st.first; sh != nil; sh = sh.next {
-				if !e.access.allows(sh.inboundID, u.UserID) {
-					toClose = append(toClose, sh)
-				}
+	} else if expiryChanged && st.first != nil {
+		st.scheduleExpiryLocked(now)
+	}
+	limits := st.limits.Load()
+	if revoke || e.access != nil || u.Limits != nil {
+		for sh := st.first; sh != nil; sh = sh.next {
+			if revoke || !e.access.allows(sh.inboundID, u.UserID) || lineRemaining(&u, sh.inboundID) < 0 || recount && limits.full(sh.inboundID) {
+				toClose = append(toClose, sh)
+				continue
+			}
+			if recount {
+				limits.count(sh.inboundID, 1)
 			}
 		}
 	}
 	// --- 先标记本轮撤销的会话，再唤醒限速等待，避免解除限速时放行被撤销的连接 ---
 	for _, h := range toClose[previous:] {
 		h.retiring.Store(true)
+		// --- 先为保留的会话分配名额，再补记待关闭的连接，与解锁后的 detach 成对 ---
+		if recount {
+			limits.count(h.inboundID, 1)
+		}
+	}
+	if oldLimits != nil {
+		oldLimits.stop(limits)
 	}
 	if speedChanged {
-		if old := st.speed.Swap(buildRateLimiters(u.SpeedLimitKbps)); old != nil {
-			close(old.changed)
-		}
+		replaceSpeed(&st.speed, buildRateLimiters(u.SpeedLimitKbps, accountSpeed))
 	}
 	return toClose
 }
@@ -451,6 +480,9 @@ func (e *PolicyEnforcer) removeUserLocked(uid uint, st *userState, toClose []*Se
 	st.stopExpiryLocked()
 	e.unlinkUUIDLocked(uid, st.policy.UUID)
 	e.setQuotaLocked(st, 0, 0)
+	if p := st.limits.Load(); p != nil && p.metered {
+		e.lineMetered--
+	}
 	delete(e.usersByID, uid)
 	return st.appendSessionsLocked(toClose)
 }
@@ -585,12 +617,17 @@ func (e *PolicyEnforcer) AcquireSession(userUUID string, inboundID uint, clientA
 
 	st.mu.Lock()
 	now := e.nowFn()
-	if !st.policy.Enabled || st.expiredAt(now) {
+	if !st.policy.Enabled || st.expiredAt(now) || lineRemaining(&st.policy, inboundID) < 0 {
 		st.mu.Unlock()
 		e.mu.RUnlock()
 		return nil, ErrUserBlocked
 	}
 
+	if st.limits.Load().full(inboundID) {
+		st.mu.Unlock()
+		e.mu.RUnlock()
+		return nil, ErrMaxConnectionsExceed
+	}
 	// --- 常见的单连接替换复用栈空间 ---
 	var single [1]*SessionHandle
 	toKick, err := st.reserveLocked(ip, now, single[:0])
@@ -761,6 +798,7 @@ func (st *userState) attachLocked(h *SessionHandle, now time.Time) {
 	}
 	st.last = h
 	st.connections++
+	st.limits.Load().count(h.inboundID, 1)
 	if ip := h.clientIP; ip != "" {
 		device := st.devices[ip]
 		device.active++
@@ -785,6 +823,7 @@ func (st *userState) detachLocked(h *SessionHandle, now time.Time) {
 	}
 	h.prev, h.next = nil, nil
 	st.connections--
+	st.limits.Load().count(h.inboundID, -1)
 	if st.connections == 0 {
 		st.stopExpiryLocked()
 	}
@@ -843,8 +882,20 @@ func (h *SessionHandle) waitBytes(n int, up bool) error {
 	if h.state == nil {
 		return nil
 	}
+	if err := h.waitBudget(n, up, accountSpeed); err != nil || h.state.limits.Load() == nil {
+		return err
+	}
+	for scope := lineSpeed; scope <= penaltySpeed; scope++ {
+		if err := h.waitBudget(n, up, scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *SessionHandle) waitBudget(n int, up bool, scope speedScope) error {
 	for n > 0 {
-		speed := h.state.speed.Load()
+		speed := h.bucket(scope)
 		if h.closed.Load() || h.retiring.Load() {
 			return context.Canceled
 		}
@@ -876,16 +927,22 @@ func (h *SessionHandle) waitBytes(n int, up bool) error {
 	return nil
 }
 
-func buildRateLimiters(speedLimitKbps int) *userSpeedLimit {
+func buildRateLimiters(speedLimitKbps int, scope speedScope) *userSpeedLimit {
 	if speedLimitKbps <= 0 {
 		return nil
 	}
 	// --- 千比特每秒换算为字节每秒，保留四分之一秒的突发容量 ---
 	rateBps := rate.Limit(float64(speedLimitKbps) * 125)
 	burst := max(minBucketBurst, int(rateBps/4))
+	// --- 账号沿用上下行各自限速，线路、转发与临时降速按双向合计 ---
+	up := rate.NewLimiter(rateBps, burst)
+	down := up
+	if scope == accountSpeed {
+		down = rate.NewLimiter(rateBps, burst)
+	}
 	return &userSpeedLimit{
-		up:      rate.NewLimiter(rateBps, burst),
-		down:    rate.NewLimiter(rateBps, burst),
+		up:      up,
+		down:    down,
 		burst:   burst,
 		changed: make(chan struct{}),
 	}

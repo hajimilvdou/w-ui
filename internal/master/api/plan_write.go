@@ -68,7 +68,7 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 		"ExpireAction": &p.ExpireAction, "DefaultExpireDays": &p.DefaultExpireDays,
 		"SpeedLimitKbps": &p.SpeedLimitKbps, "MaxConnections": &p.MaxConnections, "MaxOnlineIPs": &p.MaxOnlineIPs,
 		"OverLimitAction": &p.OverLimitAction, "AutoThrottleRulesJSON": &p.AutoThrottleRulesJSON,
-		"ForwardQuotaJSON": &p.ForwardQuotaJSON, "UsePlanNodeNames": &p.UsePlanNodeNames,
+		"EnforceRules": &p.EnforceRules, "ForwardQuotaJSON": &p.ForwardQuotaJSON, "UsePlanNodeNames": &p.UsePlanNodeNames,
 		"DefaultTemplateID": &p.DefaultTemplateID, "ClientTemplatesJSON": &p.ClientTemplatesJSON,
 		"NodeTagsJSON": &p.NodeTagsJSON, "NodeOverridesJSON": &p.NodeOverridesJSON,
 	})
@@ -115,16 +115,10 @@ func readPlanFields(r *http.Request) (store.Plan, []string, error) {
 	if slices.Contains(fields, "ResetMode") && p.ResetMode != "fixed_day" && p.ResetMode != "bind_date" {
 		return p, nil, errors.New("请选择按固定日或绑定日重置")
 	}
-	if err := validatePlanExtras(p, fields); err != nil {
-		return p, nil, err
-	}
 	// --- 未提交的权限字段保持原样，显式清空必须传合法的空对象或空数组 ---
 	if (slices.Contains(fields, "NodeOverridesJSON") && p.NodeOverridesJSON == "") ||
 		(slices.Contains(fields, "NodeTagsJSON") && p.NodeTagsJSON == "") {
 		return p, nil, errors.New("套餐节点权限不能为空字符串")
-	}
-	if _, err := p.NodePolicy(); err != nil {
-		return p, nil, err
 	}
 	// --- 沿用套餐授权校验，额外从原文检查新提交的数字，保留未识别字段 ---
 	if p.NodeOverridesJSON != "" {
@@ -199,8 +193,37 @@ var errPlanChanged = errors.New("套餐已被修改，请重新加载后再保�
 // --- 普通编辑与修复共用版本校验。相邻写入可能共享时间戳，还要比较节点配置原值 ---
 func planNodeVersion(p *store.Plan) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%d:%d:%t:%d:%s%s", p.ID, p.UpdatedAt.UnixNano(), p.UsePlanNodeNames, len(p.NodeTagsJSON), p.NodeTagsJSON, p.NodeOverridesJSON)
+	fmt.Fprintf(h, "%d:%d:%t:%t", p.ID, p.UpdatedAt.UnixNano(), p.UsePlanNodeNames, p.EnforceRules)
+	for _, raw := range []string{p.NodeTagsJSON, p.NodeOverridesJSON, p.AutoThrottleRulesJSON, p.ForwardQuotaJSON} {
+		fmt.Fprintf(h, ":%d:%s", len(raw), raw)
+	}
 	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// --- 预览和保存按相同顺序合并规则，未改动的字段取事务内的真实值 ---
+func mergePlanRules(current *store.Plan, patch *store.Plan, fields []string) bool {
+	changed := false
+	for _, field := range fields {
+		switch field {
+		case "EnforceRules":
+			current.EnforceRules = patch.EnforceRules
+		case "NodeTagsJSON":
+			current.NodeTagsJSON = patch.NodeTagsJSON
+		case "NodeOverridesJSON":
+			current.NodeOverridesJSON = patch.NodeOverridesJSON
+		case "AutoThrottleRulesJSON":
+			current.AutoThrottleRulesJSON = patch.AutoThrottleRulesJSON
+		case "ForwardQuotaJSON":
+			current.ForwardQuotaJSON = patch.ForwardQuotaJSON
+		case "UsePlanNodeNames":
+			current.UsePlanNodeNames = patch.UsePlanNodeNames
+			continue
+		default:
+			continue
+		}
+		changed = true
+	}
+	return changed
 }
 
 // --- 只写明确提交的列，保留零值。资料编辑和空套餐不触发节点全量同步 ---
@@ -208,11 +231,7 @@ func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string, ifMatch 
 	var sync bool
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var existing store.Plan
-		query := tx.Select("id", "default_template_id", "client_templates_json")
-		if ifMatch != "" {
-			query = tx.Select("id", "updated_at", "use_plan_node_names", "node_tags_json", "node_overrides_json", "default_template_id", "client_templates_json")
-		}
-		if err := query.First(&existing, id).Error; err != nil {
+		if err := tx.First(&existing, id).Error; err != nil {
 			return err
 		}
 		// --- 在同一事务内检查编辑快照，避免旧页面覆盖已更新的权限 ---
@@ -235,11 +254,31 @@ func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string, ifMatch 
 				return err
 			}
 		}
+		if existing.EnforceRules && slices.Contains(fields, "EnforceRules") && !p.EnforceRules {
+			return fmt.Errorf("%w：已启用的套餐请直接调整具体规则", errPlanRules)
+		}
+		if mergePlanRules(&existing, p, fields) {
+			if existing.EnforceRules {
+				if err := validateExecution(tx, &existing); err != nil {
+					return err
+				}
+			} else {
+				// --- 尚未启用的旧套餐可以逐项修复，只校验本次提交的字段 ---
+				if err := validatePlanExtras(*p, fields); err != nil {
+					return fmt.Errorf("%w：%v", errPlanRules, err)
+				}
+				if _, err := p.NodePolicy(); err != nil {
+					return fmt.Errorf("%w：%v", errPlanRules, err)
+				}
+			}
+		}
 		if err := requireSingleWrite(tx.Model(&existing).Select(fields).Updates(p)); err != nil {
 			return err
 		}
 		affectsUsers := slices.ContainsFunc(fields, func(field string) bool {
 			switch field {
+			case "EnforceRules", "AutoThrottleRulesJSON", "ForwardQuotaJSON":
+				return existing.EnforceRules
 			case "TrafficLimitBytes", "SpeedLimitKbps", "TrafficCalcMode", "MaxConnections", "MaxOnlineIPs", "OverLimitAction", "NodeTagsJSON", "NodeOverridesJSON":
 				return true
 			}
@@ -260,4 +299,46 @@ func savePlanEdit(db *gorm.DB, id uint, p *store.Plan, fields []string, ifMatch 
 		return err
 	})
 	return sync && err == nil, err
+}
+
+var errPlanRules = errors.New("套餐规则无效")
+
+// --- 按事务内的最终值校验，避免只提交启用开关时跳过已保存的规则 ---
+func validateExecution(tx *gorm.DB, p *store.Plan) error {
+	if err := validatePlanExtras(*p, []string{"AutoThrottleRulesJSON", "ForwardQuotaJSON"}); err != nil {
+		return fmt.Errorf("%w：%v", errPlanRules, err)
+	}
+	acl, err := p.NodePolicy()
+	if err != nil {
+		return fmt.Errorf("%w：%v", errPlanRules, err)
+	}
+	const maxMbps = (1<<53 - 1) / 1000.0
+	for key, item := range acl.Items {
+		if strings.HasPrefix(key, "inb:") && (item.SpeedMbps < 0 || item.SpeedMbps > maxMbps || item.MaxConns < 0 || item.QuotaGB < 0 || item.QuotaGB*(1<<30) >= 1<<63) {
+			return fmt.Errorf("%w：线路 %s 的速度、连接数或流量超出范围", errPlanRules, key)
+		}
+	}
+	for i, rule := range acl.Rules.Throttle {
+		if rule.LimitMbps >= rule.ThresholdMbps || rule.ThresholdMbps > maxMbps || rule.DurationSec > int(math.MaxInt64/int64(time.Second)) || rule.PenaltyMin > int(math.MaxInt64/int64(time.Minute)) {
+			return fmt.Errorf("%w：第 %d 条降速目标应小于触发速度，速率和时间应在有效范围内", errPlanRules, i+1)
+		}
+	}
+	quota := acl.Rules.Forward
+	if !quota.Enabled || quota.MaxRules == 0 {
+		return nil
+	}
+	if len(quota.ChainIDs) > quota.MaxRules || quota.SpeedMbps > maxMbps {
+		return fmt.Errorf("%w：所选链数超过上限或转发速度超出范围", errPlanRules)
+	}
+	rows, err := store.ChainEntries(tx)
+	if err != nil {
+		return err
+	}
+	acl.Rules.BindChains(rows)
+	for _, id := range quota.ChainIDs {
+		if !acl.Rules.AllowsChain(id) {
+			return fmt.Errorf("%w：转发链 #%d 不可用，请检查启用状态、入口数和同入口的服务端转发授权", errPlanRules, id)
+		}
+	}
+	return nil
 }

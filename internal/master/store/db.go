@@ -634,7 +634,7 @@ func (s *Store) ResetUserSubscriptionToken(ctx context.Context, userID uint) (st
 
 // ResetUserSubscriptionTokenForSession rotates a user's subscription token only while the session epoch remains valid.
 func (s *Store) ResetUserSubscriptionTokenForSession(ctx context.Context, userID uint, epoch int64) (string, error) {
-	return resetUserSubscriptionToken(UserSessionScope(s.DB().WithContext(ctx), userID, epoch))
+	return resetUserSubscriptionToken(UserSessionScope(s.DB().WithContext(ctx), userID, epoch).Where("portal_access & ? != 0", PortalReset))
 }
 
 func resetUserSubscriptionToken(q *gorm.DB) (string, error) {
@@ -795,6 +795,7 @@ func (s *Store) migrateAndSeedLocked() error {
 		&ChainRoute{},
 		&ExternalSub{},
 		&TrafficDaily{},
+		&LineUsage{},
 		&NodeTrafficDaily{},
 		&AgentReportState{},
 		&AgentReportBootState{},

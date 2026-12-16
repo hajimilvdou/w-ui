@@ -126,7 +126,7 @@ func TestFullAdminUserSubscriptionAndProbeSkinWorkflow(t *testing.T) {
 	}
 	planID := uint(planOut["ID"].(float64))
 
-	code, userOut := postJSON(adminClient, adminPath+"/api/users", `{"username":"alice","password":"alicepass","plan_id":`+itoaUint(planID)+`,"expire_days":30}`)
+	code, userOut := postJSON(adminClient, adminPath+"/api/users", `{"username":"alice","password":"alicepass","portal_access":8,"plan_id":`+itoaUint(planID)+`,"expire_days":30}`)
 	if code != 201 {
 		t.Fatalf("create user failed: %d %+v", code, userOut)
 	}

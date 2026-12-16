@@ -1,3 +1,4 @@
+import { useOwner } from '@admin/adminRole'
 import { useSniCheck } from './useSniCheck'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, ArrowRight, CheckCircle2, ChevronDown, ChevronUp, Eye, EyeOff, Globe, KeyRound, Lock, RefreshCw, ShieldCheck, Sparkles, X } from 'lucide-react'
@@ -69,7 +70,8 @@ export const AddNodeWizardModal: React.FC<{
   const [anytlsPadding, setAnytlsPadding] = useState(DEFAULT_ANYTLS_PADDING)
   const [anytlsAlpn, setAnytlsAlpn] = useState('h2,http/1.1')
   const [sni, setSni] = useState('aws.amazon.com')
-  const [certSource, setCertSource] = useState<TlsCertSource>('acme')
+  const defaultCertSource = useOwner() ? 'acme' : 'self_signed'
+  const [certSource, setCertSource] = useState<TlsCertSource>(defaultCertSource)
   const [tlsCertPem, setTlsCertPem] = useState('')
   const [tlsKeyPem, setTlsKeyPem] = useState('')
   const [certSha256, setCertSha256] = useState('')
@@ -134,6 +136,7 @@ export const AddNodeWizardModal: React.FC<{
     if (!nameManuallyEdited && selectedServer) {
       setName(`${selectedServer.name}-${protoDisplaySuffix(p)}`)
     }
+    setCertSource(defaultCertSource)
     switch (p) {
       case 'vless':
         setTransport('tcp')
@@ -143,27 +146,23 @@ export const AddNodeWizardModal: React.FC<{
         break
       case 'anytls':
         setTlsMode('tls')
-        setCertSource('acme')
         setPort(8443)
         setSni('')
         break
       case 'hysteria2':
         setTlsMode('tls')
-        setCertSource('acme')
         setPort(8443)
         setSni('')
         break
       case 'trojan':
         setTransport('tcp')
         setTlsMode('tls')
-        setCertSource('acme')
         setPort(443)
         setSni('')
         break
       case 'vmess':
         setTransport('ws')
         setTlsMode('tls')
-        setCertSource('acme')
         setPort(8443)
         setSni('')
         setWsPath('/w-vmess')

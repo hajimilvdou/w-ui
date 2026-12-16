@@ -80,6 +80,52 @@ type adminInboundRow struct {
 	EditVersion string `json:",omitempty"`
 }
 
+// --- 业务账号可以新建自动签发的入口。已有配置只允许局部修改，避免整段覆盖证书或把密钥迁到另一台机器 ---
+func operatorCanCreateInbound(inb store.Inbound) bool {
+	settings, err := protocol.DecodeInboundSettings([]byte(inb.SettingsJSON))
+	if err != nil {
+		return false
+	}
+	source := settings["tlsCertSource"]
+	if source != nil && source != "" && source != "self_signed" {
+		return false
+	}
+	cert, err := protocol.ResolveInboundCertificate(inb.Protocol, settings)
+	return err == nil && !cert.Nested && cert.CertFile == "" && cert.SHA256 == ""
+}
+
+func operatorCanEditInbound(edit inboundEdit) bool {
+	if edit.has("SettingsJSON") || edit.has("NodeID") || edit.has("TLSMode") || edit.has("Protocol") {
+		return false
+	}
+	for key := range edit.settingsPatch {
+		if allowedSettingsPatchKeys[key] != businessField {
+			return false
+		}
+	}
+	return true
+}
+
+// --- 业务管理员仅需可编辑字段和证书来源，列表与创建回执使用同一视图 ---
+func inboundForAdmin(r *http.Request, inb store.Inbound) (store.Inbound, error) {
+	claims := currentAdminClaims(r)
+	if claims == nil || claims.OperatorRevision == 0 {
+		return inb, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(inb.SettingsJSON), &fields); err != nil {
+		return inb, err
+	}
+	for key := range fields {
+		if allowedSettingsPatchKeys[key] != businessField && key != "tlsCertSource" {
+			delete(fields, key)
+		}
+	}
+	raw, err := json.Marshal(fields)
+	inb.SettingsJSON = string(raw)
+	return inb, err
+}
+
 func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 	st := deps.Store
 	h := deps.Hub
@@ -131,8 +177,13 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		}
 		rows := make([]adminInboundRow, len(list))
 		for i, inb := range list {
+			view, err := inboundForAdmin(r, inb)
+			if err != nil {
+				writeErr(w, 500, "读取节点配置失败")
+				return
+			}
 			rows[i] = adminInboundRow{
-				Inbound:     inb,
+				Inbound:     view,
 				EditVersion: inboundEditVersion(&inb),
 			}
 		}
@@ -146,6 +197,10 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			return
 		}
 		inb := create.row
+		if claims := currentAdminClaims(r); claims != nil && claims.OperatorRevision != 0 && !operatorCanCreateInbound(inb) {
+			writeErr(w, 403, "自定义证书请由主管理员配置")
+			return
+		}
 		inb.ID = 0
 		inb.CreatedAt, inb.UpdatedAt = time.Time{}, time.Time{}
 		protoLow := strings.ToLower(strings.TrimSpace(inb.Protocol))
@@ -222,7 +277,12 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 			})
 			return
 		}
-		writeJSON(w, http.StatusCreated, inb)
+		view, err := inboundForAdmin(r, inb)
+		if err != nil {
+			writeErr(w, 500, "节点已创建，读取配置失败")
+			return
+		}
+		writeJSON(w, http.StatusCreated, view)
 	})
 
 	pr.Put("/api/inbounds/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -240,6 +300,10 @@ func registerAdminInboundRoutes(pr chi.Router, deps AdminDeps) {
 		edit, err := readInboundEdit(r)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if claims := currentAdminClaims(r); claims != nil && claims.OperatorRevision != 0 && !operatorCanEditInbound(edit) {
+			writeErr(w, 403, "更换证书、协议或所属服务器请联系主管理员")
 			return
 		}
 		ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))

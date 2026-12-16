@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,10 @@ import (
 	"w-ui/internal/master/hub"
 	"w-ui/internal/master/store"
 )
+
+func asOwner(req *http.Request) *http.Request {
+	return req.WithContext(context.WithValue(req.Context(), adminCtxKey{}, &AuthClaims{SubjectID: 1, Role: "admin"}))
+}
 
 // --- 只调用内存中的管理路由，不创建监听器或连接节点 ---
 func offlineNodeRouter(t *testing.T, base string) (*store.Store, func(method, path, body string) int) {
@@ -27,7 +32,7 @@ func offlineNodeRouter(t *testing.T, base string) (*store.Store, func(method, pa
 	send := func(method, path, body string) int {
 		rec := httptest.NewRecorder()
 		url := strings.TrimSuffix("/api/"+base+"/"+path, "/")
-		router.ServeHTTP(rec, httptest.NewRequest(method, url, strings.NewReader(body)))
+		router.ServeHTTP(rec, asOwner(httptest.NewRequest(method, url, strings.NewReader(body))))
 		return rec.Code
 	}
 	return st, send

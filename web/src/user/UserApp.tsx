@@ -1,3 +1,5 @@
+import { canExport, SubscriptionAvailability, type Availability } from '@shared/SubscriptionAvailability'
+import { portal, PortalUsage } from '@shared/PortalUsage'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -46,6 +48,7 @@ interface UserAlertBanner {
 }
 
 interface UserProfile {
+  portal_access: number
   username: string
   nickname: string
   plan_name: string
@@ -64,6 +67,7 @@ interface UserProfile {
   sub_enabled: boolean
   sub_url: string
   node_count: number
+  availability?: Availability
   live_up_bps: number
   live_down_bps: number
   active_conns: number
@@ -263,6 +267,7 @@ const UserPortalInner: React.FC = () => {
 
   const profileName = profile?.plan_name || profile?.username || ''
   const links = useMemo(() => subUrl ? subscriptionLinks(subUrl, profileName) : null, [subUrl, profileName])
+  const availability = profile?.availability
   const deepLinks = links?.deep
   const copySubscription = useScopedCopy(subUrl)
 
@@ -617,13 +622,18 @@ const UserPortalInner: React.FC = () => {
               </div>
             </div>
 
+            {Boolean(profile.portal_access & (portal.trend | portal.lines)) && (
+              <div className="m-card p-5"><PortalUsage key={profile.username} access={profile.portal_access} /></div>
+            )}
+
             {/* U9: Device-Guided 1-Click Import & Offline QR Onboarding Card */}
-            {deepLinks && (
+            {canImport && <SubscriptionAvailability data={availability} />}
+            {deepLinks && canExport(availability, "auto") && (
               <div className="m-card p-5 space-y-4 text-xs" data-device-onboarding="true">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-sm font-bold">客户端一键导入与离线二维码</div>
-                    <div className="m-muted mt-0.5">按当前设备选择对应客户端，一键拉起导入或使用本机纯离线二维码扫码订阅</div>
+                    <div className="m-muted mt-0.5">选择设备和客户端，或打开二维码扫码导入。</div>
                   </div>
                   <div className="inline-flex items-center gap-1 p-1 rounded-full m-subtle border m-border">
                     {(
@@ -652,7 +662,7 @@ const UserPortalInner: React.FC = () => {
 
                 {deviceTab === 'ios' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" data-device-panel="ios">
-                    <a
+                    {canExport(availability, 'shadowrocket') && <a
                       href={deepLinks.shadowrocket}
                       data-deeplink="shadowrocket"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -662,8 +672,8 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">一键拉起添加 Base64 托管节点</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
-                    <a
+                    </a>}
+                    {canExport(availability, 'stash') && <a
                       href={deepLinks.stash}
                       data-deeplink="stash"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -673,8 +683,8 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">一键导入 Clash/Mihomo 分流规则</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
-                    <a
+                    </a>}
+                    {canExport(availability, 'surge') && <a
                       href={deepLinks.surge}
                       data-deeplink="surge"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -684,8 +694,8 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">一键导入原生 Surge 托管配置</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
-                    <a
+                    </a>}
+                    {canExport(availability, 'singbox') && <a
                       href={deepLinks.singbox}
                       data-deeplink="singbox-ios"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -695,13 +705,13 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">原生支持 AnyTLS / Hysteria2 / REALITY</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
+                    </a>}
                   </div>
                 )}
 
                 {deviceTab === 'android' && (
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" data-device-panel="android">
-                    <a
+                    {canExport(availability, 'clash') && <a
                       href={deepLinks.clash}
                       data-deeplink="clash-android"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -711,8 +721,8 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">推荐 · 内置分流规则与主流代理协议</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
-                    <a
+                    </a>}
+                    {canExport(availability, 'singbox') && <a
                       href={deepLinks.singbox}
                       data-deeplink="singbox-android"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -722,8 +732,8 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">轻量高性能原生内核</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
-                    <a
+                    </a>}
+                    {canExport(availability, 'v2rayng') && <a
                       href={deepLinks.v2rayng}
                       data-deeplink="v2rayng"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -733,13 +743,13 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">通用 V2Ray / Xray 节点订阅</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
+                    </a>}
                   </div>
                 )}
 
                 {deviceTab === 'desktop' && (
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" data-device-panel="desktop">
-                    <a
+                    {canExport(availability, 'clash') && <a
                       href={deepLinks.clash}
                       data-deeplink="clash-desktop"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -749,8 +759,8 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">Windows / macOS / Linux 一键拉起</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
-                    <a
+                    </a>}
+                    {canExport(availability, 'surge') && <a
                       href={deepLinks.surge}
                       data-deeplink="surge-mac"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -760,8 +770,8 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">macOS 原生托管配置文件</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
-                    <a
+                    </a>}
+                    {canExport(availability, 'singbox') && <a
                       href={deepLinks.singbox}
                       data-deeplink="singbox-desktop"
                       className="p-3.5 rounded-2xl m-subtle border m-border flex items-center justify-between gap-2 hover:opacity-85 transition"
@@ -771,7 +781,7 @@ const UserPortalInner: React.FC = () => {
                         <div className="text-[11px] m-muted mt-0.5">macOS / Windows 远端 JSON 配置</div>
                       </div>
                       <ExternalLink size={14} className="m-muted shrink-0" />
-                    </a>
+                    </a>}
                   </div>
                 )}
 
@@ -780,14 +790,14 @@ const UserPortalInner: React.FC = () => {
                     className="p-4 rounded-2xl m-subtle flex flex-col sm:flex-row items-center gap-5"
                     data-device-panel="qr"
                   >
-                    <QrCodeBox
+                    {canExport(availability, qrFormat) && <QrCodeBox
                       value={links.qr[qrFormat]}
                       size={168}
                       label={`本地离线生成 · ${qrFormat.toUpperCase()}`}
                       downloadName={`sub-${profile.username}-${qrFormat}`}
-                    />
+                    />}
                     <div className="space-y-3 flex-1 min-w-0">
-                      <div className="font-bold text-sm">纯浏览器离线渲染 · 零第三方泄露</div>
+                      <div className="font-bold text-sm">本地生成二维码</div>
                       <div className="m-muted leading-relaxed">
                         二维码完全在您的设备本地通过 SVG 生成，不经过任何外部服务器。请切换与手机客户端匹配的订阅格式后直接扫码导入：
                       </div>
@@ -804,7 +814,8 @@ const UserPortalInner: React.FC = () => {
                           <button
                             key={fmt}
                             type="button"
-                            onClick={() => setQrFormat(fmt)}
+                            disabled={!canExport(availability, fmt)}
+                          onClick={() => setQrFormat(fmt)}
                             className={`px-3 py-1 rounded-full font-medium cursor-pointer ${
                               qrFormat === fmt ? 'm-cocoa' : 'm-card border m-border m-muted hover:opacity-85'
                             }`}
@@ -822,7 +833,7 @@ const UserPortalInner: React.FC = () => {
             <div className="m-card p-5 space-y-4 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-sm font-bold">专属订阅链接（自动识别客户端）</span>
-                <button
+                {Boolean(profile.portal_access & portal.reset) && (<button
                   type="button"
                   data-reset-token-btn="true"
                   disabled={portalActionsLocked}
@@ -831,10 +842,10 @@ const UserPortalInner: React.FC = () => {
                   style={{ color: 'var(--m-danger)' }}
                 >
                   <RefreshCw size={13} /> 重置泄露链接
-                </button>
+                </button>)}
               </div>
 
-              {canImport ? (
+              {canImport && canExport(availability, "auto") ? (
                 <>
                   <div className="flex flex-wrap gap-2">
                     <input readOnly value={profile.sub_url} className="m-input flex-1 min-w-[240px] font-mono" />
@@ -859,6 +870,7 @@ const UserPortalInner: React.FC = () => {
                       <button
                         key={key}
                         type="button"
+                        disabled={!canExport(availability, key)}
                         onClick={() => copyLink(key)}
                         className="px-3 py-1 rounded-full m-subtle cursor-pointer hover:opacity-80"
                       >
@@ -868,9 +880,10 @@ const UserPortalInner: React.FC = () => {
                   </div>
                 </>
               ) : (
-                <p className="m-muted">订阅暂停期间无法复制或导入链接，仍可重置旧链接。恢复后请刷新页面。</p>
+                <p className="m-muted">当前没有可复制或导入的订阅。</p>
               )}
 
+              {Boolean(profile.portal_access & portal.template) && (
               <div className="pt-3 border-t m-border flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <span className="m-muted shrink-0">我的分流模板：</span>
@@ -891,6 +904,7 @@ const UserPortalInner: React.FC = () => {
                 </div>
                 <span className="m-muted">切换后在客户端刷新订阅即自动套用新分组</span>
               </div>
+              )}
             </div>
 
             <div className="m-card p-5 space-y-2.5 text-xs">

@@ -80,7 +80,21 @@ func (cfg *ConfigSyncPayload) UnmarshalJSON(data []byte) error {
 func CloneUserPolicies(users []UserPolicy) []UserPolicy {
 	out := slices.Clone(users)
 	copies := make(map[*QuotaRule]*QuotaRule)
+	limits := make(map[*PlanLimits]*PlanLimits)
 	for i, user := range users {
+		if l := user.Limits; l != nil {
+			if limits[l] == nil {
+				cp := *l
+				cp.Lines = maps.Clone(l.Lines)
+				cp.Throttle = slices.Clone(l.Throttle)
+				limits[l] = &cp
+			}
+			out[i].Limits = limits[l]
+		}
+		if user.LineUsed != nil {
+			used := maps.Clone(*user.LineUsed)
+			out[i].LineUsed = &used
+		}
 		rule := user.QuotaRule
 		if rule == nil {
 			continue

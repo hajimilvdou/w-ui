@@ -76,7 +76,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
   }
 
   useEffect(() => {
-    loadIpCertStatus()
+    if (onOpenCerts) void loadIpCertStatus()
   }, [])
 
   useEffect(() => {
@@ -214,11 +214,11 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <KpiCard
               icon={<HardDrive className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />}
-              label="周期网卡总流量"
+              label="周期对账流量"
               value={formatBytes(dash.kpi.period_used_bytes)}
               sub={
                 (dash.kpi.period_other_bytes || 0) > 0
-                  ? `代理 ${formatBytes(dash.kpi.period_proxy_bytes || 0)} · 其他 ${formatBytes(dash.kpi.period_other_bytes || 0)}`
+                  ? `代理 ${formatBytes(dash.kpi.period_proxy_bytes || 0)} · 未归类 ${formatBytes(dash.kpi.period_other_bytes || 0)}`
                   : `计入 ${dash.kpi.counted_servers} 台服务器`
               }
             />
@@ -305,7 +305,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                   ]
                 : []),
               {
-                name: '系统其他开销',
+                name: '未归类流量',
                 value: otherTotal,
                 valueText: formatBytes(otherTotal),
                 sub: '测速 / 探针 / 更新等非代理流量',
@@ -319,7 +319,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
               const o = Number(s.other_bytes) || 0
               const parts = [`代理 ${formatBytes(p)}`]
               if (c > 0) parts.push(`转发 ${formatBytes(c)}`)
-              if (o > 0) parts.push(`其他 ${formatBytes(o)}`)
+              if (o > 0) parts.push(`未归类 ${formatBytes(o)}`)
               return {
                 name: s.name,
                 value: Number(s.bytes) || 0,
@@ -367,7 +367,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-3">
                       <div className="text-sm font-semibold">
-                        {donutMode === 'composition' ? '网卡流量构成' : '服务器网卡占比'}
+                        {donutMode === 'composition' ? '对账流量构成' : '各服务器占比'}
                       </div>
                       <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full m-subtle text-[10px]">
                         <button
@@ -393,7 +393,7 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                     <SimpleDonut
                       segments={donutMode === 'composition' ? compSegments : serverSegments}
                       centerLabel={formatBytes(nicTotal)}
-                      centerSub="网卡总计"
+                      centerSub="对账总计"
                       valueFormatter={(v) => formatBytes(v)}
                     />
                   </div>
@@ -401,8 +401,8 @@ export const TrafficInfoPage: React.FC<{ notify: ToastFn; onOpenCerts?: () => vo
                     {donutMode === 'composition'
                       ? otherTotal > proxyTotal && nicTotal > 0
                         ? `当前 ${formatSharePct(otherTotal, nicTotal)} 为非代理系统流量（如测速/更新/探针），实际代理仅占 ${formatSharePct(proxyTotal, nicTotal)}。`
-                        : '按操作系统网卡双向总流量拆分代理、转发与系统开销。'
-                      : '口径为各服务器网卡双向总流量（含代理、转发及系统开销），细分见各行副标。'}
+                        : '按天核对网卡与业务合计，取较大值。网卡多出的部分列为未归类。'
+                      : '各服务器对账总流量占比，含代理、转发和未归类流量。'}
                   </div>
                 </div>
               </div>
@@ -1054,7 +1054,7 @@ const HorizontalRankBars: React.FC<{
         const shareText = formatSharePct(val, denom)
         const nicShare =
           nicTotal && nicTotal > 0 && nicTotal !== denom
-            ? ` · 占网卡总计 ${formatSharePct(val, nicTotal)}`
+            ? ` · 占对账总计 ${formatSharePct(val, nicTotal)}`
             : ''
         return (
           <div key={idx} className="space-y-1">

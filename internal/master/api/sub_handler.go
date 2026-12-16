@@ -255,6 +255,15 @@ func findSelectedRows[T any](base func() *gorm.DB, ids []uint, dst *[]T) error {
 }
 
 func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error) {
+	nodes, err := selectUserNodes(rdb, user)
+	if err != nil {
+		return nil, err
+	}
+	return sub.ResolveDialers(nodes), nil
+}
+
+// --- 只收集已获授权的线路。保留缺前置的候选项，方便交付页解释跳过原因 ---
+func selectUserNodes(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error) {
 	overrides, err := user.NodePolicy()
 	if err != nil {
 		return nil, err
@@ -316,6 +325,7 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 		nodeByID[dbNodes[i].ID] = &dbNodes[i]
 	}
 
+	overrides.Rules.BindChains(chains)
 	serverChainByTransit := make(map[uint]store.ChainRoute)
 	hiddenLandingInb := make(map[uint]bool)
 	for _, ch := range chains {
@@ -350,11 +360,7 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 			continue
 		}
 		key := inboundKey(inb.ID)
-		allowed := overrides.InboundIDs[inb.ID]
-		if !explicit {
-			allowed = overrides.MatchesTags(inb.TagsJSON, srv.Name)
-		}
-		if !allowed {
+		if !overrides.AllowsInbound(inb.ID, store.LowerNodeTags(inb.TagsJSON), strings.ToLower(srv.Name)) {
 			continue
 		}
 
@@ -437,7 +443,7 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 	// Emit client-side dialer-proxy / detour synthesized nodes (Clash/Mihomo dialer-proxy & sing-box detour).
 	// Strictly require Plan authorization on transit (and landing) inbound so unauthorized chains are never leaked.
 	for _, ch := range chains {
-		if !strings.EqualFold(ch.DeliveryMode, "client_dialer") {
+		if !strings.EqualFold(ch.DeliveryMode, "client_dialer") || !overrides.Rules.AllowsChain(ch.ID) {
 			continue
 		}
 		// --- 候选表只含套餐已选节点，默认排序下还需跳过隐藏的中转入口 ---
@@ -484,7 +490,7 @@ func buildUserNodesIR(rdb *gorm.DB, user *store.User) ([]sub.ProxyNodeIR, error)
 		}
 	}
 
-	return sub.ResolveDialers(out), nil
+	return out, nil
 }
 
 func inboundToNodeIR(srv *store.Node, inb store.Inbound, user *store.User) sub.ProxyNodeIR {

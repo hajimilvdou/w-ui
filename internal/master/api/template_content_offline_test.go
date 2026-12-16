@@ -169,7 +169,7 @@ func TestOfflineTemplateContentSave(t *testing.T) {
 	if err := st.DB().Model(&legacyEmptyCell).Update("client_family", "").Error; err != nil {
 		t.Fatal(err)
 	}
-	portalUser := store.User{Username: "u-portal-pref", UUID: "22222222-2222-2222-2222-222222222222", SubToken: "tok-portal-pref", PlanID: defOverridePlan.ID, SessionEpoch: 1}
+	portalUser := store.User{PortalAccess: store.PortalTemplate, Username: "u-portal-pref", UUID: "22222222-2222-2222-2222-222222222222", SubToken: "tok-portal-pref", PlanID: defOverridePlan.ID, SessionEpoch: 1}
 	if err := st.DB().Create(&portalUser).Error; err != nil {
 		t.Fatal(err)
 	}

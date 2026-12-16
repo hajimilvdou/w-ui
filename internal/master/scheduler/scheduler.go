@@ -178,6 +178,9 @@ func (groups renewalGroups) apply(tx *gorm.DB, now time.Time, expired map[uint]i
 		for i, u := range users {
 			ids[i] = u.ID
 		}
+		if err := store.ClearLineUsage(tx, ids); err != nil {
+			return false, err
+		}
 		patch := store.QuotaResetStamp(now)
 		patch["expire_at"] = next
 		patch["traffic_used_bytes"] = 0
@@ -321,15 +324,16 @@ func (s *Scheduler) pruneOldLogs(ctx context.Context, run store.RetentionRun, al
 
 // --- 同一重置日共用一条更新语句，按外层用户 ID 独立汇总当期用量 ---
 func rebuildMonthlyUsage(tx *gorm.DB, ids []uint, due time.Time, today string) error {
+	from := due.Format(time.DateOnly)
 	usage := tx.Model(&store.TrafficDaily{}).
 		Select("COALESCE(SUM(billed_bytes), 0)").
-		Where("user_id = users.id AND stat_date BETWEEN ? AND ?", due.Format(time.DateOnly), today)
+		Where("user_id = users.id AND stat_date BETWEEN ? AND ?", from, today)
 	patch := store.QuotaResetStamp(due)
 	patch["traffic_used_bytes"] = gorm.Expr("(?)", usage)
 	if err := updateUserBatch(tx, ids, patch); err != nil {
 		return fmt.Errorf("重建月度用量: %w", err)
 	}
-	return nil
+	return store.RebuildLineUsage(tx, ids, from, today)
 }
 
 func (s *Scheduler) resetMonthlyUserTraffic(ctx context.Context, now time.Time) error {

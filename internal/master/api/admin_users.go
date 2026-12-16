@@ -40,6 +40,10 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 	}
 
 	// ---- Users (用户管理) ----
+	pr.Get("/api/users/portal", func(w http.ResponseWriter, r *http.Request) {
+		origin, _ := subscriptionOrigin(r)
+		writeUserDetails(w, 200, map[string]string{"url": origin + st.GetSetting(r.Context(), store.SettingUserPath, "")})
+	})
 	pr.Get("/api/users", func(w http.ResponseWriter, r *http.Request) {
 		var list []store.User
 		var saved []store.UserPlanTerm
@@ -50,7 +54,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			return tx.Select("id", "username", "nickname", "remark", "uuid", "sub_token", "plan_id",
 				"traffic_used_bytes", "traffic_limit_override", "speed_limit_override",
 				"quota_reset_utc_date", "quota_reset_utc_at",
-				"expire_at", "enabled", "sub_enabled", "preferred_template_id").
+				"expire_at", "enabled", "sub_enabled", "portal_access", "preferred_template_id").
 				Preload("Plan", func(q *gorm.DB) *gorm.DB {
 					return q.Select("id", "name", "traffic_limit_bytes", "speed_limit_kbps", "max_connections", "max_online_ips", "over_limit_action")
 				}).Order("id asc").Find(&list).Error
@@ -101,6 +105,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 				"expire_at":              u.ExpireAt,
 				"enabled":                u.Enabled,
 				"sub_enabled":            u.SubEnabled,
+				"portal_access":          u.PortalAccess,
 				"preferred_template_id":  u.PreferredTemplateID,
 				"live_up_bps":            live.UpBps,
 				"live_down_bps":          live.DownBps,
@@ -121,9 +126,14 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			ExpireDays          int    `json:"expire_days"`
 			NeverExpire         bool   `json:"never_expire"`
 			ExpectedDefaultDays *int   `json:"expected_default_expire_days"`
+			PortalAccess        uint8  `json:"portal_access"`
 		}
 		if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Username) == "" || req.PlanID == 0 {
 			writeErr(w, http.StatusBadRequest, "用户名和套餐不能为空")
+			return
+		}
+		if req.PortalAccess > store.PortalAll {
+			writeErr(w, 400, "用户权限无效")
 			return
 		}
 		db := st.DB().WithContext(r.Context())
@@ -168,6 +178,7 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			PlanID:       req.PlanID,
 			Enabled:      true,
 			SubEnabled:   true,
+			PortalAccess: req.PortalAccess,
 		}
 		nodeIDs, err := createPlanUsers(db, req.PlanID, req.ExpireDays, req.NeverExpire, func(tx *gorm.DB, plan store.Plan, expiry *time.Time) error {
 			// --- 仅继承模式依赖预览的套餐有效期，旧客户端仍使用事务内的最新值 ---
@@ -338,6 +349,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 			if match := r.Header.Get("If-Match"); match != "" && match != "*" && match != fmt.Sprintf("%q", quotaResetVersion(&u)) {
 				return errQuotaResetChanged
 			}
+			if err := store.ClearLineUsage(tx, []uint{id}); err != nil {
+				return err
+			}
 			patch := store.QuotaResetStamp(time.Now().UTC())
 			patch["traffic_used_bytes"] = 0
 			return writeCurrentUser(tx, u, patch)
@@ -373,6 +387,10 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		writeUserDetails(w, http.StatusOK, map[string]any{"ok": true, "sub_token": tok})
 	})
 
+	pr.Get("/api/users/{id}/usage", func(w http.ResponseWriter, r *http.Request) {
+		serveUsage(w, r, st, parseID(chi.URLParam(r, "id")), nil)
+	})
+	pr.Get("/api/users/{id}/compatibility", userCompatibility(st))
 	pr.Get("/api/users/{id}/uris", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		var u store.User
@@ -396,6 +414,9 @@ func registerAdminUserRoutes(pr chi.Router, deps AdminDeps) {
 		var u store.User
 		_, err := saveUserChange(st.DB().WithContext(r.Context()), func(tx *gorm.DB) error {
 			if err := tx.Select("id", "username").First(&u, id).Error; err != nil {
+				return err
+			}
+			if err := store.ClearLineUsage(tx, []uint{id}); err != nil {
 				return err
 			}
 			return requireSingleWrite(tx.Delete(&store.User{}, id))

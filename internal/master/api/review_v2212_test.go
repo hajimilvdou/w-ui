@@ -37,7 +37,7 @@ func TestZ02UserPortalAuthAndReadWritePinnedAcrossHotRestore(t *testing.T) {
 	st.DB().Create(&planA)
 	tplA := store.SubTemplate{Name: "Tpl-A", ClientFamily: "clash", UserVisible: true}
 	st.DB().Create(&tplA)
-	userA := store.User{
+	userA := store.User{PortalAccess: store.PortalTemplate,
 		Username: "alice-z02", PasswordHash: passHash, UUID: "uuid-z02-a", SubToken: "tok-db-a",
 		PlanID: planA.ID, Enabled: true, SessionEpoch: 0,
 	}

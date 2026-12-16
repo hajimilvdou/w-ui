@@ -1,4 +1,5 @@
 export interface AdminAuthStatus {
+  owner?: boolean
   initialized: boolean
   authed: boolean
   username: string
@@ -135,6 +136,7 @@ export interface PlanModel {
   MaxConnections: number
   MaxOnlineIPs: number
   OverLimitAction?: string
+  EnforceRules: boolean
   AutoThrottleRulesJSON?: string
   ForwardQuotaJSON?: string
   UsePlanNodeNames?: boolean
@@ -158,6 +160,7 @@ export interface UserSummary {
   sub_token: string
   sub_url: string
   sub_transport_allowed: boolean
+  portal_access: number
   user_portal_url: string
   plan_id: number
   plan_name: string
@@ -319,6 +322,7 @@ export interface BrutalPortMetric {
   delivery_rate_mbps: number
   avg_rtt_ms: number
   min_rtt_ms: number
+  retrans_sampled?: boolean
   retrans_pct: number
   last_error?: string
 }
@@ -341,6 +345,7 @@ export interface BrutalRuntimeSnapshot {
   aggregate_delivery_mbps: number
   avg_rtt_ms: number
   avg_min_rtt_ms: number
+  retrans_sampled?: boolean
   avg_retrans_pct: number
   anti_collapse_count: number
   anti_collapse_hit_count?: number

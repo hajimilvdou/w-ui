@@ -45,6 +45,7 @@ export async function createWizardChains(nodeID: number, entries: { Name: string
     ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
     throw new Error('链式路由回执不完整，请核对后重试')
   }
+  return ids
 }
 
 /** 传入 null 表示删除，启停使用明确的目标状态。 */

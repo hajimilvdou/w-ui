@@ -485,7 +485,8 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
-	pr.Post("/api/nodes/{id}/token", func(w http.ResponseWriter, r *http.Request) {
+	// --- 重签令牌可替换现有 Agent 的身份并接收完整配置 ---
+	pr.With(requireOwner).Post("/api/nodes/{id}/token", func(w http.ResponseWriter, r *http.Request) {
 		id := parseID(chi.URLParam(r, "id"))
 		if id == 0 {
 			writeErr(w, http.StatusNotFound, "服务器不存在")
@@ -529,6 +530,10 @@ func registerAdminNodeRoutes(pr chi.Router, deps AdminDeps) {
 		req, err := protocol.ParseCommandRequest(raw)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.Action == "self_update" {
+			writeErr(w, 403, "请由主管理员从系统更新页面升级")
 			return
 		}
 		if req.Action == "open_firewall_port" {

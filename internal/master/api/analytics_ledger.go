@@ -114,11 +114,12 @@ func readServerLedger(tx *gorm.DB, now time.Time, recentStart, from, to string, 
 }
 
 type serverBytes struct {
-	nic, proxy, chain, other int64
+	nic, recorded, proxy, chain, other int64
 }
 
 func (v *serverBytes) add(nd store.NodeTrafficDaily, nic int64) {
 	v.nic = hub.AdjustTrafficBytes(v.nic, nic)
+	v.recorded = hub.AdjustTrafficBytes(v.recorded, nd.NICTotalBytes)
 	v.proxy = hub.AdjustTrafficBytes(v.proxy, nd.ProxyTotalBytes)
 	v.chain = hub.AdjustTrafficBytes(v.chain, nd.ChainTotalBytes)
 	v.other = hub.AdjustTrafficBytes(v.other, max(0, nic-nd.ProxyTotalBytes-nd.ChainTotalBytes))
@@ -151,6 +152,7 @@ func (v serverBytes) row(id uint, name string) map[string]any {
 	return map[string]any{
 		"node_id": id, "name": name, "proxy_bytes": v.proxy,
 		"chain_bytes": v.chain, "other_bytes": v.other,
+		"recorded_bytes": v.recorded, "adjustment_bytes": v.nic - v.recorded,
 	}
 }
 

@@ -687,10 +687,16 @@ func TestZO1BuildNodeConfigAuthorizedProjectionParityAndSQL(t *testing.T) {
 		t.Fatalf("Z-O1 inbound ACL mismatch: %+v", cfg.Inbounds)
 	}
 
-	// Verify SQL projection excluded password_hash, sub_token, client_templates_json, auto_throttle_rules_json!
+	// --- 只读取鉴权和实际执行的规则，不读取密码、订阅令牌或模板 ---
+	projection := strings.ToLower(strings.Join(sqls, " "))
+	for _, required := range []string{"enforce_rules", "auto_throttle_rules_json", "forward_quota_json"} {
+		if !strings.Contains(projection, required) {
+			t.Fatalf("缺少套餐执行字段 %q", required)
+		}
+	}
 	for _, sql := range sqls {
 		low := strings.ToLower(sql)
-		for _, forbidden := range []string{"password_hash", "sub_token", "client_templates_json", "auto_throttle_rules_json"} {
+		for _, forbidden := range []string{"password_hash", "sub_token", "client_templates_json", "preferred_template_id"} {
 			if strings.Contains(low, forbidden) {
 				t.Fatalf("Z-O1 failed: BuildNodeConfig SQL still selected %q: %s", forbidden, sql)
 			}

@@ -17,7 +17,7 @@ export interface CatalogNodeItem {
 
 export interface PlanCatalog {
   nodes: CatalogNodeItem[]
-  chains: Pick<ChainRouteModel, 'ID' | 'Name' | 'ChainType' | 'DeliveryMode'>[]
+  chains: Pick<ChainRouteModel, 'ID' | 'Name' | 'ChainType' | 'DeliveryMode' | 'Enabled' | 'TransitInboundID'>[]
 }
 
 export interface NodeOverrideItem<T = number> {
@@ -221,7 +221,7 @@ export function nodeSelectionChange(initial: NodeChoice, draft: NodeChoice, inde
 
 /** 创建和普通资料更新无需节点版本。原有套餐的节点配置按打开时的快照提交。 */
 export function nodeEditHeaders(plan: PlanModel | null, fields: Record<string, unknown>) {
-  if (!plan || !['NodeTagsJSON', 'NodeOverridesJSON', 'UsePlanNodeNames'].some(key => Object.hasOwn(fields, key))) {
+  if (!plan || !['NodeTagsJSON', 'NodeOverridesJSON', 'UsePlanNodeNames', 'EnforceRules', 'AutoThrottleRulesJSON', 'ForwardQuotaJSON'].some(key => Object.hasOwn(fields, key))) {
     return undefined
   }
   const version = plan.NodePolicyVersion ?? plan.NodeRepairVersion

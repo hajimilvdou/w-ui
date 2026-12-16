@@ -27,7 +27,7 @@ func queryAuthorizedUsers(db *gorm.DB) *gorm.DB {
 		return tx.Select(
 			"id", "traffic_limit_bytes", "traffic_calc_mode",
 			"speed_limit_kbps", "max_connections", "max_online_ips", "over_limit_action",
-			"node_tags_json", "node_overrides_json",
+			"node_tags_json", "node_overrides_json", "enforce_rules", "auto_throttle_rules_json", "forward_quota_json",
 		)
 	})
 }
@@ -86,7 +86,8 @@ func nodeQuotaRule(plan *store.Plan, acl *store.PlanNodePolicy, mult float64, in
 			rule.Inbounds[inb.ID] = *rate
 		}
 	}
-	if len(rule.Inbounds) == 0 && (mult == 0 || (mult == 1 && (rule.Mode == "both" || rule.Mode == ""))) {
+	// --- 省略规则等价于按一倍计费，免费入口也要显式下发零倍率 ---
+	if len(rule.Inbounds) == 0 && mult == 1 && (rule.Mode == "both" || rule.Mode == "") {
 		return nil
 	}
 	return rule
@@ -113,7 +114,7 @@ func userPolicy(u *store.User, enabled bool) protocol.UserPolicy {
 
 func setQuotaThreshold(policy *protocol.UserPolicy, u *store.User, scale billing.QuotaScale, rule *protocol.QuotaRule, now time.Time) {
 	policy.QuotaRemainingBytes = u.QuotaThreshold(scale, now)
-	if rule != nil && u.EffectiveTrafficLimit() > 0 {
+	if rule != nil && (u.EffectiveTrafficLimit() > 0 || policy.Limits != nil) {
 		policy.QuotaRule = rule
 		policy.QuotaBilledBytes = u.QuotaBalanceAdjustment(policy.QuotaRemainingBytes)
 	}
@@ -198,6 +199,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 	type planProjection struct {
 		slot    int
 		acl     *store.PlanNodePolicy
+		limits  *protocol.PlanLimits
 		rule    *protocol.QuotaRule
 		members int
 	}
@@ -209,6 +211,7 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 		u := &users[i]
 		proxyEnabled := u.ProxyEnabledAt(now)
 		var rule *protocol.QuotaRule
+		var limits *protocol.PlanLimits
 		if proxyEnabled {
 			// --- 每个套餐只编译一次，损坏的权限仅封停该套餐，不影响其他用户 ---
 			plan, cached := plans[u.PlanID]
@@ -216,9 +219,11 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 				acl, err := u.NodePolicy()
 				if err != nil {
 					acl = nil
+				} else {
+					acl.Rules.BindChains(snapshot.entries)
 				}
 				plan = &planProjection{
-					slot: len(plans) + 1, acl: acl,
+					slot: len(plans) + 1, acl: acl, limits: acl.NodeLimits(inbounds),
 					rule: nodeQuotaRule(&u.Plan, acl, node.TrafficMultiplier, inbounds),
 				}
 				plans[u.PlanID] = plan
@@ -227,13 +232,14 @@ func BuildNodeConfig(ctx context.Context, st *store.Store, nodeID uint) (*protoc
 			if proxyEnabled {
 				userSlots[i] = plan.slot
 				plan.members++
-				rule = plan.rule
+				rule, limits = plan.rule, plan.limits
 			}
 		}
 		if !proxyEnabled || u.IsBlockedAt(now) {
 			blocked = append(blocked, u.UUID)
 		}
 		policy := userPolicy(u, proxyEnabled)
+		policy.Limits, policy.LineUsed = limits, snapshot.lineUsed[u.ID]
 		setQuotaThreshold(&policy, u, scale, rule, now)
 		userPolicies = append(userPolicies, policy)
 	}

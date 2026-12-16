@@ -43,6 +43,18 @@ func (e *PolicyEnforcer) updateBalancesLocked(ack *protocol.TrafficAckPayload, b
 	for _, st := range e.usersByID {
 		raw, billed := quotaBalance(ack, blocked, &st.policy)
 		e.setQuotaLocked(st, raw, billed)
+		if blocked != nil && st.policy.Limits != nil {
+			st.policy.LineUsed = ack.LineUsed[st.policy.UserID]
+			if raw >= 0 && st.policy.LineUsed != nil {
+				st.mu.Lock()
+				for h := st.first; h != nil; h = h.next {
+					if lineRemaining(&st.policy, h.inboundID) < 0 {
+						toClose = append(toClose, h)
+					}
+				}
+				st.mu.Unlock()
+			}
+		}
 		if raw < 0 {
 			st.mu.Lock()
 			toClose = st.appendSessionsLocked(toClose)
@@ -65,6 +77,16 @@ func syncQuotaSnapshot(cfg *protocol.ConfigSyncPayload, ack *protocol.TrafficAck
 				changed = true
 			}
 			u.QuotaRemainingBytes, u.QuotaBilledBytes = raw, billed
+			if u.Limits != nil {
+				prev := *u
+				u.LineUsed = ack.LineUsed[u.UserID]
+				for id := range u.Limits.Lines {
+					if (lineRemaining(&prev, id) < 0) != (lineRemaining(u, id) < 0) {
+						changed = true
+						break
+					}
+				}
+			}
 		}
 		if u.UUID != "" && (!u.Enabled || u.QuotaRemainingBytes < 0) {
 			blocked[u.UUID] = struct{}{}

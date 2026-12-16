@@ -489,7 +489,7 @@ func TestOfflineNodeLocalEnableAndDelete(t *testing.T) {
 
 	// 4. L04: Standalone node MUST reject external install token issuance with 400!
 	tokRec := httptest.NewRecorder()
-	r.ServeHTTP(tokRec, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/nodes/%d/token", resp.Node.ID), nil))
+	r.ServeHTTP(tokRec, asOwner(httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/nodes/%d/token", resp.Node.ID), nil)))
 	if tokRec.Code != http.StatusBadRequest {
 		t.Fatalf("本机内置节点应拒绝签发外置安装令牌 (400)，实际 %d: %s", tokRec.Code, tokRec.Body.String())
 	}

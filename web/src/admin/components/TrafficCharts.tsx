@@ -268,7 +268,7 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
           <div className="text-sm font-semibold">近 30 天流量趋势</div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] m-muted mt-1">
             <span>
-              30日网卡累计 <strong className="font-mono" style={{ color: 'var(--m-ink)' }}>{formatBytes(stats.total)}</strong>
+              30日对账累计 <strong className="font-mono" style={{ color: 'var(--m-ink)' }}>{formatBytes(stats.total)}</strong>
             </span>
             <span>
               单日峰值{' '}
@@ -510,7 +510,7 @@ export const DailyBarWithAvgChart: React.FC<{ data: DailyTrafficPoint[] }> = ({ 
                     </div>
                   )}
                   <div className="flex items-center justify-between gap-2">
-                    <span style={{ color: 'var(--m-teal)' }}>系统其他</span>
+                    <span style={{ color: 'var(--m-teal)' }}>未归类</span>
                     <span className="font-mono">
                       {formatBytes(
                         activePoint.other_bytes !== undefined
@@ -1091,7 +1091,7 @@ export const StackedBarChart: React.FC<{ data: StackedDailyPoint[] }> = ({ data 
           </div>
           <div className="space-y-1">
             <div className="flex justify-between">
-              <span className="m-muted">网卡总出口</span>
+              <span className="m-muted">对账总流量</span>
               <span className="font-mono font-bold">
                 {formatBytes(activePoint.proxy_bytes + activePoint.chain_bytes + activePoint.other_bytes)}
               </span>
@@ -1105,7 +1105,7 @@ export const StackedBarChart: React.FC<{ data: StackedDailyPoint[] }> = ({ data 
               <span className="font-mono">{formatBytes(activePoint.chain_bytes)}</span>
             </div>
             <div className="flex justify-between">
-              <span style={{ color: 'var(--m-teal)' }}>系统其他开销</span>
+              <span style={{ color: 'var(--m-teal)' }}>未归类流量</span>
               <span className="font-mono">{formatBytes(activePoint.other_bytes)}</span>
             </div>
           </div>

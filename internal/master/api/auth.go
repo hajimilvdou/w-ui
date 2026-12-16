@@ -29,10 +29,11 @@ const (
 )
 
 type AuthClaims struct {
-	SubjectID uint   `json:"sid"`
-	Username  string `json:"usr"`
-	Role      string `json:"role"` // admin | user
-	Epoch     int64  `json:"ep,omitempty"`
+	OperatorRevision int64  `json:"op,omitempty"`
+	SubjectID        uint   `json:"sid"`
+	Username         string `json:"usr"`
+	Role             string `json:"role"` // admin | user
+	Epoch            int64  `json:"ep,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -138,16 +139,18 @@ func (a *AuthService) adminSessionSigningState() ([]byte, int64, error) {
 }
 
 func signSessionToken(key []byte, id uint, username, role string, epoch int64, ttl time.Duration) (string, error) {
+	return signClaims(key, AuthClaims{SubjectID: id, Username: username, Role: role, Epoch: epoch}, ttl)
+}
+
+func signAdminToken(key []byte, adm *store.AdminUser, epoch int64) (string, error) {
+	return signClaims(key, AuthClaims{SubjectID: adm.ID, Username: adm.Username, Role: "admin", Epoch: epoch, OperatorRevision: adm.OperatorRevision}, 7*24*time.Hour)
+}
+
+func signClaims(key []byte, claims AuthClaims, ttl time.Duration) (string, error) {
 	now := time.Now().UTC()
-	claims := AuthClaims{
-		SubjectID: id,
-		Username:  username,
-		Role:      role,
-		Epoch:     epoch,
-		RegisteredClaims: jwt.RegisteredClaims{
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
-		},
+	claims.RegisteredClaims = jwt.RegisteredClaims{
+		IssuedAt:  jwt.NewNumericDate(now),
+		ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
 }
@@ -172,26 +175,6 @@ func CheckPassword(hash, plain string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
 }
 
-func (a *AuthService) issueToken(id uint, username, role string, epoch int64, ttl time.Duration) (string, error) {
-	key, err := a.getSecret()
-	if err != nil {
-		return "", err
-	}
-	return signSessionToken(key, id, username, role, epoch, ttl)
-}
-
-func (a *AuthService) IssueToken(id uint, username, role string, ttl time.Duration) (string, error) {
-	var ep int64
-	if role == "admin" {
-		ep = a.AdminSessionEpoch(context.Background())
-	}
-	return a.issueToken(id, username, role, ep, ttl)
-}
-
-func (a *AuthService) IssueUserToken(user *store.User, ttl time.Duration) (string, error) {
-	return a.issueToken(user.ID, user.Username, "user", user.SessionEpoch, ttl)
-}
-
 func (a *AuthService) ParseToken(tokenStr, expectedRole string) (*AuthClaims, error) {
 	secret, err := a.getSecret()
 	if err != nil {
@@ -213,6 +196,12 @@ func (a *AuthService) ParseToken(tokenStr, expectedRole string) (*AuthClaims, er
 	if expectedRole == "admin" {
 		if curEpoch := a.AdminSessionEpoch(context.Background()); claims.Epoch != curEpoch {
 			return nil, errors.New("session revoked")
+		}
+		if claims.OperatorRevision != 0 {
+			var adm store.AdminUser
+			if err := a.store.ReadDB().Select("operator_revision").First(&adm, claims.SubjectID).Error; err != nil || adm.OperatorRevision != claims.OperatorRevision {
+				return nil, errors.New("管理员会话已失效")
+			}
 		}
 	}
 	return claims, nil

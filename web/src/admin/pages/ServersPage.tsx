@@ -1,3 +1,4 @@
+import { useOwner } from '@admin/adminRole'
 import React, { useEffect, useRef, useState } from 'react'
 import { NetworkButton } from './nodes/NetworkPanel'
 import {
@@ -33,6 +34,7 @@ import { TcpFitWorkbenchModal, WorkbenchTab } from '../components/TcpFitWorkbenc
 import { ServerFormModal } from './servers/ServerFormModal'
 
 export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
+  const owner = useOwner()
   const confirm = useConfirm()
   const mountedRef = useRef(true)
   const abortRef = useRef<AbortController | null>(null)
@@ -497,7 +499,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                       启动本机
                     </button>
                   )
-                ) : (
+                ) : owner && (
                   <button
                     onClick={() => rotateToken(n)}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg m-subtle text-[11px] hover:opacity-80 cursor-pointer"
@@ -611,7 +613,7 @@ export const ServersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                           启动本机
                         </button>
                       )
-                    ) : (
+                    ) : owner && (
                       <button onClick={() => rotateToken(n)} className="px-2 py-1 rounded m-subtle cursor-pointer">
                         安装命令
                       </button>

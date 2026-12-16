@@ -1,3 +1,5 @@
+import { useOwner } from '@admin/adminRole'
+import { canExport, SubscriptionAvailability, usePlanImpact } from '@shared/SubscriptionAvailability'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -93,6 +95,7 @@ export const DroolModePage: React.FC<{
   onExit: () => void
   onNavigate: (tab: string) => void
 }> = ({ notify, onExit, onNavigate }) => {
+  const owner = useOwner()
   const [stage, setStage] = useState<WizardStage>(0)
   const [preset, setPreset] = useState<PresetID>('quick_vless')
   const [hoveredPreset, setHoveredPreset] = useState<PresetID | null>(null)
@@ -705,6 +708,9 @@ export const DroolModePage: React.FC<{
   }, [enableCFCDN, selectedNodeId, cfDomain, stage, dnsRetry, ports.vmess])
 
   const activeUser = deliveredUsers[activeDeliveryIdx] || deliveredUsers[0] || null
+  // --- 同批账号绑定同一个新套餐，按同一份线路清单交付 ---
+  const impact = usePlanImpact(deliveredUsers[0]?.id)
+  const availability = impact?.data?.availability
   const copyText = useCopyWithToast(activeUser?.sub_url, notify)
 
   // ---- Stage 4: Step-by-Step Orchestrator with Single-Step Retry ----
@@ -988,6 +994,7 @@ export const DroolModePage: React.FC<{
 
     const memo = {
       createdInbounds: [] as WizardInbound[],
+      chainIDs: [] as number[],
       landing: null as Awaited<ReturnType<typeof wizardLanding>> | null,
       templateId: 0,
       planId: 0,
@@ -1028,7 +1035,7 @@ export const DroolModePage: React.FC<{
           if (chainKind === 'external_uri') {
             const parsed = parseExternalProxyURI(chainExtUri)
             if (!parsed) throw new Error(chainInputHint)
-            await createWizardChains(selectedNodeId, entries, {
+            memo.chainIDs = await createWizardChains(selectedNodeId, entries, {
               ChainType: parsed.type, ExitHost: parsed.host, ExitPort: parsed.port,
               ExitUsername: parsed.username, ExitPassword: parsed.password,
             })
@@ -1037,7 +1044,7 @@ export const DroolModePage: React.FC<{
             if (!node) throw new Error('请选择与入口不同的可用落地服务器')
             memo.landing ??= await wizardLanding(node, memo.planTag, () => mountedRef.current)
             if (!mountedRef.current) throw new Error('已离开向导，停止绑定链路')
-            await createWizardChains(selectedNodeId, entries, {
+            memo.chainIDs = await createWizardChains(selectedNodeId, entries, {
               ChainType: 'node_to_node', LandingNodeID: node.id, ...memo.landing,
             })
           }
@@ -1081,6 +1088,9 @@ export const DroolModePage: React.FC<{
           const createdPlanName = makeUniqueName(planName.trim() || '流口水向导套餐', existingPlanNames)
           memo.planId = await saveWizardRecord('plans', {
             Name: createdPlanName,
+            ForwardQuotaJSON: JSON.stringify({
+              enabled: memo.chainIDs.length > 0, max_rules: memo.chainIDs.length, allowed_chain_ids: memo.chainIDs,
+            }),
             Description: `由流口水模式自动生成 (${selectedProtos.map((p) => p.toUpperCase()).join('/')})`,
             ...distribution.fields,
             ResetMode: 'fixed_day',
@@ -1270,7 +1280,7 @@ export const DroolModePage: React.FC<{
           mood: 'error',
           title: selectedNode ? `服务器「${selectedNode.name}」当前离线啦！` : '还没有在线可用的服务器哦～',
           message: selectedNode
-            ? '如果想直接在当前机器搭建，点右上角「一键启用本机节点」立刻上线；若要接入这台远程 VPS，可重新获取安装命令并在其终端粘贴运行。'
+            ? '如果想直接在当前机器搭建，点右上角「一键启用本机节点」立刻上线；若要接入这台远程 VPS，请由主管理员重新获取安装命令后在服务器终端运行。'
             : '如果要在当前安装面板的机器上直接搭节点，点一下「一键启用本机节点」免输命令立刻上线！也可以点「现场接入一台新 VPS」添加远程机器。',
           subtext: '离线节点无法实时同步内核配置和拉起监听端口。',
         }
@@ -1462,14 +1472,18 @@ export const DroolModePage: React.FC<{
     [activeUser]
   )
 
+  const shareLinks = (u: BatchUserResult) => [
+    ['通用订阅（自动识别客户端）', 'auto', u.sub_url],
+    ['Clash / Mihomo', 'clash', u.clash_url],
+    ['Surge', 'surge', u.surge_url],
+    ['sing-box', 'singbox', u.singbox_url],
+    ['v2rayN / 小火箭 Base64', 'base64', u.base64_url],
+  ] as const
+
   const formatShareMessage = (u: BatchUserResult) => {
     return [
       `【W-UI 专属节点订阅 · ${u.username}】`,
-      `通用订阅（自动识别客户端）：${u.sub_url}`,
-      `Clash / Mihomo 专用：${u.clash_url}`,
-      `Surge 专用：${u.surge_url}`,
-      `sing-box 专用：${u.singbox_url}`,
-      `v2rayN / 小火箭 Base64：${u.base64_url}`,
+      ...shareLinks(u).filter(([, kind]) => canExport(availability, kind)).map(([label, , url]) => label + '　' + url),
       `自助查询门户：${u.user_portal_url}  (账号: ${u.username} / 初始密码: ${u.password})`,
     ].join('\n')
   }
@@ -1483,7 +1497,7 @@ export const DroolModePage: React.FC<{
     const header = ['用户名', '初始密码', '通用订阅', 'Clash订阅', 'Surge订阅', 'sing-box订阅', 'Base64订阅', '亲友自助门户']
     const esc = (v: string) => `"${String(v || '').replace(/"/g, '""')}"`
     const rows = deliveredUsers.map((u) =>
-      [u.username, u.password, u.sub_url, u.clash_url, u.surge_url, u.singbox_url, u.base64_url, u.user_portal_url]
+      [u.username, u.password, ...shareLinks(u).map(([, kind, url]) => canExport(availability, kind) ? url : ''), u.user_portal_url]
         .map(esc)
         .join(','),
     )
@@ -1501,7 +1515,6 @@ export const DroolModePage: React.FC<{
     { id: 4, label: '4. 执行交付' },
   ]
 
-  const isOnlyVlessDelivered = deliveredProtos.length === 1 && deliveredProtos[0] === 'vless'
 
   return (
     <div className="space-y-4">
@@ -1903,7 +1916,7 @@ export const DroolModePage: React.FC<{
                     <span className="m-muted">
                       {selectedNode.is_standalone
                         ? `本机节点「${selectedNode.name}」当前离线，点击右侧立即在本机同进程拉起。`
-                        : `远程服务器「${selectedNode.name}」当前离线，可重新获取已自动适配 root / sudo 的安装命令。`}
+                        : `远程服务器「${selectedNode.name}」当前离线，${owner ? '可重新获取安装命令' : '请联系主管理员重新获取安装命令'}。`}
                     </span>
                     {selectedNode.is_standalone ? (
                       <button
@@ -1915,7 +1928,7 @@ export const DroolModePage: React.FC<{
                         {enablingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
                         启动本机节点
                       </button>
-                    ) : (
+                    ) : owner && (
                       <button
                         type="button"
                         disabled={fetchingOfflineCmd}
@@ -2359,7 +2372,8 @@ export const DroolModePage: React.FC<{
                               </div>
                               <input
                                 className="m-input w-full py-1 font-mono"
-                                placeholder="留空自动自签；填自有域名自动 ACME"
+                                disabled={!owner}
+                                placeholder={owner ? "留空自动自签，填自有域名自动申请证书" : "使用自签证书，自有域名请联系主管理员"}
                                 value={tlsOwnDomain}
                                 onChange={(e) => setTlsOwnDomain(e.target.value)}
                               />
@@ -3129,6 +3143,7 @@ export const DroolModePage: React.FC<{
           )}
           {(execDone || execFailedStepId === 'verify_live') && activeUser && deliveryLinks && (
             <div className="space-y-4" data-delivery-ready={execDone}>
+              <SubscriptionAvailability data={availability} error={impact?.error} />
               {execDone && postPortCheck && (
                 <div className="m-card p-4 flex flex-wrap items-center justify-between gap-2 text-sm">
                   <span role="status">{postPortCheck.message}</span>
@@ -3159,6 +3174,7 @@ export const DroolModePage: React.FC<{
                       <button
                         key={k.id}
                         type="button"
+                        disabled={!canExport(availability, k.id)}
                         onClick={() => setQrKind(k.id)}
                         className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
                           qrKind === k.id ? 'm-cocoa' : 'm-subtle m-muted'
@@ -3169,11 +3185,11 @@ export const DroolModePage: React.FC<{
                     ))}
                   </div>
 
-                  <QrCodeBox
+                  {canExport(availability, qrKind) && <QrCodeBox
                     value={deliveryLinks.qr[qrKind]}
                     label={`当前展示账号：${activeUser.username} (${qrKind.toUpperCase()})`}
                     downloadName={`w-ui-${activeUser.username}-${qrKind}`}
-                  />
+                  />}
                 </div>
 
                 {/* Right: Full Mainstream Client Subscription Links & One-Click Deep Links */}
@@ -3190,7 +3206,7 @@ export const DroolModePage: React.FC<{
                     </div>
                     <button
                       type="button"
-                      onClick={() => copyText(formatShareMessage(activeUser), '已复制完整发给朋友文案！')}
+                      disabled={!availability} onClick={() => copyText(formatShareMessage(activeUser), '已复制完整发给朋友文案！')}
                       className="px-3.5 py-1.5 rounded-xl m-rose-pill font-semibold inline-flex items-center gap-1.5"
                     >
                       <Copy className="w-3.5 h-3.5" />
@@ -3199,7 +3215,7 @@ export const DroolModePage: React.FC<{
                   </div>
 
                   {/* Primary Adaptive Universal Sub */}
-                  <div className="p-3 rounded-xl m-subtle space-y-1.5">
+                  {canExport(availability, 'auto') && <div className="p-3 rounded-xl m-subtle space-y-1.5">
                     <div className="flex items-center justify-between">
                       <span className="font-semibold">通用自适应订阅链接（推荐 · 自动识别 Clash / Surge / sing-box / v2rayN）</span>
                       <button
@@ -3213,7 +3229,7 @@ export const DroolModePage: React.FC<{
                     <div className="font-mono text-[11px] break-all m-muted" data-sub-url="auto">
                       {activeUser.sub_url}
                     </div>
-                  </div>
+                  </div>}
 
                   {/* Dedicated Mainstream Clients Grid */}
                   {(() => {
@@ -3221,7 +3237,7 @@ export const DroolModePage: React.FC<{
                     return (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         {/* Clash / Mihomo */}
-                        <div className="p-3 rounded-xl border m-border space-y-2">
+                        {canExport(availability, 'clash') && <div className="p-3 rounded-xl border m-border space-y-2">
                           <div className="flex items-center justify-between">
                             <span className="font-bold">Clash / Mihomo / FlClash / Stash</span>
                             <span className="text-[10px] px-1.5 py-0.5 rounded m-teal-pill">?t=clash</span>
@@ -3241,10 +3257,10 @@ export const DroolModePage: React.FC<{
                               <ExternalLink className="w-3 h-3" /> 一键导入 Clash
                             </a>
                           </div>
-                        </div>
+                        </div>}
 
                         {/* Surge */}
-                        <div className="p-3 rounded-xl border m-border space-y-2">
+                        {canExport(availability, 'surge') && <div className="p-3 rounded-xl border m-border space-y-2">
                           <div className="flex items-center justify-between">
                             <span className="font-bold">Surge (iOS / macOS 原生托管)</span>
                             <span className="text-[10px] px-1.5 py-0.5 rounded m-violet-pill">?t=surge</span>
@@ -3264,15 +3280,10 @@ export const DroolModePage: React.FC<{
                               <ExternalLink className="w-3 h-3" /> 一键导入 Surge
                             </a>
                           </div>
-                          {isOnlyVlessDelivered && (
-                            <div className="text-[10px] text-amber-600 leading-snug">
-                              提示：本次仅建了 VLESS，当前面板 Surge 导出暂不输出 VLESS；如需 Surge 可再加一个 AnyTLS 或 Trojan 节点。
-                            </div>
-                          )}
-                        </div>
+                        </div>}
 
                         {/* sing-box */}
-                        <div className="p-3 rounded-xl border m-border space-y-2">
+                        {canExport(availability, 'singbox') && <div className="p-3 rounded-xl border m-border space-y-2">
                           <div className="flex items-center justify-between">
                             <span className="font-bold">sing-box (SFA / SFI / SFM)</span>
                             <span className="text-[10px] px-1.5 py-0.5 rounded m-teal-pill">?t=singbox</span>
@@ -3292,10 +3303,10 @@ export const DroolModePage: React.FC<{
                               <ExternalLink className="w-3 h-3" /> 一键导入 sing-box
                             </a>
                           </div>
-                        </div>
+                        </div>}
 
                         {/* Shadowrocket & v2rayN */}
-                        <div className="p-3 rounded-xl border m-border space-y-2">
+                        {canExport(availability, 'base64') && <div className="p-3 rounded-xl border m-border space-y-2">
                           <div className="flex items-center justify-between">
                             <span className="font-bold">Shadowrocket / v2rayN / NekoBox</span>
                             <span className="text-[10px] px-1.5 py-0.5 rounded m-amber-pill">?t=base64</span>
@@ -3315,7 +3326,7 @@ export const DroolModePage: React.FC<{
                               <ExternalLink className="w-3 h-3" /> 唤起小火箭
                             </a>
                           </div>
-                        </div>
+                        </div>}
                       </div>
                     )
                   })()}
@@ -3332,7 +3343,7 @@ export const DroolModePage: React.FC<{
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={copyAllBatchTxt}
+                        disabled={!availability} onClick={copyAllBatchTxt}
                         className="px-3.5 py-1.5 rounded-xl m-subtle font-semibold inline-flex items-center gap-1.5 hover:opacity-80"
                       >
                         <Copy className="w-3.5 h-3.5" />
@@ -3340,7 +3351,7 @@ export const DroolModePage: React.FC<{
                       </button>
                       <button
                         type="button"
-                        onClick={exportBatchCSV}
+                        disabled={!availability} onClick={exportBatchCSV}
                         className="px-3.5 py-1.5 rounded-xl m-cocoa font-semibold inline-flex items-center gap-1.5 hover:opacity-90"
                       >
                         <Download className="w-3.5 h-3.5" />
@@ -3386,7 +3397,7 @@ export const DroolModePage: React.FC<{
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => copyText(formatShareMessage(u), `已复制 ${u.username} 分享文案`)}
+                                  disabled={!availability} onClick={() => copyText(formatShareMessage(u), `已复制 ${u.username} 分享文案`)}
                                   className="px-2.5 py-1 rounded-lg m-rose-pill text-[11px] font-medium"
                                 >
                                   复制发朋友

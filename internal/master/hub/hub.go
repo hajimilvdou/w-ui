@@ -846,6 +846,7 @@ func (h *Hub) handleTrafficReport(ctx context.Context, ac *agentConn, env *proto
 				ack.BlockedClients = res.BlockedClients
 				ack.QuotaRemaining = res.QuotaRemaining
 				ack.QuotaBilled = res.QuotaBilled
+				ack.LineUsed = res.LineUsed
 			}
 			return ac.trafficAckFrame(env.ID, ack)
 		})
@@ -1224,6 +1225,7 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 	var inbounds []store.Inbound
 	var acl *store.PlanNodePolicy
 	var blocked, quotaOnly bool
+	var lineUsed map[uint]*protocol.LineUsage
 	var now time.Time
 	err := rawReadDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := queryAuthorizedUsers(tx).Where("id = ? AND uuid = ?", userID, key).Take(&user).Error; err != nil {
@@ -1242,6 +1244,17 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 		}
 		if node.MonitorOnly || (quotaOnly && !revokeOnly) {
 			return nil
+		}
+		if acl.Rules != nil {
+			entries, err := store.ChainEntries(tx)
+			if err != nil {
+				return err
+			}
+			acl.Rules.BindChains(entries)
+			lineUsed, err = store.NodeLineUsage(tx, nodeID, userID)
+			if err != nil {
+				return err
+			}
 		}
 		return tx.Select("id", "tag", "tags_json").
 			Where("node_id = ? AND enabled = ?", nodeID, true).
@@ -1305,6 +1318,7 @@ func (h *Hub) buildCurrentUserDelta(ctx context.Context, ac *agentConn, userID u
 		return frames, nil
 	}
 	if len(allow) > 0 {
+		policy.Limits, policy.LineUsed = acl.NodeLimits(inbounds), lineUsed[userID]
 		rule := nodeQuotaRule(&user.Plan, acl, node.TrafficMultiplier, inbounds)
 		setQuotaThreshold(&policy, &user, billing.NewQuotaScale(node.TrafficMultiplier), rule, now)
 		if err := add(protocol.UserDeltaUpsert, allow); err != nil {

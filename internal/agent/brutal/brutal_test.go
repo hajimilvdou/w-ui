@@ -440,8 +440,11 @@ func TestControllerHotMigrateStrategy(t *testing.T) {
 }
 
 func TestSnapshotByteWeightedRetransPct(t *testing.T) {
-	ctrl := NewController()
-	defer ctrl.Stop()
+	ctrl := newControllerForTest()
+	ctrl.availCCCache.checkedAt = time.Now()
+	if ctrl.Snapshot().RetransSampled {
+		t.Fatal("未采集到数据时不能显示零重传")
+	}
 
 	now := time.Now()
 	ctrl.mu.Lock()
@@ -473,10 +476,10 @@ func TestSnapshotByteWeightedRetransPct(t *testing.T) {
 
 	snap := ctrl.Snapshot()
 	// True byte-weighted loss: (20000 + 5*1448) / (1000000 + 5*1448) = 2.7% (NOT unweighted 83.7%!)
-	if snap.AvgRetransPct < 2.0 || snap.AvgRetransPct > 3.5 {
+	if !snap.RetransSampled || snap.AvgRetransPct < 2.0 || snap.AvgRetransPct > 3.5 {
 		t.Fatalf("expected true byte-weighted AvgRetransPct ~2.7%%, got %.1f%%", snap.AvgRetransPct)
 	}
-	if len(snap.Ports) != 1 || snap.Ports[0].RetransPct < 2.0 || snap.Ports[0].RetransPct > 3.5 {
+	if len(snap.Ports) != 1 || !snap.Ports[0].RetransSampled || snap.Ports[0].RetransPct < 2.0 || snap.Ports[0].RetransPct > 3.5 {
 		t.Fatalf("expected byte-weighted per-port RetransPct ~2.7%%, got %+v", snap.Ports)
 	}
 }

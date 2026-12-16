@@ -182,7 +182,7 @@ func TestB03ResetUserSubscriptionTokenForSession(t *testing.T) {
 	st.DB().Create(&plan)
 	u := User{
 		Username: "bob-b03", PasswordHash: "x", UUID: "uuid-b03", SubToken: "orig-tok-b03",
-		PlanID: plan.ID, Enabled: true, SessionEpoch: 3,
+		PlanID: plan.ID, Enabled: true, SessionEpoch: 3, PortalAccess: PortalReset,
 	}
 	st.DB().Create(&u)
 

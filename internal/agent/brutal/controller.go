@@ -1976,12 +1976,8 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 		snap.AvgRTTMs = round1(globalRTTSum / float64(globalRTTCnt))
 		snap.AvgMinRTTMs = round1(globalMinSum / float64(globalRTTCnt))
 	}
-	// Prefer smoothed byte-weighted guard EWMA when active; fall back to instant byte-weighted sum.
-	if c.guard.guardState != "idle" && c.guard.ewmaRetransPct > 0 {
-		snap.AvgRetransPct = round1(math.Min(100.0, c.guard.ewmaRetransPct))
-	} else if globalSentBytes > 0 {
-		snap.AvgRetransPct = round1(math.Min(100.0, (float64(globalRetransBytes)/float64(globalSentBytes))*100.0))
-	}
+	// --- 面板按当前样本统计全部端口。共享池的平滑值只用于调度，不替代观测值 ---
+	snap.AvgRetransPct, snap.RetransSampled = retransmissionSample(globalSentBytes, globalRetransBytes)
 
 	for _, acc := range portMap {
 		if acc.metric.ActiveConns > 0 {
@@ -2002,9 +1998,7 @@ func (c *Controller) Snapshot() RuntimeSnapshot {
 			acc.metric.AvgRTTMs = round1(acc.rttSum / float64(acc.rttCnt))
 			acc.metric.MinRTTMs = round1(acc.minSum / float64(acc.rttCnt))
 		}
-		if acc.sentBytes > 0 {
-			acc.metric.RetransPct = round1(math.Min(100.0, (float64(acc.retransBytes)/float64(acc.sentBytes))*100.0))
-		}
+		acc.metric.RetransPct, acc.metric.RetransSampled = retransmissionSample(acc.sentBytes, acc.retransBytes)
 		snap.Ports = append(snap.Ports, acc.metric)
 	}
 	sort.Slice(snap.Ports, func(i, j int) bool {
@@ -2060,10 +2054,6 @@ func mbpsToBytesPerSec(mbps float64) uint64 {
 		bps = MinBrutalRateBytesPerSec
 	}
 	return bps
-}
-
-func round1(v float64) float64 {
-	return math.Round(v*10) / 10
 }
 
 func minInt(a, b int) int {

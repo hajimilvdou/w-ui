@@ -95,8 +95,6 @@ func registerUpdaterAndCertRoutes(pr chi.Router, deps AdminDeps) {
 		return restarting
 	}
 
-	pr.Get("/api/plans/catalog", planCatalogHandler(st))
-
 	// ---- System Online Hot Update (Master + Agent) ----
 	pr.Get("/api/system/version", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()

@@ -825,6 +825,8 @@ func (a *AnalyticsHandler) HandleTrafficDetail(w http.ResponseWriter, r *http.Re
 		"to":   to,
 		"kpi": map[string]any{
 			"nic_total_bytes":      servers.all.nic,
+			"recorded_bytes":       servers.all.recorded,
+			"adjustment_bytes":     servers.all.nic - servers.all.recorded,
 			"proxy_total_bytes":    servers.all.proxy,
 			"chain_total_bytes":    servers.all.chain,
 			"other_total_bytes":    servers.all.other,

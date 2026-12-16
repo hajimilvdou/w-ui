@@ -1,5 +1,5 @@
 export const BYTES_PER_GB = 1024 ** 3
-const KBPS_PER_MBPS = 1000
+export const KBPS_PER_MBPS = 1000
 
 export interface PlanCountDraft {
   expireDays: string

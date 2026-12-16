@@ -350,6 +350,17 @@ func validatePreferredTemplateRef(tx *gorm.DB, id uint) error {
 // --- 用户门户先离线校验模板可见性与兼容性，再以单语句原子核对会话与可见性，避免单连接池事务自锁 ---
 func savePreferredTemplate(db *gorm.DB, userID uint, epoch int64, id uint) error {
 	scope := func() *gorm.DB { return store.UserSessionScope(db, userID, epoch) }
+	// --- 仅写入被拒时区分会话失效和权限撤回，正常路径直接做条件更新 ---
+	checkAccess := func() error {
+		var user store.User
+		if err := scope().Select("portal_access").First(&user).Error; err != nil {
+			return err
+		}
+		if user.PortalAccess&store.PortalTemplate == 0 {
+			return errPortalDenied
+		}
+		return nil
+	}
 	if id != 0 {
 		var tpl store.SubTemplate
 		err := db.Select("id", "user_visible", "client_family", "groups_spec_json", "custom_rules_json", "cdn_mirror").
@@ -364,17 +375,13 @@ func savePreferredTemplate(db *gorm.DB, userID uint, epoch int64, id uint) error
 			rejectErr = verr
 		}
 		if rejectErr != nil {
-			var count int64
-			if cerr := scope().Count(&count).Error; cerr != nil {
-				return cerr
-			}
-			if count == 0 {
-				return gorm.ErrRecordNotFound
+			if err := checkAccess(); err != nil {
+				return err
 			}
 			return rejectErr
 		}
 	}
-	query := scope()
+	query := scope().Where("portal_access & ? != 0", store.PortalTemplate)
 	visible := db.Model(&store.SubTemplate{}).Where("id = ? AND user_visible = ?", id, true)
 	if id != 0 {
 		query = query.Where("EXISTS (?)", visible.Select("id"))
@@ -384,14 +391,11 @@ func savePreferredTemplate(db *gorm.DB, userID uint, epoch int64, id uint) error
 		return requireSingleWrite(result)
 	}
 	// --- 零行也可能是数据库忽略了写入，不能一律判为会话失效 ---
-	var count int64
-	if err := scope().Count(&count).Error; err != nil {
+	if err := checkAccess(); err != nil {
 		return err
 	}
-	if count == 0 {
-		return gorm.ErrRecordNotFound
-	}
 	if id != 0 {
+		var count int64
 		if err := visible.Count(&count).Error; err != nil {
 			return err
 		}

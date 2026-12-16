@@ -1,3 +1,4 @@
+import { useOwner } from '@admin/adminRole'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckSquare,
@@ -20,6 +21,9 @@ import { clearSwrCache, fetchSwr, readSwrCache } from '@shared/swrCache'
 import { PlanModel, ToastFn, UserSummary } from '../types'
 import { changedFields } from './planLimits'
 import { RenewalButtons, UserManagementModal, userSections, type UserTab } from './UserManagementModal'
+import { Administrators } from './Administrators'
+import { portal } from '@shared/PortalUsage'
+import { useCopyWithToast } from '@shared/useScopedCopy'
 import { useUserSubmit } from './useUserSubmit'
 
 function cachedList<T>(url: string): T[] | undefined {
@@ -28,6 +32,10 @@ function cachedList<T>(url: string): T[] | undefined {
 }
 
 export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
+  const owner = useOwner()
+  const [admins, setAdmins] = useState(false)
+  const [portalURL, setPortalURL] = useState('')
+  const copyPortal = useCopyWithToast(portalURL, notify)
   const confirm = useConfirm()
   const [users, setUsers] = useState<UserSummary[]>(() => cachedList<UserSummary>('./api/users') ?? [])
   const [plans, setPlans] = useState<PlanModel[]>(() => cachedList<PlanModel>('./api/plans') ?? [])
@@ -61,6 +69,9 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
         clearSwrCache(['./api/users', './api/plans'])
         throw new Error('用户或套餐列表格式无效')
       }
+      const url = list[0]?.user_portal_url ?? (await apiFetch<{ url: string }>('./api/users/portal')).url
+      if (!mounted.current || sequence !== loadSequence.current) return
+      setPortalURL(url)
       setUsers(list)
       setPlans(catalog)
       const current = new Set(list.map(u => u.id))
@@ -210,14 +221,23 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
           </div>
         </div>
 
-        <button
+        <div className="flex flex-wrap gap-2">
+          {owner && <button className="m-subtle rounded-xl px-4 py-2.5 text-sm font-medium" onClick={() => setAdmins(true)}>管理员</button>}
+          <button
           onClick={() => setAddOpen(true)}
           className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl m-cocoa text-sm font-medium shadow-sm cursor-pointer"
         >
           <Plus className="w-3.5 h-3.5" />
           新增用户
-        </button>
+          </button>
+        </div>
       </div>
+      {admins && <Administrators notify={notify} close={() => setAdmins(false)} />}
+      {portalURL && <div className="flex flex-wrap items-center gap-3 m-card px-4 py-3 text-sm">
+        <strong>用户中心</strong>
+        <a href={portalURL} target="_blank" rel="noreferrer" className="flex-1 break-all underline underline-offset-4">{portalURL}</a>
+        <button className="m-subtle px-3 py-2 rounded-xl" onClick={() => void copyPortal(portalURL, '用户中心地址已复制')}>复制登录地址</button>
+      </div>}
 
       {loadError && (
         <div role="alert" className="m-card p-4 flex items-center justify-between gap-3 text-xs">
@@ -393,7 +413,8 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                     </td>
                     <td className="min-w-0 xl:max-w-52 xl:pr-4 break-words">
                       <div className="font-semibold text-[15px]">
-                        {u.username}
+                        <button className="underline underline-offset-4 text-left break-all" title="查看用量与线路明细"
+                          onClick={() => setPanel({ id: u.id, tab: 'usage' })}>{u.username}</button>
                         {u.nickname && u.nickname !== u.username && <span className="ml-1.5 text-[13px] font-normal m-muted">({u.nickname})</span>}
                       </div>
                       {u.remark && <p className="text-xs m-muted mt-1">{u.remark}</p>}
@@ -451,7 +472,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
                           <RenewalButtons disabled={loadError} onRenew={days => renew(u, days)} />
                         ) : (
                           <>
-                            {userSections.map(({ id, Icon, label, hint }) => (
+                            {userSections.filter(item => item.id !== 'usage').map(({ id, Icon, label, hint }) => (
                               <button
                                 key={id}
                                 type="button"
@@ -543,7 +564,7 @@ export const UsersPage: React.FC<{ notify: ToastFn }> = ({ notify }) => {
               <div><p className="text-xs m-muted mb-1">初始密码（只显示这一次）</p><strong className="select-all font-mono break-all">{createdInfo.password}</strong></div>
               <div><p className="text-xs m-muted mb-1">到期时间</p>{formatShortDate(createdInfo.expireAt)}</div>
             </div>
-            <SubscriptionDelivery username={createdInfo.username} url={createdInfo.subUrl} transportAllowed={createdInfo.subTransportAllowed} notify={notify} />
+            <SubscriptionDelivery userID={createdInfo.id} username={createdInfo.username} url={createdInfo.subUrl} transportAllowed={createdInfo.subTransportAllowed} notify={notify} />
             <div className="flex justify-end border-t m-border pt-3">
               <button type="button" onClick={() => setCreatedInfo(null)} className="px-4 py-2 rounded-xl m-subtle text-sm cursor-pointer">
                 完成
@@ -565,11 +586,12 @@ const EditUserModal: React.FC<{
   const [nickname, setNickname] = useState(user.nickname)
   const [remark, setRemark] = useState(user.remark)
   const [newPassword, setNewPassword] = useState('')
+  const [access, setAccess] = useState(user.portal_access)
   const [subEnabled, setSubEnabled] = useState(user.sub_enabled)
   const { saving, close, submit } = useUserSubmit(onClose, notify, async () => {
     const profile = changedFields(
-      { nickname: nickname.trim(), remark: remark.trim(), sub_enabled: subEnabled },
-      { nickname: user.nickname.trim(), remark: user.remark.trim(), sub_enabled: user.sub_enabled }
+      { nickname: nickname.trim(), remark: remark.trim(), sub_enabled: subEnabled, portal_access: access },
+      { nickname: user.nickname.trim(), remark: user.remark.trim(), sub_enabled: user.sub_enabled, portal_access: user.portal_access }
     )
     const patch = { ...profile, password: userPassword(newPassword) || undefined }
     if (!(await saveUserEdit(user.id, patch))) {
@@ -608,6 +630,7 @@ const EditUserModal: React.FC<{
             <input type="checkbox" checked={subEnabled} onChange={(e) => setSubEnabled(e.target.checked)} />
             <span>允许用户通过订阅链接更新节点</span>
           </label>
+          <PortalOptions access={access} onChange={setAccess} />
         </div>
         <div className="flex justify-end gap-2.5 pt-2">
           <button type="button" onClick={close} className="px-4 py-2 rounded-xl m-subtle cursor-pointer">
@@ -636,11 +659,12 @@ const AddUserModal: React.FC<{
   const [planId, setPlanId] = useState<number>(plans[0]?.ID || 0)
   const plan = plans.find(p => p.ID === planId)
   const [expireDays, setExpireDays] = useState('')
+  const [access, setAccess] = useState(0)
   const [neverExpire, setNeverExpire] = useState(false)
   const { saving, close, submit } = useUserSubmit(onClose, notify, async () => {
     const expiry = enrollmentExpiry(plan, expireDays, neverExpire)
     try {
-      onCreated(await createUser({ username, nickname, remark, password }, expiry))
+      onCreated(await createUser({ username, nickname, remark, password, portal_access: access }, expiry))
     } catch (err) {
       if (err instanceof ApiHTTPError && err.status === 409) await onPlanConflict()
       throw err
@@ -719,6 +743,7 @@ const AddUserModal: React.FC<{
             <label className="block m-muted mb-1" htmlFor="edit-user-remark">管理员备注</label>
             <input id="edit-user-remark" className="m-input w-full" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder="仅管理员可见" />
           </div>
+          <PortalOptions access={access} onChange={setAccess} />
         </div>
         <div className="flex justify-end gap-2.5 pt-2">
           <button type="button" onClick={close} className="px-4 py-2 rounded-xl m-subtle cursor-pointer">
@@ -730,5 +755,22 @@ const AddUserModal: React.FC<{
         </div>
       </form>
     </Modal>
+  )
+}
+
+function PortalOptions({ access, onChange }: { access: number; onChange: (value: number) => void }) {
+  return (
+    <fieldset className="space-y-2 border-t m-border pt-3">
+      <legend className="font-semibold pr-2">用户中心权限</legend>
+      <p className="m-muted text-xs">默认可登录、改密码、查套餐与本期用量。订阅开放时可获取链接和二维码。</p>
+      <div className="grid grid-cols-2 gap-2">
+        {([[portal.trend, '每日流量趋势'], [portal.lines, '线路用量明细'], [portal.template, '切换分流模板'], [portal.reset, '重置订阅链接']] as const)
+          .map(([flag, label]) => (
+            <label key={flag} className="inline-flex items-center gap-2 py-1 text-sm cursor-pointer">
+              <input type="checkbox" checked={!!(access & flag)} onChange={() => onChange(access ^ flag)} />{label}
+            </label>
+          ))}
+      </div>
+    </fieldset>
   )
 }

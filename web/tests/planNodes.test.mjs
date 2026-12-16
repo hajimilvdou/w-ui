@@ -154,11 +154,11 @@ test('自动分配修改别名、切换手选与恢复自动分配分别保留�
   assert.equal(planNodeFields(restored).items['inb:1'].alias, 'demo')
 })
 
-test('只在编辑现有套餐的节点配置时带上版本，禁止无版本覆盖', () => {
+test('编辑线路或启用规则时必须核对套餐版本', () => {
   const version = 'a'.repeat(64)
   const current = { NodePolicyVersion: version }
   const headers = { 'If-Match': JSON.stringify(version) }
-  for (const update of [{ NodeOverridesJSON: '{}' }, { NodeTagsJSON: '[]' }, { UsePlanNodeNames: false }]) {
+  for (const update of [{ NodeOverridesJSON: '{}' }, { NodeTagsJSON: '[]' }, { UsePlanNodeNames: false }, { EnforceRules: true }, { AutoThrottleRulesJSON: '[]' }, { ForwardQuotaJSON: '{}' }]) {
     assert.deepEqual(nodeEditHeaders(current, update), headers)
     assert.deepEqual(nodeEditHeaders({ NodeRepairVersion: version }, update), headers)
     assert.equal(nodeEditHeaders(null, update), undefined)

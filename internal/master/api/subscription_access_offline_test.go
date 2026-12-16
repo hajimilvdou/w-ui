@@ -102,6 +102,7 @@ func TestOfflineSubscriptionAccess(t *testing.T) {
 	update(map[string]any{"sub_enabled": false})
 	check(false, true)
 
+	update(map[string]any{"portal_access": store.PortalReset})
 	rotated := send(http.MethodPost, "/api/me/reset-token", true)
 	var result struct {
 		OK  bool   `json:"ok"`

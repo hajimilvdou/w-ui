@@ -37,10 +37,10 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
   const forecasts = data?.forecasts || []
   const servers = data?.servers || []
 
-  const rawNic = Number(kpi.nic_total_bytes) || 0
-  const proxyPctText = formatSharePct(Number(kpi.proxy_total_bytes) || 0, rawNic)
-  const chainPctText = formatSharePct(Number(kpi.chain_total_bytes) || 0, rawNic)
-  const otherPctText = formatSharePct(Number(kpi.other_total_bytes) || 0, rawNic)
+  const reconciledTotal = Number(kpi.nic_total_bytes) || 0
+  const proxyPctText = formatSharePct(Number(kpi.proxy_total_bytes) || 0, reconciledTotal)
+  const chainPctText = formatSharePct(Number(kpi.chain_total_bytes) || 0, reconciledTotal)
+  const otherPctText = formatSharePct(Number(kpi.other_total_bytes) || 0, reconciledTotal)
 
   return (
     <div className="space-y-4">
@@ -50,7 +50,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
           <Layers className="w-4 h-4" style={{ color: 'var(--m-rose)' }} />
           <div>
             <div className="text-sm font-semibold">三层流量对账明细</div>
-            <div className="text-[11px] m-muted">网卡总出口 = 代理用户流量 + 中转链式流量 + 系统其他开销</div>
+            <div className="text-[11px] m-muted">按天对账，取网卡双向记录和业务合计中较大的值。差额无法直接归因。</div>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -110,30 +110,30 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
       {/* 4 Layer KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="m-card p-4">
-          <div className="text-[11px] m-muted">网卡总流量 (NIC)</div>
+          <div className="text-[11px] m-muted">对账总流量</div>
           <div className="text-lg font-bold mt-1">{formatBytes(kpi.nic_total_bytes)}</div>
-          <div className="text-[11px] m-muted mt-1">操作系统层真实双向统计</div>
+          <div className="text-[11px] m-muted mt-1">网卡记录 {formatBytes(kpi.recorded_bytes)} · 调整 +{formatBytes(kpi.adjustment_bytes)}</div>
         </div>
         <div className="m-card p-4">
           <div className="text-[11px] m-muted">代理业务流量</div>
           <div className="text-lg font-bold mt-1" style={{ color: 'var(--m-rose)' }}>
             {formatBytes(kpi.proxy_total_bytes)}
           </div>
-          <div className="text-[11px] m-muted mt-1">占网卡总量 {proxyPctText}</div>
+          <div className="text-[11px] m-muted mt-1">占对账总量 {proxyPctText}</div>
         </div>
         <div className="m-card p-4">
           <div className="text-[11px] m-muted">中转转发流量</div>
           <div className="text-lg font-bold mt-1" style={{ color: 'var(--m-violet)' }}>
             {formatBytes(kpi.chain_total_bytes)}
           </div>
-          <div className="text-[11px] m-muted mt-1">占网卡总量 {chainPctText}</div>
+          <div className="text-[11px] m-muted mt-1">占对账总量 {chainPctText}</div>
         </div>
         <div className="m-card p-4">
-          <div className="text-[11px] m-muted">系统其他开销</div>
+          <div className="text-[11px] m-muted">未归类流量</div>
           <div className="text-lg font-bold mt-1" style={{ color: 'var(--m-teal)' }}>
             {formatBytes(kpi.other_total_bytes)}
           </div>
-          <div className="text-[11px] m-muted mt-1">探针 / 测速 / 系统更新 ({otherPctText})</div>
+          <div className="text-[11px] m-muted mt-1">网卡超出业务合计的部分 ({otherPctText})</div>
         </div>
       </div>
 
@@ -153,7 +153,7 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
               </span>
               <span className="inline-flex items-center gap-1">
                 <span className="w-2.5 h-2.5 rounded-sm inline-block" style={{ background: 'var(--m-teal)' }} />
-                系统其他
+                未归类
               </span>
             </div>
           </div>
@@ -219,10 +219,10 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
           <thead>
             <tr className="m-muted border-b m-border">
               <th className="py-2 pr-3">服务器</th>
-              <th className="py-2 pr-3">网卡总流量</th>
+              <th className="py-2 pr-3">对账总流量</th>
               <th className="py-2 pr-3">代理用户流量</th>
               <th className="py-2 pr-3">中转链式流量</th>
-              <th className="py-2 pr-3">系统其他</th>
+              <th className="py-2 pr-3">未归类</th>
               <th className="py-2">月配额</th>
             </tr>
           </thead>
@@ -232,9 +232,14 @@ export const TrafficDetailPage: React.FC<{ notify: ToastFn }> = ({ notify }) => 
                 <td className="py-2.5 pr-3 font-medium">{s.name}</td>
                 <td className="py-2.5 pr-3 font-mono font-semibold">
                   {formatBytes(s.nic_bytes)}
-                  {rawNic > 0 && (
+                  {s.adjustment_bytes > 0 && (
+                    <div className="text-[11px] font-normal m-muted">
+                      网卡记录 {formatBytes(s.recorded_bytes)} · 调整 +{formatBytes(s.adjustment_bytes)}
+                    </div>
+                  )}
+                  {reconciledTotal > 0 && (
                     <span className="ml-1.5 text-[10px] font-normal m-muted">
-                      ({formatSharePct(s.nic_bytes, rawNic)})
+                      ({formatSharePct(s.nic_bytes, reconciledTotal)})
                     </span>
                   )}
                 </td>

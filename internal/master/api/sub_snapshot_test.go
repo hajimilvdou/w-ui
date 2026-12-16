@@ -147,6 +147,12 @@ func TestSubscriptionReadFailures(t *testing.T) {
 		t.Fatal("纯链接订阅不应依赖模板")
 	}
 	claims := &AuthClaims{SubjectID: f.user.ID, Epoch: f.user.SessionEpoch}
+	if _, err := loadPortalProfile(t.Context(), f.st, claims); err != nil {
+		t.Fatalf("基础账号不应读取模板列表 %v", err)
+	}
+	if err := f.st.DB().Model(&f.user).Update("portal_access", store.PortalTemplate).Error; err != nil {
+		t.Fatal(err)
+	}
 	if _, err := loadPortalProfile(t.Context(), f.st, claims); err == nil {
 		t.Fatal("用户中心未传递模板读取错误")
 	}

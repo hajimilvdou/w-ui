@@ -1,3 +1,4 @@
+import { useOwner } from '@admin/adminRole'
 import React, { useEffect, useState } from 'react'
 import { AlertTriangle, CheckCircle2, FileKey2, KeyRound, Lock, RefreshCw, ShieldCheck } from 'lucide-react'
 import { apiFetch } from '@shared/format'
@@ -48,12 +49,14 @@ export const TlsCertConfigPanel: React.FC<{
   setCertMeta,
   notify,
 }) => {
+  const owner = useOwner()
   const [managedCerts, setManagedCerts] = useState<ManagedCertItem[]>([])
   const [hasCfToken, setHasCfToken] = useState(false)
   const [issuing, setIssuing] = useState(false)
   const [validating, setValidating] = useState(false)
 
   useEffect(() => {
+    if (!owner) return
     apiFetch<{ certs?: ManagedCertItem[]; has_cf_token?: boolean }>('./api/certs')
       .then((res) => {
         setManagedCerts(res?.certs || [])
@@ -62,7 +65,7 @@ export const TlsCertConfigPanel: React.FC<{
       .catch(() => {
         // non-fatal
       })
-  }, [])
+  }, [owner])
 
   const switchSource = (next: TlsCertSource) => {
     setCertSource(next)
@@ -168,6 +171,9 @@ export const TlsCertConfigPanel: React.FC<{
     }
   }
 
+  if (!owner && certSource !== 'self_signed') {
+    return <p className="m-muted text-xs">已配置证书。更换或验证证书请联系主管理员。</p>
+  }
   const hasLoadedPem = Boolean(tlsCertPem.trim() && tlsKeyPem.trim())
 
   return (
@@ -207,6 +213,7 @@ export const TlsCertConfigPanel: React.FC<{
             },
           ] as const
         ).map((item) => {
+          if (!owner && item.id !== 'self_signed') return null
           const active = certSource === item.id
           return (
             <button

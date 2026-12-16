@@ -20,7 +20,7 @@ func TestOfflineExternalPlanReferences(t *testing.T) {
 	const c = "socks5://c.invalid#C"
 	var raw string
 	st, send := offlineAdminRouter(t, func(router chi.Router, deps AdminDeps) {
-		registerUpdaterAndCertRoutes(router, deps)
+		registerAdminPlanRoutes(router, deps)
 		registerExternalSubRoutes(router, deps.Store, func(context.Context, string, string) (string, error) {
 			return raw, nil
 		})

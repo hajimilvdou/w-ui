@@ -57,19 +57,21 @@ type QuotaRule struct {
 
 // UserPolicy defines per-user credentials and in-process enforcement rules pushed to Agent.
 type UserPolicy struct {
-	UserID              uint       `json:"user_id"`
-	Username            string     `json:"username"`
-	UUID                string     `json:"uuid"`
-	Password            string     `json:"password,omitempty"`              // Used by SS2022 / Hysteria2
-	SpeedLimitKbps      int        `json:"speed_limit_kbps"`                // 0 = unlimited
-	MaxConnections      int        `json:"max_connections"`                 // 0 = unlimited
-	MaxOnlineIPs        int        `json:"max_online_ips"`                  // 0 = unlimited (60s sliding window)
-	OverLimitAction     string     `json:"over_limit_action,omitempty"`     // reject_new | kick_oldest | warn_only
-	QuotaRemainingBytes int64      `json:"quota_remaining_bytes,omitempty"` // 0 = unlimited, >0 = remaining raw-scaled trigger, <0 = exhausted
-	QuotaBilledBytes    int64      `json:"quota_billed_bytes,omitempty"`
-	QuotaRule           *QuotaRule `json:"quota_rule,omitempty"`
-	ExpiresAt           time.Time  `json:"expires_at,omitzero"` // UTC 到期时刻，旧配置和永久账号省略
-	Enabled             bool       `json:"enabled"`
+	Limits              *PlanLimits `json:"limits,omitempty"`
+	LineUsed            *LineUsage  `json:"line_used,omitempty"`
+	UserID              uint        `json:"user_id"`
+	Username            string      `json:"username"`
+	UUID                string      `json:"uuid"`
+	Password            string      `json:"password,omitempty"`              // Used by SS2022 / Hysteria2
+	SpeedLimitKbps      int         `json:"speed_limit_kbps"`                // 0 = unlimited
+	MaxConnections      int         `json:"max_connections"`                 // 0 = unlimited
+	MaxOnlineIPs        int         `json:"max_online_ips"`                  // 0 = unlimited (60s sliding window)
+	OverLimitAction     string      `json:"over_limit_action,omitempty"`     // reject_new | kick_oldest | warn_only
+	QuotaRemainingBytes int64       `json:"quota_remaining_bytes,omitempty"` // 0 = unlimited, >0 = remaining raw-scaled trigger, <0 = exhausted
+	QuotaBilledBytes    int64       `json:"quota_billed_bytes,omitempty"`
+	QuotaRule           *QuotaRule  `json:"quota_rule,omitempty"`
+	ExpiresAt           time.Time   `json:"expires_at,omitzero"` // UTC 到期时刻，旧配置和永久账号省略
+	Enabled             bool        `json:"enabled"`
 }
 
 // IPStackMode controls IPv4/IPv6 selection and failover priority for inbound entry or outbound exit.
@@ -262,12 +264,13 @@ type TrafficReportPayload struct {
 
 // TrafficAckPayload confirms ledger persistence and piggybacks the authoritative blocked list.
 type TrafficAckPayload struct {
-	BatchID        string         `json:"batch_id"`
-	OK             bool           `json:"ok"`
-	Duplicate      bool           `json:"duplicate,omitempty"`
-	BlockedClients []string       `json:"blocked_clients"` // Fallback enforcement even during WS jitter
-	QuotaRemaining map[uint]int64 `json:"quota_remaining,omitempty"`
-	QuotaBilled    map[uint]int64 `json:"quota_billed,omitempty"`
+	BatchID        string              `json:"batch_id"`
+	OK             bool                `json:"ok"`
+	Duplicate      bool                `json:"duplicate,omitempty"`
+	BlockedClients []string            `json:"blocked_clients"` // Fallback enforcement even during WS jitter
+	QuotaRemaining map[uint]int64      `json:"quota_remaining,omitempty"`
+	LineUsed       map[uint]*LineUsage `json:"line_used,omitempty"`
+	QuotaBilled    map[uint]int64      `json:"quota_billed,omitempty"`
 }
 
 // WatchLivePayload toggles on-demand high-frequency per-user speed reporting on an Agent.

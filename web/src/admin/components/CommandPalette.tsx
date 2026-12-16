@@ -1,3 +1,4 @@
+import { useOwner } from '@admin/adminRole'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Bell,
@@ -52,6 +53,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   dark,
   onToggleNight,
 }) => {
+  const owner = useOwner()
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
   const [nodes, setNodes] = useState<NodeSummary[]>([])
@@ -224,8 +226,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       })
     })
 
-    return base
-  }, [nodes, inbounds, users, plans, dark, onClose, onNavigate, onToggleNight])
+    if (owner) return base
+    return base.filter(item => item.group !== '系统设置' && item.id !== 'nav-certs')
+      .map(item => item.id === 'nav-settings' ? { ...item, label: '账号安全', sublabel: '修改密码与二步验证' } : item)
+  }, [owner, nodes, inbounds, users, plans, dark, onClose, onNavigate, onToggleNight])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()

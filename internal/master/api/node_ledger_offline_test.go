@@ -120,3 +120,16 @@ func TestOfflineNodeLedgerReadFailure(t *testing.T) {
 		}
 	}
 }
+
+// --- 同一天的差额才可归类，不能让两天的调整与未归类用量互相抵消 ---
+func TestOfflineLedgerReconciliation(t *testing.T) {
+	var totals serverBytes
+	for _, recorded := range []int64{80, 100} {
+		row := store.NodeTrafficDaily{NICTotalBytes: recorded, ProxyTotalBytes: 70, ChainTotalBytes: 20}
+		totals.add(row, effectiveNICBytes(row))
+	}
+	dto := totals.row(1, "")
+	if totals.nic != 190 || dto["recorded_bytes"] != int64(180) || dto["adjustment_bytes"] != int64(10) || totals.other != 10 {
+		t.Fatalf("对账明细错误: %+v", totals)
+	}
+}

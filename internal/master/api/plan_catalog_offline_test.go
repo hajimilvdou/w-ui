@@ -13,7 +13,7 @@ import (
 func TestOfflinePlanCatalogFailure(t *testing.T) {
 	for _, table := range []string{"nodes", "inbounds", "external_subs", "chain_routes"} {
 		t.Run(table, func(t *testing.T) {
-			st, send := offlineAdminRouter(t, registerUpdaterAndCertRoutes)
+			st, send := offlineAdminRouter(t, registerAdminPlanRoutes)
 			if err := st.DB().Migrator().DropTable(table); err != nil {
 				t.Fatal(err)
 			}
@@ -26,7 +26,7 @@ func TestOfflinePlanCatalogFailure(t *testing.T) {
 }
 
 func TestOfflinePlanCatalogDialers(t *testing.T) {
-	st, send := offlineAdminRouter(t, registerUpdaterAndCertRoutes)
+	st, send := offlineAdminRouter(t, registerAdminPlanRoutes)
 	// --- 两个来源使用同一组名称，且落地节点排在入口之前 ---
 	nodes := []sub.ProxyNodeIR{
 		{Name: "last", CatalogRef: "nL", DialerProxy: "middle", Protocol: "http", Server: "hidden.invalid", Port: 80},
@@ -60,7 +60,7 @@ func TestOfflinePlanCatalogDialers(t *testing.T) {
 }
 
 func TestOfflinePlanCatalogProjection(t *testing.T) {
-	st, send := offlineAdminRouter(t, registerUpdaterAndCertRoutes)
+	st, send := offlineAdminRouter(t, registerAdminPlanRoutes)
 	const path = "plans/catalog"
 	empty := send(http.MethodGet, path, "", 200)
 	if !strings.Contains(empty.Body.String(), `"nodes":[]`) || !strings.Contains(empty.Body.String(), `"chains":[]`) {
@@ -93,7 +93,7 @@ func TestOfflinePlanCatalogProjection(t *testing.T) {
 	if len(result.Nodes) != 1 || result.Nodes[0].Key != "inb:1" || result.Nodes[0].Name != "entry" || result.Nodes[0].Protocol != "OFFLINE" || result.Nodes[0].Multiplier != 1.5 || len(result.Nodes[0].Tags) != 1 {
 		t.Fatal("目录缺少套餐编辑所需的节点字段")
 	}
-	if len(result.Chains) != 1 || len(result.Chains[0]) != 4 || result.Chains[0]["ID"] != float64(chain.ID) || result.Chains[0]["Name"] != chain.Name || result.Chains[0]["ChainType"] != chain.ChainType || result.Chains[0]["DeliveryMode"] != chain.DeliveryMode {
+	if len(result.Chains) != 1 || len(result.Chains[0]) != 6 || result.Chains[0]["Enabled"] != chain.Enabled || result.Chains[0]["TransitInboundID"] != float64(inb.ID) || result.Chains[0]["ID"] != float64(chain.ID) || result.Chains[0]["Name"] != chain.Name || result.Chains[0]["ChainType"] != chain.ChainType || result.Chains[0]["DeliveryMode"] != chain.DeliveryMode {
 		t.Fatal("转发链目录应只返回编辑套餐所需的四个字段")
 	}
 	// --- 只有启用并隐藏落地的链路影响自动分配，停用后立即移除提示 ---

@@ -58,7 +58,7 @@ func readUserPatch(r *http.Request, options *userEditOptions) (map[string]any, e
 	for _, column := range strings.Fields(`
 		username nickname remark password sub_token plan_id preferred_template_id
 		traffic_used_bytes traffic_limit_override speed_limit_override custom_reset_day
-		expire_at enabled sub_enabled
+		expire_at enabled sub_enabled portal_access
 	`) {
 		raw, ok := fields[strings.ReplaceAll(column, "_", "")]
 		if !ok {
@@ -84,6 +84,12 @@ func readUserPatch(r *http.Request, options *userEditOptions) (map[string]any, e
 		case "traffic_used_bytes", "traffic_limit_override", "speed_limit_override", "custom_reset_day":
 			var value int64
 			if json.Unmarshal(raw, &value) != nil || value < 0 || (column == "custom_reset_day" && value > 31) {
+				return nil, invalid
+			}
+			patch[column] = value
+		case "portal_access":
+			var value uint8
+			if json.Unmarshal(raw, &value) != nil || value > store.PortalAll {
 				return nil, invalid
 			}
 			patch[column] = value
@@ -263,6 +269,9 @@ func (req userBatch) apply(tx *gorm.DB, ids []uint, now time.Time) error {
 	case "enable", "disable":
 		result = users.Update("enabled", req.Action == "enable")
 	case "delete":
+		if err := store.ClearLineUsage(tx, ids); err != nil {
+			return err
+		}
 		result = users.Delete(&store.User{})
 	default:
 		return errors.New("不支持的批量操作类型")

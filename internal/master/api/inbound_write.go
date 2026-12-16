@@ -44,20 +44,27 @@ func validateSettingsText(value string) error {
 	return err
 }
 
-// --- 允许通过受控补丁局部更新的入站配置键，避免前端整段重写导致扩展字段失真 ---
-var allowedSettingsPatchKeys = map[string]struct{}{
-	"tlsCertSource": {},
-	"autoTlsCert":   {},
-	"tlsCertPem":    {},
-	"tlsKeyPem":     {},
-	"certSha256":    {},
-	"certFile":      {},
-	"keyFile":       {},
-	"paddingScheme": {},
-	"obfsPassword":  {},
-	"upMbps":        {},
-	"downMbps":      {},
-	"tcpBrutal":     {},
+// --- 局部编辑的字段清单，同时决定业务管理员可操作的范围 ---
+type inboundFieldRole uint8
+
+const (
+	certificateField inboundFieldRole = iota
+	businessField
+)
+
+var allowedSettingsPatchKeys = map[string]inboundFieldRole{
+	"tlsCertSource": certificateField,
+	"autoTlsCert":   certificateField,
+	"tlsCertPem":    certificateField,
+	"tlsKeyPem":     certificateField,
+	"certSha256":    certificateField,
+	"certFile":      certificateField,
+	"keyFile":       certificateField,
+	"paddingScheme": businessField,
+	"obfsPassword":  businessField,
+	"upMbps":        businessField,
+	"downMbps":      businessField,
+	"tcpBrutal":     businessField,
 }
 
 func isPrivateSettingsKey(key string) bool {
